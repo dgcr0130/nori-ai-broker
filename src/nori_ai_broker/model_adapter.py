@@ -41,16 +41,20 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
             raise ModelResponseError(RESPONSE_ERROR) from None
         valid = Draft202012Validator(self.response_schema).is_valid(parsed)
         if self.classification:
-            from .wire import mask_text
+            from .wire import is_requirement_id, mask_text
 
             # 모델이 스키마 밖에서 만든 문자열을 그대로 보관하지 않습니다.
-            def masked(value):
+            def masked(value, path=()):
                 if isinstance(value, str):
+                    if (valid and len(path) == 3 and path[0] == "needs" and type(path[1]) is int
+                            and path[2] == "resumeNeedId" and is_requirement_id(value)):
+                        # 현재 Job에 결속된 참조인지 여부는 다음 계획 단계가 확인합니다.
+                        return value
                     return mask_text(value)
                 if isinstance(value, list):
-                    return [masked(item) for item in value]
+                    return [masked(item, (*path, index)) for index, item in enumerate(value)]
                 if isinstance(value, dict):
-                    return {mask_text(key): masked(item) for key, item in value.items()}
+                    return {mask_text(key): masked(item, (*path, key)) for key, item in value.items()}
                 return value
 
             safe = masked(parsed)

@@ -30,5 +30,11 @@ SELECT to_regclass('broker.workflow_model_approval') IS NOT NULL AS has_workflow
 \if :has_workflow_schema
 GRANT SELECT ON broker.workflow_model_approval TO nori_broker_egress;
 \endif
+SELECT to_regclass('broker.rag_model_approval') IS NOT NULL AS has_knowledge_schema \gset
+\if :has_knowledge_schema
+GRANT UPDATE (rag_usage) ON broker.model_call TO nori_broker_egress;
+GRANT SELECT ON broker.rag_state, broker.rag_object, broker.rag_index,
+    broker.rag_job_index, broker.rag_ingest, broker.rag_model_approval TO nori_broker_egress;
+\endif
 SQL
 unset NORI_BROKER_EGRESS_INIT_PASSWORD

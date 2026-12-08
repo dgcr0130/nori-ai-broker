@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from .authorization import AccessDecisionClient
 from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool
 from .jobs import JobStore, Outcome, append_event
+from .knowledge.index import ingest_batch
 from .model_gateway import Approval, EgressClient, dispatch, http_client, requeue_call, reserve_call, retire_call
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .registration import RegistrationRevision
@@ -43,10 +44,12 @@ async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
                 continue
             calls = await latest_calls(db, job["id"])
-            if any(call["state"] in {"CONSUMED", "UNCERTAIN"} for call in calls):
+            if any(call["state"] in {"CONSUMED", "UNCERTAIN"} and not call["stage"].startswith("rag.query/") for call in calls):
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"))
                 continue
             for call in calls:
+                if call["stage"].startswith("rag.query/") and call["state"] == "CONSUMED":
+                    await retire_call(db, call, now)
                 if call["state"] == "NOT_SENT" or (
                     call["state"] == "RESERVED" and call["ownership"] is not None
                 ):
@@ -54,7 +57,8 @@ async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
             ready, error = await reserve_stages(db, job, config, now)
             if not ready:
                 pending = await one(db, """SELECT 1 FROM broker.job_stage WHERE job_id = %s
-                                           AND state IN ('PENDING','RUNNING') LIMIT 1""", (job["id"],))
+                                           AND NOT starts_with(stage, 'rag.round/')
+                                             AND state IN ('PENDING','RUNNING') LIMIT 1""", (job["id"],))
                 if error:
                     await store._finish(db, job, now, Outcome("FAILED", "FAILED", error))
                     continue
@@ -127,6 +131,17 @@ async def claim_system_call(store: JobStore) -> tuple[Approval, float] | None:
             """,
         )).fetchall()
         for row in rows:
+            stale = await one(db, """
+                SELECT 1 FROM broker.rag_ingest b JOIN broker.rag_index i ON i.id = b.index_id
+                JOIN broker.rag_state s USING (system_id) WHERE b.call_id = %s
+                  AND (i.status <> 'PENDING' OR i.base_generation <> s.generation)
+                """, (row["call_id"],)) if row["role"] == "ingest_embedding" else None
+            if stale:
+                await retire_call(db, row, now)
+                if row["state"] in {"PENDING", "RESERVED", "NOT_SENT"}:
+                    await db.execute("UPDATE broker.model_call SET error = %s WHERE call_id = %s AND attempt = %s",
+                                     ("RAG_INGEST_REVOKED", row["call_id"], row["attempt"]))
+                continue
             if row["deadline"] <= now:
                 await retire_call(db, row, now)
                 continue
@@ -234,6 +249,7 @@ async def run(health: Path) -> None:
                             registered = True
                         await jobs.expire_jobs()
                         if graph:
+                            await ingest_batch(jobs)
                             # 한 replica가 모든 임대를 가져가지 않도록 tick마다 상한을 둡니다.
                             for _ in range(max(0, 8 - len(running))):
                                 selected = await claim_system_call(jobs)

@@ -282,6 +282,7 @@ class SystemRegistration:
     admission_enabled: bool
     host: HostRegistration | None = None
     workflow: WorkflowRegistration | None = None
+    document_sources: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -314,10 +315,11 @@ class RegistrationRevision:
         fingerprints = {}
         digests = set()
         host_digests = set()
+        document_prefixes = {}
         for system_id, config in raw["systems"].items():
             if not SYSTEM_ID.fullmatch(system_id) or not isinstance(config, dict):
                 raise ValueError
-            if config.keys() - {"host", "workflowFile"} != {
+            if config.keys() - {"host", "workflowFile", "documentSources"} != {
                 "issuer", "serviceTokenSha256File", "actorJwksFile",
                 "reviewPermission", "queueLimit", "admissionEnabled",
             }:
@@ -339,10 +341,20 @@ class RegistrationRevision:
             system_queue = _queue_limit(config["queueLimit"])
             host = _host(config["host"], path.parent) if "host" in config else None
             workflow, workflow_digest = _workflow(path.parent / config["workflowFile"], host) if "workflowFile" in config else (None, None)
+            from .knowledge.source import parse_sources
+
+            sources = parse_sources(system_id, config.get("documentSources", []), host)
+            for source in sources:
+                prefixes = document_prefixes.setdefault(source.bucket, [])
+                if any(source.prefix.startswith(prefix) or prefix.startswith(source.prefix) for prefix in prefixes):
+                    raise ValueError("같은 버킷의 문서 원천 경로가 겹칩니다")
+                prefixes.append(source.prefix)
             systems[system_id] = SystemRegistration(
-                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled, host, workflow,
+                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled, host, workflow, sources,
             )
             fingerprints[system_id] = [issuer, digest, jwks, review, system_queue, enabled]
+            if sources:
+                fingerprints[system_id].append([source.stored() for source in sources])
             if workflow_digest:
                 fingerprints[system_id].append(workflow_digest)
             if host:

@@ -47,6 +47,13 @@ def identifier(value: str) -> UUID:
     return identifier_value
 
 
+def is_requirement_id(value: object) -> bool:
+    if not isinstance(value, str) or not UUID_TEXT.fullmatch(value):
+        return False
+    parsed = UUID(value)
+    return parsed.version == 5 and str(parsed) == value
+
+
 def _java_whitespace(char: str) -> bool:
     return char in "\t\n\v\f\r\x1c\x1d\x1e\x1f" or (
         char not in "\u00a0\u2007\u202f" and unicodedata.category(char) in {"Zs", "Zl", "Zp"}

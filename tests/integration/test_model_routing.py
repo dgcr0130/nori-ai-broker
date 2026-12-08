@@ -86,7 +86,7 @@ def test_langchain_roles_match_approval_wire_receipt_and_result(
                 graph = build_graph(store, EgressClient(egress.url, egress.credential, http))
                 await resume_job(store, graph, job)
 
-        api.run(run_staged_job())
+        api.run(run_staged_job(), timeout=30)
         batch = api.run(enqueue_system_call(store, "system-a", "ingest_embedding", {"items": ["첫 문서", "둘째 문서"]}))
         assert api.run(system_call(store, egress))[0].call_id == batch
 
@@ -115,9 +115,14 @@ def test_langchain_roles_match_approval_wire_receipt_and_result(
         ]
         assert body["chat_template_kwargs"] == {"enable_thinking": True} and body["thinking_token_budget"] == 2
         assert body["response_format"]["json_schema"]["name"] == "writing"
-        space = fingerprint(config["profiles"]["a-query_embedding"]["embedding"])
+        space = fingerprint(config["profiles"]["a-query_embedding"]["embedding"] | {
+            "document_preprocessing": "masked-context-v1", "query_preprocessing": "nfc-query-v1",
+            "truncation": "reject",
+        })
         assert rows_by_role["ingest_embedding"]["response"] == {"space": space, "vectors": [[1.0, 0.0], [0.0, 1.0]]}
         assert rows_by_role["query_embedding"]["response"] == {"space": space, "vectors": [[1.0, 0.0]]}
+        assert rows_by_role["query_embedding"]["rag_usage"] == {"prompt_tokens": 1}
+        assert rows_by_role["ingest_embedding"]["rag_usage"] == {"prompt_tokens": 2}
         stages = database.admin.execute(
             "SELECT stage, state, result FROM broker.job_stage WHERE job_id = %s", (job_id,),
         ).fetchall()

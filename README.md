@@ -87,6 +87,33 @@ API·Worker·Migrator는 내부 Compose 네트워크를 공유합니다. 로컬 
 - 헤더, 요청과 응답의 바인딩, 실제 송신 입력 SHA-256, 실행 시도와 기한을 확인합니다. 접수 권한은 위임으로 제한하고 새 결과 열람은 현재 요청에서 검증한 actor를 사용합니다. 브로커는 호스트 위임 HMAC 키를 받지 않습니다.
 - PostgreSQL 격리 시험에서 `python -m pytest tests/integration/test_host_protocol1.py tests/integration/test_access_decisions.py`를 실행합니다. JVM 호스트 왕복은 공통 스타터의 `AiPairedCancellationTest`가 실제 Java를 띄워 같은 브로커 시험을 호출합니다.
 
+## 문서 원천과 색인 운영
+
+시스템 등록 JSON에 각 문서 구획의 버킷·prefix·호스트 승인 도구를 명시합니다. TC에는 기존 권한 계약을 그대로 사용합니다.
+
+```json
+"documentSources": [
+  {"bucket":"nori-tc","prefix":"00.rag/user/","tool":"document.user","resource":"user"},
+  {"bucket":"nori-tc","prefix":"00.rag/admin/","tool":"document.admin","resource":"admin"}
+]
+```
+
+`document.user`의 호스트 계약에는 `AI_DOC_READ`, `document.admin`에는 `AI_DOC_READ`와 `AI_ADMIN_DOC_READ`를 등록합니다. 다른 시스템의 버킷·prefix·권한은 각 호스트 계약을 사용합니다. 시스템별로 원천을 등록하며, 같은 버킷 안에서 겹치는 prefix는 등록할 수 없습니다. DB 마이그레이션 후 접근 제어와 `query_embedding`, `ingest_embedding` 두 모델 역할이 포함된 운영 revision을 등록합니다.
+
+- 파일 원천은 `--file-root` 아래의 `<bucket>/<objectKey>`를 읽고 SHA-256을 원천 판본으로 사용합니다. S3 원천은 TLS `--s3-endpoint`, 읽기 전용 `--s3-credential-file`, 불변 객체 VersionId를 사용합니다. 읽기 전용 자격 파일은 `aws_access_key_id`와 `aws_secret_access_key`를 포함합니다.
+- 승인 담당자는 원본과 `rag-meta`의 실제 적용 판본·참조 위치, 직렬화·마스킹 후 근거의 의미 보존, 등록 구획을 비교합니다. `inspect`는 그 검사 대상의 해시와 원천 위치가 결속된 검사 JSON을 출력합니다. 확인한 검사본으로만 `stage --inspection`을 실행합니다.
+- 문서의 최신 후보를 반입하는 동안 기존 공식 판본은 계속 사용할 수 있습니다. 공식 폐기나 구획 이동이 확인되면 `revoke` 또는 `stage --retire-key <기존 객체 키>`로 이전 자료를 먼저 차단합니다. 대체 판본 검사가 실패해도 폐기한 자료는 차단 상태를 유지합니다.
+- 워커는 PostgreSQL에 저장한 적재 배치를 기존 전용 송신 경계와 물리 그룹 정원으로 보냅니다. `status`의 승인·게시 시각, 남은 임베딩 입력 수, 제외 자료의 원본 줄과 사유로 확인합니다. 운영 명령에는 migration DB 역할을 사용합니다.
+
+```powershell
+python -m nori_ai_broker.knowledge.cli inspect --system TC --bucket nori-tc --key 00.rag/user/example.md --source-version <SHA256> --file-root <ROOT>
+python -m nori_ai_broker.knowledge.cli stage --system TC --bucket nori-tc --key 00.rag/user/example.md --source-version <SHA256> --file-root <ROOT> --inspection <APPROVED-JSON>
+python -m nori_ai_broker.knowledge.cli status --system TC
+python -m nori_ai_broker.knowledge.cli revoke --system TC --bucket nori-tc --key 00.rag/user/example.md
+```
+
+임베딩 공간을 바꿀 때는 새 엔드포인트·서버 풀·물리 그룹을 사용할 경우 먼저 기존 질의·적재 프로필을 유지하는 운영 revision에 해당 자원을 등록합니다. 새 임베딩 프로필 revision을 등록하고 각 대상 시스템에 대해 `python -m nori_ai_broker.knowledge.cli reindex --system TC --runtime-revision <REVISION>`을 실행합니다. 새 공간의 전량 배치가 준비되면 활성 색인과 질의 프로필을 한 트랜잭션에서 바꿉니다. 적재 실패 시 기존 유효 색인에 대한 질의를 계속 처리하며 공식 폐기와 권한 변경은 즉시 적용합니다.
+
 ## Helm 렌더링
 
 차트는 공통 이미지 digest를 사용합니다. API와 Worker의 replica 수는 각각 지정합니다. DB Secret의 파일 키는 database-url이며 API 자격 Secret에는 cursor-key와 등록 파일이 참조하는 파일을 둡니다. 등록 ConfigMap 키는 registration.json입니다. 차트의 egress는 지정 namespace에서 app.kubernetes.io/name=nori-ai-broker-postgres를 가진 PostgreSQL Pod와 클러스터 DNS로 제한합니다. API ingress를 쓰는 호스트 Pod에는 nori.io/ai-broker-client=true 레이블을 둡니다. NetworkPolicy를 집행할 CNI가 필요합니다. Migration Job이 스키마를 준비하면 API와 Worker가 Ready로 전환합니다.

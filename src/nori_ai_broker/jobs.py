@@ -9,10 +9,11 @@ from psycopg_pool import AsyncConnectionPool
 from .auth import Actor
 from .authorization import AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, check_read_access
 from .host import Protocol1Client, _credential_live
-from .registration import RegistrationRevision
+from .knowledge.index import references_current
+from .registration import RegistrationRevision, SHA256
 from .runtime import effective_runtime, lock_gate, one
 from .scheduler import current_time, owned_job, promote_waiting, release_job_calls, reserve_job_slots
-from .wire import AdmissionInput, ApiProblem, identifier, mask_text
+from .wire import AdmissionInput, ApiProblem, identifier, is_requirement_id, mask_text
 
 START_LIMIT = timedelta(seconds=60)
 JOB_LIFETIME = timedelta(seconds=180)
@@ -63,6 +64,57 @@ def _confirm_masked(value: object) -> None:
             _confirm_masked(item)
 
 
+def _confirm_document_metadata(items, references):
+    if not isinstance(items, list):
+        _confirm_masked(items)
+        return
+    for item in items:
+        if not isinstance(item, dict) or item.get("sourceType") != "DOCUMENT":
+            _confirm_masked(item)
+            continue
+        location = item.get("location")
+        if (not isinstance(location, dict)
+                or set(location) != {"bucket", "objectKey", "revision", "section", "lineFrom", "lineTo"}
+                or not all(isinstance(location[key], str) and location[key] for key in
+                           ("bucket", "objectKey", "revision", "section"))
+                or not SHA256.fullmatch(location["revision"])
+                or type(location["lineFrom"]) is not int or type(location["lineTo"]) is not int
+                or not 1 <= location["lineFrom"] <= location["lineTo"]
+                or not any(isinstance(ref, dict) and all(location[key] == ref.get(key)
+                           for key in ("bucket", "objectKey", "revision")) for ref in references)):
+            raise ValueError("문서 위치에 결속된 승인 판본을 확인할 수 없습니다")
+        # 파일 지문은 전화번호 모양과 일치해도 원문 인용의 불변 식별자입니다.
+        _confirm_masked({key: value for key, value in item.items() if key != "location"})
+        _confirm_masked({key: value for key, value in location.items() if key != "revision"})
+
+
+def _confirm_requirement_ids(items):
+    if not isinstance(items, list):
+        _confirm_masked(items)
+        return
+    for item in items:
+        if not isinstance(item, dict) or "id" not in item:
+            _confirm_masked(item)
+            continue
+        value = item["id"]
+        if not is_requirement_id(value):
+            raise ValueError("결과에 결속된 요구 식별자를 확인할 수 없습니다")
+        _confirm_masked({key: field for key, field in item.items() if key != "id"})
+
+
+def _confirm_payload(payload, references):
+    for key, value in payload.items():
+        if key == "answer" and isinstance(value, dict):
+            _confirm_document_metadata(value.get("citations"), references)
+            _confirm_masked({name: item for name, item in value.items() if name != "citations"})
+        elif key == "evidence":
+            _confirm_document_metadata(value, references)
+        elif key == "requirements":
+            _confirm_requirement_ids(value)
+        else:
+            _confirm_masked(value)
+
+
 @dataclass(frozen=True)
 class Outcome:
     job_status: str
@@ -97,7 +149,7 @@ class Outcome:
             or self.assistant_text is not None or self.source_dependencies
         ):
             raise ValueError("취소 결과를 저장할 수 없습니다")
-        _confirm_masked(self.payload)
+        _confirm_payload(self.payload, self.source_dependencies.get("documents", []))
         _confirm_masked(self.clarification)
         _confirm_masked(self.assistant_text)
 
@@ -262,6 +314,11 @@ class JobStore:
                     ) is None
                 if enabled:
                     allowed = await check_read_access(self.access, actor, row, purpose)
+                    if allowed and row["result_dependencies"].get("documents"):
+                        async with self.pool.connection() as db, db.transaction():
+                            await lock_gate(db)
+                            allowed = await references_current(db, actor.system_id,
+                                                               row["result_dependencies"]["documents"], actor.permissions)
         return job_response(row, row["id"], allowed=allowed)
 
     async def cancel_job(self, actor: Actor, job_id: UUID, request_id: UUID) -> None:
@@ -309,11 +366,14 @@ class JobStore:
             if now >= job["expires_at"]:
                 await self._finish(db, job, now, Outcome("TIMED_OUT", "TIMEOUT"))
                 return False
+            if not await references_current(db, job["owner_system"], outcome.source_dependencies.get("documents", []),
+                                            set(job["permission_codes"])):
+                return False
             await self._finish(db, job, now, outcome)
             return True
 
     async def _approve_result(self, job_id, attempt, worker_id, ownership, dependencies):
-        if self.access is None or dependencies.keys() != {"hostScopes"}:
+        if self.access is None or set(dependencies) - {"hostScopes", "documents"}:
             return False
         try:
             if not isinstance(dependencies["hostScopes"], list):

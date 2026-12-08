@@ -244,7 +244,8 @@ async def check_read_access(client, actor: Actor, job: dict, purpose: Purpose):
         return False
     try:
         dependencies = job["result_dependencies"]
-        if dependencies.keys() != {"hostScopes"} or not isinstance(dependencies["hostScopes"], list):
+        if (set(dependencies) - {"hostScopes", "documents"} or "hostScopes" not in dependencies
+                or not isinstance(dependencies["hostScopes"], list)):
             return False
         scopes = [Scope.load(item) for item in dependencies["hostScopes"]]
         # 현재 단언의 유효기간 안에서 보고 이전 Job의 위임은 전달하지 않습니다.

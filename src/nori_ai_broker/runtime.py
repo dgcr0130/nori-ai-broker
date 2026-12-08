@@ -69,10 +69,12 @@ async def revoke_runtime(pool, kind: str, value: str) -> None:
 
 
 async def activate_runtime(pool, raw: dict, evidence: dict, registration: RegistrationRevision) -> bool:
+    from .knowledge.index import configure_sources, embedding_profile
+
     name = raw.get("revision") if isinstance(raw, dict) else None
     name = name if isinstance(name, str) and len(name) <= 128 else None
     async with pool.connection() as db, db.transaction():
-        await lock_gate(db)
+        prior = await lock_gate(db)
         identity = await one(db, "SELECT current_user AS role")
         if identity["role"] != "nori_broker_migrator":
             raise PermissionError("브로커 운영 설정을 등록할 권한이 없습니다")
@@ -129,11 +131,31 @@ async def activate_runtime(pool, raw: dict, evidence: dict, registration: Regist
                 row = await one(db, "SELECT fingerprint FROM broker.runtime_revision WHERE revision = %s", (name,))
                 if row["fingerprint"] != digest:
                     raise ValueError
-                await db.execute("UPDATE broker.admission_gate SET runtime_revision = %s WHERE id", (name,))
+                await configure_sources(db, registration)
+                activated = await (await db.execute("""
+                    SELECT s.system_id, i.space FROM broker.rag_state s JOIN broker.rag_index i ON i.id = s.active_index
+                      WHERE jsonb_array_length(s.policy) > 0
+                    """)).fetchall()
+                changes = []
+                for item in activated:
+                    target = embedding_profile(config, item["system_id"], "query_embedding")
+                    if target and item["space"] != target.embedding.identity:
+                        changes.append(item["system_id"])
+                for system_id in config.systems:
+                    if registration.systems[system_id].document_sources and not all(
+                        embedding_profile(config, system_id, role) for role in ("query_embedding", "ingest_embedding")
+                    ):
+                        raise ValueError("문서 원천을 등록한 시스템에 질의와 적재 프로필이 필요합니다")
+                if changes:
+                    await db.execute("""
+                        INSERT INTO broker.rag_runtime_switch VALUES (%s,%s,%s) ON CONFLICT DO NOTHING
+                        """, (name, prior, sorted(changes)))
+                else:
+                    await db.execute("UPDATE broker.admission_gate SET runtime_revision = %s WHERE id", (name,))
         except (ValueError, TypeError, RecursionError, OverflowError):
             accepted, reason = False, "INVALID_RUNTIME_OR_EVIDENCE"
         else:
-            accepted, reason = True, "ACTIVATED"
+            accepted, reason = True, "RAG_PREPARING" if changes else "ACTIVATED"
         await db.execute(
             "INSERT INTO broker.runtime_change (revision, accepted, reason) VALUES (%s, %s, %s)",
             (name, accepted, reason),

@@ -67,3 +67,27 @@ def test_pending_pair_can_fit_without_other_references_from_its_turn():
     data, selected = classify("설비를 알려 줍니다", workflow("header"), [], [general, mixed], fits)
     assert json.loads(data["text"])["history"] == [pending]
     assert selected == [pending]
+
+
+def test_classification_masks_unknown_strings_and_preserves_only_typed_resume_uuid():
+    import json
+    from uuid import NAMESPACE_URL, uuid5
+
+    from nori_ai_broker.classification import CLASSIFICATION_SCHEMA
+    from nori_ai_broker.model_adapter import StrictChatOutputParser
+    from nori_ai_broker.model_contract import StructuredResponseError
+
+    from conftest import classification, need
+
+    identifier = str(uuid5(NAMESPACE_URL, "phase5-testing/238/need/0"))
+    parser = StrictChatOutputParser(response_schema=CLASSIFICATION_SCHEMA, classification=True)
+    request = classification(need("대상 확인", "connection", ["connectionState"], resume=identifier))
+    assert parser.parse(json.dumps(request))["structured"]["needs"][0]["resumeNeedId"] == identifier
+    request["needs"][0]["intent"] = identifier
+    with pytest.raises(StructuredResponseError) as failure:
+        parser.parse(json.dumps(request))
+    assert failure.value.structured["needs"][0]["intent"] != identifier
+    request["needs"][0]["resumeNeedId"] = "01011112222"
+    with pytest.raises(StructuredResponseError) as failure:
+        parser.parse(json.dumps(request))
+    assert failure.value.structured["needs"][0]["resumeNeedId"] == "[마스킹]"

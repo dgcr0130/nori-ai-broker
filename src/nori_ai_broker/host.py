@@ -54,7 +54,7 @@ class Protocol1Client:
 
     async def query(self, identity: ExecutionIdentity, tool_id: str, arguments: dict,
                     targets: list[dict], boundary: UUID, *, timeout: float = 10,
-                    dependency_scopes: tuple[Scope, ...] = ()) -> QueryResult:
+                    dependency_scopes: tuple[Scope, ...] = (), document_dependencies=()) -> QueryResult:
         host = self.access.host(identity.system_id, identity.revision)
         contract = host.tools.get(tool_id) if host else None
         if not contract or not contract.enabled or not await self._live(identity, host):
@@ -88,7 +88,8 @@ class Protocol1Client:
                 nonlocal started
                 if event != "http11.send_request_headers.started":
                     return
-                if started or not await self._start(identity, host, tool_id, boundary, digest, deadline, grant.decision_id):
+                if started or not await self._start(identity, host, tool_id, boundary, digest, deadline,
+                                                    grant.decision_id, document_dependencies):
                     raise _Stopped
                 started = True
 
@@ -118,6 +119,14 @@ class Protocol1Client:
         if not await self._live(identity, host) or datetime.now(UTC) >= deadline:
             await self._record(boundary, "DISCARDED")
             return QueryResult("SOURCE_UNAVAILABLE")
+        if document_dependencies:
+            from .knowledge.index import references_current
+
+            async with self.pool.connection() as db:
+                allowed = await references_current(db, identity.system_id, document_dependencies, identity.permissions)
+            if not allowed:
+                await self._record(boundary, "DISCARDED")
+                return QueryResult("DENIED")
         await self._record(boundary, "COMPLETED", result)
         return result
 
@@ -136,8 +145,9 @@ class Protocol1Client:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _start(self, identity, host, tool, boundary, digest, deadline, decision_id):
+    async def _start(self, identity, host, tool, boundary, digest, deadline, decision_id, document_dependencies=()):
         from .jobs import append_event
+        from .knowledge.index import references_current
 
         async with self.pool.connection() as db, db.transaction():
             config = await effective_runtime(db, await lock_gate(db))
@@ -145,7 +155,8 @@ class Protocol1Client:
             job = await owned_job(db, identity.job_id, identity.worker_id, identity.ownership, now)
             if (job is None or ExecutionIdentity.from_job(job) != identity or now >= deadline
                     or config is None or identity.system_id not in config.systems
-                    or config.registration_revision != identity.revision or not await _credential_live(db, host)):
+                    or config.registration_revision != identity.revision or not await _credential_live(db, host)
+                    or not await references_current(db, identity.system_id, document_dependencies, identity.permissions)):
                 return False
             saved = await db.execute("""
                 INSERT INTO broker.host_query (boundary_id, job_id, attempt, ownership, tool_id, input_digest, deadline,

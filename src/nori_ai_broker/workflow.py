@@ -10,7 +10,8 @@ from .execution import (
     finish_workflow, gather_requirements, plan_requirements, prepare_classification, workflow_state,
 )
 from .jobs import JobStore, Outcome
-from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call
+from .knowledge.workflow import QUERY_PREFIX, authorize_query
+from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import current_time, latest_calls, owned_job, reserve_stages, yield_job
 
@@ -25,7 +26,7 @@ class Execution(TypedDict, total=False):
     next_node: str
 
 
-async def next_step(store, state: Execution) -> dict:
+async def next_step(store, state: Execution, *, rag=False, allow_yield=True) -> dict:
     async with store.pool.connection() as db, db.transaction():
         config = await effective_runtime(db, await lock_gate(db))
         now = await current_time(db)
@@ -39,18 +40,26 @@ async def next_step(store, state: Execution) -> dict:
         ready, error = await reserve_stages(db, job, config, now)
         incomplete = await (await db.execute("""
             SELECT stage, role FROM broker.job_stage WHERE job_id = %s
-              AND state IN ('PENDING','RUNNING') ORDER BY stage
+              AND state IN ('PENDING','RUNNING') AND NOT starts_with(stage, 'rag.round/') ORDER BY stage
             """, (job["id"],),
         )).fetchall()
         if not incomplete:
+            if rag:
+                return {"approval": None}
             # 이후 단계가 연결되기 전에는 모델 결과를 공개 답변으로 확정할 수 없습니다.
             await store._finish(db, job, now, Outcome("FAILED", "FAILED", "PLAN_INVALID"))
             return {"approval": None}
         if not ready:
             if error:
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", error))
-            else:
-                await yield_job(db, store, job, config, now)
+            elif allow_yield:
+                waiting = await yield_job(db, store, job, config, now, finalize=not rag)
+                if not waiting and rag:
+                    for call in await latest_calls(db, job["id"]):
+                        if call["stage"].startswith(QUERY_PREFIX) and call["state"] == "PENDING":
+                            await retire_call(db, call, now)
+                            await _fail_rag(db, job, call["stage"], "RAG_UNAVAILABLE")
+                    return {"approval": None, "continue_execution": True}
             return {"approval": None}
 
         stages = {entry["stage"] for entry in incomplete}
@@ -63,6 +72,9 @@ async def next_step(store, state: Execution) -> dict:
                 await requeue_call(db, call, now)
                 return {"approval": None, "continue_execution": True}
             if call["state"] == "UNCERTAIN":
+                if call["stage"].startswith(QUERY_PREFIX):
+                    await _fail_rag(db, job, call["stage"], "RAG_UNAVAILABLE")
+                    return {"approval": None, "continue_execution": True}
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"))
                 return {"approval": None}
             if call["state"] == "RESERVED":
@@ -84,12 +96,23 @@ async def next_step(store, state: Execution) -> dict:
                 return {
                     "approval": Approval.from_row({**call, "ownership": job["ownership"]}),
                     "timeout": timeout,
+                    "stage": call["stage"], "generation": call["generation"],
                 }
         return {"approval": None}
 
 
+async def _fail_rag(db, job, stage, code):
+    await db.execute("""
+        UPDATE broker.job_stage SET state = 'FAILED', result = %s WHERE job_id = %s AND stage = %s
+          AND state IN ('PENDING','RUNNING')
+        """, (Jsonb({"error": code}), job["id"], stage))
+
+
 async def _confirm_stage(db, store, job, call, now, config) -> bool:
     if call["error"] is not None or call["response"] is None or not await call_allowed(db, config, call):
+        if call["stage"].startswith(QUERY_PREFIX):
+            await _fail_rag(db, job, call["stage"], "RAG_UNAVAILABLE")
+            return True
         error = "CONTRACT_INVALID" if call["error"] == "CONTRACT_INVALID" and call["input"].get("classification") else "LLM_UNAVAILABLE"
         if call["input"].get("classification"):
             await db.execute("""
@@ -122,6 +145,10 @@ async def confirm_dispatch(store, state: Execution) -> bool:
             return False
         if row["state"] == "COMPLETED":
             return await _confirm_stage(db, store, job, row, now, config)
+        if row["stage"].startswith(QUERY_PREFIX):
+            await retire_call(db, row, now)
+            await _fail_rag(db, job, row["stage"], "RAG_UNAVAILABLE")
+            return True
         if row["state"] in {"CONSUMED", "UNCERTAIN"}:
             await store._finish(db, job, now, Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"))
         elif row["state"] == "RESERVED":
@@ -199,6 +226,26 @@ def build_graph(store: JobStore, egress: EgressClient):
                 await _save(db, job, PLAN, planned)
         return {"next_node": "gather"}
 
+    async def drive_search(state, job, keep_owner=False):
+        while True:
+            step = await next_step(store, state, rag=True, allow_yield=not keep_owner)
+            approval = step.get("approval")
+            if not approval:
+                if step.get("continue_execution"):
+                    continue
+                return
+            if await authorize_query(store, job, step["stage"], approval, step["generation"], step["timeout"]):
+                await dispatch(egress, approval, step["timeout"])
+                await confirm_dispatch(store, state | {"approval": approval})
+            else:
+                async with store.pool.connection() as db, db.transaction():
+                    if await _current(db, job) is None:
+                        return
+                    call = await reconcile_call(db, approval.call_id, approval.attempt)
+                    if call and call["ownership"] == approval.ownership:
+                        await retire_call(db, call, await current_time(db))
+                        await _fail_rag(db, job, step["stage"], "DENIED")
+
     async def gather(state):
         job, phase, registration = await workflow_state(store, state)
         if not job or not phase:
@@ -210,7 +257,10 @@ def build_graph(store: JobStore, egress: EgressClient):
             existing = await _stage(db, job, GATHER)
         if existing is None:
             try:
-                result = await gather_requirements(store, job, registration, planned["result"], phase["result"]["question"])
+                result = await gather_requirements(store, job, registration, planned["result"],
+                                                   phase["result"]["question"], lambda keep_owner=False: drive_search(state, job, keep_owner))
+                if result is None:
+                    return {"next_node": END}
             except ContractError:
                 return await fail(job, GATHER, "CONTRACT_INVALID")
             async with store.pool.connection() as db, db.transaction():

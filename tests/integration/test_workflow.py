@@ -2,7 +2,7 @@ import json
 import os
 from hashlib import sha256
 from time import time
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
 
@@ -116,7 +116,12 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
     launch, registration_files, signers, database, receiver, egress, monkeypatch, model_invocations,
     tight_budget, history_window,
 ):
+    from nori_ai_broker import planning
+    from nori_ai_broker.wire import mask_text
+
     monkeypatch.setattr(workflow_execution, "HISTORY_TURNS", history_window)
+    stable_resume = uuid5(NAMESPACE_URL, "phase5-testing/238/need/0")
+    assert mask_text(str(stable_resume)) != str(stable_resume)
     signer = signers[0]
     rights = ["EQP_READ"]
     unresolved, general, reply = "설비 연결 상태", "안녕하세요", "ETC_001이요"
@@ -152,6 +157,9 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             store = api.app.state.jobs
             first = submit(api, signer, {"query": first_question}, rights)
             conv = first["conversationId"]
+            key_of_first = f"{first['jobId']}/need/0"
+            monkeypatch.setattr(planning, "uuid5", lambda namespace, name: stable_resume if name == key_of_first
+                                else uuid5(namespace, name))
 
             def respond(payload):
                 prompt = json.loads(payload["messages"][1]["content"])
@@ -172,6 +180,7 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             receiver.structured = respond
             api.run(run_job(store, egress), timeout=30)
             requirement = stage(database, first["jobId"], "workflow.gather")["result"]["requirements"][0]
+            assert requirement["id"] == str(stable_resume)
             pending_turn["references"][0]["id"] = requirement["id"]
             submit(api, signer, {"query": general}, rights, conversation=conv)
             api.run(run_job(store, egress), timeout=30)

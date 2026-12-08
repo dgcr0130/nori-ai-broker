@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 
 from .db import DATABASE_ERRORS, database_ready, database_url, open_pool
 from .json_codec import decode_base64url, read_json
+from .knowledge.index import references_current
 from .model_adapter import ApprovedModelCall, invoke_approved_model
 from .model_contract import (
     RESPONSE_LIMIT, ModelInputError, ModelResponseError, StructuredResponseError, canonical, fingerprint, proof_time, verify_proof,
@@ -98,6 +99,8 @@ async def consume_dispatch(pool, approval: Approval, secrets: Secrets) -> dict |
                     return None
         elif row["owner_subject"] is not None or row["dispatch_until"] is None or row["dispatch_until"] <= now:
             return None
+        if not await _rag_live(db, row):
+            return None
         pinned = current if row["revision"] == current.revision else await runtime(db, row["revision"])
         profile = pinned.profiles[row["profile"]]
         try:
@@ -126,6 +129,34 @@ async def consume_dispatch(pool, approval: Approval, secrets: Secrets) -> dict |
             "destination": destination, "model_profile": profile, "consumed_at": now,
             "dispatch_credential": destination.credential, "model_token": token,
         }
+
+
+async def _rag_live(db, call):
+    if call["role"] == "ingest_embedding":
+        bound = await one(db, """
+            SELECT i.status, i.base_generation, s.generation FROM broker.rag_ingest b
+            JOIN broker.rag_index i ON i.id = b.index_id JOIN broker.rag_state s USING (system_id)
+            WHERE b.call_id = %s
+            """, (call["call_id"],))
+        return bound is None or bound["status"] == "PENDING" and bound["base_generation"] == bound["generation"]
+    is_query = call["stage"].startswith("rag.query/")
+    if not is_query and call["input"].get("classification") is not True:
+        return True
+    binding = await one(db, "SELECT 1 FROM broker.rag_model_approval WHERE call_id = %s AND attempt = %s",
+                        (call["call_id"], call["attempt"]))
+    if binding is None:
+        return not is_query
+    approved = await one(db, """
+        SELECT a.dependencies, s.generation, j.permission_codes
+        FROM broker.rag_model_approval a JOIN broker.workflow_model_approval w USING (call_id, attempt)
+        JOIN broker.job j ON j.id = %s JOIN broker.rag_state s ON s.system_id = j.owner_system
+        WHERE a.call_id = %s AND a.attempt = %s AND a.generation = %s AND w.ownership = %s
+          AND w.input_digest = %s AND w.approved AND w.decision_id IS NOT NULL AND w.expires_at > clock_timestamp()
+        """, (call["job_id"], call["call_id"], call["attempt"], call["generation"], call["ownership"], call["digest"]))
+    if not approved or approved["generation"] != approved["dependencies"]["policyGeneration"]:
+        return False
+    return await references_current(db, call["owner_system"], approved["dependencies"]["documents"],
+                                    set(approved["permission_codes"]))
 
 
 def _binding(call) -> dict:
@@ -177,12 +208,17 @@ async def _send_model(pool, remote, call):
     payload = call["payload"]
     proof, result, error = None, None, "LLM_UNAVAILABLE"
     started = False
+    usage = None
 
     async def receive() -> bytes:
-        nonlocal proof, started
+        nonlocal proof, started, usage
         # 승인된 경로와 본문만 집행하며 어댑터가 재호출해도 같은 승인을 다시 송신하지 않습니다.
         if started:
             raise ModelResponseError("이미 집행한 모델 송신 승인입니다")
+        async with pool.connection() as db, db.transaction():
+            await lock_gate(db)
+            if not await _rag_live(db, call):
+                raise ModelResponseError("문서 송신 승인 범위가 변경되었습니다")
         started = True
         headers = {
             "Authorization": f"Bearer {call['model_token']}", "Content-Type": "application/json",
@@ -210,6 +246,8 @@ async def _send_model(pool, remote, call):
                 body = proof.get("body") if isinstance(proof, dict) else None
                 if not isinstance(body, dict) or body.get("response_sha256") != sha256(raw).hexdigest():
                     raise ValueError("응답 본문의 수신 증거가 필요합니다")
+                if profile.embedding:
+                    usage = read_json(raw).get("usage")
                 return raw
 
     try:
@@ -227,7 +265,7 @@ async def _send_model(pool, remote, call):
     async with pool.connection() as db, db.transaction():
         current = await effective_runtime(db, await lock_gate(db))
         now = await current_time(db)
-        if not await call_allowed(db, current, call):
+        if not await call_allowed(db, current, call) or not await _rag_live(db, call):
             result, error = None, "LLM_UNAVAILABLE"
         group = await one(db, "SELECT fencing, generation FROM broker.model_group WHERE id = %s",
                           (call["group_id"],))
@@ -246,9 +284,10 @@ async def _send_model(pool, remote, call):
         else:
             await db.execute("""
                 UPDATE broker.model_call SET state = 'COMPLETED', receipt = %s, response = %s, error = %s,
-                                             released_at = %s
+                                             released_at = %s, rag_usage = %s
                 WHERE call_id = %s AND attempt = %s AND state = 'CONSUMED' AND released_at IS NULL
                 """, (Jsonb(proof), Jsonb(result) if result is not None else None, error, now,
+                      Jsonb({"prompt_tokens": usage["prompt_tokens"]}) if profile.embedding and not error else None,
                       call["call_id"], call["attempt"]),
             )
 

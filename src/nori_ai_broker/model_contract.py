@@ -102,6 +102,9 @@ class EmbeddingSpace(Configuration):
     pooling: Literal["cls", "mean", "last"]
     normalize: bool
     preprocessing: Name
+    document_preprocessing: Literal["masked-context-v1"] = "masked-context-v1"
+    query_preprocessing: Literal["nfc-query-v1"] = "nfc-query-v1"
+    truncation: Literal["reject"] = "reject"
     dimensions: Annotated[int, Field(ge=1, le=4096)]
 
     @property
@@ -141,6 +144,7 @@ class ModelProfile(Configuration):
                 self.role not in {"query_embedding", "ingest_embedding", "preparation"}
                 or self.prompt or self.output_schema is not None or self.thinking or self.reasoning_tokens
                 or self.embedding.tokenizer != self.tokenizer
+                or ("bge-m3" in self.model.lower() and self.embedding.dimensions != 1024)
                 or (self.role == "query_embedding" and self.batch_size != 1)
             ):
                 raise ValueError("임베딩 역할의 공간·토큰 계약을 확인해 주세요")

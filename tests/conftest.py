@@ -130,7 +130,9 @@ def database():
                 broker.conversation, broker.message, broker.job, broker.reservation, broker.job_event,
                 broker.runtime_change, broker.runtime_revocation, broker.model_group, broker.model_identity,
                 broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call, broker.host_query,
-                broker.workflow_model_approval
+                broker.workflow_model_approval, broker.rag_model_approval, broker.rag_job_index,
+                broker.rag_runtime_switch, broker.rag_ingest, broker.rag_input, broker.rag_vector,
+                broker.rag_index, broker.rag_document, broker.rag_rejection, broker.rag_object, broker.rag_state
             RESTART IDENTITY
         """)
         db.execute('DELETE FROM broker.runtime_revision')
@@ -392,6 +394,7 @@ class ModelReceiver:
                 receiver.execute_gate.wait(10)
                 sleep(receiver.latency.get(endpoint, 0))
                 if "input" in data:
+                    mode = getattr(receiver, "embedding_response_mode", None) or mode
                     vectors = ([1.0, 0.0], [0.0, 1.0])
                     value = {"model": data["model"], "data": [
                         {"index": i, "embedding": vectors[i % 2] if mode != "dimension" else [1.0]}

@@ -115,7 +115,7 @@ async def latest_calls(db, job_id):
 
 async def reserve_stages(db, job, config, now):
     local = await one(db, """SELECT 1 FROM broker.job_stage WHERE job_id = %s AND role = 'local'
-                              AND state IN ('PENDING','RUNNING') LIMIT 1""", (job["id"],))
+                              AND NOT starts_with(stage, 'rag.round/') AND state IN ('PENDING','RUNNING') LIMIT 1""", (job["id"],))
     ready = local is not None
     problem = None
     for call in await latest_calls(db, job["id"]):
@@ -132,7 +132,14 @@ async def reserve_stages(db, job, config, now):
         if state in {"RESERVED", "CONSUMED", "COMPLETED", "UNCERTAIN", "NOT_SENT"}:
             ready = True
         elif state != "WAITING":
-            problem = state
+            if call["stage"].startswith("rag.query/"):
+                await retire_call(db, call, now)
+                await db.execute("""
+                    UPDATE broker.job_stage SET state = 'FAILED', result = %s WHERE job_id = %s AND stage = %s
+                    """, (Jsonb({"error": "RAG_UNAVAILABLE"}), job["id"], call["stage"]))
+                ready = True
+            else:
+                problem = state
         else:
             continue
     return ready, problem
@@ -173,14 +180,15 @@ async def promote_waiting(db, store, config, now) -> None:
             return
 
 
-async def yield_job(db, store, job, config, now) -> None:
+async def yield_job(db, store, job, config, now, *, finalize=True) -> bool:
     from .jobs import Outcome
 
     counts = await job_counts(db, exclude=job["id"])
     system = job["owner_system"]
     if config is None or system not in config.systems:
-        await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
-        return
+        if finalize:
+            await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
+        return False
     if not has_slot(counts, config, system, "WAITING"):
         exchanged = False
         for candidate in await (await db.execute(FAIR_JOBS, (now, now))).fetchall():
@@ -193,10 +201,12 @@ async def yield_job(db, store, job, config, now) -> None:
                     break
             counts["WAITING"][candidate_system] += 1
         if not exchanged:
-            await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
-            return
+            if finalize:
+                await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
+            return False
     await db.execute("UPDATE broker.reservation SET slot = 'WAITING' WHERE job_id = %s", (job["id"],))
     await db.execute("UPDATE broker.job SET worker_id = NULL, lease_until = NULL WHERE id = %s", (job["id"],))
+    return True
 
 
 async def owned_job(db, job_id, worker, ownership, now):
@@ -249,23 +259,29 @@ async def release_job_calls(db, job_id, now):
         await retire_call(db, row, now)
 
 
-async def enqueue_system_call(store, system, role, data, lifetime=180):
+async def enqueue_system_call(store, system, role, data, lifetime=180, *, db=None, revision=None):
     if role not in {"ingest_embedding", "preparation"} or not 0 < lifetime <= 180:
         raise ValueError("등록된 시스템 모델 역할과 기한이 필요합니다")
-    async with store.pool.connection() as db, db.transaction():
-        config = await effective_runtime(db, await lock_gate(db))
-        limits = config.systems.get(system) if config else None
-        if limits is None or role not in limits.routes:
-            return None
-        now = await current_time(db)
-        row = await one(db, """SELECT count(*) AS used FROM broker.model_call
-                               WHERE owner_system = %s AND owner_subject IS NULL AND deadline > %s
-                                 AND state IN ('PENDING','RESERVED','CONSUMED')""", (system, now))
-        if row["used"] >= limits.call_budget:
-            return None
-        call_id = uuid4()
-        await enqueue_call(
-            db, call_id=call_id, job_id=None, stage=role, system=system, subject=None,
-            revision=config.revision, role=role, data=data, deadline=now + timedelta(seconds=lifetime),
-        )
-        return call_id
+    if db is None:
+        async with store.pool.connection() as connection, connection.transaction():
+            await lock_gate(connection)
+            return await enqueue_system_call(store, system, role, data, lifetime, db=connection, revision=revision)
+    config = await effective_runtime(db, await lock_gate(db))
+    if config is None or system not in config.systems:
+        return None
+    limits = config.systems[system]
+    pinned = config if revision is None or config.revision == revision else await runtime(db, revision)
+    if system not in pinned.systems or role not in pinned.systems[system].routes:
+        return None
+    now = await current_time(db)
+    row = await one(db, """SELECT count(*) AS used FROM broker.model_call
+                           WHERE owner_system = %s AND owner_subject IS NULL AND deadline > %s
+                             AND state IN ('PENDING','RESERVED','CONSUMED')""", (system, now))
+    if row["used"] >= limits.call_budget:
+        return None
+    call_id = uuid4()
+    await enqueue_call(
+        db, call_id=call_id, job_id=None, stage=role, system=system, subject=None,
+        revision=pinned.revision, role=role, data=data, deadline=now + timedelta(seconds=lifetime),
+    )
+    return call_id
