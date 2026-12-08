@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 
 from .db import DATABASE_ERRORS, database_ready, database_url, open_pool
 from .json_codec import decode_base64url, read_json
+from .model_adapter import ApprovedModelCall, invoke_approved_model
 from .model_contract import (
     RESPONSE_LIMIT, ModelInputError, ModelResponseError, StructuredResponseError, canonical, fingerprint, proof_time, verify_proof,
 )
@@ -175,8 +176,14 @@ async def _send_model(pool, remote, call):
     profile = call["model_profile"]
     payload = call["payload"]
     proof, result, error = None, None, "LLM_UNAVAILABLE"
+    started = False
 
-    try:
+    async def receive() -> bytes:
+        nonlocal proof, started
+        # 승인된 경로와 본문만 집행하며 어댑터가 재호출해도 같은 승인을 다시 송신하지 않습니다.
+        if started:
+            raise ModelResponseError("이미 집행한 모델 송신 승인입니다")
+        started = True
         headers = {
             "Authorization": f"Bearer {call['model_token']}", "Content-Type": "application/json",
             "Accept-Encoding": "identity",
@@ -197,14 +204,20 @@ async def _send_model(pool, remote, call):
                 signed = response.headers.get("X-Nori-Terminal")
                 if signed and len(signed) <= 8192:
                     proof = read_json(decode_base64url(signed))
-                if response.status_code == 200 and response.headers.get("Content-Encoding", "identity") == "identity":
-                    raw = await _read_limited(response)
-                    body = proof.get("body") if isinstance(proof, dict) else None
-                    if not isinstance(body, dict) or body.get("response_sha256") != sha256(raw).hexdigest():
-                        raise ValueError("응답 본문의 수신 증거가 필요합니다")
-                    result = profile.parse(raw, len(payload["body"].get("input", [None])),
-                                           classification=call["input"].get("classification") is True)
-                    error = None
+                if response.status_code != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
+                    raise ModelResponseError("모델 응답 상태 또는 인코딩을 확인해 주세요")
+                raw = await _read_limited(response)
+                body = proof.get("body") if isinstance(proof, dict) else None
+                if not isinstance(body, dict) or body.get("response_sha256") != sha256(raw).hexdigest():
+                    raise ValueError("응답 본문의 수신 증거가 필요합니다")
+                return raw
+
+    try:
+        result = await invoke_approved_model(profile, ApprovedModelCall(
+            call_id=call["call_id"], receive=receive, classification=call["input"].get("classification") is True,
+            items=tuple(payload["body"].get("input", ())),
+        ))
+        error = None
     except StructuredResponseError as invalid:
         result, error = {"structured": invalid.structured}, "CONTRACT_INVALID"
     except (OSError, ValueError, httpx.HTTPError, TimeoutError, RecursionError):

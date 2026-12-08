@@ -113,7 +113,8 @@ CONFIRM_ANSWER = "확인할 대상, 기간 또는 원하는 항목을 구체적�
 
 @pytest.mark.parametrize("tight_budget, history_window", [(False, 12), (True, 12), (False, 1)])
 def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarification(
-    launch, registration_files, signers, database, receiver, egress, monkeypatch, tight_budget, history_window,
+    launch, registration_files, signers, database, receiver, egress, monkeypatch, model_invocations,
+    tight_budget, history_window,
 ):
     monkeypatch.setattr(workflow_execution, "HISTORY_TURNS", history_window)
     signer = signers[0]
@@ -179,9 +180,19 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             accepted = submit(api, signer, body, rights, key=key, conversation=conv)
             row = api.run(claim_job(store, uuid4()))
             assert api.run(classify_only(store, egress, row))["continue_execution"]
-            payload = receiver.accepted[-1]["data"]
+            received = receiver.accepted[-1]
+            payload = received["data"]
             wire = json.loads(payload["messages"][1]["content"])
             assert wire["history"] == ([pending_turn] if tight_budget else [pending_turn, general_turn])
+            call = database.admin.execute("""
+                SELECT c.call_id, c.digest, c.payload, c.receipt, a.input_digest
+                FROM broker.model_call c JOIN broker.workflow_model_approval a USING (call_id, attempt)
+                WHERE c.job_id = %s AND a.approved
+            """, (accepted["jobId"],)).fetchone()
+            assert model_invocations[-1] == (call["call_id"], "classification", payload["model"], "chat")
+            assert received["key"][1] == call["receipt"]["body"]["call_id"] == str(call["call_id"])
+            assert call["digest"] == call["input_digest"] == call["receipt"]["body"]["digest"]
+            assert call["digest"] == fingerprint(call["payload"]) and received["raw"] == canonical_json(call["payload"]["body"])
             assert stage(database, accepted["jobId"], "workflow.prepare")["result"]["modelScopes"] == []
             assert len(receiver.accepted) == 3 and receiver.denied == [] and len(host.calls) == int(tight_budget)
             expire_lease(database.admin, accepted["jobId"])
@@ -189,7 +200,7 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             assert stage(database, accepted["jobId"], "workflow.gather")["result"]["hasFacts"]
             assert submit(api, signer, body, rights, key=key, conversation=conv) == accepted
             assert api.run(claim_job(store, uuid4())) is None
-            assert len(receiver.accepted) == 3 and len(host.calls) == 1 + int(tight_budget)
+            assert len(model_invocations) == len(receiver.accepted) == 3 and len(host.calls) == 1 + int(tight_budget)
 
             if history_window == 1:
                 submit(api, signer, {"query": "고마워"}, rights, conversation=conv)
@@ -252,7 +263,9 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             assert len(receiver.accepted) == 2 and len(host.calls) == 1
 
 
-@pytest.mark.parametrize("mode, code", [("schema", "CONTRACT_INVALID"), ("length", "LLM_UNAVAILABLE")])
+@pytest.mark.parametrize("mode, code", [
+    ("schema", "CONTRACT_INVALID"), ("partial_json", "CONTRACT_INVALID"), ("length", "LLM_UNAVAILABLE"),
+])
 def test_model_contract_failure_and_incomplete_response_do_not_send_tools(
     launch, registration_files, signers, database, receiver, egress, mode, code,
 ):

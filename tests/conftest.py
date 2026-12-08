@@ -292,15 +292,13 @@ class ModelReceiver:
                 if result:
                     self.wfile.write(result)
 
-            def request_data(self):
-                return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-
             def do_POST(self):
-                data = self.request_data()
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                data = json.loads(raw)
                 if self.path.startswith("/nori-control/v1/groups/"):
                     self.control(data)
                 else:
-                    self.model(data)
+                    self.model(data, raw)
 
             def control(self, data):
                 if self.headers.get("Authorization") != f"Bearer {receiver.tokens['controller']}":
@@ -355,7 +353,7 @@ class ModelReceiver:
                         return
                 self.reply(404)
 
-            def model(self, data):
+            def model(self, data, raw):
                 endpoint = self.path.split("/")[1]
                 group = self.headers.get("X-Nori-Group")
                 generation = int(self.headers.get("X-Nori-Generation", "0"))
@@ -384,7 +382,7 @@ class ModelReceiver:
                     receiver.last[(group, generation)] = now
                     entry = {
                         "key": key, "endpoint": endpoint, "generation": generation, "connection": conn,
-                        "received_at": now.isoformat(), "data": data,
+                        "received_at": now.isoformat(), "data": data, "raw": raw, "path": self.path,
                     }
                     receiver.accepted.append(entry)
                     receiver.active[group] = receiver.active.get(group, 0) + 1
@@ -394,14 +392,18 @@ class ModelReceiver:
                 receiver.execute_gate.wait(10)
                 sleep(receiver.latency.get(endpoint, 0))
                 if "input" in data:
+                    vectors = ([1.0, 0.0], [0.0, 1.0])
                     value = {"model": data["model"], "data": [
-                        {"index": i, "embedding": [1.0, 0.0] if mode != "dimension" else [1.0]}
+                        {"index": i, "embedding": vectors[i % 2] if mode != "dimension" else [1.0]}
                         for i in reversed(range(len(data["input"])))
                     ], "usage": {"prompt_tokens": len(data["input"])}}
                 else:
                     content = {
                         "invalid_json": "[invalid", "reasoning": '{"decision":"<think>숨은 내용</think>"}',
                         "schema": '{"unexpected":123}',
+                        "partial_json": '{"decision":"confirmed"',
+                        "duplicate_json": '{"decision":"first","decision":"confirmed"}',
+                        "markdown_json": '```json\n{"decision":"confirmed"}\n```',
                     }.get(mode, '{"decision":"confirmed"}')
                     if receiver.structured is not None and mode == "valid":
                         content = canonical(receiver.structured(data)).decode("utf-8")
@@ -411,13 +413,16 @@ class ModelReceiver:
                                      "finish_reason": "length" if mode == "length" else "stop"}],
                         "usage": {"prompt_tokens": 3, "completion_tokens": 4},
                     }
+                    if data["chat_template_kwargs"]["enable_thinking"]:
+                        value["choices"][0]["message"]["reasoning_content"] = "분리한 추론 내용"
+                        value["usage"]["completion_tokens_details"] = {"reasoning_tokens": 2}
                 ended = datetime.now(UTC).isoformat()
                 proof = {
                     "kind": "terminal", "sealed": True, "state": "ended", "group": group,
                     "sender": f"{group}:{generation}", "generation": generation, "call_id": call_id,
                     "attempt": attempt, "ownership": ownership, "digest": digest, "deadline": deadline,
                     "received_at": entry["received_at"], "ended_at": ended, "observed_at": ended,
-                    "response_sha256": sha256(canonical(value)).hexdigest(),
+                    "response_sha256": "0" * 64 if mode == "body_digest" else sha256(canonical(value)).hexdigest(),
                 }
                 with receiver.lock:
                     receiver.active[group] -= 1
@@ -572,6 +577,33 @@ def egress(database, receiver):
         pytest.skip("격리 시험 DB의 전용 집행기 DSN이 필요합니다")
     with LiveEgress(url, receiver) as running:
         yield running
+
+
+@pytest.fixture
+def model_invocations(monkeypatch):
+    from nori_ai_broker.model_adapter import LangChainChatModel, LangChainEmbeddings
+
+    calls = []
+    chat = LangChainChatModel.ainvoke
+    query = LangChainEmbeddings.aembed_query
+    documents = LangChainEmbeddings.aembed_documents
+
+    async def observe_chat(model, call, config=None):
+        calls.append((call.call_id, model.profile.role, model.profile.model, "chat"))
+        return await chat(model, call, config)
+
+    async def observe_query(model, text):
+        calls.append((model.call.call_id, model.profile.role, model.profile.model, "query"))
+        return await query(model, text)
+
+    async def observe_documents(model, texts):
+        calls.append((model.call.call_id, model.profile.role, model.profile.model, "documents"))
+        return await documents(model, texts)
+
+    monkeypatch.setattr(LangChainChatModel, "ainvoke", observe_chat)
+    monkeypatch.setattr(LangChainEmbeddings, "aembed_query", observe_query)
+    monkeypatch.setattr(LangChainEmbeddings, "aembed_documents", observe_documents)
+    return calls
 
 
 CONFIG_ROOT = Path(__file__).resolve().parents[1] / "config" / "systems"

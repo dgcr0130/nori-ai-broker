@@ -13,6 +13,7 @@ dependencies = [
     "fastapi==0.165.2",
     "httpx==0.29.0",
     "jsonschema==4.26.0",
+    "langchain-core==1.9.2",
     "langgraph==1.2.25",
     "langsmith==0.16.9",
     "psycopg[binary,pool]==3.3.9",

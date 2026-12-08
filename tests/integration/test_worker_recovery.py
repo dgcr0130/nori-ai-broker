@@ -102,7 +102,7 @@ def test_db_confirmed_stage_is_restored_without_graph_position_or_new_send(
 
 
 def test_forged_and_duplicate_dispatch_never_reach_receiver(
-    launch, receiver, registration, activate, signers, egress,
+    launch, receiver, registration, activate, signers, egress, model_invocations,
 ):
     with launch(phase_one_admission=False) as api:
         store = api.app.state.jobs
@@ -120,14 +120,15 @@ def test_forged_and_duplicate_dispatch_never_reach_receiver(
             )
             assert response.status_code == 409
         assert egress.client.post("/internal/model/v1/dispatch", json=wire).status_code == 403
-        assert len(receiver.accepted) == 0
+        assert not model_invocations and not receiver.accepted
         for expected in (204, 409):
             response = egress.client.post(
                 "/internal/model/v1/dispatch", json=wire,
                 headers={"Authorization": f"Bearer {egress.credential}"},
             )
             assert response.status_code == expected
-        assert len(receiver.accepted) == 1
+        assert len(model_invocations) == len(receiver.accepted) == 1
+        assert str(model_invocations[0][0]) == receiver.accepted[0]["key"][1] == wire["call_id"]
 
 
 def test_worker_command_runs_graph_via_private_egress(

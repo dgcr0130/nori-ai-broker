@@ -119,7 +119,7 @@ def test_independent_fence_blocks_old_worker_and_egress_on_existing_new_and_queu
 
 
 def test_lost_response_preserves_capacity_until_both_independent_proofs(
-    launch, receiver, registration, activate, signers, egress, database, eventually,
+    launch, receiver, registration, activate, signers, egress, database, eventually, model_invocations,
 ):
     signer = signers[0]
     receiver.drop_response = True
@@ -133,7 +133,8 @@ def test_lost_response_preserves_capacity_until_both_independent_proofs(
         pending = threads.submit(egress_request, egress, approval)
         try:
             eventually(receiver.running.is_set)
-            assert len(receiver.accepted) == 1
+            assert len(model_invocations) == len(receiver.accepted) == 1
+            assert model_invocations[0][0] == approval.call_id
             waiting = submit(api, signer)["jobId"]
             expire_lease(database.admin, lost)
             assert api.run(claim_job(store, uuid4())) is None
@@ -171,7 +172,8 @@ def test_lost_response_preserves_capacity_until_both_independent_proofs(
             assert call_record(database.admin, approval)["released_at"] == released
             receiver.drop_response = False
             assert api.run(run_job(store, egress))["id"] == waiting
-            assert len(receiver.accepted) == 2
+            assert len(model_invocations) == len(receiver.accepted) == 2
+            assert sum(call_id == approval.call_id for call_id, *_ in model_invocations) == 1
             assert sum(event["key"][1] == str(approval.call_id) for event in receiver.accepted) == 1
             outcome = api.client.get(f"/v1/analyses/{lost}", headers=signer.headers()).json()
             assert outcome["result"]["errorCode"] == "WORKER_INTERRUPTED"

@@ -1,7 +1,5 @@
-import re
 from datetime import UTC, datetime
 from hashlib import sha256
-from math import isfinite
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -11,7 +9,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
-from .json_codec import canonical_json as canonical, decode_base64url, read_json
+from .json_codec import canonical_json as canonical, decode_base64url
 
 ROLES = ("classification", "writing", "query_embedding", "ingest_embedding", "preparation")
 USER_ROLES = ROLES[:3]
@@ -163,46 +161,10 @@ class ModelProfile(Configuration):
         return self
 
     def prepare(self, data: dict) -> tuple[str, dict, int]:
-        # 등록 증거가 확인한 UTF-8 바이트 상한과 템플릿 특수 토큰 최대치를 적용합니다.
-        if self.embedding:
-            items = data.get("items")
-            if (
-                set(data) != {"items"} or not isinstance(items, list)
-                or not 1 <= len(items) <= self.batch_size
-                or any(not isinstance(item, str) or not item.strip() for item in items)
-            ):
-                raise ModelInputError("임베딩 입력 배치를 확인해 주세요")
-            bounds = [len(item.encode("utf-8")) + self.template_token_overhead for item in items]
-            if max(bounds) > self.input_tokens or sum(bounds) > TEXT_LIMIT:
-                raise ModelInputError("임베딩 입력 토큰 한도를 넘었습니다")
-            return "/embeddings", {"model": self.model, "input": items, "encoding_format": "float"}, sum(bounds)
+        from .model_adapter import LangChainChatModel, LangChainEmbeddings
 
-        classification = data.get("classification") is True
-        if classification and self.role != "classification":
-            raise ModelInputError("등록한 분류 역할이 필요합니다")
-        text, evidence = data.get("text"), data.get("evidence", "")
-        if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - {
-            "text", "evidence", *({"classification"} if classification else set()),
-        }:
-            raise ModelInputError("모델 입력을 확인해 주세요")
-        if len(evidence.encode("utf-8")) > self.evidence_tokens:
-            raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
-        content = text if not evidence else f"{text}\n\n{evidence}"
-        bound = len((self.prompt + content).encode("utf-8")) + self.template_token_overhead
-        if bound > self.input_tokens:
-            raise ModelInputError("모델 입력 토큰 한도를 넘었습니다")
-        body = {
-            "model": self.model, "stream": False, "n": 1,
-            "messages": [{"role": "system", "content": self.prompt}, {"role": "user", "content": content}],
-            "max_completion_tokens": self.output_tokens,
-            "chat_template_kwargs": {"enable_thinking": self.thinking},
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": self.role, "strict": True, "schema": self._schema(classification),
-            }},
-        }
-        if self.thinking:
-            body["thinking_token_budget"] = self.reasoning_tokens
-        return "/chat/completions", body, bound
+        adapter = LangChainEmbeddings if self.embedding else LangChainChatModel
+        return adapter.prepare(self, data)
 
     def _schema(self, classification):
         if classification:
@@ -211,80 +173,11 @@ class ModelProfile(Configuration):
         return self.output_schema
 
     def parse(self, raw: bytes, items: int = 1, *, classification=False) -> dict:
-        try:
-            result = read_json(raw)
-            if not isinstance(result, dict) or result["model"] != self.model:
-                raise ValueError
-            usage = result["usage"]
-            if self.embedding:
-                if (
-                    type(usage["prompt_tokens"]) is not int
-                    or not 0 < usage["prompt_tokens"] <= self.input_tokens * items
-                    or not isinstance(result["data"], list) or len(result["data"]) != items
-                ):
-                    raise ValueError
-                vectors = {}
-                for row in result["data"]:
-                    index, vector = row["index"], row["embedding"]
-                    if (
-                        type(index) is not int or not 0 <= index < items or index in vectors
-                        or not isinstance(vector, list) or len(vector) != self.embedding.dimensions
-                        or any(type(value) not in {int, float} or not isfinite(value) for value in vector)
-                        or (self.embedding.normalize and abs(sum(value * value for value in vector) - 1) > 0.005)
-                    ):
-                        raise ValueError
-                    vectors[index] = vector
-                return {"space": self.embedding.identity, "vectors": [vectors[i] for i in range(items)]}
+        from .model_adapter import LangChainChatModel, LangChainEmbeddings
 
-            choices = result["choices"]
-            if not isinstance(choices, list) or len(choices) != 1 or choices[0]["finish_reason"] != "stop":
-                raise ValueError
-            message = choices[0]["message"]
-            if message["role"] != "assistant" or message.get("tool_calls") or message.get("refusal"):
-                raise ValueError
-            input_tokens, output_tokens = usage["prompt_tokens"], usage["completion_tokens"]
-            if (
-                type(input_tokens) is not int or not 0 < input_tokens <= self.input_tokens
-                or type(output_tokens) is not int or not 0 < output_tokens <= self.output_tokens
-            ):
-                raise ValueError
-            reasoning = message.get("reasoning") or message.get("reasoning_content")
-            details = usage.get("completion_tokens_details") or {}
-            thought_tokens = details.get("reasoning_tokens")
-            if reasoning or thought_tokens:
-                if (
-                    not self.thinking or type(thought_tokens) is not int
-                    or not 0 < thought_tokens <= min(self.reasoning_tokens, output_tokens)
-                ):
-                    raise ValueError
-            content = message["content"]
-            if not isinstance(content, str) or re.search(r"<\s*/?\s*(?:think|reasoning)\s*>", content, re.I):
-                raise ValueError
-        except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-            raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다") from None
-        try:
-            parsed = read_json(content.encode("utf-8"))
-            canonical(parsed)
-        except (TypeError, ValueError, RecursionError):
-            if classification:
-                raise StructuredResponseError() from None
-            raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다") from None
-        if classification:
-            from .wire import mask_text
-            # 모델이 스키마 밖에서 만든 문자열을 그대로 보관하지 않습니다.
-            def masked(value):
-                if isinstance(value, str):
-                    return mask_text(value)
-                if isinstance(value, list):
-                    return [masked(item) for item in value]
-                if isinstance(value, dict):
-                    return {mask_text(key): masked(item) for key, item in value.items()}
-                return value
-            if not Draft202012Validator(self._schema(True)).is_valid(parsed) or masked(parsed) != parsed:
-                raise StructuredResponseError(masked(parsed))
-        elif not Draft202012Validator(self.output_schema).is_valid(parsed):
-            raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다")
-        return {"structured": parsed}
+        if self.embedding:
+            return {"space": self.embedding.identity, "vectors": LangChainEmbeddings.parse(self, raw, items)}
+        return LangChainChatModel.parse(self, raw, classification=classification)
 
 
 def _local_schema(node: object) -> None:

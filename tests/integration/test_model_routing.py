@@ -4,8 +4,9 @@ from uuid import uuid4
 
 import pytest
 
+from nori_ai_broker.model_contract import canonical, fingerprint
 from nori_ai_broker.model_gateway import EgressClient, http_client
-from nori_ai_broker.scheduler import enqueue_system_call
+from nori_ai_broker.scheduler import enqueue_system_call, queue_stage
 from nori_ai_broker.worker import _run_system_call, claim_job, claim_system_call, resume_job
 from nori_ai_broker.workflow import build_graph
 
@@ -63,7 +64,70 @@ def test_physical_group_combines_preparation_ingest_and_user_calls_with_turn(
         assert [item["key"][1] for item in receiver.accepted][0] == str(prepare)
         vectors = database.admin.execute("SELECT response FROM broker.model_call WHERE call_id = %s", (batch,)).fetchone()
         assert len(vectors["response"]["space"]) == 64
-        assert vectors["response"]["vectors"] == [[1.0, 0.0], [1.0, 0.0]]
+        assert vectors["response"]["vectors"] == [[1.0, 0.0], [0.0, 1.0]]
+
+
+def test_langchain_roles_match_approval_wire_receipt_and_result(
+    launch, receiver, registration, activate, signers, database, egress, model_invocations,
+):
+    with launch(phase_one_admission=False) as api:
+        store = api.app.state.jobs
+        config = receiver.config(registration)
+        config["profiles"]["a-writing"].update(prompt="업무 답변 작성", thinking=True, reasoning_tokens=2)
+        assert api.run(activate(config))
+        job_id = submit(api, signers[0])["jobId"]
+
+        async def run_staged_job():
+            job = await claim_job(store, uuid4())
+            identity = (job["id"], job["worker_id"], job["ownership"])
+            assert await queue_stage(store, *identity, "query", "query_embedding", {"items": ["같은 공간 질의"]})
+            assert await queue_stage(store, *identity, "write", "writing", {"text": "문장 작성", "evidence": "검증 근거"})
+            async with http_client() as http:
+                graph = build_graph(store, EgressClient(egress.url, egress.credential, http))
+                await resume_job(store, graph, job)
+
+        api.run(run_staged_job())
+        batch = api.run(enqueue_system_call(store, "system-a", "ingest_embedding", {"items": ["첫 문서", "둘째 문서"]}))
+        assert api.run(system_call(store, egress))[0].call_id == batch
+
+        rows = database.admin.execute("SELECT * FROM broker.model_call ORDER BY ordinal").fetchall()
+        assert len(rows) == len(model_invocations) == len(receiver.accepted) == 4
+        rows_by_role = {row["role"]: row for row in rows}
+        assert set(rows_by_role) == {"classification", "writing", "query_embedding", "ingest_embedding"}
+        methods = {"classification": "chat", "writing": "chat", "query_embedding": "query", "ingest_embedding": "documents"}
+        for (call_id, role, model, method), received in zip(model_invocations, receiver.accepted, strict=True):
+            row = rows_by_role[role]
+            assert row["call_id"] == call_id and received["key"] == (row["group_id"], str(call_id), row["attempt"])
+            assert method == methods[role] and model == received["data"]["model"]
+            assert row["state"] == "COMPLETED" and row["error"] is None
+            assert row["reserved_at"] <= row["consumed_at"] <= row["released_at"]
+            assert row["payload"]["body"] == received["data"] and row["digest"] == fingerprint(row["payload"])
+            assert received["raw"] == canonical(row["payload"]["body"])
+            assert received["path"] == f"/{row['endpoint']}/v1{row['payload']['path']}"
+            assert row["receipt"] == receiver.signed(receiver.completed[received["key"]])
+            assert row["receipt"]["body"]["digest"] == row["digest"]
+
+        writing = rows_by_role["writing"]
+        body = writing["payload"]["body"]
+        assert body["messages"] == [
+            {"role": "system", "content": "업무 답변 작성"},
+            {"role": "user", "content": "문장 작성\n\n검증 근거"},
+        ]
+        assert body["chat_template_kwargs"] == {"enable_thinking": True} and body["thinking_token_budget"] == 2
+        assert body["response_format"]["json_schema"]["name"] == "writing"
+        space = fingerprint(config["profiles"]["a-query_embedding"]["embedding"])
+        assert rows_by_role["ingest_embedding"]["response"] == {"space": space, "vectors": [[1.0, 0.0], [0.0, 1.0]]}
+        assert rows_by_role["query_embedding"]["response"] == {"space": space, "vectors": [[1.0, 0.0]]}
+        stages = database.admin.execute(
+            "SELECT stage, state, result FROM broker.job_stage WHERE job_id = %s", (job_id,),
+        ).fetchall()
+        results = {row["stage"]: row["result"] for row in stages if row["state"] == "CONFIRMED"}
+        assert results == {
+            "classification": {"structured": {"decision": "confirmed"}},
+            "query": rows_by_role["query_embedding"]["response"],
+            "write": {"structured": {"decision": "confirmed"}},
+        }
+        assert receiver.high_water == {"gpu-a": 1} and not receiver.denied
 
 
 def test_route_tie_rotates_then_estimator_uses_qualified_observations(
@@ -126,7 +190,9 @@ def test_revision_shrink_preserves_running_and_pinned_role_payload(
         ]
 
 
-@pytest.mark.parametrize("mode", ["length", "schema", "invalid_json", "reasoning"])
+@pytest.mark.parametrize("mode", [
+    "length", "schema", "invalid_json", "reasoning", "partial_json", "duplicate_json", "markdown_json", "body_digest",
+])
 def test_structured_response_faults_fail_closed_without_retry(
     mode, launch, receiver, registration, activate, signers, database, egress,
 ):
