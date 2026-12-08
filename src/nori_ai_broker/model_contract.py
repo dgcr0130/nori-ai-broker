@@ -31,6 +31,12 @@ class ModelResponseError(ValueError):
     pass
 
 
+class StructuredResponseError(ValueError):
+    def __init__(self, structured=None):
+        super().__init__("구조화 분류 응답 계약을 충족하지 않습니다")
+        self.structured = structured
+
+
 class Configuration(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -171,9 +177,12 @@ class ModelProfile(Configuration):
                 raise ModelInputError("임베딩 입력 토큰 한도를 넘었습니다")
             return "/embeddings", {"model": self.model, "input": items, "encoding_format": "float"}, sum(bounds)
 
+        classification = data.get("classification") is True
+        if classification and self.role != "classification":
+            raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - {
-            "text", "evidence"
+            "text", "evidence", *({"classification"} if classification else set()),
         }:
             raise ModelInputError("모델 입력을 확인해 주세요")
         if len(evidence.encode("utf-8")) > self.evidence_tokens:
@@ -188,14 +197,20 @@ class ModelProfile(Configuration):
             "max_completion_tokens": self.output_tokens,
             "chat_template_kwargs": {"enable_thinking": self.thinking},
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": self.role, "strict": True, "schema": self.output_schema,
+                "name": self.role, "strict": True, "schema": self._schema(classification),
             }},
         }
         if self.thinking:
             body["thinking_token_budget"] = self.reasoning_tokens
         return "/chat/completions", body, bound
 
-    def parse(self, raw: bytes, items: int = 1) -> dict:
+    def _schema(self, classification):
+        if classification:
+            from .classification import CLASSIFICATION_SCHEMA
+            return CLASSIFICATION_SCHEMA
+        return self.output_schema
+
+    def parse(self, raw: bytes, items: int = 1, *, classification=False) -> dict:
         try:
             result = read_json(raw)
             if not isinstance(result, dict) or result["model"] != self.model:
@@ -245,13 +260,31 @@ class ModelProfile(Configuration):
             content = message["content"]
             if not isinstance(content, str) or re.search(r"<\s*/?\s*(?:think|reasoning)\s*>", content, re.I):
                 raise ValueError
-            parsed = read_json(content.encode("utf-8"))
-            canonical(parsed)
-            if Draft202012Validator(self.output_schema).is_valid(parsed):
-                return {"structured": parsed}
         except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
             raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다") from None
-        raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다")
+        try:
+            parsed = read_json(content.encode("utf-8"))
+            canonical(parsed)
+        except (TypeError, ValueError, RecursionError):
+            if classification:
+                raise StructuredResponseError() from None
+            raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다") from None
+        if classification:
+            from .wire import mask_text
+            # 모델이 스키마 밖에서 만든 문자열을 그대로 보관하지 않습니다.
+            def masked(value):
+                if isinstance(value, str):
+                    return mask_text(value)
+                if isinstance(value, list):
+                    return [masked(item) for item in value]
+                if isinstance(value, dict):
+                    return {mask_text(key): masked(item) for key, item in value.items()}
+                return value
+            if not Draft202012Validator(self._schema(True)).is_valid(parsed) or masked(parsed) != parsed:
+                raise StructuredResponseError(masked(parsed))
+        elif not Draft202012Validator(self.output_schema).is_valid(parsed):
+            raise ModelResponseError("등록된 모델 응답 계약을 충족하지 않습니다")
+        return {"structured": parsed}
 
 
 def _local_schema(node: object) -> None:

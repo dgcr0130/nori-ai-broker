@@ -1,0 +1,540 @@
+{
+  "timezone": "Asia/Seoul",
+  "limits": {
+    "needs": 4,
+    "tools": 12,
+    "perTool": 3,
+    "supplements": 1,
+    "searchRounds": 2
+  },
+  "comparison": "parallel",
+  "identifiers": {
+    "EQP": {
+      "explicit": "(?<![a-zA-Z0-9_-])(?:[A-Z][A-Z0-9]*[_-][A-Z0-9][A-Z0-9_-]{0,62}|(?<=[\"\\u201c])[^\\n\"\\u201d]{1,64}(?=[\"\\u201d])|[\\uac00-\\ud7a3]{2,64}(?=\\s+(?:\\uc124\\ube44|\\uc7a5\\ube44)))",
+      "reference": "(?=.*\\S)[^\\x00-\\x1f\\x7f]{1,64}"
+    }
+  },
+  "intents": {
+    "connection": {
+      "action": "READ",
+      "description": "마지막 연결 관측 상태만 읽습니다. 현재 연결을 새로 시도하지 않습니다.",
+      "targetType": "EQP",
+      "periodRequired": false,
+      "fields": [
+        "target"
+      ],
+      "operations": [
+        "COMPARE"
+      ],
+      "matches": [
+        "연결\\s*(?:상태|여부|관측)|연결\\s*(?:됐|되었|되어|된)|접속\\s*여부"
+      ],
+      "tool": "tc.eqp.getConnectionState",
+      "document": null,
+      "source": "tc.eqp.getConnectionState",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "connectionState": {
+          "path": "runtimeState.connectionState",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "single",
+          "selectors": [
+            "ONLY"
+          ],
+          "evidence": "row",
+          "description": "마지막 관측 연결 상태",
+          "matches": []
+        }
+      }
+    },
+    "operational": {
+      "action": "READ",
+      "description": "운영 상태와 진행 작업·LOT를 확인합니다. 연결 관측만 묻는 경우 연결 의도를 사용합니다.",
+      "targetType": "EQP",
+      "periodRequired": false,
+      "fields": [
+        "target"
+      ],
+      "operations": [],
+      "matches": [
+        "운영\\s*(?:상태|정보)|진행\\s*(?:중인\\s*)?작업|(?:현재\\s*)?LOT"
+      ],
+      "tool": "tc.eqp.getOperationalSnapshot",
+      "document": null,
+      "source": "tc.eqp.getOperationalSnapshot",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "operationalState": {
+          "path": "runtimeState.eqpState",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "관측 운영 상태",
+          "matches": [
+            "운영\\s*상태"
+          ]
+        },
+        "lotStatus": {
+          "path": "lotStatus",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "현재 LOT 상태",
+          "matches": [
+            "LOT"
+          ]
+        },
+        "activeWorks": {
+          "path": "activeWorks",
+          "kind": "strings",
+          "unit": "strings",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "진행 작업의 식별자",
+          "matches": [
+            "진행\\s*(?:중인\\s*)?작업"
+          ]
+        }
+      }
+    },
+    "registration": {
+      "action": "READ",
+      "description": "설비에 저장한 IP·포트만 읽습니다. 관측 연결 상태와 구분합니다.",
+      "targetType": "EQP",
+      "periodRequired": false,
+      "fields": [
+        "target"
+      ],
+      "operations": [],
+      "matches": [
+        "등록\\s*(?:IP|포트|정보|값)|설비\\s*(?:설정|등록\\s*값)"
+      ],
+      "tool": "tc.eqp.readRegistration",
+      "document": null,
+      "source": "tc.eqp.readRegistration",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "ip": {
+          "path": "eqpIp",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "설비 등록 IP",
+          "matches": [
+            "IP|등록\\s*(?:정보|값)"
+          ]
+        },
+        "port": {
+          "path": "eqpPort",
+          "kind": "integer",
+          "unit": "integer",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "설비 등록 포트",
+          "matches": [
+            "포트|등록\\s*(?:정보|값)"
+          ]
+        }
+      }
+    },
+    "modelDefinition": {
+      "action": "READ",
+      "description": "모델에 등록된 메시지 정의를 조회합니다. 실제 발생한 통신 로그와 구분합니다.",
+      "targetType": "EQP",
+      "periodRequired": false,
+      "fields": [
+        "target"
+      ],
+      "operations": [],
+      "matches": [
+        "모델\\s*(?:정의|메시지)|메시지\\s*정의"
+      ],
+      "tool": "tc.model.read",
+      "document": null,
+      "source": "tc.model.read",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "secsMessage": {
+          "path": "row.secsMsgName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "등록 SECS 메시지",
+          "matches": [
+            "SECS|메시지\\s*정의"
+          ]
+        },
+        "socketMessage": {
+          "path": "row.socketMsgName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "등록 SOCKET 메시지",
+          "matches": [
+            "SOCKET|메시지\\s*정의"
+          ]
+        },
+        "mesMessage": {
+          "path": "row.mesMsgName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "등록 MES 메시지",
+          "matches": [
+            "MES|메시지\\s*정의"
+          ]
+        }
+      }
+    },
+    "permissions": {
+      "action": "READ",
+      "description": "현재 로그인한 본인이 실제 보유한 권한을 조회합니다. 권한 코드 설명은 문서 의도입니다.",
+      "targetType": null,
+      "periodRequired": false,
+      "fields": [],
+      "operations": [],
+      "matches": [
+        "(?:내|본인|제가|내가|나는)\\s*(?:권한|가진\\s*권한)(?:\\s*코드)?"
+      ],
+      "tool": "tc.auth.myPermissions",
+      "document": null,
+      "source": "tc.auth.myPermissions",
+      "resourceArgument": null,
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "permissionCodes": {
+          "path": "permissionCodes",
+          "kind": "strings",
+          "unit": "strings",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "본인의 활성 권한 코드",
+          "matches": []
+        }
+      }
+    },
+    "flows": {
+      "action": "READ",
+      "description": "설비의 현재 모델에 등록한 Flow 업무 또는 메시지 명칭을 조회합니다.",
+      "targetType": "EQP",
+      "periodRequired": false,
+      "fields": [
+        "target"
+      ],
+      "operations": [],
+      "matches": [
+        "모델\\s*Flow|Flow\\s*(?:이름|조회|목록)"
+      ],
+      "tool": "tc.model.flows",
+      "document": null,
+      "source": "tc.model.flows",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "workflowName": {
+          "path": "identity.workflowName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "등록 Flow 작업명",
+          "matches": [
+            "작업명|Flow"
+          ]
+        },
+        "messageName": {
+          "path": "identity.messageName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "등록 Flow 메시지명",
+          "matches": [
+            "메시지명|Flow"
+          ]
+        }
+      }
+    },
+    "communications": {
+      "action": "READ",
+      "description": "실제로 일어난 통신 이벤트와 시각 및 건수를 조회합니다. 모델 정의는 다른 의도입니다.",
+      "targetType": "EQP",
+      "periodRequired": true,
+      "fields": [
+        "target",
+        "period"
+      ],
+      "operations": [
+        "COMPARE",
+        "SUM",
+        "DIFFERENCE"
+      ],
+      "matches": [
+        "(?:실제\\s*)?통신\\s*(?:기록|로그|이벤트|발생|시각|건수|내역)",
+        "(?:마지막|첫|최초)\\s*통신",
+        "통신\\s*몇\\s*건"
+      ],
+      "tool": "tc.commLogs.search",
+      "document": null,
+      "source": "tc.commLogs.search",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "communications": {
+          "path": "messageName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "통신 메시지 이름",
+          "matches": [
+            "기록|로그|이벤트|내역"
+          ]
+        },
+        "occurredAt": {
+          "path": "occurredAt",
+          "kind": "instant",
+          "unit": "instant",
+          "cardinality": "multiple",
+          "selectors": [
+            "ONLY",
+            "LATEST",
+            "EARLIEST"
+          ],
+          "evidence": "complete",
+          "description": "통신 이벤트 발생 시각",
+          "matches": [
+            "마지막|최종|최초|첫\\s*통신|발생\\s*시각|통신\\s*시각"
+          ]
+        },
+        "count": {
+          "path": null,
+          "kind": "integer",
+          "unit": "건",
+          "cardinality": "single",
+          "selectors": [],
+          "evidence": "count",
+          "description": "완전한 구간의 통신 건수",
+          "matches": [
+            "건수|몇\\s*건|개수|count"
+          ]
+        }
+      }
+    },
+    "dlq": {
+      "action": "READ",
+      "description": "실제로 발생한 데드레터 큐 항목을 읽습니다.",
+      "targetType": "EQP",
+      "periodRequired": true,
+      "fields": [
+        "target",
+        "period"
+      ],
+      "operations": [],
+      "matches": [
+        "DLQ|데드\\s*레터\\s*큐"
+      ],
+      "tool": "tc.dlq.list",
+      "document": null,
+      "source": "tc.dlq.list",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "entries": {
+          "path": "entry.reasonCode",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "DLQ 항목",
+          "matches": []
+        }
+      }
+    },
+    "explain": {
+      "action": "EXPLAIN",
+      "description": "업무 용어·권한 코드가 뜻하는 바를 등록 문서로 설명합니다.",
+      "targetType": null,
+      "periodRequired": false,
+      "fields": [],
+      "operations": [],
+      "matches": [
+        "권한\\s*코드|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐"
+      ],
+      "tool": null,
+      "document": "document.user",
+      "source": "document.user",
+      "resourceArgument": null,
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "guidance": {
+          "path": null,
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "document",
+          "description": "등록 문서의 관련 절",
+          "matches": []
+        }
+      }
+    },
+    "howTo": {
+      "action": "HOW_TO",
+      "description": "화면이나 업무 절차의 이용 방법을 문서에서 확인합니다.",
+      "targetType": null,
+      "periodRequired": false,
+      "fields": [],
+      "operations": [],
+      "matches": [
+        "사용법|이용\\s*방법|어떻게\\s*(?:사용|조회)|설정\\s*방법"
+      ],
+      "tool": null,
+      "document": "document.user",
+      "source": "document.user",
+      "resourceArgument": null,
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "guidance": {
+          "path": null,
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "document",
+          "description": "등록 문서의 관련 절",
+          "matches": []
+        }
+      }
+    },
+    "investigate": {
+      "action": "INVESTIGATE",
+      "description": "발생한 통신 장애를 통신 자료에서 조사합니다. 장애 원인을 자료 없이 확정하지 않습니다.",
+      "targetType": "EQP",
+      "periodRequired": true,
+      "fields": [
+        "target",
+        "period"
+      ],
+      "operations": [],
+      "matches": [
+        "장애\\s*(?:발생|원인|조사)|통신\\s*장애"
+      ],
+      "tool": "tc.commLogs.search",
+      "document": null,
+      "source": "tc.commLogs.search",
+      "resourceArgument": "eqp",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "observations": {
+          "path": "messageName",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "발생 시점 통신 관측 자료",
+          "matches": []
+        }
+      },
+      "optionalDocument": "document.user"
+    }
+  },
+  "contrasts": {
+    "enabled": false,
+    "pairs": {
+      "connectionOperational": [
+        {
+          "text": "선택한 장비의 연결 상태를 알려 주세요.",
+          "action": "READ",
+          "intent": "connection",
+          "outputs": [
+            "connectionState"
+          ]
+        },
+        {
+          "text": "선택한 장비의 운영 상태와 현재 LOT를 알려 주세요.",
+          "action": "READ",
+          "intent": "operational",
+          "outputs": [
+            "operationalState",
+            "lotStatus"
+          ]
+        }
+      ],
+      "definitionCommunications": [
+        {
+          "text": "선택한 장비 모델의 메시지 정의를 보여 주세요.",
+          "action": "READ",
+          "intent": "modelDefinition",
+          "outputs": [
+            "secsMessage",
+            "socketMessage",
+            "mesMessage"
+          ]
+        },
+        {
+          "text": "선택한 장비의 어제 통신 기록을 보여 주세요.",
+          "action": "READ",
+          "intent": "communications",
+          "outputs": [
+            "communications"
+          ]
+        }
+      ],
+      "permissionExplanation": [
+        {
+          "text": "제가 지금 실제로 가진 권한을 알려 주세요.",
+          "action": "READ",
+          "intent": "permissions",
+          "outputs": [
+            "permissionCodes"
+          ]
+        },
+        {
+          "text": "화면에 적힌 권한 코드의 뜻을 알려 주세요.",
+          "action": "EXPLAIN",
+          "intent": "explain",
+          "outputs": [
+            "guidance"
+          ]
+        }
+      ]
+    }
+  }
+}

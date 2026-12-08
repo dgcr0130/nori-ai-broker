@@ -6,6 +6,7 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 import httpx
+from psycopg.types.json import Jsonb
 
 from .authorization import (
     AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, receive_json, request_headers, utc_text,
@@ -13,6 +14,7 @@ from .authorization import (
 from .json_codec import canonical_json
 from .runtime import effective_runtime, lock_gate, one
 from .scheduler import current_time, owned_job
+from .wire import ApiProblem, _time, mask_text
 
 DATA_STATES = {"SUCCESS", "EMPTY", "PARTIAL", "STALE", "CONFLICT"}
 OTHER_STATES = {"OUT_OF_RETENTION", "UNSUPPORTED"}
@@ -27,6 +29,14 @@ class QueryResult:
     dependencies: tuple[Scope, ...] = ()
     retention: dict | None = None
     remote_unknown: bool = False
+    warnings: tuple[str, ...] = ()
+    missing_fields: tuple[str, ...] = ()
+
+    def stored(self):
+        return {"status": self.status, "items": list(self.items),
+                "scopes": [scope.stored() for scope in self.dependencies], "retention": self.retention,
+                "warnings": list(self.warnings), "missingFields": list(self.missing_fields),
+                "remoteUnknown": self.remote_unknown}
 
 
 class _Stopped(Exception):
@@ -43,13 +53,14 @@ class Protocol1Client:
         }
 
     async def query(self, identity: ExecutionIdentity, tool_id: str, arguments: dict,
-                    targets: list[dict], boundary: UUID, *, timeout: float = 10) -> QueryResult:
+                    targets: list[dict], boundary: UUID, *, timeout: float = 10,
+                    dependency_scopes: tuple[Scope, ...] = ()) -> QueryResult:
         host = self.access.host(identity.system_id, identity.revision)
         contract = host.tools.get(tool_id) if host else None
         if not contract or not contract.enabled or not await self._live(identity, host):
             return QueryResult("SOURCE_UNAVAILABLE")
         try:
-            resource = _validate_query(contract.input_schema, arguments, targets)
+            resource = _validate_query(contract.input_schema, arguments, targets, identity.subject)
             deadline = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=timeout))
             body = canonical_json({
                 "version": "1", "systemId": identity.system_id, "jobId": str(identity.job_id), "toolId": tool_id,
@@ -67,7 +78,8 @@ class Protocol1Client:
             digest = sha256(body).hexdigest()
             scope = Scope.for_resource(tool_id, resource, contract)
             grant = await approve_use(
-                self.access, identity, Purpose.QUERY_SEND, boundary, [scope], expires=deadline, input_digest=digest,
+                self.access, identity, Purpose.QUERY_SEND, boundary, list(dict.fromkeys((scope, *dependency_scopes))),
+                expires=deadline, input_digest=digest,
             )
             if grant.verdict != "ALLOW":
                 return QueryResult("DENIED" if grant.verdict == "DENY" else "SOURCE_UNAVAILABLE")
@@ -106,7 +118,7 @@ class Protocol1Client:
         if not await self._live(identity, host) or datetime.now(UTC) >= deadline:
             await self._record(boundary, "DISCARDED")
             return QueryResult("SOURCE_UNAVAILABLE")
-        await self._record(boundary, "COMPLETED")
+        await self._record(boundary, "COMPLETED", result)
         return result
 
     async def _exchange(self, identity, host, body, expires, decision_id, trace):
@@ -125,6 +137,8 @@ class Protocol1Client:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _start(self, identity, host, tool, boundary, digest, deadline, decision_id):
+        from .jobs import append_event
+
         async with self.pool.connection() as db, db.transaction():
             config = await effective_runtime(db, await lock_gate(db))
             now = await current_time(db)
@@ -138,6 +152,8 @@ class Protocol1Client:
                                                approval_id, state)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'SENDING') ON CONFLICT DO NOTHING
                 """, (boundary, identity.job_id, identity.attempt, identity.ownership, tool, digest, deadline, decision_id))
+            if saved.rowcount == 1:
+                await append_event(db, identity.job_id, "tool.started", {"toolId": tool})
             return saved.rowcount == 1
 
     async def _live(self, identity, host):
@@ -156,12 +172,17 @@ class Protocol1Client:
                 """, (identity.job_id,))
             return row is not None and ExecutionIdentity.from_job(row) == identity and await _credential_live(db, host)
 
-    async def _record(self, boundary, state):
-        async with self.pool.connection() as db:
-            await db.execute("""
-                UPDATE broker.host_query SET state = %s, ended_at = clock_timestamp()
-                WHERE boundary_id = %s AND state = 'SENDING'
-                """, (state, boundary))
+    async def _record(self, boundary, state, result=None):
+        from .jobs import append_event
+
+        async with self.pool.connection() as db, db.transaction():
+            await lock_gate(db)
+            row = await one(db, """
+                UPDATE broker.host_query SET state = %s, ended_at = clock_timestamp(), result = %s
+                WHERE boundary_id = %s AND state = 'SENDING' RETURNING job_id, tool_id
+                """, (state, Jsonb(result.stored()) if result else None, boundary))
+            if row and result:
+                await append_event(db, row["job_id"], "tool.completed", {"toolId": row["tool_id"], "status": result.status})
 
     async def _filter_fields(self, identity, deadline, resource, result):
         if result.status not in DATA_STATES | OTHER_STATES:
@@ -170,7 +191,13 @@ class Protocol1Client:
         if current.verdict != "ALLOW":
             return QueryResult("DENIED" if current.verdict == "DENY" else "SOURCE_UNAVAILABLE")
         if not result.dependencies:
-            return QueryResult(result.status, dependencies=(resource,), retention=result.retention)
+            return QueryResult(result.status, dependencies=(resource,), retention=result.retention,
+                               warnings=result.warnings, missing_fields=result.missing_fields)
+        if len(result.dependencies) <= 256:
+            combined = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(),
+                                         list(result.dependencies), expires=deadline)
+            if combined.verdict == "ALLOW":
+                return result
         allowed = set()
         for scope in result.dependencies:
             checked = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(), [scope], expires=deadline)
@@ -187,7 +214,8 @@ class Protocol1Client:
             if projection:
                 items.append({"ref": item["ref"], "values": projection})
         return QueryResult("PARTIAL" if items else "DENIED", tuple(items),
-                           tuple(scope for scope in result.dependencies if scope in allowed), result.retention)
+                           tuple(scope for scope in result.dependencies if scope in allowed), result.retention,
+                           warnings=result.warnings, missing_fields=result.missing_fields)
 
 
 async def _credential_live(db, host):
@@ -195,7 +223,9 @@ async def _credential_live(db, host):
                      (host.credential_ref,)) is None
 
 
-def _validate_query(schema, arguments, targets):
+def _validate_query(schema, arguments, targets, subject=None):
+    if schema == "self.v1" and isinstance(subject, str) and arguments == {} and targets == []:
+        return f"actor:{subject}"
     fields = _fields(schema)
     if not isinstance(arguments, dict) or arguments.keys() != fields.keys() or not _typed(arguments, fields):
         raise ValueError
@@ -217,7 +247,7 @@ def _response(response, identity, tool_id, contract, resource, deadline):
     ):
         raise ValueError
     observed_at = _instant(envelope["observedAt"])
-    if not observed_at < deadline or observed_at > datetime.now(UTC) + timedelta(seconds=1):
+    if not observed_at < _instant(utc_text(deadline)) or observed_at > _instant(utc_text(datetime.now(UTC) + timedelta(seconds=1))):
         raise ValueError
     outcome = envelope["status"]
     if status != 200:
@@ -247,7 +277,7 @@ def _response(response, identity, tool_id, contract, resource, deadline):
     if outcome in OTHER_STATES:
         if data is not None:
             raise ValueError
-        return QueryResult(outcome, retention=retention)
+        return QueryResult(outcome, retention=retention, warnings=tuple(warnings), missing_fields=tuple(missing))
     if not isinstance(data, dict) or data.keys() != {"items"} or not isinstance(data["items"], list) or len(data["items"]) > 100:
         raise ValueError
     if outcome == "SUCCESS" and (not data["items"] or missing or any(retention.values())):
@@ -269,17 +299,29 @@ def _response(response, identity, tool_id, contract, resource, deadline):
         fields = _flatten(item["values"])
         if not fields or not _typed(fields, schema):
             raise ValueError
-        for name in fields:
+        projected = {}
+        if mask_text(ref) != ref:
+            continue
+        for name, value in fields.items():
+            if (isinstance(value, str) and mask_text(value) != value
+                    or isinstance(value, list) and any(mask_text(part) != part for part in value)):
+                continue
+            _put(projected, name, value)
             scopes.append(Scope.for_resource(tool_id, resource, contract, ref, name))
         # 설명 문자열에는 필드 밖의 자료가 들어갈 수 있으므로 소비자에는 검증한 구조만 넘깁니다.
-        items.append({"ref": ref, "values": item["values"]})
+        if projected:
+            items.append({"ref": ref, "values": projected})
         seen.add(ref)
-    return QueryResult(outcome, tuple(items), tuple(scopes), retention)
+    if len(items) != len(data["items"]) or sum(len(_flatten(item["values"])) for item in items) != sum(
+            len(_flatten(item["values"])) for item in data["items"]):
+        outcome = "PARTIAL" if items else "DENIED"
+    return QueryResult(outcome, tuple(items), tuple(scopes), retention,
+                       warnings=tuple(warnings), missing_fields=tuple(missing))
 
 
 def _fields(schema):
     fields = dict(field.split(":", 1) for field in schema.split(","))
-    if any(kind not in {"string", "integer", "boolean", "instant"} for kind in fields.values()):
+    if any(kind not in {"string", "strings", "integer", "boolean", "instant"} for kind in fields.values()):
         raise ValueError
     return fields
 
@@ -289,6 +331,9 @@ def _typed(values, schema):
         kind = schema.get(field)
         if kind == "instant":
             _instant(value)
+        elif kind == "strings":
+            if not isinstance(value, list) or len(value) > 100 or any(type(part) is not str or len(part) > 256 for part in value):
+                return False
         elif type(value) is not {"string": str, "integer": int, "boolean": bool}.get(kind):
             return False
     return True
@@ -297,7 +342,10 @@ def _typed(values, schema):
 def _instant(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", value):
         raise ValueError
-    return datetime.fromisoformat(value)
+    try:
+        return _time(value, UTC)
+    except ApiProblem as invalid:
+        raise ValueError("업무 응답의 UTC 시각을 확인해 주세요") from invalid
 
 
 def _flatten(values, parent=""):

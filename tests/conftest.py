@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager
 from decimal import Decimal
 from hashlib import sha256
+from pathlib import Path
 from time import monotonic, sleep, time_ns
 from typing import NamedTuple
 
@@ -21,7 +22,7 @@ from psycopg.rows import dict_row
 
 from nori_ai_broker.api import create_app
 from nori_ai_broker.json_codec import encode_base64url
-from nori_ai_broker.registration import RegistrationRevision
+from nori_ai_broker.registration import HostRegistration, RegistrationRevision, ToolContract, _workflow
 
 
 class Signer:
@@ -120,7 +121,7 @@ def database():
     migrator = os.getenv("NORI_BROKER_TEST_MIGRATOR_DSN")
     if not app or not migrator:
         pytest.skip("격리 시험 DB의 앱·마이그레이션 DSN이 필요합니다")
-    with psycopg.connect(migrator, autocommit=True, row_factory=dict_row, connect_timeout=3) as db:
+    with psycopg.connect(migrator, autocommit=True, row_factory=dict_row, connect_timeout=8) as db:
         identity = db.execute("SELECT current_database() AS db, current_user AS role").fetchone()
         assert identity == {"db": "nori_ai_broker", "role": "nori_broker_migrator"}
         db.execute("UPDATE broker.admission_gate SET runtime_revision = NULL")
@@ -128,7 +129,8 @@ def database():
             TRUNCATE broker.admission, broker.audit_event, broker.registration_revision,
                 broker.conversation, broker.message, broker.job, broker.reservation, broker.job_event,
                 broker.runtime_change, broker.runtime_revocation, broker.model_group, broker.model_identity,
-                broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call, broker.host_query
+                broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call, broker.host_query,
+                broker.workflow_model_approval
             RESTART IDENTITY
         """)
         db.execute('DELETE FROM broker.runtime_revision')
@@ -172,8 +174,8 @@ class LiveBroker:
         self.loop = asyncio.get_running_loop()
         await self.server.serve(sockets=[self.sock])
 
-    def run(self, coroutine):
-        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout=8)
+    def run(self, coroutine, timeout=8):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout=timeout)
 
     def __enter__(self):
         self.thread.start()
@@ -268,6 +270,7 @@ class ModelReceiver:
         self.queued, self.running = threading.Event(), threading.Event()
         self.drop_response = False
         self.response_mode = "valid"
+        self.structured = None
         self.latency = {}
         self.control_mode = "valid"
         receiver = self
@@ -400,6 +403,8 @@ class ModelReceiver:
                         "invalid_json": "[invalid", "reasoning": '{"decision":"<think>숨은 내용</think>"}',
                         "schema": '{"unexpected":123}',
                     }.get(mode, '{"decision":"confirmed"}')
+                    if receiver.structured is not None and mode == "valid":
+                        content = canonical(receiver.structured(data)).decode("utf-8")
                     value = {
                         "model": data["model"],
                         "choices": [{"message": {"role": "assistant", "content": content},
@@ -567,3 +572,58 @@ def egress(database, receiver):
         pytest.skip("격리 시험 DB의 전용 집행기 DSN이 필요합니다")
     with LiveEgress(url, receiver) as running:
         yield running
+
+
+CONFIG_ROOT = Path(__file__).resolve().parents[1] / "config" / "systems"
+HEADER_TOOLS = {
+    tool: ToolContract("resource:string,from:instant,to:instant", "observedAt:instant,summary:string",
+                       frozenset([permission]), True)
+    for tool, permission in (("demo.comm.events", "DEMO_READ"), ("demo.dlq.entries", "DEMO_INCIDENT_READ"))
+}
+TC_TOOLS = {
+    name: ToolContract(arguments, values, frozenset(permissions), True)
+    for name, arguments, values, permissions in (
+        ("tc.eqp.getConnectionState", "eqp:string",
+         "eqpId:string,observationStatus:string,runtimeState.connectionState:string", ["EQP_READ"]),
+        ("tc.eqp.getOperationalSnapshot", "eqp:string",
+         "activeWorks:strings,lotStatus:string,runtimeState.connectionState:string,runtimeState.eqpState:string", ["EQP_READ"]),
+        ("tc.eqp.readRegistration", "eqp:string", "eqpIp:string,eqpPort:integer", ["EQP_READ"]),
+        ("tc.model.read", "eqp:string", "modelName:string,row.mesMsgName:string,row.secsMsgName:string,row.socketMsgName:string", ["MODEL_READ"]),
+        ("tc.auth.myPermissions", "self.v1", "observedAt:instant,permissionCodes:strings", []),
+        ("tc.model.flows", "eqp:string", "identity.messageName:string,identity.workflowName:string", ["EQP_READ", "MODEL_READ"]),
+        ("tc.commLogs.search", "eqp:string,from:instant,to:instant", "direction:string,messageName:string,occurredAt:instant", ["COMM_LOG_READ"]),
+        ("tc.dlq.list", "eqp:string,from:instant,to:instant", "entry.occurredAt:instant,entry.reasonCode:string,entry.stage:string,source:string", ["DLQ_READ"]),
+        ("document.user", "document.user.v1", "permission.v1", ["AI_DOC_READ"]),
+    )
+}
+
+
+def workflow(name):
+    tools = TC_TOOLS if name == "tc" else HEADER_TOOLS
+    return _workflow(CONFIG_ROOT / f"{name}.yaml", HostRegistration("", "", "", "", 8, tools))[0]
+
+
+def span(question, excerpt, start=0):
+    at = question.index(excerpt, start)
+    return {"start": at, "end": at + len(excerpt)}
+
+
+def explicit(question, text):
+    return {"kind": "EXPLICIT", "span": span(question, text), "ref": None}
+
+
+def target_ref(key, kind="REQUEST"):
+    return {"kind": kind, "span": None, "ref": key}
+
+
+def need(question, intent, outputs, *, text=None, target=None, period=None, ref=None, dependencies=(),
+         resume=None, action="READ", missing=(), operation=None):
+    return {"span": span(question, text or question), "intent": intent, "action": action,
+            "target": target or {"kind": "NONE", "span": None, "ref": None},
+            "periodSpan": span(question, period) if period else None, "periodRef": ref,
+            "outputs": outputs, "missingFields": list(missing), "operation": operation,
+            "dependsOn": list(dependencies), "resumeNeedId": resume}
+
+
+def classification(*needs, overflow=None, presentation=None):
+    return {"needs": list(needs), "overflowSpan": overflow, "presentation": presentation}

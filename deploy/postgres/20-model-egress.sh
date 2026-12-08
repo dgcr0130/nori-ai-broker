@@ -26,5 +26,9 @@ SELECT to_regprocedure('broker.grant_model_egress()') IS NOT NULL AS has_dispatc
 \if :has_dispatch_schema
 SELECT broker.grant_model_egress();
 \endif
+SELECT to_regclass('broker.workflow_model_approval') IS NOT NULL AS has_workflow_schema \gset
+\if :has_workflow_schema
+GRANT SELECT ON broker.workflow_model_approval TO nori_broker_egress;
+\endif
 SQL
 unset NORI_BROKER_EGRESS_INIT_PASSWORD

@@ -1,0 +1,176 @@
+from dataclasses import replace
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+
+from nori_ai_broker.classification import ContractError, validate_classification
+from nori_ai_broker.model_contract import fingerprint
+from nori_ai_broker.planning import build_requirements, resolve_references
+from nori_ai_broker.registration import ConditionRule
+
+from conftest import classification, explicit, need, span, target_ref, workflow
+
+REFERENCE = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
+
+
+def request_target(key, value, kind="EQP"):
+    return {"id": key, "tag": "target", "type": kind, "kind": "REQUEST", "value": value, "scopes": []}
+
+
+def build(question, raw, name="tc", refs=None, fields=None, blocked=()):
+    registration = workflow(name)
+    _, _, zone, reference = resolve_references(fields or {}, registration, REFERENCE, lambda *_: ())
+    structure = validate_classification(raw, question, registration)
+    return build_requirements(structure, question, registration, refs or {}, blocked, zone, reference, uuid4(),
+                              (fields or {}).get("options", {}))
+
+
+def test_known_wrong_reference_id_and_request_conflict():
+    question = "그 설비 연결 상태 알려줘"
+    one = request_target("r1", "ETCH_002")
+    prior = request_target("h1", "PHOTO_001") | {"kind": "HISTORY"}
+    refs = {"r1": one, "h1": prior}
+    output = classification(need(question, "connection", ["connectionState"], target=target_ref("r1")))
+    assert build(question, output, refs=refs)["requirements"][0]["inputs"][0]["target"] == "ETCH_002"
+    output = classification(need(question, "connection", ["connectionState"], target=target_ref("h1", "HISTORY")))
+    with pytest.raises(ContractError):
+        build(question, output, refs=refs)
+    blocked = build(question, output, refs={"h1": prior}, blocked=("EQP",))
+    assert blocked["requirements"][0]["inputs"][0]["error"] == "DENIED"
+    question = "PHOTO_001 연결 상태 알려줘"
+    output = classification(need(question, "connection", ["connectionState"], target=explicit(question, "PHOTO_001")))
+    assert build(question, output, refs=refs)["requirements"][0]["inputs"][0]["error"] == "RESOURCE_NOT_FOUND"
+
+
+def test_selection_supports_existing_eqp_and_unicode_boundaries():
+    registration = workflow("tc")
+    names = ["PHOTO_001", "EQP_001", "ETCH_002", "설" * 64, "설" * 65]
+    fields = {"resourceRefs": [{"type": "EQP", "ref": item} for item in names]}
+    candidates, period, _, _ = resolve_references(fields, registration, REFERENCE, lambda *_: ())
+    assert [value for (_, value), scope in candidates.items() if scope is not None] == names[:-1] and period is None
+    assert candidates[("EQP", names[-1])] is None
+    question = "설" * 64 + " 설비 연결 상태"
+    result = classification(need(question, "connection", ["connectionState"], target=explicit(question, "설" * 64)))
+    assert build(question, result)["requirements"][0]["inputs"][0]["target"] == "설" * 64
+
+
+def test_request_time_offsets_preserve_actual_instants_and_null():
+    registration = workflow("tc")
+    fields = {"resourceRefs": None, "context": {"timezone": "America/New_York",
+              "referenceTime": "2026-12-02T00:00:00Z",
+              "timeWindow": {"from": "2026-12-01T09:00:00.123456789+09:00", "to": "2026-12-01T10:00:00+09:00"}}}
+    targets, period, _, _ = resolve_references(fields, registration, REFERENCE, lambda *_: ())
+    assert not targets
+    assert period == ("2026-12-01T00:00:00.123456789Z", "2026-12-01T01:00:00Z")
+    fields["context"]["timeWindow"] = None
+    assert resolve_references(fields, registration, REFERENCE, lambda *_: ())[1] is None
+
+
+def test_rejected_request_blocks_history_only_at_its_applicable_target():
+    refs = {"h1": request_target("h1", "PHOTO_001") | {"kind": "HISTORY"}}
+    question = "그 설비 연결 상태; ETC_001 연결 상태"
+    raw = classification(
+        need(question, "connection", ["connectionState"], text="그 설비 연결 상태", target=target_ref("h1", "HISTORY")),
+        need(question, "connection", ["connectionState"], text="ETC_001 연결 상태", target=explicit(question, "ETC_001")),
+    )
+    blocked = {"EQP": [fingerprint("설" * 65)]}
+    first, second = build(question, raw, refs=refs, blocked=blocked)["requirements"]
+    assert first["inputs"][0]["error"] == "DENIED"
+    assert second["inputs"][0]["error"] is None and second["inputs"][0]["target"] == "ETC_001"
+
+
+def test_same_clause_missing_outputs_and_independent_overflow():
+    question = "EQP-01 등록 IP와 포트 알려줘"
+    raw = classification(need(question, "registration", ["ip"], target=explicit(question, "EQP-01")))
+    item = build(question, raw)["requirements"][0]
+    assert item["missingOutputs"] == ["port"]
+    question = "; ".join(f"EQP-{i:02} 연결 상태" for i in range(5))
+    raw = classification(*(need(question, "connection", ["connectionState"], text=f"EQP-{i:02} 연결 상태",
+                                target=explicit(question, f"EQP-{i:02}")) for i in range(4)))
+    assert build(question, raw)["overflow"] is True
+    raw["overflowSpan"] = span(question, "EQP-00")
+    with pytest.raises(ContractError):
+        build(question, raw)
+
+
+def test_answer_reference_must_match_the_requested_answer():
+    refs = {f"a{i}": {"id": f"a{i}", "tag": "answer", "kind": "HISTORY"} for i in (1, 2)}
+    question = "두 답 중 첫 번째를 목록으로"
+    raw = classification(presentation={"kind": "LIST", "answerRef": "a1"})
+    assert build(question, raw, refs=refs)["answer"]["id"] == "a1"
+    raw["presentation"]["answerRef"] = "a2"
+    with pytest.raises(ContractError):
+        build(question, raw, refs=refs)
+    raw["presentation"] = {"kind": "BRIEF", "answerRef": "a1"}
+    with pytest.raises(ContractError):
+        build("내일 날씨 짧게 알려줘", raw, refs={"a1": refs["a1"]})
+
+
+def test_options_do_not_suppress_structure_validation_and_general_help():
+    question = "EQP-01 연결 상태"
+    raw = classification(need(question, "connection", ["connectionState"], target=explicit(question, "EQP-01")))
+    assert build(question, raw, fields={"options": {"allowTools": False}})["requirements"][0]["error"] == "PLAN_INVALID"
+    raw["needs"][0]["target"] = target_ref("falsified")
+    with pytest.raises(ContractError):
+        build(question, raw, fields={"options": {"allowTools": False}})
+    raw = classification(need("도움말", "GENERAL_HELP", [], action="HELP"))
+    assert build("도움말", raw, fields={"options": {"allowTools": False, "allowKnowledge": False}})["requirements"][0]["error"] is None
+
+
+def test_required_option_blocks_mixed_job_but_optional_knowledge_leaves_investigation():
+    question = "EQP-01 연결 상태; 권한 코드 뜻 알려줘"
+    raw = classification(need(question, "connection", ["connectionState"], text="EQP-01 연결 상태",
+                              target=explicit(question, "EQP-01")),
+                         need(question, "explain", ["guidance"], text="권한 코드 뜻 알려줘", action="EXPLAIN"))
+    for disabled in ("allowTools", "allowKnowledge"):
+        assert build(question, raw, fields={"options": {disabled: False}})["error"] == "PLAN_INVALID"
+    question = "EQP-01 어제 통신 장애 조사"
+    raw = classification(need(question, "investigate", ["observations"], action="INVESTIGATE",
+                              target=explicit(question, "EQP-01"), period="어제"))
+    enabled = build(question, raw)["requirements"][0]
+    assert enabled["optionalDocument"] == "document.user"
+    disabled = build(question, raw, fields={"options": {"allowKnowledge": False}})
+    assert disabled["error"] is None and "optionalDocument" not in disabled["requirements"][0]
+
+
+def test_forward_dependency_keeps_original_need_order_and_exact_explicit_end():
+    question = "LINE_1 DLQ를 보여 줘. 시작은 어제 마지막 통신 시각 기준이고 끝은 오늘 오전 9시야"
+    target = explicit(question, "LINE_1")
+    edges = {
+        "kind": "DEPENDENCY",
+        "from": {"kind": "DEPENDENCY", "binding": {"producerNeed": 1, "output": "occurredAt",
+                                                     "selector": "LATEST", "offsetSpan": None}},
+        "to": {"kind": "EXPLICIT", "span": span(question, "오늘 오전 9시")},
+    }
+    raw = classification(need(question, "dlq", ["entries"], text="LINE_1 DLQ를 보여 줘", target=target,
+                              ref=edges, dependencies=[1]),
+                         need(question, "communications", ["occurredAt"], text="어제 마지막 통신 시각",
+                              target=target, period="어제"))
+    result = build(question, raw, "header", refs={"r1": request_target("r1", "LINE_1", "resource")})
+    assert [item["intent"] for item in result["requirements"]] == ["dlq", "communications"]
+    assert result["requirements"][0]["dependsOn"] == [1]
+    assert result["requirements"][0]["inputs"][0]["period"]["to"] == "2026-12-02T00:00:00Z"
+    raw["needs"][0]["periodRef"]["to"]["span"] = span(question, "어제")
+    with pytest.raises(ContractError):
+        build(question, raw, "header")
+    raw["needs"][1]["dependsOn"] = [0]
+    with pytest.raises(ContractError):
+        build(question, raw, "header")
+
+
+def test_registered_status_condition_binds_only_the_requested_producer():
+    registration = workflow("tc")
+    condition = ConditionRule("connection", (r"온라인이면",), "connectionState", "ONLINE")
+    modified = replace(registration.intents["registration"], conditions=(condition,))
+    registration = replace(registration, intents=dict(registration.intents) | {"registration": modified})
+    question = "ETC_001 연결 상태가 온라인이면 등록 IP를 보여 줘"
+    target = explicit(question, "ETC_001")
+    raw = classification(need(question, "connection", ["connectionState"], text="연결 상태", target=target),
+                         need(question, "registration", ["ip"], text="등록 IP를 보여 줘", target=target, dependencies=[0]))
+    result = validate_classification(raw, question, registration)
+    _, _, zone, reference = resolve_references({}, registration, REFERENCE, lambda *_: ())
+    planned = build_requirements(result, question, registration, {}, {}, zone, reference, uuid4(), {})
+    assert planned["requirements"][1]["conditions"] == [
+        {"producerNeed": 0, "output": "connectionState", "selector": "ONLY", "offsetSpan": None, "equals": "ONLINE"},
+    ]

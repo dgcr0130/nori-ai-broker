@@ -61,13 +61,16 @@ async def conversation_head(db, job) -> bool:
     return earlier is None
 
 
-async def reserve_job_slots(db, job, question, config, now) -> int:
+async def reserve_job_slots(db, job, question, config, now, workflow=False) -> int:
     system = job["owner_system"]
     routes = config.systems[system].routes.get("classification", [])
     if not any(config.profiles[name].endpoint in config.endpoints for name in routes):
         raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
-    stage = "classification"
-    await _add_stage(db, job, stage, stage, {"text": question})
+    if workflow:
+        await _add_stage(db, job, "workflow.prepare", "local", {})
+    else:
+        stage = "classification"
+        await _add_stage(db, job, stage, stage, {"text": question})
     counts = await job_counts(db)
     slot = "WAITING"
     if has_slot(counts, config, system, "RUNNING") and await conversation_head(db, job):

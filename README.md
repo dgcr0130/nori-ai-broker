@@ -76,6 +76,7 @@ API·Worker·Migrator는 내부 Compose 네트워크를 공유합니다. 로컬 
 ## 실행 설정
 
 - DB 연결은 libpq DSN을 지정한 NORI_BROKER_DATABASE_URL_FILE 또는 NORI_BROKER_DATABASE_URL 중 하나를 사용합니다. API와 Worker는 `nori_broker_app`, Alembic과 운영 revision 관리 명령은 `nori_broker_migrator`, 모델 집행기는 `nori_broker_egress`를 사용합니다. 1단계 DB를 올리기 전에 DBA가 [20-model-egress.sh](deploy/postgres/20-model-egress.sh)를 실행해 독립 역할과 CONNECT 권한을 준비합니다. 초기화 스크립트는 모델 암호 파일을 공급할 때만 해당 역할의 로그인을 엽니다. 이미 2단계 스키마를 적용한 전용 DB에도 같은 스크립트로 권한을 부여할 수 있습니다. 기존 Job과 이벤트는 남으므로 롤백 과정에서 스키마를 내리지 않습니다.
+- 업무 그래프를 사용하는 시스템은 등록 JSON의 해당 시스템에 `"workflowFile": "systems/tc.yaml"`처럼 의도 등록 파일을 지정합니다. Compose 또는 Kubernetes의 등록 볼륨에서 이 경로는 등록 JSON 위치를 기준으로 하며, 같은 revision의 API와 Worker에 같은 파일을 제공합니다. [TC 등록](config/systems/tc.yaml)과 [Header 등록](config/systems/header.yaml)을 참조하세요. `host.tools`의 도구 스키마와 필수 권한은 실제 호스트 등록에 맞추고, TC의 공개 범위에는 별도로 승인된 사용자·자원·행·필드만 등록합니다.
 - NORI_BROKER_REGISTRATION_FILE은 JSON 파일 경로입니다. 최상위 키는 revision, queueLimit, systems입니다. systems의 키는 시스템 ID입니다. 값에는 issuer, serviceTokenSha256File, actorJwksFile, reviewPermission, queueLimit, admissionEnabled가 필요합니다. 자격 파일 경로는 절대 경로 또는 등록 파일 기준 상대 경로입니다. 서비스 토큰 SHA-256과 공개 JWKS를 사용합니다. 설정을 변경하면 새 revision으로 반영합니다.
 - NORI_BROKER_CURSOR_KEY_FILE은 대화 커서 서명에 쓰는 최소 32바이트의 Base64URL 키 파일입니다. 같은 배치의 API 인스턴스는 같은 키를 사용합니다. Worker는 /tmp에 상태 확인용 파일을 두며 NORI_BROKER_WORKER_HEALTH_DIR로 경로를 지정할 수 있습니다.
 

@@ -1,0 +1,586 @@
+import re
+from datetime import UTC, datetime, timedelta
+from uuid import NAMESPACE_URL, uuid5
+
+from .classification import (
+    BoundEdge, ContextPeriod, ContractError, DependentPeriod, ExplicitEdge, Span, bindings,
+)
+from .model_contract import fingerprint
+from .wire import ApiProblem, EPOCH, TIME, _time, _timezone
+
+CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런데)\s+")
+WRITE = re.compile(r"(?:변경|수정|등록|삭제|실행|재시작|초기화|시작|중지|정지|저장|설정)\s*(?:좀\s*)?"
+                   r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|\b(?:delete|restart|update|execute|write|change)\b", re.I)
+HELP = re.compile(r"^\s*(?:안녕(?:하세요|하십니까)?|도움말|감사합니다|고마워|hello|hi|help)[!?.\s]*$", re.I)
+REFERENTIAL = re.compile(r"그\s*(?:설비|장비|대상)|같은\s*(?:설비|장비|대상)|해당\s*(?:설비|장비)|\b(?:same|that|it)\b", re.I)
+HISTORY_PERIOD = re.compile(r"(?:같은|그|이전|아까|직전)\s*(?:기간|시간|구간)|\b(?:same|previous)\s+(?:range|period|time)\b", re.I)
+LAST = re.compile(r"마지막|최종|가장\s*늦|latest|last", re.I)
+FIRST = re.compile(r"최초|첫(?:\s|번)|가장\s*이르|earliest|first", re.I)
+NEXT = re.compile(r"다시|이후|뒤|후속|부터|까지|기준|\b(?:after|follow.up|again)\b", re.I)
+TIME_SLOTS = re.compile(r"(?:시작|출발)(?:\s*시각)?(?:은|이|을)\s+.+?(?:기준|부터).+?(?:끝|종료)(?:\s*시각)?(?:은|이|를)", re.I)
+COUNT = re.compile(r"몇\s*건|건수|개수|count", re.I)
+DIFFERENCE = re.compile(r"보다|늘었|많았|줄었|차이|\bdifference\b", re.I)
+COMPARE = re.compile(r"비교|\bcompare\b", re.I)
+SUM = re.compile(r"합계|합산|\bsum\b", re.I)
+PRESENTATION = (
+    ("LIST", re.compile(r"목록(?:으로|만)|(?:표|리스트)로|\b(?:as a list|as a table)\b", re.I)),
+    ("BRIEF", re.compile(r"짧게|간단히|요약|한\s*줄|brief|summarize", re.I)),
+    ("RESTYLE", re.compile(r"형식|말투|다시\s*(?:써|표현)|rephrase|restyle", re.I)),
+)
+FORMAT_ONLY = re.compile(r"(?:(?:이전|직전|아까|마지막|그|앞의|두|첫\s*번째|[0-9]+\s*번째)"
+                         r"|답변|답|내용|중|다시|바꿔|정리|보여|해|써|줘|주세(?:요)?|로|을|를|만|\s|[.?!])*", re.I)
+CLARIFICATION_REPLY = re.compile(r"\s*(?:이요|요|로|으로|입니다|이에요|예요|맞아요|(?:으)?로\s*"
+                                 r"(?:변경|수정|정정)해\s*(?:줘|주세요))?[.?!\s]*$")
+ISO = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?"
+ZONE = r"(?:[ ]*(?:Z|UTC(?:[+-]\d{1,2}(?::\d{2})?)?|[+-]\d{2}:\d{2}|[A-Za-z_]+/[A-Za-z_/]+))?"
+LOCAL = r"(?:오늘|어제|그제|\d{4}-\d{2}-\d{2})(?:\s*(?:오전|오후)?\s*\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?)?" + ZONE
+TIME_TOKEN = re.compile(rf"(?<![\dT])(?:{ISO}|{LOCAL})(?![\dT])")
+LITERAL_TIME = re.compile(
+    r"(?P<day>오늘|어제|그제|\d{4}-\d{2}-\d{2})(?:\s*(?P<period>오전|오후)?\s*(?P<hour>\d{1,2})"
+    r"\s*시(?:\s*(?P<minute>\d{1,2})\s*분)?)?(?:\s*(?P<zone>Z|UTC(?:[+-]\d{1,2}(?::\d{2})?)?|"
+    r"[+-]\d{2}:\d{2}|[A-Za-z_]+/[A-Za-z_/]+))?"
+)
+
+
+def _match(patterns, text):
+    return [match for pattern in patterns for match in re.finditer(pattern, text, flags=re.I)]
+
+
+def _span(start, end):
+    return {"start": start, "end": end}
+
+
+def _canonical_time(value):
+    seconds, nanos = value
+    day = EPOCH + timedelta(seconds=seconds)
+    fraction = f".{nanos:09d}".rstrip("0") if nanos else ""
+    return day.isoformat(timespec="seconds")[:-6] + fraction + "Z"
+
+
+def _parse_time(text, zone, reference):
+    text = text.strip()
+    if TIME.fullmatch(text):
+        return _time(text, zone), None
+    match = LITERAL_TIME.fullmatch(text)
+    if not match:
+        raise ValueError("시각을 확인해 주세요")
+    day, period, hour, minute, offset = match.group("day", "period", "hour", "minute", "zone")
+    local_zone = _timezone(offset) if offset else zone
+    if day in {"오늘", "어제", "그제"}:
+        distance = {"오늘": 0, "어제": 1, "그제": 2}[day]
+        date = (reference.astimezone(local_zone).date() - timedelta(days=distance)).isoformat()
+    else:
+        date = day
+    if hour is None:
+        following = (datetime.fromisoformat(date) + timedelta(days=1)).date().isoformat()
+        return _time(date + "T00:00:00", local_zone), _time(following + "T00:00:00", local_zone)
+    value = int(hour)
+    if period:
+        if not 1 <= value <= 12:
+            raise ValueError("오전과 오후 시각을 확인해 주세요")
+        value = value % 12 + (12 if period == "오후" else 0)
+    return _time(f"{date}T{value:02d}:{int(minute or '0'):02d}:00", local_zone), None
+
+
+def _window(text, zone, reference):
+    matches = list(TIME_TOKEN.finditer(text))
+    if len(matches) == 1 and matches[0].group().strip() == text.strip():
+        start, end = _parse_time(matches[0].group(), zone, reference)
+        if end is not None:
+            return _canonical_time(start), _canonical_time(end)
+    if len(matches) == 2:
+        between = text[matches[0].end():matches[1].start()].strip()
+        after = text[matches[1].end():].strip()
+        if not text[:matches[0].start()].strip() and between in {"~", "부터", "-", "to"} and after in {"", "까지"}:
+            start, _ = _parse_time(matches[0].group(), zone, reference)
+            end, end_day = _parse_time(matches[1].group(), zone, reference)
+            if end_day is not None and after == "까지":
+                end = end_day
+            if start < end:
+                return _canonical_time(start), _canonical_time(end)
+    raise ValueError("조회 기간을 확인해 주세요")
+
+
+def _valid_window(period, max_minutes):
+    if period is None:
+        return True
+    first, last = (_time(value, UTC) for value in period)
+    return first < last and (last[0] - first[0]) * 10**9 + last[1] - first[1] <= max_minutes * 60 * 10**9
+
+
+def resolve_references(fields, registration, admitted, authorize):
+    """비동기 호스트 승인 전에 이번 요청의 후보와 고정 기간을 만듭니다."""
+    context = fields.get("context") or {}
+    zone = _timezone(context.get("timezone", registration.timezone))
+    seconds, nanos = _time(context["referenceTime"], zone) if context else (None, None)
+    reference = admitted if seconds is None else EPOCH + timedelta(seconds=seconds, microseconds=nanos // 1000)
+    candidates = {}
+    for item in fields.get("resourceRefs") or []:
+        target_type, value = item["type"], item["ref"]
+        pattern = registration.reference_patterns.get(target_type)
+        if pattern is None:
+            continue
+        candidates[(target_type, value)] = authorize(target_type, value) if re.fullmatch(pattern, value, flags=re.I) else None
+    window = context.get("timeWindow")
+    period = tuple(_canonical_time(_time(window[key], zone)) for key in ("from", "to")) if window else None
+    return candidates, period, zone, reference
+
+
+def _clause_ranges(text):
+    start = 0
+    for separator in CLAUSE.finditer(text):
+        end = separator.start()
+        if text[start:end].strip():
+            yield start, end
+        start = separator.end()
+    if text[start:].strip():
+        yield start, len(text)
+
+
+def expectations(question, registration):
+    expected = []
+    for start, end in _clause_ranges(question):
+        clause = question[start:end]
+        write = list(WRITE.finditer(clause))
+        intents = [(match.start(), match.end(), intent_id, intent) for intent_id, intent in registration.intents.items()
+                   for match in _match(intent.matches, clause)]
+        # 겹친 용어는 등록 표현이 가리킨 가장 구체적인 구절을 사용합니다.
+        intents.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
+        selected = []
+        for left, right, intent_id, intent in intents:
+            if any(left < finish and begin < right for begin, finish, *_ in selected):
+                continue
+            selected.append((left, right, intent_id, intent))
+        selected.sort()
+        merged = []
+        for left, right, intent_id, intent in selected:
+            if merged and merged[-1][2] == intent_id and re.fullmatch(
+                    r"[\s,와과·및]*(?:현재\s*)?", clause[merged[-1][1]:left]):
+                previous = merged.pop()
+                merged.append((previous[0], right, intent_id, intent))
+            else:
+                merged.append((left, right, intent_id, intent))
+        selected = merged
+        for position, (left, right, intent_id, intent) in enumerate(selected):
+            before = selected[position - 1][1] if position else 0
+            after = selected[position + 1][0] if position + 1 < len(selected) else len(clause)
+            if any(right <= match.start() < after and not re.search(r"알려|보여|조회|보고|확인|[,.!?]|[고와과]\s",
+                                                                   clause[right:match.start()]) for match in write):
+                continue
+            local = clause[before:after]
+            outputs = {name for name, output in intent.outputs.items() if _match(output.matches, local)}
+            if not outputs:
+                outputs = {next(iter(intent.outputs))}
+            expected.append({"intent": intent_id, "start": start + left, "end": start + right,
+                             "clause": (start, end), "outputs": sorted(outputs)})
+            if intent.period_required and LAST.search(local) and NEXT.search(local) and re.search(r"\d+\s*분(?:간|동안)", local):
+                trigger = re.search(r"다시|재조회|조회", local[LAST.search(local).end():])
+                if trigger:
+                    offset = start + before + LAST.search(local).end()
+                    expected.append({"intent": intent_id, "start": offset + trigger.start(),
+                                     "end": offset + trigger.end(), "clause": (start, end),
+                                     "outputs": [next(iter(intent.outputs))], "derived": True})
+        for match in write:
+            expected.append({"intent": "UNSUPPORTED", "start": start + match.start(), "end": start + match.end(),
+                             "clause": (start, end), "outputs": []})
+    if not expected and HELP.fullmatch(question):
+        expected.append({"intent": "GENERAL_HELP", "start": 0, "end": len(question),
+                         "clause": (0, len(question)), "outputs": []})
+    return sorted(expected, key=lambda value: (value["start"], value["end"]))
+
+
+def _matching_ref(refs, *, source, tag, target_type=None):
+    return [item for item in refs.values() if item["tag"] == tag and item["kind"] == source
+            and (target_type is None or item.get("type") == target_type)]
+
+
+def _explicit_options(question, intent, registration, clause):
+    if intent.target_type is None:
+        return []
+    left, right = clause
+    pattern = registration.identifier_patterns[intent.target_type]
+    return [(start + left, end + left, question[start + left:end + left])
+            for match in re.finditer(pattern, question[left:right], flags=re.I)
+            for start, end in [match.span()]]
+
+
+def _select_ref(refs, expected, chosen_kind, chosen_id, *, tag, target_type=None):
+    if chosen_kind in {"REQUEST", "HISTORY"}:
+        actual = refs.get(chosen_id)
+        if actual is None or actual["tag"] != tag or actual["kind"] != chosen_kind:
+            raise ContractError("허용된 참조가 아닙니다")
+        if target_type is not None and actual.get("type") != target_type:
+            raise ContractError("참조가 등록 대상 유형과 다릅니다")
+        if expected is None:
+            return None
+        if actual != expected:
+            raise ContractError("참조가 현재 발화의 대상이나 기간과 다릅니다")
+        return actual
+    if expected is not None:
+        raise ContractError("확정 가능한 참조가 분류에 없습니다")
+    return None
+
+
+def _applicable(refs, kind, tag, target_type=None):
+    matches = _matching_ref(refs, source=kind, tag=tag, target_type=target_type)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _same_slots(model, expected):
+    return model.start == expected[0] and model.end == expected[1]
+
+
+def _target(question, slots, intent, refs, choices, all_choices, blocked, expected_choice, resume):
+    model = slots.target
+    request = _applicable(refs, "REQUEST", "target", intent.target_type)
+    history = _applicable(refs, "HISTORY", "target", intent.target_type)
+    if intent.target_type is None:
+        if model.kind != "NONE":
+            raise ContractError("대상 없는 의도에 대상을 지정했습니다")
+        return None, None
+    if model.kind == "DEPENDENCY":
+        if expected_choice is not None or choices or not NEXT.search(question):
+            raise ContractError("명시 대상과 선행 대상 결속이 일치하지 않습니다")
+        return model.model_dump(by_alias=True), None
+    if expected_choice is not None:
+        if model.kind != "EXPLICIT" or not any(
+                _same_slots(model.span, choice) and choice[2] == expected_choice[2] for choice in all_choices):
+            raise ContractError("원문 대상과 분류가 일치하지 않습니다")
+        if fingerprint(expected_choice[2]) in blocked:
+            return None, "DENIED"
+        if request and request["value"] != expected_choice[2]:
+            return None, "RESOURCE_NOT_FOUND"
+        return expected_choice[2], None
+    if model.kind == "EXPLICIT":
+        if not any(_same_slots(model.span, choice) for choice in choices):
+            raise ContractError("명시 대상의 유형이나 범위가 일치하지 않습니다")
+        return None, "RESOURCE_NOT_FOUND"
+    if blocked:
+        if model.kind in {"REQUEST", "HISTORY"}:
+            _select_ref(refs, None, model.kind, model.ref, tag="target", target_type=intent.target_type)
+        return None, "DENIED"
+    expected = request or (history if not _matching_ref(refs, source="REQUEST", tag="target", target_type=intent.target_type)
+                           and REFERENTIAL.search(question) else None)
+    actual = _select_ref(refs, expected, model.kind, model.ref, tag="target", target_type=intent.target_type)
+    if actual:
+        return actual["value"], None
+    if resume and resume.get("target") is not None and model.kind in {"NONE", "AMBIGUOUS"}:
+        return resume["target"], None
+    return None, "RESOURCE_NOT_FOUND"
+
+
+def _edge(edge, expected, refs, question, zone, reference, producer, selector, output, offset, label):
+    if isinstance(edge, BoundEdge):
+        binding = edge.binding
+        if (producer is None or binding.producerNeed != producer or binding.selector != selector or binding.output != output
+                or expected is not None or (offset is None) != (binding.offsetSpan is None)
+                or offset is not None and not _same_slots(binding.offsetSpan, offset)):
+            raise ContractError("선행 시간과 소비 경계가 원문과 다릅니다")
+        return edge.model_dump(by_alias=True)
+    if isinstance(edge, ExplicitEdge):
+        if expected is None or not _same_slots(edge.span, expected):
+            raise ContractError("원문에 명시된 시간 경계가 아닙니다")
+        value, _ = _parse_time(edge.span.text(question), zone, reference)
+        return _canonical_time(value)
+    if expected != "context" or edge.edge != label:
+        raise ContractError("이력 기간의 경계가 원문과 다릅니다")
+    ref = _applicable(refs, edge.kind, "period")
+    resolved = _select_ref(refs, ref, edge.kind, edge.ref, tag="period")
+    return resolved["value"][0 if label == "FROM" else 1] if resolved else None
+
+
+def _period(question, slots, intent, refs, zone, reference, expected_span, dependency, resume):
+    request = _applicable(refs, "REQUEST", "period")
+    carry_period = HISTORY_PERIOD.search(question) is not None
+    history = _applicable(refs, "HISTORY", "period") if carry_period else None
+    if not intent.period_required:
+        return None, "TIME_WINDOW_REQUIRED" if expected_span or slots.periodSpan or slots.periodRef else None
+    if isinstance(slots.periodRef, DependentPeriod):
+        if dependency is None:
+            raise ContractError("원문이 요구하지 않은 기간 의존입니다")
+        producer, mode, output, offset, explicit, position = dependency
+        period = {
+            "from": _edge(slots.periodRef.from_, explicit if position == "TO" else None, refs, question, zone,
+                          reference, producer, mode, output, None, "FROM"),
+            "to": _edge(slots.periodRef.to, explicit if position == "FROM" else None, refs, question, zone,
+                        reference, producer, mode, output, offset, "TO"),
+        }
+        return period, None
+    if dependency is not None:
+        raise ContractError("원문이 요구한 기간 의존이 빠졌습니다")
+    if slots.periodSpan is not None:
+        if expected_span is None or not slots.periodSpan.covers(expected_span.start, expected_span.end):
+            raise ContractError("명시 기간의 범위가 원문과 다릅니다")
+        try:
+            period = _window(slots.periodSpan.text(question), zone, reference)
+            if (request is not None and tuple(request["value"]) != period
+                    or not _valid_window(period, intent.max_minutes)):
+                return None, "TIME_WINDOW_REQUIRED"
+        except (ValueError, ApiProblem, OverflowError):
+            return None, "TIME_WINDOW_REQUIRED"
+        return period, None
+    if expected_span is not None:
+        raise ContractError("확정 가능한 명시 기간이 분류에 없습니다")
+    expected = history if carry_period else request
+    if isinstance(slots.periodRef, ContextPeriod):
+        chosen = _select_ref(refs, expected, slots.periodRef.kind, slots.periodRef.ref, tag="period")
+        period = chosen["value"] if chosen else None
+    else:
+        _select_ref(refs, expected, "NONE", None, tag="period")
+        period = resume.get("period") if resume else None
+    if carry_period and (history is None or request and tuple(request["value"]) != tuple(history["value"])):
+        return None, "TIME_WINDOW_REQUIRED"
+    return (period, None) if period and _valid_window(period, intent.max_minutes) else (None, "TIME_WINDOW_REQUIRED")
+
+
+def _named_ref(question, references, tag, *, automatic=False):
+    candidates = [item for item in references.values() if item["tag"] == tag]
+    explicit = [item for item in candidates if re.search(r"(?<![\w-])" + re.escape(item["id"]) + r"(?![\w-])", question)]
+    if explicit:
+        return explicit[0] if len(explicit) == 1 else None
+    ordinal = re.search(r"([1-9]\d*)\s*번째", question)
+    if ordinal or re.search(r"첫\s*(?:번째|답변|요구)", question):
+        index = int(ordinal.group(1)) if ordinal else 1
+        return candidates[index - 1] if index <= len(candidates) else None
+    if re.search(r"직전|마지막|바로\s*전", question) and candidates:
+        return candidates[-1]
+    return candidates[0] if automatic and len(candidates) == 1 else None
+
+
+def _selected_id(question, references, tag, chosen, *, automatic):
+    expected = _named_ref(question, references, tag, automatic=automatic)
+    mentioned = chosen is not None
+    if mentioned and (chosen not in references or references[chosen]["tag"] != tag):
+        raise ContractError("다른 대화 또는 허용되지 않은 참조입니다")
+    if expected is not None and expected["id"] != chosen:
+        raise ContractError("발화와 다른 참조를 선택했습니다")
+    if expected is None and mentioned and not automatic:
+        raise ContractError("새 요청에 이전 참조가 지정되었습니다")
+    return expected
+
+
+def _dependency(question, spec, index, mapped, registration):
+    if not registration.intents[spec["intent"]].period_required or not NEXT.search(question):
+        return None
+    starts = sorted([match for pattern in (LAST, FIRST) for match in pattern.finditer(question)], key=lambda item: item.start())
+    if not starts:
+        return None
+    sources = []
+    for position, entry in enumerate(mapped):
+        if position == index or not entry or entry.get("derived"):
+            continue
+        rule = registration.intents.get(entry["intent"])
+        if not rule or not any(rule.outputs[output].kind == "instant" for output in entry["outputs"]):
+            continue
+        for marker in starts:
+            if not entry["clause"][0] <= marker.start() < entry["clause"][1] or min(
+                    abs(marker.end() - entry["start"]), abs(marker.start() - entry["end"])) > 18:
+                continue
+            forward = position > index and TIME_SLOTS.search(question[spec["end"]:])
+            backward = position < index and (spec.get("derived") or re.search(r"부터|이후", question[marker.end():spec["end"]]))
+            if forward or backward:
+                sources.append((abs(entry["start"] - spec["start"]), position, entry, marker, forward))
+    if not sources:
+        return None
+    _, producer, source, last, forward = min(sources, key=lambda item: item[:2])
+    rule = registration.intents[source["intent"]]
+    instant_outputs = [name for name in source["outputs"] if rule.outputs[name].kind == "instant"]
+    described = [name for name in instant_outputs if _match(rule.outputs[name].matches, question[slice(*source["clause"])])]
+    outputs = described or instant_outputs
+    if len(outputs) != 1:
+        return None
+    portion = re.search(r"[+-]?\d{1,6}\s*분(?:간|동안|\s*(?:뒤|후|까지))", question[last.end():])
+    offset = None
+    if portion:
+        token = re.match(r"[+-]?\d{1,6}\s*분", portion.group())
+        offset = (last.end() + portion.start(), last.end() + portion.start() + token.end())
+    clause_start, _ = spec["clause"]
+    if forward:
+        explicit = next((match.span() for match in TIME_TOKEN.finditer(question, spec["end"] + forward.end())), None)
+        return producer, "LATEST" if LAST.fullmatch(last.group()) else "EARLIEST", outputs[0], None, explicit, "FROM"
+    after = [match.span() for match in TIME_TOKEN.finditer(question) if last.end() <= match.start() < spec["end"]]
+    reverse = next((match.span() for match in TIME_TOKEN.finditer(question, clause_start, spec["start"])
+                    if re.match(r"\s*부터\s*(?:그\s*시각|마지막\s*통신|최초\s*통신)\s*까지",
+                                question[match.end():spec["start"]])), None)
+    explicit = reverse or (after[-1] if after and offset is None else None)
+    return producer, "LATEST" if LAST.fullmatch(last.group()) else "EARLIEST", outputs[0], offset, explicit, "TO" if reverse else "FROM"
+
+
+def build_requirements(result, question, registration, references, blocked_types, zone, reference, job_id, options):
+    expected = expectations(question, registration)
+    mode = next(((kind, pattern) for kind, pattern in PRESENTATION if pattern.search(question)), None)
+    presentation_kind = mode[0] if mode else None
+    pure = not expected and mode is not None and FORMAT_ONLY.fullmatch(mode[1].sub("", question)) is not None
+    supplied = result.presentation
+    if supplied is not None and supplied.kind != presentation_kind or supplied is None and presentation_kind is not None:
+        raise ContractError("답변 형식이 현재 발화와 다릅니다")
+    answer = _selected_id(question, references, "answer", supplied.answerRef if supplied else None, automatic=pure)
+    if pure:
+        if result.needs:
+            raise ContractError("형식 변경에 새 조회가 포함되었습니다")
+        return {"requirements": [], "presentation": presentation_kind, "answer": answer, "error": None if answer else "PLAN_INVALID"}
+    if supplied and supplied.answerRef is not None:
+        raise ContractError("새 조회는 이전 답변을 참조하지 않습니다")
+
+    limit = registration.max_needs
+    if result.overflowSpan is not None:
+        if len(expected) <= limit or not result.overflowSpan.covers(expected[limit]["start"], expected[limit]["end"]):
+            raise ContractError("초과 요구 범위가 원문과 다릅니다")
+    if len(expected) > limit:
+        return {"requirements": [], "presentation": presentation_kind, "answer": None, "error": "PLAN_INVALID", "overflow": True}
+    if len(result.needs) > limit:
+        raise ContractError("등록 요구 상한을 넘었습니다")
+
+    mapped = []
+    used = set()
+    requirements = []
+    blocked_option = any(
+        (rule.tool and options.get("allowTools") is False) or (rule.document and options.get("allowKnowledge") is False)
+        for entry in expected if (rule := registration.intents.get(entry["intent"])) is not None
+    )
+    times = list(TIME_TOKEN.finditer(question))
+    for need in result.needs:
+        spec = next((entry for entry in expected if id(entry) not in used and entry["intent"] == need.intent
+                     and need.span.covers(entry["start"], entry["end"])), None)
+        mapped.append(spec)
+        if spec:
+            used.add(id(spec))
+    for index, need in enumerate(result.needs):
+        spec = mapped[index]
+        rule = registration.intents.get(need.intent)
+        choices = _explicit_options(question, rule, registration, spec["clause"] if spec else (0, len(question))) if rule else []
+        reply = spec is None and rule is not None and (len(choices) == 1 and CLARIFICATION_REPLY.fullmatch(
+            question[:choices[0][0]] + question[choices[0][1]:]) is not None
+            or len(times) == 1 and CLARIFICATION_REPLY.fullmatch(question[:times[0].start()] + question[times[0].end():]) is not None)
+        resume = _selected_id(question, references, "resume", need.resumeNeedId, automatic=reply)
+        if resume is not None and resume["intent"] != need.intent:
+            raise ContractError("보충·정정의 의도가 다릅니다")
+        if spec is None and not resume and need.intent != "CLARIFY":
+            if reply and not any(item["tag"] == "resume" for item in references.values()):
+                spec = {"intent": need.intent, "start": need.span.start, "end": need.span.end,
+                        "clause": (0, len(question)), "outputs": list(need.outputs), "unresolved": True}
+            else:
+                raise ContractError("원문에 없는 행위나 의도입니다")
+        stable = str(uuid5(NAMESPACE_URL, f"{job_id}/need/{index}"))
+        required = spec["outputs"] if spec else resume["outputs"] if resume else []
+        extra = set(need.outputs) - set(required)
+        if extra:
+            raise ContractError("원문에 없는 산출물입니다")
+        omitted = [name for name in required if name not in need.outputs]
+        item = {"id": stable, "index": index, "intent": need.intent, "span": need.span.model_dump(), "outputs": need.outputs,
+                "dependsOn": need.dependsOn, "resumeNeedId": need.resumeNeedId, "missingOutputs": omitted,
+                "operation": need.operation.kind if need.operation else None, "inputs": []}
+        requirements.append(item)
+        if rule is None:
+            item["error"] = {"GENERAL_HELP": None, "UNSUPPORTED": "UNSUPPORTED", "CLARIFY": "PLAN_INVALID"}[need.intent]
+            continue
+        if spec and spec.get("unresolved"):
+            item["error"] = "PLAN_INVALID"
+            continue
+        left, right = spec["clause"] if spec else (0, len(question))
+        clause = question[left:right]
+        time_matches = [match for match in times if left <= match.start() and match.end() <= right]
+        special = {"DIFFERENCE": DIFFERENCE, "COMPARE": COMPARE, "SUM": SUM}
+        operation = next((name for name, pattern in special.items() if name in rule.operations and pattern.search(clause)), None)
+        if operation and max(len(choices), len(time_matches)) > 4:
+            return {"requirements": [], "presentation": presentation_kind, "answer": None, "error": "PLAN_INVALID", "overflow": True}
+        if operation != item["operation"] and (operation or item["operation"]):
+            raise ContractError("원문과 연산 종류가 다릅니다")
+        slots_list = need.operation.operands if need.operation else [need]
+        if operation and len(slots_list) != max(len(choices), len(time_matches), 2):
+            raise ContractError("원문과 피연산자 수가 다릅니다")
+        if operation == "DIFFERENCE":
+            marker = DIFFERENCE.search(clause)
+            if marker is None or marker.group() != "보다":
+                item["error"] = "PLAN_INVALID"
+                continue
+            boundary = left + marker.start()
+            points = choices if len(choices) > 1 else [match.span() for match in time_matches]
+            if len(points) != 2 or not points[0][0] < boundary < points[1][0]:
+                item["error"] = "PLAN_INVALID"
+                continue
+        dependency = _dependency(question, spec, index, mapped, registration) if spec else None
+        all_choices = _explicit_options(question, rule, registration, (0, len(question)))
+        denied = blocked_types.get(rule.target_type, ()) if isinstance(blocked_types, dict) else (
+            ("unknown",) if rule.target_type in blocked_types else ()
+        )
+        prior_choices = [choice for choice in all_choices if choice[1] <= left]
+        linked = dependency or TIME_SLOTS.search(clause) or (
+            REFERENTIAL.search(clause) and not denied
+            and not _matching_ref(references, source="REQUEST", tag="target", target_type=rule.target_type)
+            and not _matching_ref(references, source="HISTORY", tag="target", target_type=rule.target_type)
+        )
+        if not choices and linked and len({choice[2] for choice in prior_choices}) == 1:
+            choices = [prior_choices[0]]
+        semantic_deps = {binding.producerNeed for slots in slots_list for _, binding in bindings(slots)}
+        if dependency:
+            semantic_deps.add(dependency[0])
+        item["conditions"] = []
+        for condition in rule.conditions:
+            if not _match(condition.matches, clause):
+                continue
+            producers = [position for position, entry in enumerate(mapped) if entry and position != index
+                         and entry["intent"] == condition.intent and condition.output in entry["outputs"]]
+            if len(producers) != 1:
+                item["error"] = "PLAN_INVALID"
+                continue
+            producer = producers[0]
+            semantic_deps.add(producer)
+            item["conditions"].append({"producerNeed": producer, "output": condition.output, "selector": "ONLY",
+                                       "offsetSpan": None, "equals": condition.equals})
+        if semantic_deps != set(need.dependsOn):
+            raise ContractError("원문이 요구하지 않은 실행 조건입니다")
+        for position, slots in enumerate(slots_list):
+            if operation and slots.output not in required:
+                raise ContractError("피연산자 산출물이 원문과 다릅니다")
+            if operation == "DIFFERENCE" and slots.role != ("BASELINE" if points[position][0] < boundary else "COMPARAND"):
+                raise ContractError("비교량과 기준량이 원문과 다릅니다")
+            expected_choice = choices[position] if operation and len(choices) > 1 else choices[0] if len(choices) == 1 else None
+            if not operation and len(choices) > 1 and spec:
+                relevant = [item_ for item_ in choices if need.span.covers(item_[0], item_[1])]
+                expected_choice = relevant[0] if len(relevant) == 1 else None
+            expected_span = None
+            if time_matches:
+                if operation and len(time_matches) > 1:
+                    match = time_matches[position]
+                    expected_span = Span(start=match.start(), end=match.end())
+                elif not dependency:
+                    first, last = time_matches[0], time_matches[-1]
+                    ranges = [(begin, finish) for begin, finish in zip(time_matches, time_matches[1:])
+                              if question[begin.end():finish.start()].strip() in ("~", "부터", "-", "to")]
+                    if len(time_matches) == 1:
+                        expected_span = Span(start=first.start(), end=last.end())
+                    elif ranges:
+                        begin, end = min(ranges, key=lambda bounds: abs(bounds[1].end() - spec["start"]))
+                        expected_span = Span(start=begin.start(), end=end.end())
+                    elif spec:
+                        nearest = min(time_matches, key=lambda match: abs(match.start() - spec["start"]))
+                        expected_span = Span(start=nearest.start(), end=nearest.end())
+            target, target_error = _target(question, slots, rule, references, choices, all_choices, denied, expected_choice, resume)
+            try:
+                period, period_error = _period(question, slots, rule, references, zone, reference, expected_span, dependency, resume)
+            except (ValueError, ApiProblem, OverflowError) as error:
+                if isinstance(error, ContractError):
+                    raise
+                period, period_error = None, "TIME_WINDOW_REQUIRED"
+            missing = {key for key, error in (("target", target_error), ("period", period_error))
+                       if error in {"RESOURCE_NOT_FOUND", "TIME_WINDOW_REQUIRED"}}
+            if set(need.missingFields) - missing:
+                raise ContractError("누락 필드가 원문과 다릅니다")
+            item["inputs"].append({"target": target, "period": period, "error": target_error or period_error,
+                                   "output": slots.output if need.operation else None,
+                                   "role": slots.role if need.operation else None})
+        if rule.tool and options.get("allowTools") is False or rule.document and options.get("allowKnowledge") is False:
+            item["error"] = "PLAN_INVALID"
+            blocked_option = True
+        if rule.optional_document and options.get("allowKnowledge") is not False:
+            item["optionalDocument"] = rule.optional_document
+        if rule.supplemental_tool and registration.max_supplements:
+            item["supplementalTool"] = rule.supplemental_tool
+
+    for index, spec in enumerate(entry for entry in expected if id(entry) not in used):
+        requirements.append({"id": str(uuid5(NAMESPACE_URL, f"{job_id}/omitted/{index}")), "index": None,
+                             "intent": spec["intent"], "span": _span(spec["start"], spec["end"]), "outputs": [],
+                             "missingOutputs": spec["outputs"], "inputs": [], "dependsOn": [], "error": "PLAN_INVALID"})
+    return {"requirements": requirements, "presentation": presentation_kind, "answer": None,
+            "error": "PLAN_INVALID" if blocked_option else None, "searchRounds": registration.max_search_rounds}

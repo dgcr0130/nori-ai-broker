@@ -4,6 +4,11 @@ from uuid import UUID
 from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
 
+from .classification import ContractError
+from .execution import (
+    CLASSIFICATION, GATHER, PLAN, PREPARATION, _current, _save, _stage, authorize_classification,
+    finish_workflow, gather_requirements, plan_requirements, prepare_classification, workflow_state,
+)
 from .jobs import JobStore, Outcome
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
@@ -17,6 +22,7 @@ class Execution(TypedDict, total=False):
     approval: Approval | None
     timeout: float
     continue_execution: bool
+    next_node: str
 
 
 async def next_step(store, state: Execution) -> dict:
@@ -84,7 +90,13 @@ async def next_step(store, state: Execution) -> dict:
 
 async def _confirm_stage(db, store, job, call, now, config) -> bool:
     if call["error"] is not None or call["response"] is None or not await call_allowed(db, config, call):
-        await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
+        error = "CONTRACT_INVALID" if call["error"] == "CONTRACT_INVALID" and call["input"].get("classification") else "LLM_UNAVAILABLE"
+        if call["input"].get("classification"):
+            await db.execute("""
+                UPDATE broker.job_stage SET state = 'FAILED', result = %s WHERE job_id = %s AND stage = %s
+                  AND state IN ('PENDING','RUNNING')
+                """, (Jsonb({"error": error, "model": call["response"]}), job["id"], call["stage"]))
+        await store._finish(db, job, now, Outcome("FAILED", "FAILED", error))
         return False
     saved = await db.execute("""
         UPDATE broker.job_stage SET state = 'CONFIRMED', result = %s
@@ -121,8 +133,43 @@ async def confirm_dispatch(store, state: Execution) -> bool:
 def build_graph(store: JobStore, egress: EgressClient):
     graph = StateGraph(Execution)
 
-    async def prepare(state):
-        return await next_step(store, state)
+    async def fail(job, stage, code):
+        async with store.pool.connection() as db, db.transaction():
+            await lock_gate(db)
+            now = await current_time(db)
+            live = await owned_job(db, job["id"], job["worker_id"], job["ownership"], now)
+            if live:
+                await _save(db, job, stage, {"error": code}, failed=True)
+                text = "질문 정보를 확인하는 중 문제가 발생했습니다."
+                await store._finish(db, live, now, Outcome("FAILED", "FAILED", code, assistant_text=text))
+        return {"approval": None, "continue_execution": False, "next_node": END}
+
+    async def classify(state):
+        job, phase, registration = await workflow_state(store, state)
+        if job is None:
+            return {"approval": None, "next_node": END}
+        if phase is not None:
+            if registration is None:
+                return await fail(job, PREPARATION, "LLM_UNAVAILABLE")
+            if phase["state"] == "PENDING":
+                try:
+                    if not await prepare_classification(store, job, registration):
+                        return {"approval": None, "next_node": END}
+                except ValueError as error:
+                    if str(error) != "INPUT_BUDGET_EXCEEDED":
+                        raise
+                    return await fail(job, PREPARATION, "INPUT_BUDGET_EXCEEDED")
+            async with store.pool.connection() as db:
+                phase = await _stage(db, job, PREPARATION)
+                classification = await _stage(db, job, CLASSIFICATION)
+            if classification and classification["state"] == "CONFIRMED":
+                return {"approval": None, "next_node": "plan"}
+        reserved = await next_step(store, state)
+        approval = reserved.get("approval")
+        if approval and phase is not None:
+            if not await authorize_classification(store, job, phase, approval, reserved["timeout"]):
+                return await fail(job, CLASSIFICATION, "LLM_UNAVAILABLE")
+        return {"next_node": "send" if approval else END, **reserved}
 
     async def send(state):
         await dispatch(egress, state["approval"], state["timeout"])
@@ -132,12 +179,68 @@ def build_graph(store: JobStore, egress: EgressClient):
         confirmed = await confirm_dispatch(store, state)
         return {"approval": None, "continue_execution": confirmed}
 
-    graph.add_node("prepare", prepare)
+    async def plan(state):
+        job, phase, registration = await workflow_state(store, state)
+        if not job or not phase:
+            return {"next_node": END}
+        if registration is None:
+            return await fail(job, PLAN, "LLM_UNAVAILABLE")
+        async with store.pool.connection() as db:
+            existing = await _stage(db, job, PLAN)
+            model = await _stage(db, job, CLASSIFICATION)
+        if existing is None:
+            try:
+                planned = await plan_requirements(store, job, registration, phase["result"], model["result"]["structured"])
+            except ContractError:
+                return await fail(job, PLAN, "CONTRACT_INVALID")
+            async with store.pool.connection() as db, db.transaction():
+                if await _current(db, job) is None:
+                    return {"next_node": END}
+                await _save(db, job, PLAN, planned)
+        return {"next_node": "gather"}
+
+    async def gather(state):
+        job, phase, registration = await workflow_state(store, state)
+        if not job or not phase:
+            return {"next_node": END}
+        if registration is None:
+            return await fail(job, GATHER, "LLM_UNAVAILABLE")
+        async with store.pool.connection() as db:
+            planned = await _stage(db, job, PLAN)
+            existing = await _stage(db, job, GATHER)
+        if existing is None:
+            try:
+                result = await gather_requirements(store, job, registration, planned["result"], phase["result"]["question"])
+            except ContractError:
+                return await fail(job, GATHER, "CONTRACT_INVALID")
+            async with store.pool.connection() as db, db.transaction():
+                if await _current(db, job) is None:
+                    return {"next_node": END}
+                await _save(db, job, GATHER, result)
+        return {"next_node": "finish"}
+
+    async def finish(state):
+        job, _, registration = await workflow_state(store, state)
+        if job and registration is not None:
+            async with store.pool.connection() as db:
+                saved = await _stage(db, job, GATHER)
+            await finish_workflow(store, job, saved["result"])
+        elif job:
+            return await fail(job, GATHER, "LLM_UNAVAILABLE")
+        return {"next_node": END, "continue_execution": False}
+
+    graph.add_node("classify", classify)
     graph.add_node("send", send)
     graph.add_node("persist", persist)
-    graph.add_edge(START, "prepare")
-    graph.add_conditional_edges("prepare", lambda state: "send" if state.get("approval") else END)
+    graph.add_node("plan", plan)
+    graph.add_node("gather", gather)
+    graph.add_node("finish", finish)
+    graph.add_edge(START, "classify")
+    graph.add_conditional_edges("classify", lambda state: state["next_node"], ["send", "plan", END])
     graph.add_edge("send", "persist")
     graph.add_edge("persist", END)
+    graph.add_conditional_edges("plan", lambda state: state["next_node"], ["gather", END])
+    graph.add_conditional_edges("gather", lambda state: state["next_node"], ["finish", END])
+    graph.add_edge("finish", END)
     # Job 단계 원장으로 복원하며 그래프 추적을 외부로 보내지 않습니다.
     return graph.compile()

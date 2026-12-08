@@ -341,7 +341,9 @@ def test_legacy_protocol1_and_public_v1_against_broker(launch, registration_file
 
 
 @pytest.mark.skipif(not os.environ.get("NORI_HEADER_TEST_JAR"), reason="별도 PostgreSQL 헤더 Boot JAR 시험입니다")
-def test_header_postgres_proxy_browser_and_current_permissions(launch, registration_files, receiver, signers, tmp_path, eventually):
+def test_header_postgres_proxy_browser_and_current_permissions(
+    launch, registration_files, receiver, signers, tmp_path, eventually, egress, database,
+):
     import socket
     import subprocess
 
@@ -349,12 +351,16 @@ def test_header_postgres_proxy_browser_and_current_permissions(launch, registrat
     import psycopg
 
     from nori_ai_broker.jobs import Outcome
+    from conftest import CONFIG_ROOT, classification, explicit, need, span
+    from test_dependencies_retention import INITIAL_END, LATEST, START, offset_inputs
+    from test_model_routing import run_job
+    from test_workflow import activate_workflow, stage
 
     integration = Path(__file__).resolve().parents[3] / "nori-ai-integration"
     jar = Path(os.environ["NORI_HEADER_TEST_JAR"])
     assert jar.is_file()
-    database = psycopg.connect(os.environ["NORI_HEADER_TEST_DSN"], autocommit=True)
-    assert database.info.dbname == "nori_header_phase3_test"
+    header_db = psycopg.connect(os.environ["NORI_HEADER_TEST_DSN"], autocommit=True)
+    assert header_db.info.dbname == "nori_header_phase3_test"
     signer, _ = signers
 
     def local_port():
@@ -377,6 +383,7 @@ def test_header_postgres_proxy_browser_and_current_permissions(launch, registrat
     inbound.write_text(outbound, encoding="utf-8")
 
     path, raw = registration_files
+    raw["systems"][signer.system]["workflowFile"] = str(CONFIG_ROOT / "header.yaml")
     metadata = {
         "tool": {"inputSchema": "resource:string,from:instant,to:instant",
                  "outputSchema": "observedAt:instant,summary:string", "enabled": True},
@@ -413,8 +420,8 @@ def test_header_postgres_proxy_browser_and_current_permissions(launch, registrat
         except httpx.HTTPError:
             return False
 
-    with database, launch(revision=registration, phase_one_admission=False) as api:
-        assert api.run(activate(registration, receiver))
+    with header_db, launch(revision=registration, phase_one_admission=False) as api:
+        assert api.run(activate_workflow(receiver, registration), timeout=30)
         broker_url = str(api.client.base_url).rstrip("/")
         env = {
             "EXAMPLE_GATEWAY_URL": broker_url, "EXAMPLE_BACKEND_URL": backend,
@@ -462,7 +469,7 @@ def test_header_postgres_proxy_browser_and_current_permissions(launch, registrat
                                                worker_id=row["worker_id"], ownership=row["ownership"]))
             value_url = frontend + f"/prefix/api/ai/v1/analyses/{row['id']}"
             assert client.get(value_url, headers=auth).json()["result"]["payload"]["items"]
-            database.execute("DELETE FROM header_ai_permission WHERE subject='reader_1' AND permission='DEMO_READ'")
+            header_db.execute("DELETE FROM header_ai_permission WHERE subject='reader_1' AND permission='DEMO_READ'")
             try:
                 assert client.get(value_url, headers=auth).json()["resultAccess"] == "DENIED"
                 further = claim()
@@ -470,5 +477,49 @@ def test_header_postgres_proxy_browser_and_current_permissions(launch, registrat
                 dead_letter = query(further, "demo.dlq.entries")
                 assert dead_letter.status == "SUCCESS" and len(dead_letter.items) == 1
             finally:
-                database.execute("INSERT INTO header_ai_permission VALUES ('reader_1','DEMO_READ') ON CONFLICT DO NOTHING")
+                header_db.execute("INSERT INTO header_ai_permission VALUES ('reader_1','DEMO_READ') ON CONFLICT DO NOTHING")
             assert client.get(value_url, headers=auth).json()["result"]["payload"]["items"]
+            cancelled = client.post(frontend + f"/prefix/api/ai/v1/analyses/{further['id']}/cancel", headers=auth)
+            assert cancelled.status_code == 204
+
+            initial_period = START + "부터 " + INITIAL_END + "까지"
+            for dlq in (False, True):
+                suffix = "2026-12-01T10:00:00Z까지 DLQ 보여 줘" if dlq else "10분간 다시 조회해 줘"
+                question = f"LINE_1 {initial_period} 마지막 통신부터 {suffix}"
+
+                def response(payload):
+                    masked = json.loads(payload["messages"][1]["content"])["question"]
+                    target = explicit(masked, "LINE_1")
+                    return classification(
+                        need(masked, "communications", ["occurredAt"], text=f"LINE_1 {initial_period} 마지막 통신",
+                             target=target, period=initial_period),
+                        need(masked, "dlq" if dlq else "communications", ["entries"] if dlq else ["communications"],
+                             text=suffix, target=target, ref=offset_inputs(masked, not dlq), dependencies=[0]),
+                    )
+
+                receiver.structured = response
+                before = len(receiver.accepted)
+                sent = client.post(frontend + "/prefix/api/ai/v1/query", headers=auth | {"Idempotency-Key": str(uuid4())},
+                                   json={"query": question})
+                assert sent.status_code == 202
+                job_id = UUID(sent.json()["jobId"])
+                assert api.run(run_job(store, egress), timeout=30)["id"] == job_id
+                assert len(receiver.accepted) == before + 1
+                found = stage(database, job_id, "workflow.gather")["result"]
+                source, dependent = found["requirements"]
+                assert source["facts"]["occurredAt"]["complete"]
+                assert dependent["inputs"][0]["bindings"]["from"]["row"] == "comm:2"
+                tool = "demo.dlq.entries" if dlq else "demo.comm.events"
+                expected_bounds = {"resource": "LINE_1", "from": LATEST,
+                                   "to": "2026-12-01T10:00:00Z" if dlq else INITIAL_END}
+                following = stage(database, job_id, "workflow.read/1/0")
+                assert following["input"]["tool"] == tool
+                assert following["input"]["arguments"] == expected_bounds
+                assert following["result"]["items"][0]["ref"] == ("dlq:1" if dlq else "comm:2")
+                approved = header_db.execute("""
+                    SELECT a.scopes FROM header_ai_approval a JOIN header_ai_consumption c USING (decision_id)
+                    WHERE job_id = %s AND purpose = 'QUERY_SEND'
+                      AND a.scopes->0->>'toolId' = %s AND jsonb_array_length(a.scopes) > 1
+                    """, (str(job_id), tool)).fetchall()
+                assert len(approved) == 1 and approved[0][0][0]["rowId"] is None
+                assert any(scope["rowId"] == "comm:2" and scope["fieldId"] == "observedAt" for scope in approved[0][0][1:])

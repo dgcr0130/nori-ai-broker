@@ -6,9 +6,11 @@ from types import MappingProxyType
 from typing import Mapping
 from urllib.parse import urlsplit
 
+import yaml
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, rsa
 
 from .json_codec import canonical_json, decode_base64url, read_json
+from .wire import ApiProblem, _timezone, mask_text
 
 SYSTEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 PERMISSION = re.compile(r"[A-Z0-9_]{1,64}")
@@ -37,6 +39,237 @@ class HostRegistration:
     max_concurrent: int
     tools: Mapping[str, ToolContract]
 
+@dataclass(frozen=True)
+class OutputRule:
+    path: str
+    kind: str
+    unit: str
+    cardinality: str
+    selectors: frozenset[str]
+    evidence: str
+    description: str
+    matches: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ConditionRule:
+    intent: str
+    matches: tuple[str, ...]
+    output: str
+    equals: str | int | bool
+
+
+@dataclass(frozen=True)
+class IntentRule:
+    action: str
+    description: str
+    target_type: str | None
+    period_required: bool
+    fields: frozenset[str]
+    operations: frozenset[str]
+    matches: tuple[str, ...]
+    tool: str | None
+    document: str | None
+    source: str
+    resource_argument: str | None
+    max_minutes: int
+    max_offset: int
+    outputs: Mapping[str, OutputRule]
+    optional_document: str | None = None
+    supplemental_tool: str | None = None
+    conditions: tuple[ConditionRule, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkflowRegistration:
+    timezone: str
+    max_needs: int
+    max_tools: int
+    max_per_tool: int
+    max_supplements: int
+    max_search_rounds: int
+    comparison: str
+    identifier_patterns: Mapping[str, str]
+    reference_patterns: Mapping[str, str]
+    intents: Mapping[str, IntentRule]
+    contrast_enabled: bool
+    contrast_pairs: Mapping[str, tuple[dict, dict]]
+
+
+def _keys(value, required):
+    if not isinstance(value, dict) or value.keys() != set(required.split()):
+        raise ValueError
+    return value
+
+
+def _strings(values, valid=None):
+    if not isinstance(values, list) or any(
+        not isinstance(item, str) or not item.strip() or len(item) > 500 for item in values
+    ) or len(set(values)) != len(values) or valid and not set(values) <= valid:
+        raise ValueError
+    return tuple(values)
+
+
+def _patterns(values):
+    patterns = _strings(values)
+    for pattern in patterns:
+        if re.compile(pattern).match("") is not None:
+            raise ValueError
+    return patterns
+
+
+def _limit(value, maximum, minimum=1):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError
+    return value
+
+
+class _UniqueYaml(yaml.SafeLoader):
+    pass
+
+
+def _mapping(loader, node):
+    result = {}
+    for key, value in loader.construct_pairs(node, deep=True):
+        if not isinstance(key, str) or key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+_UniqueYaml.add_constructor("tag:yaml.org,2002:map", _mapping)
+
+
+def _workflow(path: Path, host: HostRegistration | None):
+    data = path.read_bytes()
+    if len(data) > 64 * 1024:
+        raise ValueError
+    raw = yaml.load(data.decode("utf-8"), Loader=_UniqueYaml)
+    _keys(raw, "timezone limits comparison identifiers intents contrasts")
+    _timezone(raw["timezone"])
+    limits = _keys(raw["limits"], "needs tools perTool supplements searchRounds")
+    if raw["comparison"] not in {"parallel", "serial"}:
+        raise ValueError
+    identifiers = raw["identifiers"]
+    if not isinstance(identifiers, dict) or not identifiers:
+        raise ValueError
+    lexical = {}
+    references = {}
+    for name, identifier in identifiers.items():
+        if isinstance(identifier, str):
+            lexical[name] = references[name] = identifier
+        else:
+            _keys(identifier, "explicit reference")
+            lexical[name], references[name] = identifier["explicit"], identifier["reference"]
+    _patterns(list(dict.fromkeys(lexical.values())))
+    _patterns(list(dict.fromkeys(references.values())))
+    intents = {}
+    if not isinstance(raw["intents"], dict) or not raw["intents"] or len(raw["intents"]) > 48:
+        raise ValueError
+    for intent_id, item in raw["intents"].items():
+        if not isinstance(item, dict):
+            raise ValueError
+        _keys({name: value for name, value in item.items() if name not in {"optionalDocument", "supplementalTool", "conditions"}},
+              "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
+        action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", intent_id)
+                or action not in {"READ", "EXPLAIN", "HOW_TO", "INVESTIGATE"}
+                or target is not None and target not in identifiers or type(item["periodRequired"]) is not bool
+                or (tool is None) == (document is None)):
+            raise ValueError
+        contract = host.tools.get(tool or document) if host else None
+        if contract is None:
+            raise ValueError
+        optional_document = item.get("optionalDocument")
+        if optional_document is not None and (tool is None or not isinstance(optional_document, str)
+                or not optional_document.startswith("document.") or optional_document not in host.tools):
+            raise ValueError
+        supplemental = item.get("supplementalTool")
+        if supplemental is not None:
+            alternate = host.tools.get(supplemental)
+            if (tool is None or supplemental == tool or alternate is None
+                    or (alternate.input_schema, alternate.output_schema) != (contract.input_schema, contract.output_schema)):
+                raise ValueError
+        argument = item["resourceArgument"]
+        if tool and ((argument is None and contract.input_schema != "self.v1")
+                     or argument is not None and not contract.input_schema.startswith(f"{argument}:string")
+                     or item["periodRequired"] and not contract.input_schema.endswith(",from:instant,to:instant")):
+            raise ValueError
+        outputs = {}
+        if not isinstance(item["outputs"], dict) or not item["outputs"]:
+            raise ValueError
+        schema = dict(entry.split(":") for entry in contract.output_schema.split(",") if ":" in entry)
+        for output_id, output in item["outputs"].items():
+            _keys(output, "path kind unit cardinality selectors evidence description matches")
+            kind, evidence, path_ = output["kind"], output["evidence"], output["path"]
+            selectors = _strings(output["selectors"], {"ONLY", "EARLIEST", "LATEST"})
+            if (kind not in {"string", "instant", "integer", "boolean", "strings"}
+                    or output["cardinality"] not in {"single", "multiple"}
+                    or evidence not in {"row", "complete", "count", "document"}
+                    or evidence == "count" and (kind != "integer" or path_ is not None)
+                    or evidence != "count" and tool and schema.get(path_) != kind
+                    or {"EARLIEST", "LATEST"} & set(selectors) and (kind != "instant" or evidence != "complete")):
+                raise ValueError
+            _strings([output_id, output["description"], output["unit"]])
+            outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
+                                           frozenset(selectors), evidence, output["description"], _patterns(output["matches"]))
+        _strings([item["description"], item["source"]])
+        conditions = []
+        raw_conditions = item.get("conditions", [])
+        if not isinstance(raw_conditions, list) or len(raw_conditions) > 4:
+            raise ValueError
+        for condition in raw_conditions:
+            _keys(condition, "intent matches output equals")
+            _strings([condition["intent"], condition["output"]])
+            pattern = _patterns(condition["matches"])
+            if not pattern or type(condition["equals"]) not in {str, int, bool}:
+                raise ValueError
+            conditions.append(ConditionRule(condition["intent"], pattern, condition["output"], condition["equals"]))
+        intents[intent_id] = IntentRule(
+            action, item["description"], target, item["periodRequired"], frozenset(_strings(item["fields"], {"target", "period"})),
+            frozenset(_strings(item["operations"], {"COMPARE", "SUM", "DIFFERENCE"})),
+            _patterns(item["matches"]), tool, document, item["source"], argument,
+            _limit(item["maxMinutes"], 527040), _limit(item["maxOffset"], 10080, 0), MappingProxyType(outputs),
+            optional_document, supplemental, tuple(conditions),
+        )
+    for intent in intents.values():
+        for condition in intent.conditions:
+            output = intents[condition.intent].outputs[condition.output]
+            expected_type = {"string": str, "integer": int, "boolean": bool}.get(output.kind)
+            if ("ONLY" not in output.selectors or output.cardinality != "single"
+                    or type(condition.equals) is not expected_type):
+                raise ValueError
+    contrast = _keys(raw["contrasts"], "enabled pairs")
+    pairs = {}
+    if type(contrast["enabled"]) is not bool:
+        raise ValueError
+    # 선택 예가 잘못 등록되어도 의도와 보호 범위 계약은 유지합니다.
+    try:
+        if not isinstance(contrast["pairs"], dict) or len(contrast["pairs"]) > 64:
+            raise ValueError
+        for name, pair in contrast["pairs"].items():
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError
+            for example in pair:
+                _keys(example, "text action intent outputs")
+                text = example["text"]
+                _strings([text])
+                intent = intents[example["intent"]]
+                if mask_text(text) != text or example["action"] != intent.action:
+                    raise ValueError
+                _strings(example["outputs"], intent.outputs.keys())
+            if pair[0]["intent"] == pair[1]["intent"]:
+                raise ValueError
+            pairs[name] = tuple(pair)
+    except (ValueError, KeyError, TypeError):
+        pairs = {}
+    return WorkflowRegistration(
+        raw["timezone"], _limit(limits["needs"], 4), _limit(limits["tools"], 12),
+        _limit(limits["perTool"], 3), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
+        raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
+        MappingProxyType(pairs),
+    ), sha256(data).hexdigest()
+
 
 @dataclass(frozen=True)
 class SystemRegistration:
@@ -48,6 +281,7 @@ class SystemRegistration:
     queue_limit: int
     admission_enabled: bool
     host: HostRegistration | None = None
+    workflow: WorkflowRegistration | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +295,7 @@ class RegistrationRevision:
     def from_file(cls, path: Path) -> "RegistrationRevision":
         try:
             return cls._load(path)
-        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, re.error, yaml.YAMLError, ApiProblem):
             raise ValueError("브로커 등록 또는 인입 인증 자격 파일이 잘못되었습니다") from None
 
     @classmethod
@@ -83,7 +317,7 @@ class RegistrationRevision:
         for system_id, config in raw["systems"].items():
             if not SYSTEM_ID.fullmatch(system_id) or not isinstance(config, dict):
                 raise ValueError
-            if config.keys() - {"host"} != {
+            if config.keys() - {"host", "workflowFile"} != {
                 "issuer", "serviceTokenSha256File", "actorJwksFile",
                 "reviewPermission", "queueLimit", "admissionEnabled",
             }:
@@ -104,10 +338,13 @@ class RegistrationRevision:
             keys = _actor_keys(jwks)
             system_queue = _queue_limit(config["queueLimit"])
             host = _host(config["host"], path.parent) if "host" in config else None
+            workflow, workflow_digest = _workflow(path.parent / config["workflowFile"], host) if "workflowFile" in config else (None, None)
             systems[system_id] = SystemRegistration(
-                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled, host
+                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled, host, workflow,
             )
             fingerprints[system_id] = [issuer, digest, jwks, review, system_queue, enabled]
+            if workflow_digest:
+                fingerprints[system_id].append(workflow_digest)
             if host:
                 host_digest = sha256(host.token.encode()).hexdigest()
                 if host_digest in host_digests:
@@ -151,7 +388,7 @@ def _host(config: object, parent: Path) -> HostRegistration:
         schemas = (raw["inputSchema"], raw["outputSchema"])
         if any(not isinstance(schema, str) or not re.fullmatch(r"[A-Za-z0-9_:.,-]{1,4096}", schema) for schema in schemas):
             raise ValueError
-        if not isinstance(required, list) or not required or any(
+        if not isinstance(required, list) or (not required and schemas[0] != "self.v1") or any(
             not isinstance(value, str) or not PERMISSION.fullmatch(value) for value in required
         ) or len(required) != len(set(required)) or type(raw["enabled"]) is not bool:
             raise ValueError

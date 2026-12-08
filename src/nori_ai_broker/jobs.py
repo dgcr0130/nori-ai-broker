@@ -209,7 +209,8 @@ class JobStore:
                  Jsonb(sorted(actor.permissions))),
             )).fetchone()
             if config is not None:
-                position = await reserve_job_slots(db, stored, request.masked_question, config, now)
+                position = await reserve_job_slots(db, stored, request.masked_question, config, now,
+                                                   registration.systems[actor.system_id].workflow is not None)
             else:
                 await db.execute(
                     "INSERT INTO broker.reservation (job_id, owner_system, reserved_at) VALUES (%s, %s, %s)",

@@ -19,7 +19,7 @@ from psycopg.types.json import Jsonb
 from .db import DATABASE_ERRORS, database_ready, database_url, open_pool
 from .json_codec import decode_base64url, read_json
 from .model_contract import (
-    RESPONSE_LIMIT, ModelInputError, ModelResponseError, canonical, fingerprint, proof_time, verify_proof,
+    RESPONSE_LIMIT, ModelInputError, ModelResponseError, StructuredResponseError, canonical, fingerprint, proof_time, verify_proof,
 )
 from .model_gateway import Approval, http_client, reconcile_call
 from .runtime import call_allowed, effective_runtime, lock_gate, one, runtime
@@ -87,6 +87,14 @@ async def consume_dispatch(pool, approval: Approval, secrets: Secrets) -> dict |
             )
             if job is None:
                 return None
+            if row["input"].get("classification") is True:
+                grant = await one(db, """
+                    SELECT 1 FROM broker.workflow_model_approval
+                    WHERE call_id = %s AND attempt = %s AND ownership = %s
+                      AND input_digest = %s AND approved AND expires_at > %s
+                    """, (approval.call_id, approval.attempt, approval.ownership, approval.digest, now))
+                if grant is None:
+                    return None
         elif row["owner_subject"] is not None or row["dispatch_until"] is None or row["dispatch_until"] <= now:
             return None
         pinned = current if row["revision"] == current.revision else await runtime(db, row["revision"])
@@ -194,8 +202,11 @@ async def _send_model(pool, remote, call):
                     body = proof.get("body") if isinstance(proof, dict) else None
                     if not isinstance(body, dict) or body.get("response_sha256") != sha256(raw).hexdigest():
                         raise ValueError("응답 본문의 수신 증거가 필요합니다")
-                    result = profile.parse(raw, len(payload["body"].get("input", [None])))
+                    result = profile.parse(raw, len(payload["body"].get("input", [None])),
+                                           classification=call["input"].get("classification") is True)
                     error = None
+    except StructuredResponseError as invalid:
+        result, error = {"structured": invalid.structured}, "CONTRACT_INVALID"
     except (OSError, ValueError, httpx.HTTPError, TimeoutError, RecursionError):
         # 송신 승인 이후의 통신 장애는 종료의 증거가 될 수 없습니다.
         result = None

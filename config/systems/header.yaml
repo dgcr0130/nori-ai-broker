@@ -1,0 +1,120 @@
+{
+  "timezone": "Asia/Seoul",
+  "limits": {
+    "needs": 4,
+    "tools": 12,
+    "perTool": 3,
+    "supplements": 1,
+    "searchRounds": 2
+  },
+  "comparison": "parallel",
+  "identifiers": {
+    "resource": "(?<![A-Za-z0-9_-])(?:LINE|DEVICE|DEMO|EQP)[_-][A-Za-z0-9][A-Za-z0-9_-]{0,60}(?![A-Za-z0-9_-])"
+  },
+  "intents": {
+    "communications": {
+      "action": "READ",
+      "description": "실제로 일어난 통신 이벤트와 시각 및 건수를 조회합니다. 모델 정의는 다른 의도입니다.",
+      "targetType": "resource",
+      "periodRequired": true,
+      "fields": [
+        "target",
+        "period"
+      ],
+      "operations": [
+        "COMPARE",
+        "SUM",
+        "DIFFERENCE"
+      ],
+      "matches": [
+        "(?:실제\\s*)?통신\\s*(?:기록|로그|이벤트|발생|시각|건수|내역)",
+        "(?:마지막|첫|최초)\\s*통신",
+        "통신\\s*몇\\s*건"
+      ],
+      "tool": "demo.comm.events",
+      "document": null,
+      "source": "demo.comm.events",
+      "resourceArgument": "resource",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "communications": {
+          "path": "summary",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "통신 이벤트의 등록 요약",
+          "matches": [
+            "기록|로그|이벤트|내역"
+          ]
+        },
+        "occurredAt": {
+          "path": "observedAt",
+          "kind": "instant",
+          "unit": "instant",
+          "cardinality": "multiple",
+          "selectors": [
+            "ONLY",
+            "LATEST",
+            "EARLIEST"
+          ],
+          "evidence": "complete",
+          "description": "통신 이벤트 발생 시각",
+          "matches": [
+            "마지막|최종|최초|첫\\s*통신|발생\\s*시각|통신\\s*시각"
+          ]
+        },
+        "count": {
+          "path": null,
+          "kind": "integer",
+          "unit": "건",
+          "cardinality": "single",
+          "selectors": [],
+          "evidence": "count",
+          "description": "완전한 구간의 통신 건수",
+          "matches": [
+            "건수|몇\\s*건|개수|count"
+          ]
+        }
+      }
+    },
+    "dlq": {
+      "action": "READ",
+      "description": "실제로 발생한 데드레터 큐 항목을 읽습니다.",
+      "targetType": "resource",
+      "periodRequired": true,
+      "fields": [
+        "target",
+        "period"
+      ],
+      "operations": [],
+      "matches": [
+        "DLQ|데드\\s*레터\\s*큐"
+      ],
+      "tool": "demo.dlq.entries",
+      "document": null,
+      "source": "demo.dlq.entries",
+      "resourceArgument": "resource",
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "entries": {
+          "path": "summary",
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "row",
+          "description": "DLQ 항목",
+          "matches": []
+        }
+      }
+    }
+  },
+  "contrasts": {
+    "enabled": false,
+    "pairs": {}
+  }
+}
