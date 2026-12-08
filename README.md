@@ -144,17 +144,38 @@ helm template broker $chart @values
 `main` 파이프라인은 PostgreSQL 16 통합 시험과 Helm 렌더링을 통과한 커밋의 이미지를 Harbor에 올립니다. Trivy는 Kaniko가 반환한 digest에서 수정 가능한 `HIGH`와 `CRITICAL` 취약점을 검사합니다. 보호된 `main`에서 검사를 통과하면 `nori-ai-broker` 환경의 수동 배포를 실행할 수 있습니다.
 
 - `HARBOR_CA_CERT` File 변수는 Trivy가 Harbor 사설 CA를 신뢰하는 데 사용합니다. `norisystem/nori-tc` 그룹에 상속된 변수를 사용합니다.
-- `BROKER_APPROVED_KUBE_SYSTEM_UID`는 승인된 클러스터의 `kube-system` namespace UID입니다. `BROKER_HELM_VALUES`는 현장 Helm values를 제공하는 File 변수입니다. 두 변수는 보호된 `nori-ai-broker` 환경 범위에 등록합니다.
+- 보호된 `nori-ai-broker` 환경 범위의 `BROKER_APPROVED_KUBE_SYSTEM_UID`에 승인된 클러스터의 `kube-system` namespace UID를 지정합니다.
 - 러너의 클러스터 연결을 사용합니다. 별도 연결에는 File 변수 `KUBECONFIG`와 필요시 `BROKER_KUBE_CONTEXT`를 지정할 수 있습니다. 대상 namespace 기본값은 `BROKER_NAMESPACE=tc`입니다.
-- Values에는 사전에 준비한 등록 ConfigMap, DB와 자격 Secret 이름, DB·호스트 namespace와 모델 네트워크 대상을 지정합니다. 집행기는 배포 시 항상 활성화합니다. Pod의 이미지 pull Secret 기본값은 `harbor-pull-secret`이며 `BROKER_IMAGE_PULL_SECRET`으로 바꿀 수 있습니다. [Helm 시험 값](deploy/ci/helm-values.yaml)은 격리 렌더링에 사용합니다.
+- [TC 기본 값](deploy/helm/nori-ai-broker/values-tc.yaml)이 표준 리소스 이름과 DB·호스트 namespace를 지정합니다. 보호된 환경의 선택적 `BROKER_HELM_VALUES` File 변수를 그 위에 적용합니다. 이 파일에는 승인된 `modelEgress.networkTargets`의 모델·독립 수신 제어 CIDR과 TCP 포트, 필요한 경우 DB·호스트 namespace 및 호스트 연결을 지정합니다. 렌더링에서 모델 허용 주소가 비어 있으면 집행기에 모델 망을 열지 않으며, GitLab은 승인된 대상이 있어야 배포합니다.
+- 집행기는 GitLab 배포 시 활성화합니다. 기본 이미지 pull Secret은 `harbor-pull-secret`이며 `BROKER_IMAGE_PULL_SECRET`으로 바꿀 수 있습니다. [Helm 시험 값](deploy/ci/helm-values.yaml)은 격리 렌더링에 사용합니다.
 
-배포 잡은 클러스터 UID를 확인한 뒤 스캔된 digest로 Helm 릴리스를 갱신합니다. 마이그레이션 Job 완료와 API·Worker·모델 집행기 롤아웃을 기다리고, Ready Pod의 `imageID`를 대조합니다. Helm 롤백 후에도 DB 스키마는 유지됩니다.
+표준 리소스와 파일 키는 다음과 같습니다. ConfigMap과 Secret은 브로커 Pod와 동일한 namespace에 둡니다. DB를 별도 namespace에 두는 경우에도 DB 연결 Secret은 브로커 namespace에 있습니다.
+
+| 종류 | 이름 | 키 또는 내용 |
+| --- | --- | --- |
+| ConfigMap | `nori-ai-broker-registration` | `registration.json` 및 등록이 참조하는 상대 경로 파일 |
+| Secret | `nori-ai-broker-api-credentials` | `cursor-key` 및 등록이 참조하는 자격 파일 |
+| Secret | `nori-ai-broker-app-dsn` | `database-url`, API·Worker의 `nori_broker_app` 연결 |
+| Secret | `nori-ai-broker-migrator-dsn` | `database-url`, 마이그레이션·운영 명령의 `nori_broker_migrator` 연결 |
+| Secret | `nori-ai-broker-egress-dsn` | `database-url`, 집행기의 `nori_broker_egress` 연결 |
+| Secret | `nori-ai-broker-worker-credentials` | `worker-token`, Worker와 집행기 사이의 송신 승인 자격 |
+| Secret | `nori-ai-broker-model-credentials` | 모델·수신 제어 자격, 아래의 파일명 계약 참조 |
+| Secret | `nori-ai-broker-runtime` | `runtime.json`, `evidence.json`, 운영 활성화 요청 시 사용 |
+| Secret | `nori-ai-broker-host-credentials` | 등록이 참조하는 호스트 자격 파일, 호스트 연결을 켠 경우 사용 |
+
+배포 잡은 승인된 클러스터 UID를 확인하고, 렌더링한 Secret·ConfigMap의 존재와 고정 파일 키를 확인합니다. 조회 결과에는 누락된 리소스·키 이름만 표시합니다. 모델과 호스트 자격 파일명은 등록에 따라 달라지므로 승인된 등록의 참조와 일치시켜야 합니다. 실제 DB DSN, 모델 자격, 운영 설정과 서명 증거는 Secret으로 공급합니다. 사전 확인을 통과하면 스캔된 digest로 Helm 릴리스를 갱신하고, 마이그레이션 Job 완료와 API·Worker·집행기 롤아웃 및 Ready Pod의 `imageID`를 확인합니다. Helm 롤백 후에도 DB 스키마는 유지됩니다.
 
 ## 모델 등록 및 장애 대사
 
 집행기는 외부에 노출하지 않습니다. 차트의 `modelEgress.enabled`를 명시적으로 켜고, 집행기 DB Secret과 모델 자격 Secret을 별도로 지정합니다. Worker와 집행기에만 `worker-token` 파일을 공유합니다. 모델 자격 파일명은 `<credential>.<generation>`이며 수신 제어용 자격 파일명은 `control_credential` 값입니다. 모델과 제어 서버는 HTTPS를 사용합니다. 사이트 내부 CA가 필요하면 `modelEgress.caSecret`에 `ca.crt`를 둡니다. `modelEgress.networkTargets`에는 모델과 독립 제어 주소의 단일 IP CIDR 및 TCP 포트를 넣습니다. API와 Worker는 모델 망에 대한 직접 허용 규칙을 받지 않습니다.
 
 운영 revision은 [RuntimeConfig](src/nori_ai_broker/model_contract.py)의 JSON 스키마를 따릅니다. 전체·시스템 실행/대기 한도, 시스템별 역할 후보, 모델 프로필, endpoint, 서버 풀, 물리 그룹 및 라우팅 관측 설정을 등록합니다. 물리 장치는 이름·주소·프로필 변경에도 동일한 `physical_identity`를 유지합니다. 모델측 제어자는 모델의 호출 ID별 수신과 실제 종료, 세대별 신원 차단, 입력 토큰 상한을 독립 시험으로 입증한 뒤 revision JSON 지문에 서명합니다. 각 그룹의 증거는 해당 제어자의 공개키로 검증합니다. 서버, 자격 또는 종료 증거가 준비되기 전에는 운영 revision을 활성화할 수 없습니다.
+
+Kubernetes에서는 승인된 설정과 증거를 `nori-ai-broker-runtime` Secret의 `runtime.json`, `evidence.json` 키에 둡니다. 보호된 배포 잡에 `BROKER_ACTIVATE_RUNTIME=true`를 지정하면 마이그레이션과 세 Deployment의 롤아웃을 확인한 뒤 별도 Job을 실행합니다. Job은 마이그레이션 DB 역할과 API와 동일한 등록 ConfigMap·참조 파일을 사용합니다. 등록 revision은 운영 설정과 일치해야 하며 대상 시스템의 `admissionEnabled`가 켜져 있어야 합니다. 모델 자격은 집행기에만 연결합니다.
+
+활성화 Job이 실패하면 배포 잡도 실패로 종료되며 이미 완료된 Helm 릴리스는 유지됩니다. Helm 롤백 후에도 DB 활성 revision은 유지되므로 복구 시 DB의 활성 판본과 `runtime_change`를 확인해야 합니다. 임베딩 공간 변경으로 등록이 `RAG_PREPARING`에 들어가면 기존 색인 전환 절차에서 활성 판본을 확인합니다.
+
+로컬이나 운영 관리 환경의 실행 명령은 다음과 같습니다.
 
 ```powershell
 & $python -m nori_ai_broker.runtime activate runtime.json evidence.json registration.json

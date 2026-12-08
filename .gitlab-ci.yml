@@ -70,13 +70,20 @@ test:
   script:
     - &broker-chart-check |
       broker_helm() {
-        helm "$@" --values "$values_file" \
+        set -- "$@" --values "$BROKER_CHART/values-tc.yaml"
+        if [ -n "$values_file" ]; then
+          set -- "$@" --values "$values_file"
+        fi
+        helm "$@" \
           --set-string "image.repository=${image_ref%@*}" \
           --set-string "image.digest=${image_ref##*@}" \
           --set-string "image.pullSecret=$pull_secret" --set modelEgress.enabled=true
       }
-      broker_helm lint "$BROKER_CHART"
-      manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE")
+      broker_helm lint "$BROKER_CHART" --set runtimeActivation.enabled=false
+      manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
+        --set runtimeActivation.enabled=false)
+      runtime_manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
+        --set runtimeActivation.enabled=true --show-only templates/runtime-activation.yaml)
       if ! printf '%s\n' "$manifest" | awk -v image="$image_ref" -v secret="$pull_secret" '
         /^---$/ { workload = "" }
         /^kind: Deployment$/ { workload = $2; deployments++ }
@@ -89,6 +96,80 @@ test:
         echo '브로커 차트의 Deployment·마이그레이션 Job·이미지 설정을 확인해 주세요.' >&2
         exit 1
       fi
+      if ! printf '%s\n' "$runtime_manifest" | awk -v image="$image_ref" -v secret="$pull_secret" '
+        /^kind: Job$/ { job++ }
+        /^          image: / && $2 == "\"" image "\"" { digest++ }
+        /^        - name: / && $3 == "\"" secret "\"" { pull_secret++ }
+        /^            - nori_ai_broker.runtime$/ { command++ }
+        /^            - activate$/ { activate++ }
+        /^            - \/etc\/nori-broker\/runtime\/(runtime|evidence).json$/ { inputs++ }
+        /^            - \/etc\/nori-broker\/registration\/registration.json$/ { registration++ }
+        /^            - \{name: runtime, mountPath: \/etc\/nori-broker\/runtime, readOnly: true\}$/ { mount++ }
+        END { exit !(job == 1 && digest == 1 && pull_secret == 1 && command == 1 && activate == 1 &&
+          inputs == 2 && registration == 1 && mount == 1) }
+      '; then
+        echo '브로커 활성화 Job의 이미지와 입력 파일 경로를 확인해 주세요.' >&2
+        exit 1
+      fi
+      # 렌더링한 볼륨에서 참조 이름과 고정 키를 읽습니다.
+      references=$(printf '%s\n%s\n' "$manifest" "$runtime_manifest" | awk '
+        function ref(volume, kind, name, key) {
+          gsub(/"/, "", name)
+          print component, volume, kind, name, key
+        }
+        /^---$/ { component = ""; volumes = 0; volume = ""; kind = ""; name = "" }
+        /^        app.kubernetes.io\/component:/ { component = $2 }
+        /^      imagePullSecrets:$/ { pull = 1; next }
+        pull { ref("image-pull", "secret", $3, ""); pull = 0; next }
+        /^      volumes:$/ { volumes = 1; next }
+        volumes && /^        - name: / { volume = $3; kind = ""; name = ""; next }
+        volumes && /^          secret:$/ { kind = "secret"; next }
+        volumes && /^          configMap:$/ { kind = "configmap"; next }
+        volumes && kind != "" && /^            (secretName|name): / {
+          name = $2
+          key = volume == "database" ? "database-url" : (volume == "registration" ? "registration.json" : "")
+          if (volume == "credentials" && component == "api") key = "cursor-key"
+          ref(volume, kind, name, key)
+        }
+        volumes && name != "" && /^              - \{key: / {
+          key = $3; sub(/,$/, "", key)
+          if ($5 == key "}") ref(volume, kind, name, key)
+        }
+      ')
+      if ! printf '%s\n' "$references" | awk '
+        $2 == "database" && $3 == "secret" && $5 == "database-url" { database[$1] = $4 }
+        $2 == "registration" && $3 == "configmap" && $5 == "registration.json" { registration[$1] = $4 }
+        $3 == "secret" && $2 != "models" { other_model_refs[$4] = 1 }
+        $3 == "secret" && $2 != "runtime" { other_runtime_refs[$4] = 1 }
+        $2 == "models" && $3 == "secret" { models[$1] = $4; model_mounts++ }
+        $2 == "runtime" && $3 == "secret" {
+          if ($1 != "runtime-activation") invalid = 1
+          if ($5 != "") runtime[$5] = $4
+        }
+        $3 == "secret" && $5 == "worker-token" { worker_token[$1] = $4; token_mounts++ }
+        END {
+          app = database["api"]; migrator = database["migrator"]; egress = database["model-egress"]
+          config = runtime["runtime.json"]
+          exit !(app != "" && migrator != "" && egress != "" &&
+            app != migrator && app != egress && migrator != egress &&
+            app == database["worker"] && migrator == database["runtime-activation"] &&
+            registration["api"] != "" && registration["api"] == registration["runtime-activation"] &&
+            model_mounts == 1 && models["model-egress"] != "" && !other_model_refs[models["model-egress"]] &&
+            config != "" && config == runtime["evidence.json"] && !other_runtime_refs[config] && !invalid &&
+            token_mounts == 2 && worker_token["worker"] != "" && worker_token["worker"] == worker_token["model-egress"])
+        }
+      '; then
+        echo '브로커 차트의 DB 역할·등록·모델 자격·운영 입력 마운트를 확인해 주세요.' >&2
+        exit 1
+      fi
+      broker_network_configured() {
+        printf '%s\n' "$manifest" | awk '
+          /^---$/ { model_policy = 0 }
+          /^  name: nori-ai-broker-model-egress-network$/ { model_policy = 1 }
+          model_policy && /^            cidr: / { targets++ }
+          END { exit !(targets > 0) }
+        '
+      }
 
 helm-validate:
   stage: check
@@ -100,6 +181,7 @@ helm-validate:
       values_file=deploy/ci/helm-values.yaml
       pull_secret=ci-harbor-pull
     - *broker-chart-check
+    - broker_network_configured
 
 build:
   stage: build
@@ -197,10 +279,15 @@ deploy:
         exit 1
       fi
       values_file=${BROKER_HELM_VALUES:-}
-      if [ ! -s "$values_file" ]; then
-        echo '배포 설정을 BROKER_HELM_VALUES File 변수로 등록해 주세요.' >&2
+      if [ -n "$values_file" ] && [ ! -s "$values_file" ]; then
+        echo 'BROKER_HELM_VALUES File 변수의 파일을 읽을 수 없습니다.' >&2
         exit 1
       fi
+      activate_runtime=${BROKER_ACTIVATE_RUNTIME:-false}
+      case "$activate_runtime" in
+        true|false) ;;
+        *) echo 'BROKER_ACTIVATE_RUNTIME은 true 또는 false여야 합니다.' >&2; exit 1 ;;
+      esac
       pull_secret=${BROKER_IMAGE_PULL_SECRET:-harbor-pull-secret}
       image_ref=$(cat broker-scanned-image.ref)
       digest=${image_ref##*@}
@@ -208,8 +295,44 @@ deploy:
       printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
     - *broker-chart-check
     - |
+      inputs=$(printf '%s\n' "$references" | awk -v activate="$activate_runtime" '
+        $1 != "runtime-activation" || activate == "true" {
+          resource = $3 " " $4
+          if (!(resource in keys)) keys[resource] = ""
+          if ($5 != "" && !seen[resource, $5]++) keys[resource] = keys[resource] " " $5
+        }
+        END { for (resource in keys) print resource keys[resource] }
+      ' | sort)
+      missing=0
+      while read -r kind name keys; do
+        if ! present=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get "$kind" "$name" --ignore-not-found \
+          -o go-template='{{.metadata.name}}{{"\n"}}{{range $key, $_ := .data}}{{$key}}{{"\n"}}{{end}}' 2>/dev/null); then
+          printf '조회 실패 %s/%s (%s)\n' "$kind" "$name" "$BROKER_NAMESPACE" >&2
+          missing=1
+        elif [ -z "$present" ]; then
+          printf '누락 리소스 %s/%s (%s)\n' "$kind" "$name" "$BROKER_NAMESPACE" >&2
+          missing=1
+        else
+          # 첫 줄의 리소스 이름을 제외하고 키 이름만 비교합니다.
+          present_keys=$(printf '%s\n' "$present" | sed '1d')
+          for key in $keys; do
+            if ! printf '%s\n' "$present_keys" | grep -Fxq -- "$key"; then
+              printf '누락 키 %s/%s/%s (%s)\n' "$kind" "$name" "$key" "$BROKER_NAMESPACE" >&2
+              missing=1
+            fi
+          done
+        fi
+      done <<EOF
+      $inputs
+      EOF
+      if ! broker_network_configured; then
+        echo 'modelEgress.networkTargets에 승인된 모델·수신 제어 주소와 포트가 필요합니다.' >&2
+        missing=1
+      fi
+      test "$missing" -eq 0
+
       broker_helm upgrade --install nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
-        --atomic --wait --wait-for-jobs --timeout 10m
+        --set runtimeActivation.enabled=false --atomic --wait --wait-for-jobs --timeout 10m
 
       for component in api worker model-egress; do
         deployment="deployment/nori-ai-broker-$component"
@@ -235,6 +358,14 @@ deploy:
           exit 1
         fi
       done
+
+      if [ "$activate_runtime" = true ]; then
+        # DB 판본을 바꾸기 전에 Helm 릴리스와 DB 마이그레이션이 완료되어야 합니다.
+        activation_job=$(printf '%s\n' "$runtime_manifest" | broker_kubectl \
+          --namespace "$BROKER_NAMESPACE" create -f - -o name)
+        printf '브로커 운영 활성화 Job %s\n' "$activation_job"
+        broker_kubectl --namespace "$BROKER_NAMESPACE" wait --for=condition=Complete "$activation_job" --timeout=150s
+      fi
   rules:
     - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
       when: manual

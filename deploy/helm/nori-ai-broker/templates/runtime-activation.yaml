@@ -1,0 +1,63 @@
+{{- if .Values.runtimeActivation.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: {{ .Release.Name }}-runtime-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        {{- include "broker.selector" . | nindent 8 }}
+        app.kubernetes.io/component: runtime-activation
+    spec:
+      {{- include "broker.podSecurity" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: runtime-activation
+          image: {{ include "broker.image" . | quote }}
+          command:
+            - python
+            - -m
+            - nori_ai_broker.runtime
+            - activate
+            - /etc/nori-broker/runtime/runtime.json
+            - /etc/nori-broker/runtime/evidence.json
+            - /etc/nori-broker/registration/registration.json
+          securityContext:
+            {{- include "broker.containerSecurity" . | nindent 12 }}
+          env:
+            - name: NORI_BROKER_DATABASE_URL_FILE
+              value: /etc/nori-broker/database/database-url
+          volumeMounts:
+            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            - {name: runtime, mountPath: /etc/nori-broker/runtime, readOnly: true}
+            - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
+            - {name: credentials, mountPath: /etc/nori-broker/credential, readOnly: true}
+            {{- if .Values.hostConnections.enabled }}
+            - {name: host-credentials, mountPath: /etc/nori-broker/host, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: database
+          secret:
+            secretName: {{ required "database.migratorSecret이 필요합니다" .Values.database.migratorSecret | quote }}
+        - name: runtime
+          secret:
+            secretName: {{ required "runtimeActivation.secret이 필요합니다" .Values.runtimeActivation.secret | quote }}
+            items:
+              - {key: runtime.json, path: runtime.json}
+              - {key: evidence.json, path: evidence.json}
+        - name: registration
+          configMap:
+            name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
+        - name: credentials
+          secret:
+            secretName: {{ required "api.credentialsSecret이 필요합니다" .Values.api.credentialsSecret | quote }}
+        {{- if .Values.hostConnections.enabled }}
+        - name: host-credentials
+          secret:
+            secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+        {{- end }}
+{{- end }}

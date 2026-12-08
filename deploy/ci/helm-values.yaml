@@ -18,3 +18,5 @@ modelEgress:
   networkTargets:
     - {cidr: 192.0.2.10/32, port: 443}
     - {cidr: 192.0.2.11/32, port: 443}
+runtimeActivation:
+  secret: ci-broker-runtime

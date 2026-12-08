@@ -26,6 +26,10 @@ modelEgress:
   caSecret: ""
   networkTargets: []
 
+runtimeActivation:
+  enabled: false
+  secret: nori-ai-broker-runtime
+
 database:
   namespace: ""
   appSecret: ""

@@ -1,5 +1,4 @@
 {{- if .Values.modelEgress.enabled }}
-{{- $targets := required "modelEgress.networkTargets에 모델·수신 제어 주소와 포트가 필요합니다" .Values.modelEgress.networkTargets }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -35,8 +34,9 @@ spec:
               {{- include "broker.selector" . | nindent 14 }}
               app.kubernetes.io/component: worker
       ports: [{protocol: TCP, port: 8001}]
+  {{- with .Values.modelEgress.networkTargets }}
   egress:
-    {{- range $targets }}
+    {{- range . }}
     {{- if not (or (hasSuffix "/32" .cidr) (hasSuffix "/128" .cidr)) }}
     {{- fail "각 모델과 수신 제어 주소는 단일 IP CIDR이어야 합니다" }}
     {{- end }}
@@ -49,4 +49,7 @@ spec:
       ports:
         - {protocol: TCP, port: {{ int .port }}}
     {{- end }}
+  {{- else }}
+  egress: []
+  {{- end }}
 {{- end }}

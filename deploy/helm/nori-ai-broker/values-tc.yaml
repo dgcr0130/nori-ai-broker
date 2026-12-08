@@ -1,0 +1,17 @@
+api:
+  registrationConfigMap: nori-ai-broker-registration
+  credentialsSecret: nori-ai-broker-api-credentials
+  hostNamespace: tc
+
+database:
+  namespace: tc
+  appSecret: nori-ai-broker-app-dsn
+  migratorSecret: nori-ai-broker-migrator-dsn
+
+hostConnections:
+  credentialsSecret: nori-ai-broker-host-credentials
+
+modelEgress:
+  databaseSecret: nori-ai-broker-egress-dsn
+  workerCredentialSecret: nori-ai-broker-worker-credentials
+  modelCredentialSecret: nori-ai-broker-model-credentials
