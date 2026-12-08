@@ -1,6 +1,7 @@
 image:
   repository: ""
   digest: ""
+  pullSecret: ""
 
 api:
   replicas: 1

@@ -1,0 +1,20 @@
+api:
+  registrationConfigMap: ci-broker-registration
+  credentialsSecret: ci-broker-api
+  hostNamespace: ci-host
+database:
+  namespace: ci-data
+  appSecret: ci-broker-app-dsn
+  migratorSecret: ci-broker-migrator-dsn
+hostConnections:
+  enabled: true
+  credentialsSecret: ci-broker-host
+  targets:
+    - {namespace: ci-host, appName: ci-host-app, port: 8080}
+modelEgress:
+  databaseSecret: ci-broker-egress-dsn
+  workerCredentialSecret: ci-broker-worker
+  modelCredentialSecret: ci-broker-models
+  networkTargets:
+    - {cidr: 192.0.2.10/32, port: 443}
+    - {cidr: 192.0.2.11/32, port: 443}

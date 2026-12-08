@@ -1,0 +1,237 @@
+stages: [check, build, scan, deploy]
+
+default:
+  tags: [nori-msa]
+
+variables:
+  BROKER_IMAGE_REPOSITORY: harbor.nori.local/nori-tc/nori-ai-broker
+  BROKER_CHART: deploy/helm/nori-ai-broker
+  BROKER_NAMESPACE: tc
+
+workflow:
+  rules:
+    - if: '$CI_SERVER_HOST != "gitlab.noricloud.org"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+test:
+  stage: check
+  image: python:3.12.10-slim-bookworm
+  services:
+    - name: postgres:16.6-alpine
+      entrypoint: [sh, -ec]
+      command:
+        - |
+          export POSTGRES_PASSWORD="$(cat /proc/sys/kernel/random/uuid)"
+          # Kubernetes 잡 Pod의 루프백에서만 초기화 관리자로 접속합니다.
+          printf '%s\n' 'local all all trust' 'host all postgres 127.0.0.1/32 trust' \
+            'host all all 127.0.0.1/32 scram-sha-256' > /tmp/nori-broker-ci-pg_hba.conf
+          exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c hba_file=/tmp/nori-broker-ci-pg_hba.conf
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends postgresql-client
+    - python -m pip install -r requirements.lock
+    - python -m pip install --no-deps --no-build-isolation -e .
+    - |
+      set -eu
+      export PGHOST=127.0.0.1 PGPORT=5432 POSTGRES_USER=postgres
+      for attempt in $(seq 1 60); do
+        if pg_isready -q -U "$POSTGRES_USER" -d postgres; then break; fi
+        sleep 1
+      done
+      pg_isready -U "$POSTGRES_USER" -d postgres
+
+      app_password=$(python -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')
+      migrator_password=$(python -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')
+      egress_password=$(python -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')
+      umask 077
+      mkdir -p /run/secrets
+      (set -C; printf '%s' "$app_password" > /run/secrets/app-password)
+      (set -C; printf '%s' "$migrator_password" > /run/secrets/migrator-password)
+      egress_password_file=$(mktemp)
+      printf '%s' "$egress_password" > "$egress_password_file"
+      sh deploy/postgres/10-roles.sh
+      NORI_BROKER_EGRESS_PASSWORD_FILE="$egress_password_file" sh deploy/postgres/20-model-egress.sh
+      rm -f /run/secrets/app-password /run/secrets/migrator-password "$egress_password_file"
+
+      db="host=$PGHOST port=$PGPORT dbname=nori_ai_broker"
+      export NORI_BROKER_TEST_APP_DSN="$db user=nori_broker_app password=$app_password"
+      export NORI_BROKER_TEST_MIGRATOR_DSN="$db user=nori_broker_migrator password=$migrator_password"
+      export NORI_BROKER_TEST_EGRESS_DSN="$db user=nori_broker_egress password=$egress_password"
+      unset NORI_BROKER_DATABASE_URL_FILE
+      NORI_BROKER_DATABASE_URL="$NORI_BROKER_TEST_MIGRATOR_DSN" python -m alembic upgrade head
+      python -m pytest --tb=short
+
+.broker-chart-check:
+  script:
+    - &broker-chart-check |
+      broker_helm() {
+        helm "$@" --values "$values_file" \
+          --set-string "image.repository=${image_ref%@*}" \
+          --set-string "image.digest=${image_ref##*@}" \
+          --set-string "image.pullSecret=$pull_secret" --set modelEgress.enabled=true
+      }
+      broker_helm lint "$BROKER_CHART"
+      manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE")
+      if ! printf '%s\n' "$manifest" | awk -v image="$image_ref" -v secret="$pull_secret" '
+        /^---$/ { workload = "" }
+        /^kind: Deployment$/ { workload = $2; deployments++ }
+        /^kind: Job$/ { workload = $2; jobs++ }
+        /^  replicas: / && workload == "Deployment" && $2 ~ /^[1-9][0-9]*$/ { replicas++ }
+        /^          image: / && workload != "" && $2 == "\"" image "\"" { images++ }
+        /^        - name: / && workload != "" && $3 == "\"" secret "\"" { pull_secrets++ }
+        END { exit !(deployments == 3 && replicas == 3 && jobs == 1 && images == 4 && pull_secrets == 4) }
+      '; then
+        echo '브로커 차트의 Deployment·마이그레이션 Job·이미지 설정을 확인해 주세요.' >&2
+        exit 1
+      fi
+
+helm-validate:
+  stage: check
+  image: harbor.nori.local/library/kubectl:1.32.2
+  script:
+    - |
+      set -eu
+      image_ref="$BROKER_IMAGE_REPOSITORY@sha256:$(printf '%064d' 1)"
+      values_file=deploy/ci/helm-values.yaml
+      pull_secret=ci-harbor-pull
+    - *broker-chart-check
+
+build:
+  stage: build
+  needs: [test, helm-validate]
+  image:
+    name: harbor.nori.local/library/kaniko:debug
+    entrypoint: [""]
+  script:
+    - /kaniko/executor
+      --context "$CI_PROJECT_DIR"
+      --dockerfile "$CI_PROJECT_DIR/Dockerfile"
+      --destination "$BROKER_IMAGE_REPOSITORY:$CI_COMMIT_SHORT_SHA-$CI_PIPELINE_ID-$CI_JOB_ID"
+      --image-name-with-digest-file "$CI_PROJECT_DIR/broker-built-image.ref"
+    - test -s broker-built-image.ref
+  artifacts:
+    paths: [broker-built-image.ref]
+    expire_in: 30 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+scan:
+  stage: scan
+  needs: [build]
+  image:
+    name: harbor.nori.local/library/trivy:latest
+    entrypoint: [""]
+  variables:
+    SSL_CERT_DIR: /etc/ssl/certs:/tmp/extra-certs
+    DOCKER_CONFIG: /kaniko/.docker
+  script:
+    - |
+      set -eu
+      if [ ! -s "${HARBOR_CA_CERT:-}" ]; then
+        echo 'Harbor 사설 CA를 HARBOR_CA_CERT File 변수로 등록해 주세요.' >&2
+        exit 1
+      fi
+      mkdir -p /tmp/extra-certs
+      cp "$HARBOR_CA_CERT" /tmp/extra-certs/nori-local-ca.crt
+      image_ref=$(cat broker-built-image.ref)
+      digest=${image_ref##*@}
+      test "$image_ref" = "$BROKER_IMAGE_REPOSITORY@$digest"
+      printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+      trivy image --severity HIGH,CRITICAL --exit-code 1 --ignore-unfixed --no-progress "$image_ref"
+      printf '%s\n' "$image_ref" > broker-scanned-image.ref
+  artifacts:
+    paths: [broker-scanned-image.ref]
+    expire_in: 30 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+deploy:
+  stage: deploy
+  needs: [scan]
+  image: harbor.nori.local/library/kubectl:1.32.2
+  resource_group: nori-ai-broker
+  environment:
+    name: nori-ai-broker
+  script:
+    - |
+      set -eu
+      if [ -n "${KUBECONFIG:-}" ] && [ ! -s "$KUBECONFIG" ]; then
+        echo 'KUBECONFIG에는 kubeconfig File 변수를 지정해 주세요.' >&2
+        exit 1
+      fi
+      # kubectl과 Helm의 클러스터 선택 기준을 일치시킵니다.
+      unset HELM_KUBEAPISERVER HELM_KUBECAFILE HELM_KUBETOKEN HELM_KUBEASUSER HELM_KUBEASGROUPS \
+        HELM_KUBEINSECURE_SKIP_TLS_VERIFY HELM_KUBETLS_SERVER_NAME
+      export HELM_KUBECONTEXT="${BROKER_KUBE_CONTEXT:-}"
+      broker_kubectl() {
+        if [ -n "${BROKER_KUBE_CONTEXT:-}" ]; then
+          kubectl --context "$BROKER_KUBE_CONTEXT" "$@"
+        else
+          kubectl "$@"
+        fi
+      }
+      if ! cluster_uid=$(broker_kubectl get namespace kube-system -o jsonpath='{.metadata.uid}'); then
+        echo '배포 대상 kube-system UID를 조회할 수 없습니다.' >&2
+        exit 1
+      fi
+      printf '배포 대상 kube-system UID %s\n' "$cluster_uid"
+      if gateway=$(broker_kubectl --namespace tc get deployment ai-gateway --ignore-not-found \
+        -o "jsonpath={.metadata.name}{' '}{.metadata.uid}{' '}{.spec.template.spec.containers[*].image}") && [ -n "$gateway" ]; then
+        printf '현재 tc Gateway 이름·UID·이미지 %s\n' "$gateway"
+      fi
+      if ! broker_kubectl auth can-i get deployments --namespace "$BROKER_NAMESPACE"; then
+        printf '%s namespace의 Deployment 조회 권한을 확인해 주세요.\n' "$BROKER_NAMESPACE" >&2
+        exit 1
+      fi
+      if [ -z "$cluster_uid" ] || [ "$cluster_uid" != "${BROKER_APPROVED_KUBE_SYSTEM_UID:-}" ]; then
+        echo 'BROKER_APPROVED_KUBE_SYSTEM_UID에 승인된 클러스터의 kube-system UID를 지정해 주세요.' >&2
+        exit 1
+      fi
+      values_file=${BROKER_HELM_VALUES:-}
+      if [ ! -s "$values_file" ]; then
+        echo '배포 설정을 BROKER_HELM_VALUES File 변수로 등록해 주세요.' >&2
+        exit 1
+      fi
+      pull_secret=${BROKER_IMAGE_PULL_SECRET:-harbor-pull-secret}
+      image_ref=$(cat broker-scanned-image.ref)
+      digest=${image_ref##*@}
+      test "$image_ref" = "$BROKER_IMAGE_REPOSITORY@$digest"
+      printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+    - *broker-chart-check
+    - |
+      broker_helm upgrade --install nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
+        --atomic --wait --wait-for-jobs --timeout 10m
+
+      for component in api worker model-egress; do
+        deployment="deployment/nori-ai-broker-$component"
+        broker_kubectl --namespace "$BROKER_NAMESPACE" rollout status "$deployment" --timeout=120s
+        spec_image=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get "$deployment" \
+          -o "jsonpath={.spec.template.spec.containers[?(@.name==\"$component\")].image}")
+        if [ "$spec_image" != "$image_ref" ]; then
+          printf '%s의 이미지 참조가 스캔한 digest와 일치하지 않습니다.\n' "$deployment" >&2
+          exit 1
+        fi
+        replicas=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get "$deployment" -o jsonpath='{.spec.replicas}')
+        pods=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get pods \
+          --selector "app.kubernetes.io/name=nori-ai-broker,app.kubernetes.io/instance=nori-ai-broker,app.kubernetes.io/component=$component" \
+          -o "jsonpath={range .items[*]}{.metadata.deletionTimestamp}{'|'}{.status.containerStatuses[?(@.name==\"$component\")].ready}{'|'}{.status.containerStatuses[?(@.name==\"$component\")].imageID}{'\n'}{end}")
+        if ! printf '%s\n' "$pods" | awk -F '|' -v expected="$replicas" -v digest="$digest" '
+          NF == 3 && $1 == "" {
+            active++
+            if ($2 == "true" && ($3 == digest || $3 ~ ("(@|://)" digest "$"))) ready++
+          }
+          END { exit !(expected > 0 && active == expected && ready == expected) }
+        '; then
+          printf '%s의 Ready Pod 수 또는 imageID가 배포한 이미지와 일치하지 않습니다.\n' "$deployment" >&2
+          exit 1
+        fi
+      done
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: manual
+      allow_failure: false

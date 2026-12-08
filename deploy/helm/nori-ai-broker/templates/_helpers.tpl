@@ -14,6 +14,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- define "broker.podSecurity" -}}
 automountServiceAccountToken: false
+{{- with .Values.image.pullSecret }}
+imagePullSecrets:
+  - name: {{ . | quote }}
+{{- end }}
 securityContext:
   runAsNonRoot: true
   runAsUser: 10001

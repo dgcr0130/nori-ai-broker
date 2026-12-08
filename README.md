@@ -139,6 +139,16 @@ helm template broker $chart @values
 
 렌더링의 로컬 digest는 설치 시 레지스트리에서 참조할 수 있는 이미지 digest로 지정합니다. 호스트 연결을 활성화할 때는 `hostConnections.enabled=true`, `hostConnections.credentialsSecret`과 `hostConnections.targets`에 승인된 이름·namespace·TCP 포트를 지정합니다. Worker와 API가 읽을 등록의 키 참조는 등록 ConfigMap 또는 `/etc/nori-broker/host`에 둡니다.
 
+## GitLab 배포
+
+`main` 파이프라인은 PostgreSQL 16 통합 시험과 Helm 렌더링을 통과한 커밋의 이미지를 Harbor에 올립니다. Trivy는 Kaniko가 반환한 digest에서 수정 가능한 `HIGH`와 `CRITICAL` 취약점을 검사합니다. 보호된 `main`에서 검사를 통과하면 `nori-ai-broker` 환경의 수동 배포를 실행할 수 있습니다.
+
+- `HARBOR_CA_CERT` File 변수는 Trivy가 Harbor 사설 CA를 신뢰하는 데 사용합니다. `norisystem/nori-tc` 그룹에 상속된 변수를 사용합니다.
+- `BROKER_APPROVED_KUBE_SYSTEM_UID`는 승인된 클러스터의 `kube-system` namespace UID입니다. `BROKER_HELM_VALUES`는 현장 Helm values를 제공하는 File 변수입니다. 두 변수는 보호된 `nori-ai-broker` 환경 범위에 등록합니다.
+- 러너의 클러스터 연결을 사용합니다. 별도 연결에는 File 변수 `KUBECONFIG`와 필요시 `BROKER_KUBE_CONTEXT`를 지정할 수 있습니다. 대상 namespace 기본값은 `BROKER_NAMESPACE=tc`입니다.
+- Values에는 사전에 준비한 등록 ConfigMap, DB와 자격 Secret 이름, DB·호스트 namespace와 모델 네트워크 대상을 지정합니다. 집행기는 배포 시 항상 활성화합니다. Pod의 이미지 pull Secret 기본값은 `harbor-pull-secret`이며 `BROKER_IMAGE_PULL_SECRET`으로 바꿀 수 있습니다. [Helm 시험 값](deploy/ci/helm-values.yaml)은 격리 렌더링에 사용합니다.
+
+배포 잡은 클러스터 UID를 확인한 뒤 스캔된 digest로 Helm 릴리스를 갱신합니다. 마이그레이션 Job 완료와 API·Worker·모델 집행기 롤아웃을 기다리고, Ready Pod의 `imageID`를 대조합니다. Helm 롤백 후에도 DB 스키마는 유지됩니다.
 
 ## 모델 등록 및 장애 대사
 
