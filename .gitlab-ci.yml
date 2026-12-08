@@ -184,6 +184,10 @@ deploy:
         -o "jsonpath={.metadata.name}{' '}{.metadata.uid}{' '}{.spec.template.spec.containers[*].image}") && [ -n "$gateway" ]; then
         printf '현재 tc Gateway 이름·UID·이미지 %s\n' "$gateway"
       fi
+      if broker_objects=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get pods,services \
+        --selector 'app.kubernetes.io/name in (nori-ai-broker,nori-ai-broker-postgres)' -o name); then
+        printf '%s namespace의 Broker·PostgreSQL Pod와 Service\n%s\n' "$BROKER_NAMESPACE" "${broker_objects:-없음}"
+      fi
       if ! broker_kubectl auth can-i get deployments --namespace "$BROKER_NAMESPACE"; then
         printf '%s namespace의 Deployment 조회 권한을 확인해 주세요.\n' "$BROKER_NAMESPACE" >&2
         exit 1
