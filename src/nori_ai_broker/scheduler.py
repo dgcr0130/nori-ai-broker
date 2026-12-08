@@ -1,0 +1,268 @@
+from collections import Counter
+from datetime import timedelta
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+
+from .model_contract import ROLES
+from .model_gateway import enqueue_call, mark_turn, requeue_call, reserve_call, retire_call
+from .runtime import effective_runtime, lock_gate, one, runtime
+from .wire import ApiProblem
+
+LEASE = timedelta(seconds=12)
+FAIR_JOBS = """
+    SELECT j.*
+    FROM broker.job j
+    JOIN broker.reservation r ON j.id = r.job_id
+    LEFT JOIN broker.scheduler_turn s ON s.scope = 'jobs' AND s.actor = j.owner_system
+    LEFT JOIN broker.scheduler_turn u ON u.scope = 'jobs/' || j.owner_system AND u.actor = j.owner_subject
+    WHERE r.released_at IS NULL AND r.slot = 'WAITING' AND j.runtime_revision IS NOT NULL
+      AND j.status IN ('QUEUED','RUNNING') AND j.expires_at > %s
+      AND (j.started_at IS NOT NULL OR j.starts_by > %s)
+      AND NOT EXISTS (
+        SELECT 1 FROM broker.job earlier
+        WHERE earlier.conversation_id = j.conversation_id AND earlier.status IN ('QUEUED','RUNNING')
+          AND earlier.admission_order < j.admission_order
+      )
+    ORDER BY coalesce(s.last_turn, 0), coalesce(u.last_turn, 0), j.admission_order
+"""
+
+
+async def current_time(db):
+    return (await one(db, "SELECT clock_timestamp() AS now"))["now"]
+
+
+async def job_counts(db, exclude: UUID | None = None):
+    rows = await (await db.execute(
+        """SELECT slot, owner_system, count(*) AS held FROM broker.reservation
+           WHERE released_at IS NULL AND job_id IS DISTINCT FROM %s GROUP BY slot, owner_system""", (exclude,),
+    )).fetchall()
+    counts = {"RUNNING": Counter(), "WAITING": Counter()}
+    for row in rows:
+        counts[row["slot"]][row["owner_system"]] = row["held"]
+    return counts
+
+
+def has_slot(counts, config, system, slot) -> bool:
+    limits = config.systems.get(system)
+    if limits is None:
+        return False
+    if slot == "WAITING":
+        return sum(counts[slot].values()) < config.waiting and counts[slot][system] < limits.waiting
+    return sum(counts[slot].values()) < config.running and counts[slot][system] < limits.running
+
+
+async def conversation_head(db, job) -> bool:
+    earlier = await one(db, """
+        SELECT 1 FROM broker.job WHERE conversation_id = %s AND status IN ('QUEUED','RUNNING')
+          AND admission_order < %s LIMIT 1
+        """, (job["conversation_id"], job["admission_order"]),
+    )
+    return earlier is None
+
+
+async def reserve_job_slots(db, job, question, config, now) -> int:
+    system = job["owner_system"]
+    routes = config.systems[system].routes.get("classification", [])
+    if not any(config.profiles[name].endpoint in config.endpoints for name in routes):
+        raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
+    stage = "classification"
+    await _add_stage(db, job, stage, stage, {"text": question})
+    counts = await job_counts(db)
+    slot = "WAITING"
+    if has_slot(counts, config, system, "RUNNING") and await conversation_head(db, job):
+        ready, _ = await reserve_stages(db, job, config, now)
+        if ready:
+            slot = "RUNNING"
+            await mark_job_turn(db, job)
+    if slot == "WAITING" and not has_slot(counts, config, system, slot):
+        raise ApiProblem(503, {"error": "QUEUE_FULL"}, 60)
+    await db.execute(
+        "INSERT INTO broker.reservation (job_id, owner_system, reserved_at, slot) VALUES (%s, %s, %s, %s)",
+        (job["id"], system, now, slot),
+    )
+    return sum(counts["WAITING"].values()) + 1 if slot == "WAITING" else 1
+
+
+async def _add_stage(db, job, stage, role, data):
+    await db.execute(
+        "INSERT INTO broker.job_stage (job_id, stage, role, input) VALUES (%s, %s, %s, %s)",
+        (job["id"], stage, role, Jsonb(data)),
+    )
+    if role != "local":
+        await db.execute("UPDATE broker.job SET calls_used = calls_used + 1 WHERE id = %s", (job["id"],))
+        await enqueue_call(
+            db, call_id=uuid4(), job_id=job["id"], stage=stage, system=job["owner_system"],
+            subject=job["owner_subject"], revision=job["runtime_revision"], role=role,
+            data=data, deadline=job["expires_at"],
+        )
+
+
+async def mark_job_turn(db, job):
+    await mark_turn(db, "jobs", job["owner_system"])
+    await mark_turn(db, f"jobs/{job['owner_system']}", job["owner_subject"])
+
+
+async def latest_calls(db, job_id):
+    return await (await db.execute(
+        """SELECT DISTINCT ON (stage) * FROM broker.model_call WHERE job_id = %s
+           ORDER BY stage, attempt DESC""", (job_id,),
+    )).fetchall()
+
+
+async def reserve_stages(db, job, config, now):
+    local = await one(db, """SELECT 1 FROM broker.job_stage WHERE job_id = %s AND role = 'local'
+                              AND state IN ('PENDING','RUNNING') LIMIT 1""", (job["id"],))
+    ready = local is not None
+    problem = None
+    for call in await latest_calls(db, job["id"]):
+        stage = await one(db, "SELECT state FROM broker.job_stage WHERE job_id = %s AND stage = %s",
+                          (job["id"], call["stage"]))
+        if stage["state"] in {"CONFIRMED", "FAILED"}:
+            continue
+        state = call["state"]
+        if state == "RESERVED" and call["endpoint"] not in config.endpoints:
+            call = await requeue_call(db, call, now)
+            state = call["state"]
+        if state == "PENDING":
+            state = await reserve_call(db, call, config, now)
+        if state in {"RESERVED", "CONSUMED", "COMPLETED", "UNCERTAIN", "NOT_SENT"}:
+            ready = True
+        elif state != "WAITING":
+            problem = state
+        else:
+            continue
+    return ready, problem
+
+
+async def promote_job(db, job, config, now, counts=None) -> tuple[bool, str | None]:
+    counts = await job_counts(db) if counts is None else counts
+    if not has_slot(counts, config, job["owner_system"], "RUNNING"):
+        return False, None
+    ready, error = await reserve_stages(db, job, config, now)
+    if not ready:
+        return False, error
+    await db.execute("UPDATE broker.reservation SET slot = 'RUNNING' WHERE job_id = %s", (job["id"],))
+    await mark_job_turn(db, job)
+    return True, None
+
+
+async def promote_waiting(db, store, config, now) -> None:
+    from .jobs import Outcome
+
+    while True:
+        jobs = await (await db.execute(FAIR_JOBS, (now, now))).fetchall()
+        progress = False
+        for job in jobs:
+            if config is None or job["owner_system"] not in config.systems:
+                await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
+                progress = True
+                continue
+            promoted, error = await promote_job(db, job, config, now)
+            if promoted:
+                progress = True
+                # 승격할 때마다 시스템과 사용자 차례를 다시 집계합니다.
+                break
+            if error:
+                await store._finish(db, job, now, Outcome("FAILED", "FAILED", error))
+                progress = True
+        if not progress:
+            return
+
+
+async def yield_job(db, store, job, config, now) -> None:
+    from .jobs import Outcome
+
+    counts = await job_counts(db, exclude=job["id"])
+    system = job["owner_system"]
+    if config is None or system not in config.systems:
+        await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
+        return
+    if not has_slot(counts, config, system, "WAITING"):
+        exchanged = False
+        for candidate in await (await db.execute(FAIR_JOBS, (now, now))).fetchall():
+            candidate_system = candidate["owner_system"]
+            counts["WAITING"][candidate_system] -= 1
+            if has_slot(counts, config, system, "WAITING"):
+                promoted, _ = await promote_job(db, candidate, config, now, counts)
+                if promoted:
+                    exchanged = True
+                    break
+            counts["WAITING"][candidate_system] += 1
+        if not exchanged:
+            await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
+            return
+    await db.execute("UPDATE broker.reservation SET slot = 'WAITING' WHERE job_id = %s", (job["id"],))
+    await db.execute("UPDATE broker.job SET worker_id = NULL, lease_until = NULL WHERE id = %s", (job["id"],))
+
+
+async def owned_job(db, job_id, worker, ownership, now):
+    return await one(
+        db, """
+        SELECT * FROM broker.job WHERE id = %s AND worker_id = %s AND ownership = %s
+          AND status = 'RUNNING' AND lease_until > %s AND expires_at > %s FOR UPDATE
+        """, (job_id, worker, ownership, now, now),
+    )
+
+
+async def queue_stage(store, job_id, worker, ownership, stage, role, data) -> bool:
+    if role != "local" and role not in ROLES:
+        raise ValueError("등록된 실행 단계 역할이 필요합니다")
+    async with store.pool.connection() as db, db.transaction():
+        current = await effective_runtime(db, await lock_gate(db))
+        now = await current_time(db)
+        job = await owned_job(db, job_id, worker, ownership, now)
+        if job is None or current is None or job["owner_system"] not in current.systems:
+            return False
+        prior = await one(db, "SELECT role, input FROM broker.job_stage WHERE job_id = %s AND stage = %s",
+                          (job["id"], stage))
+        if prior is not None:
+            return prior == {"role": role, "input": data}
+        if role != "local":
+            pinned = await runtime(db, job["runtime_revision"])
+            system = pinned.systems[job["owner_system"]]
+            if job["calls_used"] >= system.call_budget or role not in system.routes:
+                return False
+        await _add_stage(db, job, stage, role, data)
+        return True
+
+
+async def record_local_stage(store, job_id, worker, ownership, stage, result) -> bool:
+    async with store.pool.connection() as db, db.transaction():
+        await lock_gate(db)
+        now = await current_time(db)
+        if await owned_job(db, job_id, worker, ownership, now) is None:
+            return False
+        saved = await db.execute("""
+            UPDATE broker.job_stage SET state = 'CONFIRMED', result = %s
+            WHERE job_id = %s AND stage = %s AND role = 'local' AND state IN ('PENDING','RUNNING')
+            """, (Jsonb(result), job_id, stage),
+        )
+        return saved.rowcount == 1
+
+
+async def release_job_calls(db, job_id, now):
+    for row in await latest_calls(db, job_id):
+        await retire_call(db, row, now)
+
+
+async def enqueue_system_call(store, system, role, data, lifetime=180):
+    if role not in {"ingest_embedding", "preparation"} or not 0 < lifetime <= 180:
+        raise ValueError("등록된 시스템 모델 역할과 기한이 필요합니다")
+    async with store.pool.connection() as db, db.transaction():
+        config = await effective_runtime(db, await lock_gate(db))
+        limits = config.systems.get(system) if config else None
+        if limits is None or role not in limits.routes:
+            return None
+        now = await current_time(db)
+        row = await one(db, """SELECT count(*) AS used FROM broker.model_call
+                               WHERE owner_system = %s AND owner_subject IS NULL AND deadline > %s
+                                 AND state IN ('PENDING','RESERVED','CONSUMED')""", (system, now))
+        if row["used"] >= limits.call_budget:
+            return None
+        call_id = uuid4()
+        await enqueue_call(
+            db, call_id=call_id, job_id=None, stage=role, system=system, subject=None,
+            revision=config.revision, role=role, data=data, deadline=now + timedelta(seconds=lifetime),
+        )
+        return call_id

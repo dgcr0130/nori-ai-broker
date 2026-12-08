@@ -123,11 +123,15 @@ def database():
     with psycopg.connect(migrator, autocommit=True, row_factory=dict_row, connect_timeout=3) as db:
         identity = db.execute("SELECT current_database() AS db, current_user AS role").fetchone()
         assert identity == {"db": "nori_ai_broker", "role": "nori_broker_migrator"}
+        db.execute("UPDATE broker.admission_gate SET runtime_revision = NULL")
         db.execute("""
             TRUNCATE broker.admission, broker.audit_event, broker.registration_revision,
-                broker.conversation, broker.message, broker.job, broker.reservation, broker.job_event
+                broker.conversation, broker.message, broker.job, broker.reservation, broker.job_event,
+                broker.runtime_change, broker.runtime_revocation, broker.model_group, broker.model_identity,
+                broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call
             RESTART IDENTITY
         """)
+        db.execute('DELETE FROM broker.runtime_revision')
         yield TestDatabase(app, db)
 
 
@@ -146,10 +150,10 @@ def wait_for(predicate, seconds=4):
 
 
 class LiveBroker:
-    def __init__(self, conninfo, registration, cursor_key, heartbeat, clock):
+    def __init__(self, conninfo, registration, cursor_key, heartbeat, clock, phase_one_admission=True):
         self.app = create_app(
             conninfo=conninfo, registration=registration, cursor_key=cursor_key,
-            heartbeat=heartbeat, **({"clock": clock} if clock is not None else {}),
+            heartbeat=heartbeat, phase_one_admission=phase_one_admission, **({"clock": clock} if clock is not None else {}),
         )
         config = uvicorn.Config(
             self.app, log_level="error", lifespan="on", access_log=False, timeout_graceful_shutdown=2
@@ -189,8 +193,8 @@ class LiveBroker:
 def launch(database, registration):
     cursor_key = secrets.token_bytes(32)
 
-    def launch_server(revision=registration, *, heartbeat=0.1, clock=None):
-        return LiveBroker(database[0], revision, cursor_key, heartbeat, clock)
+    def launch_server(revision=registration, *, heartbeat=0.1, clock=None, phase_one_admission=True):
+        return LiveBroker(database[0], revision, cursor_key, heartbeat, clock, phase_one_admission)
 
     return launch_server
 
@@ -234,3 +238,332 @@ def fail_audit(database):
 @pytest.fixture
 def eventually():
     return wait_for
+
+
+class ModelReceiver:
+    def __init__(self, path):
+        import ssl
+        from datetime import UTC, datetime, timedelta
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from ipaddress import ip_address
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+        from cryptography.x509.oid import NameOID
+
+        from nori_ai_broker.model_contract import canonical, fingerprint, proof_time
+
+        self.signer = Ed25519PrivateKey.generate()
+        self.lock = threading.Lock()
+        self.accepted, self.denied, self.completed = [], [], {}
+        self.blocked, self.last, self.active, self.high_water = {}, {}, {}, {}
+        self.tokens = {name: secrets.token_urlsafe(40) for name in ("a.1", "a.2", "b.1", "b.2", "controller")}
+        self.path = path
+        for name, token in self.tokens.items():
+            (path / name).write_text(token, "utf-8")
+        self.execute_gate, self.queue_gate = threading.Event(), threading.Event()
+        self.execute_gate.set()
+        self.queue_gate.set()
+        self.queued, self.running = threading.Event(), threading.Event()
+        self.drop_response = False
+        self.response_mode = "valid"
+        self.latency = {}
+        self.control_mode = "valid"
+        receiver = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def reply(self, status, data=None, proof=None):
+                result = canonical(data) if data is not None else b""
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(result)))
+                if proof:
+                    self.send_header("X-Nori-Terminal", encode_base64url(canonical(proof)))
+                self.end_headers()
+                if result:
+                    self.wfile.write(result)
+
+            def request_data(self):
+                return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+
+            def do_POST(self):
+                data = self.request_data()
+                if self.path.startswith("/nori-control/v1/groups/"):
+                    self.control(data)
+                else:
+                    self.model(data)
+
+            def control(self, data):
+                if self.headers.get("Authorization") != f"Bearer {receiver.tokens['controller']}":
+                    self.reply(403)
+                    return
+                _, _, _, _, group, *operation = self.path.split("/")
+                now = datetime.now(UTC)
+                with receiver.lock:
+                    if operation == ["fence"]:
+                        generation = data["generation"]
+                        key = (group, generation)
+                        if key not in receiver.blocked:
+                            last = receiver.last.get(key, now)
+                            receiver.blocked[key] = {
+                                "kind": "fence", "group": group, "generation": generation,
+                                "sender": f"{group}:{generation}", "effective_at": now.isoformat(),
+                                "last_accept_at": last.isoformat(), "new_connections_blocked": True,
+                                "existing_connections_blocked": True, "queued_sends_blocked": True,
+                            }
+                        payload = dict(receiver.blocked[key])
+                        if receiver.control_mode == "fence_wrong_group":
+                            payload["group"] = "wrong"
+                        if receiver.control_mode == "fence_incomplete":
+                            payload["queued_sends_blocked"] = False
+                        self.reply(200, receiver.signed(payload))
+                        return
+
+                    if operation[0] == "calls":
+                        key = (group, operation[1], int(operation[2]))
+                        if receiver.control_mode == "no_termination":
+                            self.reply(404)
+                            return
+                        done = receiver.completed.get(key)
+                        received = next((entry for entry in receiver.accepted if entry["key"] == key), None)
+                        if done is not None and all(done.get(k) == v for k, v in data.items()):
+                            proof = dict(done)
+                        elif received is None and (group, data["generation"]) in receiver.blocked:
+                            proof = {
+                                **data, "kind": "terminal", "sealed": True, "state": "not_started",
+                                "observed_at": max(now, proof_time(receiver.blocked[
+                                    (group, data["generation"])
+                                ]["effective_at"])).isoformat(),
+                            }
+                        else:
+                            self.reply(404)
+                            return
+                        if receiver.control_mode == "termination_wrong_call":
+                            proof["call_id"] = str(__import__("uuid").uuid4())
+                        if receiver.control_mode == "termination_wrong_generation":
+                            proof["generation"] += 1
+                        self.reply(200, receiver.signed(proof))
+                        return
+                self.reply(404)
+
+            def model(self, data):
+                endpoint = self.path.split("/")[1]
+                group = self.headers.get("X-Nori-Group")
+                generation = int(self.headers.get("X-Nori-Generation", "0"))
+                call_id = self.headers.get("X-Nori-Call")
+                attempt = int(self.headers.get("X-Nori-Attempt", "0"))
+                ownership = int(self.headers.get("X-Nori-Ownership", "0"))
+                digest = self.headers.get("X-Nori-Digest")
+                deadline = self.headers.get("X-Nori-Deadline")
+                token = self.headers.get("Authorization")
+                key = group, call_id, attempt
+                conn = self.client_address[1]
+                if not receiver.queue_gate.is_set():
+                    receiver.queued.set()
+                    receiver.queue_gate.wait(10)
+                with receiver.lock:
+                    now = datetime.now(UTC)
+                    if (
+                        token != f"Bearer {receiver.tokens.get(f'{endpoint}.{generation}')}"
+                        or (group, generation) in receiver.blocked or not deadline
+                        or proof_time(deadline) <= now or any(entry["key"] == key for entry in receiver.accepted)
+                        or digest != fingerprint({"path": self.path.split("/v1", 1)[1], "body": data})
+                    ):
+                        receiver.denied.append({"key": key, "generation": generation, "connection": conn})
+                        self.reply(409)
+                        return
+                    receiver.last[(group, generation)] = now
+                    entry = {
+                        "key": key, "endpoint": endpoint, "generation": generation, "connection": conn,
+                        "received_at": now.isoformat(), "data": data,
+                    }
+                    receiver.accepted.append(entry)
+                    receiver.active[group] = receiver.active.get(group, 0) + 1
+                    receiver.high_water[group] = max(receiver.active[group], receiver.high_water.get(group, 0))
+                    mode, drop = receiver.response_mode, receiver.drop_response
+                    receiver.running.set()
+                receiver.execute_gate.wait(10)
+                sleep(receiver.latency.get(endpoint, 0))
+                if "input" in data:
+                    value = {"model": data["model"], "data": [
+                        {"index": i, "embedding": [1.0, 0.0] if mode != "dimension" else [1.0]}
+                        for i in reversed(range(len(data["input"])))
+                    ], "usage": {"prompt_tokens": len(data["input"])}}
+                else:
+                    content = {
+                        "invalid_json": "[invalid", "reasoning": '{"decision":"<think>숨은 내용</think>"}',
+                        "schema": '{"unexpected":123}',
+                    }.get(mode, '{"decision":"confirmed"}')
+                    value = {
+                        "model": data["model"],
+                        "choices": [{"message": {"role": "assistant", "content": content},
+                                     "finish_reason": "length" if mode == "length" else "stop"}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 4},
+                    }
+                ended = datetime.now(UTC).isoformat()
+                proof = {
+                    "kind": "terminal", "sealed": True, "state": "ended", "group": group,
+                    "sender": f"{group}:{generation}", "generation": generation, "call_id": call_id,
+                    "attempt": attempt, "ownership": ownership, "digest": digest, "deadline": deadline,
+                    "received_at": entry["received_at"], "ended_at": ended, "observed_at": ended,
+                    "response_sha256": sha256(canonical(value)).hexdigest(),
+                }
+                with receiver.lock:
+                    receiver.active[group] -= 1
+                    receiver.completed[key] = proof
+                if drop:
+                    self.close_connection = True
+                    return
+                try:
+                    self.reply(200, value, receiver.signed(proof))
+                except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                    self.close_connection = True
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "격리 시험 수신기")])
+        now = datetime.now(UTC)
+        cert = (
+            x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        cert_path, key_path = path / "receiver.crt", path / "receiver.key"
+        cert_path.write_bytes(cert.public_bytes(Encoding.PEM))
+        key_path.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert_path, key_path)
+        self.client_context = ssl.create_default_context(cafile=str(cert_path))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.url = f"https://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def signed(self, body):
+        from nori_ai_broker.model_contract import canonical
+
+        return {"body": body, "signature": encode_base64url(self.signer.sign(canonical(body)))}
+
+    def evidence(self, config):
+        from nori_ai_broker.model_contract import fingerprint
+
+        return {
+            group: self.signed({
+                "kind": "registration", "group": group, "fingerprint": fingerprint(config),
+                "one_shot": True, "generation_fence": True, "per_call_termination": True,
+                "input_token_bound": "utf8_bytes_plus_registered_overhead",
+            })
+            for group in config["groups"]
+        }
+
+    def config(self, registration, *, n=4, q=6, group_limit=1, batch_turn=2, shared=False, estimated=False):
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        key = encode_base64url(self.signer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+        groups, pools, endpoints, profiles = {}, {}, {}, {}
+        for name in ("a", "b"):
+            group = "gpu-a" if shared else f"gpu-{name}"
+            groups[group] = {
+                "physical_identity": group, "limit": group_limit, "batch_turn": batch_turn, "control_url": self.url,
+                "controller_key": key, "control_credential": "controller",
+            }
+            pools[f"pool-{name}"] = {"group": group, "server_identity": f"server-{name}", "limit": group_limit}
+            endpoints[name] = {
+                "url": f"{self.url}/{name}/v1", "pool": f"pool-{name}", "limit": group_limit, "credential": name,
+            }
+            for role in (
+                "classification", "writing", "query_embedding", "ingest_embedding", "preparation",
+            ):
+                profile = {
+                    "transport": "vllm-openai", "role": role, "endpoint": name, "quality": "validated",
+                    "model": "chat-model", "tokenizer": "test-tokenizer", "template": "test-template",
+                    "timeout_seconds": 5, "input_tokens": 512, "output_tokens": 128,
+                    "context_tokens": 640, "evidence_tokens": 128, "template_token_overhead": 32,
+                    "prompt": "요청 내용에 맞는 JSON 객체를 작성합니다.",
+                    "output_schema": {
+                        "type": "object", "properties": {"decision": {"type": "string"}},
+                        "required": ["decision"], "additionalProperties": False,
+                    },
+                }
+                if role.endswith("embedding"):
+                    profile.update(
+                        model="embed-model", prompt="", output_schema=None, batch_size=2 if role == "ingest_embedding" else 1,
+                        embedding={"weights": "a" * 64, "tokenizer": "test-tokenizer", "pooling": "cls",
+                                   "normalize": True, "preprocessing": "fixed-v1", "dimensions": 2},
+                    )
+                profiles[f"{name}-{role}"] = profile
+        return {
+            "revision": "phase2-" + secrets.token_hex(6), "registration_revision": registration.revision,
+            "running": n, "waiting": q,
+            "groups": groups, "pools": pools, "endpoints": endpoints, "profiles": profiles,
+            "routing": {"method": "estimated_completion" if estimated else "utilization", "minimum_samples": 2},
+            "systems": {
+                f"system-{name}": {"running": n, "waiting": q, "call_budget": 5,
+                                   "routes": {p["role"]: [key] for key, p in profiles.items() if key.startswith(name)}}
+                for name in ("a", "b")
+            },
+        }
+
+
+@pytest.fixture
+def receiver(tmp_path):
+    model = ModelReceiver(tmp_path)
+    model.thread.start()
+    try:
+        yield model
+    finally:
+        model.execute_gate.set()
+        model.queue_gate.set()
+        model.server.shutdown()
+        model.thread.join(timeout=4)
+        model.server.server_close()
+
+
+@pytest.fixture
+def activate(receiver, registration):
+    from nori_ai_broker.db import open_pool
+    from nori_ai_broker.runtime import activate_runtime
+
+    async def apply(config, evidence=None):
+        async with open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool:
+            return await activate_runtime(
+                pool, config, receiver.evidence(config) if evidence is None else evidence, registration,
+            )
+
+    return apply
+
+
+class LiveEgress(LiveBroker):
+    def __init__(self, conninfo, receiver):
+        from nori_ai_broker.model_egress import Secrets, create_app as create_egress
+
+        self.credential = secrets.token_urlsafe(40)
+        self.secrets = Secrets(receiver.path, self.credential)
+        self.app = create_egress(conninfo=conninfo, secrets=self.secrets, verify=receiver.client_context)
+        self.server = uvicorn.Server(uvicorn.Config(
+            self.app, log_level="error", lifespan="on", access_log=False, timeout_graceful_shutdown=2,
+        ))
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.addr = self.sock.getsockname()
+        self.url = f"http://{self.addr[0]}:{self.addr[1]}"
+        self.thread = threading.Thread(
+            target=lambda: asyncio.run(self.serve(), loop_factory=asyncio.SelectorEventLoop), daemon=True,
+        )
+        self.client = httpx.Client(base_url=self.url, timeout=8, trust_env=False)
+
+
+@pytest.fixture
+def egress(database, receiver):
+    url = os.getenv("NORI_BROKER_TEST_EGRESS_DSN")
+    if not url:
+        pytest.skip("격리 시험 DB의 전용 집행기 DSN이 필요합니다")
+    with LiveEgress(url, receiver) as running:
+        yield running

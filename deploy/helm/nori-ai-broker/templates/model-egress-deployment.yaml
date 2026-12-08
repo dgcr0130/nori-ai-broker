@@ -1,0 +1,73 @@
+{{- if .Values.modelEgress.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-model-egress
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-model-egress
+spec:
+  replicas: {{ .Values.modelEgress.replicas }}
+  selector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: model-egress
+  template:
+    metadata:
+      labels:
+        {{- include "broker.selector" . | nindent 8 }}
+        app.kubernetes.io/component: model-egress
+    spec:
+      {{- include "broker.podSecurity" . | nindent 6 }}
+      serviceAccountName: {{ .Release.Name }}-model-egress
+      containers:
+        - name: model-egress
+          image: {{ include "broker.image" . | quote }}
+          command: ["python", "-m", "nori_ai_broker.model_egress"]
+          securityContext:
+            {{- include "broker.containerSecurity" . | nindent 12 }}
+          env:
+            - name: NORI_BROKER_DATABASE_URL_FILE
+              value: /etc/nori-broker/database/database-url
+            - name: NORI_BROKER_MODEL_SECRET_DIR
+              value: /etc/nori-broker/models
+            - name: NORI_BROKER_EGRESS_TOKEN_FILE
+              value: /etc/nori-broker/egress/worker-token
+            {{- if .Values.modelEgress.caSecret }}
+            - name: NORI_BROKER_MODEL_CA_FILE
+              value: /etc/nori-broker/ca/ca.crt
+            {{- end }}
+          ports:
+            - {name: http, containerPort: 8001}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+          volumeMounts:
+            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            - {name: models, mountPath: /etc/nori-broker/models, readOnly: true}
+            - {name: worker, mountPath: /etc/nori-broker/egress, readOnly: true}
+            {{- if .Values.modelEgress.caSecret }}
+            - {name: ca, mountPath: /etc/nori-broker/ca, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: database
+          secret:
+            secretName: {{ required "modelEgress.databaseSecret이 필요합니다" .Values.modelEgress.databaseSecret | quote }}
+        - name: models
+          secret:
+            secretName: {{ required "modelEgress.modelCredentialSecret이 필요합니다" .Values.modelEgress.modelCredentialSecret | quote }}
+        - name: worker
+          secret:
+            secretName: {{ required "modelEgress.workerCredentialSecret이 필요합니다" .Values.modelEgress.workerCredentialSecret | quote }}
+            items:
+              - {key: worker-token, path: worker-token}
+        {{- if .Values.modelEgress.caSecret }}
+        - name: ca
+          secret:
+            secretName: {{ .Values.modelEgress.caSecret | quote }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+        {{- end }}
+{{- end }}

@@ -134,6 +134,7 @@ def create_app(
     cursor_key: bytes | None = None,
     clock: Callable[[], int] = time_ns,
     heartbeat: float = 15.0,
+    phase_one_admission: bool = False,
 ) -> FastAPI:
     if conninfo is None:
         conninfo = database_url()
@@ -160,7 +161,7 @@ def create_app(
             except DATABASE_ERRORS:
                 raise RuntimeError("브로커 등록 revision 저장에 실패했습니다") from None
             app.state.pool = pool
-            app.state.jobs = JobStore(pool)
+            app.state.jobs = JobStore(pool, phase_one_admission=phase_one_admission)
             app.state.conversations = Conversations(app.state.jobs, cursor_key)
             app.state.notifications = EventNotifications()
             listener = asyncio.create_task(app.state.notifications.listen(conninfo))

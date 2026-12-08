@@ -11,6 +11,15 @@ api:
 worker:
   replicas: 1
 
+modelEgress:
+  enabled: false
+  replicas: 1
+  databaseSecret: ""
+  workerCredentialSecret: ""
+  modelCredentialSecret: ""
+  caSecret: ""
+  networkTargets: []
+
 database:
   namespace: ""
   appSecret: ""

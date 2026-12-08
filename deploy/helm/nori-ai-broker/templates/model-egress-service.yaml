@@ -1,0 +1,13 @@
+{{- if .Values.modelEgress.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-model-egress
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "broker.selector" . | nindent 4 }}
+    app.kubernetes.io/component: model-egress
+  ports:
+    - {name: http, port: 8001, targetPort: http}
+{{- end }}

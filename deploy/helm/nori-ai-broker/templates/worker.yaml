@@ -24,9 +24,18 @@ spec:
           env:
             - name: NORI_BROKER_DATABASE_URL_FILE
               value: /etc/nori-broker/database/database-url
+            {{- if .Values.modelEgress.enabled }}
+            - name: NORI_BROKER_EGRESS_URL
+              value: {{ printf "http://%s-model-egress:8001" .Release.Name | quote }}
+            - name: NORI_BROKER_EGRESS_TOKEN_FILE
+              value: /etc/nori-broker/egress/worker-token
+            {{- end }}
           volumeMounts:
             - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
             - {name: health, mountPath: /tmp}
+            {{- if .Values.modelEgress.enabled }}
+            - {name: egress, mountPath: /etc/nori-broker/egress, readOnly: true}
+            {{- end }}
           livenessProbe:
             exec:
               command: ["python", "-m", "nori_ai_broker.worker", "--probe", "live"]
@@ -40,3 +49,10 @@ spec:
         - name: health
           emptyDir:
             medium: Memory
+        {{- if .Values.modelEgress.enabled }}
+        - name: egress
+          secret:
+            secretName: {{ required "modelEgress.workerCredentialSecret이 필요합니다" .Values.modelEgress.workerCredentialSecret | quote }}
+            items:
+              - {key: worker-token, path: worker-token}
+        {{- end }}

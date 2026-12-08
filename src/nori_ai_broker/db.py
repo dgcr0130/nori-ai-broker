@@ -9,7 +9,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from .registration import RegistrationRevision
 
 DATABASE_ERRORS = (Error, PoolTimeout)
-SCHEMA_VERSION = "0001_phase_one"
+SCHEMA_VERSION = "0002_model_dispatch"
 
 
 def database_url() -> str:
@@ -43,13 +43,13 @@ def open_pool(conninfo: str) -> AsyncConnectionPool:
     )
 
 
-async def database_ready(pool: AsyncConnectionPool) -> bool:
+async def database_ready(pool: AsyncConnectionPool, role: str = "nori_broker_app") -> bool:
     try:
         async with pool.connection() as connection:
             identity = await (await connection.execute(
                 "SELECT current_database() AS db, current_user AS role"
             )).fetchone()
-            if identity != {"db": "nori_ai_broker", "role": "nori_broker_app"}:
+            if identity != {"db": "nori_ai_broker", "role": role}:
                 return False
             row = await (await connection.execute(
                 "SELECT version_num FROM broker.alembic_version"

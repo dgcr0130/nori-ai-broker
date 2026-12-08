@@ -79,7 +79,7 @@ def test_two_connections_share_one_commit(launch, broker, signers, database, mon
             db.execute("SELECT id FROM broker.admission_gate WHERE id FOR UPDATE")
             first = workers.submit(submit, broker, signer, "race-key")
             second = workers.submit(submit, other, signer, "race-key")
-            eventually(lambda: blocked_requests(monitor, "SELECT id FROM broker.admission_gate%") == 2)
+            eventually(lambda: blocked_requests(monitor, "SELECT runtime_revision FROM broker.admission_gate%") == 2)
             assert not any(artifacts(db).values())
         first, second = first.result(), second.result()
     assert first.status_code == second.status_code == 202
@@ -108,7 +108,7 @@ def test_lost_202_replay_after_restart_retains_attempt_authorization_time_and_re
                 wire += "".join(f"{k}: {v}\r\n" for k, v in headers.items())
                 wire += f"Content-Type: application/json\r\nContent-Length: {len(request_content)}\r\n\r\n"
                 tcp.sendall(wire.encode("ascii") + request_content)
-                eventually(lambda: blocked_requests(monitor, "SELECT id FROM broker.admission_gate%") == 1)
+                eventually(lambda: blocked_requests(monitor, "SELECT runtime_revision FROM broker.admission_gate%") == 1)
                 tcp.shutdown(socket.SHUT_RDWR)
             eventually(lambda: count(db, "admission") == 1)
         persisted = db.execute("""
@@ -351,7 +351,10 @@ def test_simultaneous_cancel_and_outcome_choose_one_terminal_commit(broker, sign
             finish = workers.submit(broker.run, jobs.commit_outcome(
                 job, 1, Outcome("SUCCEEDED", "SUCCESS", assistant_text="시험 결과")
             ))
-            eventually(lambda: blocked_requests(monitor, "%FROM broker.job WHERE id = %FOR UPDATE%") == 2)
+            eventually(lambda: (
+                blocked_requests(monitor, "%FROM broker.job WHERE id = %FOR UPDATE%") == 1
+                and blocked_requests(monitor, "SELECT runtime_revision FROM broker.admission_gate%") == 1
+            ))
         committed = finish.result()
         cancelled = cancel.result()
     current = broker.client.get(route, headers=signer.headers()).json()

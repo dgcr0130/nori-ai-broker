@@ -1,0 +1,52 @@
+{{- if .Values.modelEgress.enabled }}
+{{- $targets := required "modelEgress.networkTargets에 모델·수신 제어 주소와 포트가 필요합니다" .Values.modelEgress.networkTargets }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-worker-to-model-egress
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "broker.selector" . | nindent 14 }}
+              app.kubernetes.io/component: model-egress
+      ports: [{protocol: TCP, port: 8001}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-model-egress-network
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: model-egress
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "broker.selector" . | nindent 14 }}
+              app.kubernetes.io/component: worker
+      ports: [{protocol: TCP, port: 8001}]
+  egress:
+    {{- range $targets }}
+    {{- if not (or (hasSuffix "/32" .cidr) (hasSuffix "/128" .cidr)) }}
+    {{- fail "각 모델과 수신 제어 주소는 단일 IP CIDR이어야 합니다" }}
+    {{- end }}
+    {{- if or (lt (int .port) 1) (gt (int .port) 65535) }}
+    {{- fail "모델과 수신 제어 포트가 잘못되었습니다" }}
+    {{- end }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        - {protocol: TCP, port: {{ int .port }}}
+    {{- end }}
+{{- end }}

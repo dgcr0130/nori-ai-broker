@@ -19,6 +19,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./deploy/postgres/10-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+      - ./deploy/postgres/20-model-egress.sh:/docker-entrypoint-initdb.d/20-model-egress.sh:ro
     networks:
       database: {}
       test-access:

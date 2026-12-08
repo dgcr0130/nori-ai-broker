@@ -8,6 +8,8 @@ from psycopg_pool import AsyncConnectionPool
 
 from .auth import Actor
 from .registration import RegistrationRevision
+from .runtime import effective_runtime, lock_gate
+from .scheduler import current_time, promote_waiting, release_job_calls, reserve_job_slots
 from .wire import AdmissionInput, ApiProblem, identifier, mask_text
 
 START_LIMIT = timedelta(seconds=60)
@@ -109,8 +111,9 @@ class Outcome:
 
 
 class JobStore:
-    def __init__(self, pool: AsyncConnectionPool):
+    def __init__(self, pool: AsyncConnectionPool, *, phase_one_admission: bool = False):
         self.pool = pool
+        self.phase_one_admission = phase_one_admission
 
     async def admit_job(
         self, actor: Actor, request: AdmissionInput, registration: RegistrationRevision, request_id: UUID
@@ -119,10 +122,8 @@ class JobStore:
             raise ValueError("검증된 질문 위임이 필요합니다")
 
         async with self.pool.connection() as db, db.transaction():
-            # 모든 replica가 직전 접수 커밋을 본 뒤 한도 및 대화 잠금을 같은 순서로 잡습니다.
-            gate = await (await db.execute("SELECT id FROM broker.admission_gate WHERE id FOR UPDATE")).fetchone()
-            if gate is None:
-                raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
+            # 모든 인스턴스가 유효 운영 revision과 정원을 같은 트랜잭션 순서에서 읽습니다.
+            active_revision = await lock_gate(db)
             if request.key_digest is not None:
                 prior = await (await db.execute(
                     """
@@ -139,20 +140,25 @@ class JobStore:
                         prior["job_id"], prior["conversation_id"], prior["message_id"], prior["queue_position"]
                     )
 
-            system = registration.systems[actor.system_id]
-            if not system.admission_enabled:
+            config = await effective_runtime(db, active_revision)
+            if config is None:
+                if not self.phase_one_admission:
+                    raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
+                system = registration.systems[actor.system_id]
+                if not system.admission_enabled:
+                    raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
+                counts = await (await db.execute(
+                    """
+                    SELECT count(*) AS total, count(*) FILTER (WHERE owner_system = %s) AS system
+                    FROM broker.reservation WHERE released_at IS NULL AND slot = 'WAITING'
+                    """,
+                    (actor.system_id,),
+                )).fetchone()
+                if counts["total"] >= registration.queue_limit or counts["system"] >= system.queue_limit:
+                    raise ApiProblem(503, {"error": "QUEUE_FULL"}, 60)
+                position = counts["total"] + 1
+            elif actor.system_id not in config.systems:
                 raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
-            counts = await (await db.execute(
-                """
-                SELECT count(*) AS total, count(*) FILTER (WHERE owner_system = %s) AS system
-                FROM broker.reservation WHERE released_at IS NULL
-                """,
-                (actor.system_id,),
-            )).fetchone()
-            # 모델 실행이 없는 1단계 접수는 대기 예약만 만들며, 승격은 같은 DB 순서에 연결합니다.
-            if counts["total"] >= registration.queue_limit or counts["system"] >= system.queue_limit:
-                raise ApiProblem(503, {"error": "QUEUE_FULL"}, 60)
-            position = counts["total"] + 1
 
             conversation = identifier(request.conversation_id) if request.conversation_id is not None else None
             if conversation is not None:
@@ -165,7 +171,9 @@ class JobStore:
                 )).fetchone()
                 if existing is None:
                     raise ApiProblem(404)
-            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            now = await current_time(db)
+            if config is not None:
+                await promote_waiting(db, self, config, now)
             expires = now + JOB_LIFETIME
             if conversation is None:
                 conversation = uuid4()
@@ -176,24 +184,31 @@ class JobStore:
                 )
 
             job, message = uuid4(), uuid4()
-            await db.execute(
-                "INSERT INTO broker.message (id, conversation_id, role, content) VALUES (%s, %s, 'user', %s)",
-                (message, conversation, request.masked_question),
-            )
-            await db.execute(
+            user_message = await (await db.execute(
+                """
+                INSERT INTO broker.message (id, conversation_id, role, content)
+                VALUES (%s, %s, 'user', %s) RETURNING seq
+                """, (message, conversation, request.masked_question),
+            )).fetchone()
+            stored = await (await db.execute(
                 """
                 INSERT INTO broker.job
                     (id, conversation_id, owner_system, owner_subject, request_message_id, path, request_fields,
-                     revision, permission_digest, delegation, created_at, starts_by, expires_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     revision, permission_digest, delegation, created_at, starts_by, expires_at, runtime_revision, admission_order)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
                 """,
                 (job, conversation, actor.system_id, actor.subject, message, request.path, Jsonb(request.fields),
-                 registration.revision, actor.permission_digest, actor.delegation, now, now + START_LIMIT, expires),
-            )
-            await db.execute(
-                "INSERT INTO broker.reservation (job_id, owner_system, reserved_at) VALUES (%s, %s, %s)",
-                (job, actor.system_id, now),
-            )
+                 config.registration_revision if config else registration.revision,
+                 actor.permission_digest, actor.delegation, now, now + START_LIMIT, expires, active_revision, user_message['seq']),
+            )).fetchone()
+            if config is not None:
+                position = await reserve_job_slots(db, stored, request.masked_question, config, now)
+            else:
+                await db.execute(
+                    "INSERT INTO broker.reservation (job_id, owner_system, reserved_at) VALUES (%s, %s, %s)",
+                    (job, actor.system_id, now),
+                )
             if request.key_digest is not None:
                 await db.execute(
                     """
@@ -230,6 +245,7 @@ class JobStore:
 
     async def cancel_job(self, actor: Actor, job_id: UUID, request_id: UUID) -> None:
         async with self.pool.connection() as db, db.transaction():
+            await lock_gate(db)
             job = await (await db.execute(
                 """
                 SELECT id, conversation_id, owner_system, owner_subject, status, attempt, expires_at
@@ -242,13 +258,17 @@ class JobStore:
             now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
             await self._finish(db, job, now, Outcome("CANCELLED"), request_id)
 
-    async def commit_outcome(self, job_id: UUID, attempt: int, outcome: Outcome) -> bool:
+    async def commit_outcome(
+        self, job_id: UUID, attempt: int, outcome: Outcome, *,
+        worker_id: UUID | None = None, ownership: int | None = None,
+    ) -> bool:
         if attempt <= 0 or outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
             raise ValueError("실행 시도와 결과 상태를 확인해 주세요")
         async with self.pool.connection() as db, db.transaction():
+            await lock_gate(db)
             job = await (await db.execute(
                 """
-                SELECT id, conversation_id, owner_system, owner_subject, status, attempt, expires_at
+                SELECT *
                 FROM broker.job WHERE id = %s FOR UPDATE
                 """,
                 (job_id,),
@@ -256,6 +276,11 @@ class JobStore:
             if job is None or job["status"] != "RUNNING" or job["attempt"] != attempt:
                 return False
             now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            if job["runtime_revision"] is not None and (
+                worker_id is None or job["worker_id"] != worker_id or job["ownership"] != ownership
+                or job["lease_until"] is None or job["lease_until"] <= now
+            ):
+                return False
             if now >= job["expires_at"]:
                 await self._finish(db, job, now, Outcome("TIMED_OUT", "TIMEOUT"))
                 return False
@@ -264,7 +289,8 @@ class JobStore:
 
     async def expire_jobs(self, limit: int = 20) -> None:
         async with self.pool.connection() as db, db.transaction():
-            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            await lock_gate(db)
+            now = await current_time(db)
             jobs = await (await db.execute(
                 """
                 SELECT id, conversation_id, owner_system, owner_subject, status
@@ -286,12 +312,14 @@ class JobStore:
         result = outcome.response()
         await db.execute(
             """
-            UPDATE broker.job SET status = %s, terminal_at = %s, result = %s, result_dependencies = %s
+            UPDATE broker.job SET status = %s, terminal_at = %s, result = %s, result_dependencies = %s,
+                   worker_id = NULL, lease_until = NULL
             WHERE id = %s
             """,
             (outcome.job_status, now, Jsonb(result) if result is not None else None,
              Jsonb(outcome.source_dependencies), job["id"]),
         )
+        await release_job_calls(db, job['id'], now)
         if outcome.assistant_text is not None:
             await db.execute(
                 """
@@ -305,7 +333,7 @@ class JobStore:
             (now, job["id"]),
         )
         if released.rowcount != 1:
-            raise RuntimeError("Job 대기 예약 반환을 확인할 수 없습니다")
+            raise RuntimeError("Job 정원 반환을 확인할 수 없습니다")
         await append_event(
             db, job["id"], TERMINAL_EVENTS[outcome.job_status],
             {"jobStatus": outcome.job_status, "status": outcome.result_status, "errorCode": outcome.error_code},

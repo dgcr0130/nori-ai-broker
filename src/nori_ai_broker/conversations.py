@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from .auth import Actor
 from .jobs import JobStore, job_response, timestamp
+from .runtime import lock_gate
 from .json_codec import decode_base64url, encode_base64url
 from .wire import ApiProblem, invalid_input
 
@@ -90,6 +91,7 @@ class Conversations:
 
     async def delete(self, actor: Actor, conversation_id: UUID) -> None:
         async with self.jobs.pool.connection() as db, db.transaction():
+            await lock_gate(db)
             conversation = await (await db.execute(
                 """
                 SELECT id FROM broker.conversation

@@ -1,6 +1,6 @@
 # nori-ai-broker
 
-독립 PostgreSQL을 사용하는 온프레미스 AI 브로커입니다. 1단계 API는 질문 접수, Job 조회·취소, 대화 생성·목록·상세·삭제 및 저장 이벤트 SSE를 제공합니다. Worker는 기한이 지난 Job을 정리하고 예약을 반환합니다. 답변과 실행 시작을 만드는 처리는 회귀 시험의 fixture에서 사용합니다.
+독립 PostgreSQL을 사용하는 온프레미스 AI 브로커입니다. API는 질문 접수, Job 조회·취소, 대화 생성·목록·상세·삭제 및 저장 이벤트 SSE를 제공합니다. Worker는 PostgreSQL의 Job 정원·임대와 확정 단계를 읽고 LangGraph를 통해 전용 집행기에 모델 호출을 요청합니다. 2단계는 모델 전송과 단계 확정을 검증합니다. 현재 업무 그래프가 연결되지 않은 공개 질문은 모델 단계 이후 `PLAN_INVALID`로 종결합니다. 활성 운영 revision이 없으면 새 질문은 503 `INFERENCE_UNAVAILABLE`을 반환합니다.
 
 ## Windows 로컬 실행과 시험
 
@@ -12,7 +12,7 @@ $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install -r requirements.lock
 & $python -m pip install --no-deps -e .
 
-$project = 'nori-broker-phase1-local'
+$project = 'nori-broker-phase2-local'
 $env:NORI_BROKER_IMAGE = "nori-ai-broker:$project"
 $env:NORI_BROKER_LOCAL_CONFIG_DIR = Join-Path (Get-Location) ".local/$project"
 $local = $env:NORI_BROKER_LOCAL_CONFIG_DIR
@@ -36,24 +36,30 @@ foreach ($name in @('postgres', 'app', 'migrator')) {
     }
 }
 [IO.File]::WriteAllText((Join-Path $local 'cursor-key'), (New-BrokerLocalKey), $utf8)
+[IO.File]::WriteAllText((Join-Path $local 'model-egress-password'), (New-BrokerLocalKey), $utf8)
 $rng.Dispose()
 [IO.File]::WriteAllText((Join-Path $registration 'registration.json'), '{"revision":"local-empty","queueLimit":10,"systems":{}}', $utf8)
 
 docker compose -p $project config --quiet
 docker compose -p $project up -d --wait --wait-timeout 120 postgres
+docker compose -p $project cp (Join-Path $local 'model-egress-password') postgres:/tmp/model-egress-password
+docker compose -p $project exec -T -e NORI_BROKER_EGRESS_PASSWORD_FILE=/tmp/model-egress-password postgres sh /docker-entrypoint-initdb.d/20-model-egress.sh
+docker compose -p $project exec -T postgres rm -f /tmp/model-egress-password
 $port = ((docker compose -p $project port postgres 5432) -split ':')[-1]
 $pwApp = [IO.File]::ReadAllText((Join-Path $local 'app-password'))
 $pwMigrator = [IO.File]::ReadAllText((Join-Path $local 'migrator-password'))
+$pwEgress = [IO.File]::ReadAllText((Join-Path $local 'model-egress-password'))
 $env:NORI_BROKER_TEST_APP_DSN = "host=127.0.0.1 port=$port dbname=nori_ai_broker user=nori_broker_app password=$pwApp"
 $env:NORI_BROKER_TEST_MIGRATOR_DSN = "host=127.0.0.1 port=$port dbname=nori_ai_broker user=nori_broker_migrator password=$pwMigrator"
+$env:NORI_BROKER_TEST_EGRESS_DSN = "host=127.0.0.1 port=$port dbname=nori_ai_broker user=nori_broker_egress password=$pwEgress"
 $env:NORI_BROKER_DATABASE_URL = $env:NORI_BROKER_TEST_MIGRATOR_DSN
 & $python -m alembic upgrade head
 Remove-Item Env:NORI_BROKER_DATABASE_URL
 
-& $python -m pytest tests/unit/test_auth.py tests/integration/test_wire_v1.py tests/integration/test_admission_sse.py --tb=short
+& $python -m pytest --tb=short
 ```
 
-시험은 지정 DB의 브로커 자료를 지웁니다. 위에서 만든 격리 시험 DB에만 시험 DSN을 설정하세요. 통합 시험은 두 DSN이 설정된 환경에서 실제 PostgreSQL·HTTP·SSE를 사용합니다. 인증 시험은 임시 키를 생성합니다. Windows에서 한글 시험 출력을 UTF-8로 보려면 $env:PYTHONUTF8을 '1'로 설정합니다.
+시험은 지정 DB의 브로커 자료를 지웁니다. 위에서 만든 격리 시험 DB에만 시험 DSN을 설정하세요. 통합 시험은 세 역할의 DSN을 사용해 실제 PostgreSQL·HTTP·SSE와 루프백의 독립 TLS 모델 수신기를 실행합니다. 인증 시험은 임시 키를 생성합니다. Windows에서 한글 시험 출력을 UTF-8로 보려면 $env:PYTHONUTF8을 '1'로 설정합니다.
 
 ```powershell
 docker build -t $env:NORI_BROKER_IMAGE .
@@ -62,14 +68,14 @@ docker compose -p $project ps -a
 docker compose -p $project exec -T api python -c "from urllib.request import urlopen; print(urlopen('http://127.0.0.1:8000/health/ready').status)"
 docker compose -p $project exec -T worker python -m nori_ai_broker.worker --probe ready
 docker compose -p $project down --volumes
-Remove-Item Env:NORI_BROKER_TEST_APP_DSN,Env:NORI_BROKER_TEST_MIGRATOR_DSN
+Remove-Item Env:NORI_BROKER_TEST_APP_DSN,Env:NORI_BROKER_TEST_MIGRATOR_DSN,Env:NORI_BROKER_TEST_EGRESS_DSN
 ```
 
 API·Worker·Migrator는 내부 Compose 네트워크를 공유합니다. 로컬 통합 시험은 PostgreSQL에만 연결된 시험 망의 호스트 루프백 포트를 사용합니다. Compose API는 컨테이너 내부에서 점검합니다. 종료 뒤 해당 실행에서 생성한 .local 아래의 설정 경로도 정리할 수 있습니다.
 
 ## 실행 설정
 
-- DB 연결은 libpq DSN을 지정한 NORI_BROKER_DATABASE_URL_FILE 또는 NORI_BROKER_DATABASE_URL 중 하나를 사용합니다. API와 Worker는 nori_ai_broker의 nori_broker_app을 사용하고 Alembic은 nori_broker_migrator를 사용합니다. 공동 PostgreSQL에 설치할 때 DBA가 브로커 전용 DB와 서로 멤버십이 없는 두 역할을 만들고, 브로커 역할의 다른 DB CONNECT 및 다른 스키마 권한을 차단합니다.
+- DB 연결은 libpq DSN을 지정한 NORI_BROKER_DATABASE_URL_FILE 또는 NORI_BROKER_DATABASE_URL 중 하나를 사용합니다. API와 Worker는 `nori_broker_app`, Alembic과 운영 revision 관리 명령은 `nori_broker_migrator`, 모델 집행기는 `nori_broker_egress`를 사용합니다. 1단계 DB를 올리기 전에 DBA가 [20-model-egress.sh](deploy/postgres/20-model-egress.sh)를 실행해 독립 역할과 CONNECT 권한을 준비합니다. 초기화 스크립트는 모델 암호 파일을 공급할 때만 해당 역할의 로그인을 엽니다. 이미 2단계 스키마를 적용한 전용 DB에도 같은 스크립트로 권한을 부여할 수 있습니다. 기존 Job과 이벤트는 남으므로 롤백 과정에서 스키마를 내리지 않습니다.
 - NORI_BROKER_REGISTRATION_FILE은 JSON 파일 경로입니다. 최상위 키는 revision, queueLimit, systems입니다. systems의 키는 시스템 ID입니다. 값에는 issuer, serviceTokenSha256File, actorJwksFile, reviewPermission, queueLimit, admissionEnabled가 필요합니다. 자격 파일 경로는 절대 경로 또는 등록 파일 기준 상대 경로입니다. 서비스 토큰 SHA-256과 공개 JWKS를 사용합니다. 설정을 변경하면 새 revision으로 반영합니다.
 - NORI_BROKER_CURSOR_KEY_FILE은 대화 커서 서명에 쓰는 최소 32바이트의 Base64URL 키 파일입니다. 같은 배치의 API 인스턴스는 같은 키를 사용합니다. Worker는 /tmp에 상태 확인용 파일을 두며 NORI_BROKER_WORKER_HEALTH_DIR로 경로를 지정할 수 있습니다.
 
@@ -97,3 +103,21 @@ helm template broker $chart @values
 ```
 
 렌더링의 로컬 digest는 설치 시 레지스트리에서 참조할 수 있는 이미지 digest로 지정합니다.
+
+
+## 모델 등록 및 장애 대사
+
+집행기는 외부에 노출하지 않습니다. 차트의 `modelEgress.enabled`를 명시적으로 켜고, 집행기 DB Secret과 모델 자격 Secret을 별도로 지정합니다. Worker와 집행기에만 `worker-token` 파일을 공유합니다. 모델 자격 파일명은 `<credential>.<generation>`이며 수신 제어용 자격 파일명은 `control_credential` 값입니다. 모델과 제어 서버는 HTTPS를 사용합니다. 사이트 내부 CA가 필요하면 `modelEgress.caSecret`에 `ca.crt`를 둡니다. `modelEgress.networkTargets`에는 모델과 독립 제어 주소의 단일 IP CIDR 및 TCP 포트를 넣습니다. API와 Worker는 모델 망에 대한 직접 허용 규칙을 받지 않습니다.
+
+운영 revision은 [RuntimeConfig](src/nori_ai_broker/model_contract.py)의 JSON 스키마를 따릅니다. 전체·시스템 실행/대기 한도, 시스템별 역할 후보, 모델 프로필, endpoint, 서버 풀, 물리 그룹 및 라우팅 관측 설정을 등록합니다. 물리 장치는 이름·주소·프로필 변경에도 동일한 `physical_identity`를 유지합니다. 모델측 제어자는 모델의 호출 ID별 수신과 실제 종료, 세대별 신원 차단, 입력 토큰 상한을 독립 시험으로 입증한 뒤 revision JSON 지문에 서명합니다. 각 그룹의 증거는 해당 제어자의 공개키로 검증합니다. 서버, 자격 또는 종료 증거가 준비되기 전에는 운영 revision을 활성화할 수 없습니다.
+
+```powershell
+& $python -m nori_ai_broker.runtime activate runtime.json evidence.json registration.json
+& $python -m nori_ai_broker.runtime revoke credential <credential-reference>
+```
+
+등록 입력과 실패 이력은 브로커 DB의 `runtime_revision`과 `runtime_change`에서 확인합니다. 독립 철회는 같은 활성 revision의 새 요청과 기존 Job 양쪽에 적용합니다. 모델 자격의 비밀값은 집행기에 연결한 Secret에서 읽습니다.
+
+수신 제어자는 vLLM 호환 요청의 `X-Nori-Group`, `X-Nori-Generation`, `X-Nori-Call`, `X-Nori-Attempt`, `X-Nori-Ownership`, `X-Nori-Digest`, `X-Nori-Deadline`을 검증합니다. 호출 시도마다 최초 한 번만 수락하고, 응답 본문 SHA-256과 실제 종료를 서명한 `X-Nori-Terminal`을 반환합니다. 증거는 키 정렬·공백 제거 UTF-8 JSON 본문과 Base64URL Ed25519 서명을 포함한 `body`, `signature` 객체입니다. HTTP 응답 헤더에는 해당 객체 전체를 Base64URL로 인코딩합니다. 토큰을 회전할 때 기존 세대 토큰은 수신측에서 새 연결, 기존 연결, 수신 대기 중 요청 모두에 차단됩니다.
+
+보류 호출은 `model_call`의 `UNCERTAIN`과 미반환 `released_at`으로 조회합니다. DBA 및 수신 제어자가 다음 세대 자격을 준비한 뒤 해당 집행기 환경에서 `python -m nori_ai_broker.model_egress --fence <group-id>`를 실행합니다. 집행기는 `POST /nori-control/v1/groups/{group}/fence`의 세대 차단 증거와 `POST /nori-control/v1/groups/{group}/calls/{call}/{attempt}`의 호출별 종료 또는 미시작 증거를 검증합니다. 실제 종료가 보류 중이면 명령은 실패로 종료하며 재실행 시 이미 기록한 차단을 재사용합니다. `model_fence`에서 독립 차단 효력과 마지막 수락 가능 시각을, `model_call.receipt`에서 원격 수신 및 종료 증거를 확인합니다. 두 증거가 모두 기록되면 정원을 반환하고 새 세대를 엽니다.
