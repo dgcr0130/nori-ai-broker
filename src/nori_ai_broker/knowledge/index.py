@@ -404,7 +404,7 @@ async def load_candidates(db, index, permissions, approved_sources):
                 text = _input(stored["title"], parent["section"], child["body"])
                 candidates.append(ref | {
                     "title": stored["title"], "section": parent["section"], "parentBody": parent["body"],
-                    "parentFrom": parent["line_from"], "parentTo": parent["line_to"],
+                    "parentFrom": parent["line_from"], "parentTo": parent["line_to"], "parentChildren": parent["children"],
                     "lineFrom": child["line_from"], "lineTo": child["line_to"],
                     "input": text, "hash": input_hash(text),
                 })

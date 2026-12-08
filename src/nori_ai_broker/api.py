@@ -21,14 +21,20 @@ from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, 
 from .conversations import Conversations
 from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool, write_audit
 from .events import EventNotifications, stream_events, validate_cursor
+from .evidence import export_evidence, read_audit, read_source
 from .jobs import JobStore
 from .json_codec import decode_base64url, read_json
 from .registration import RegistrationRevision
+from .review import list_reviews, problem as review_problem, resolve_review, review_detail, submit_feedback
 from .wire import ApiProblem, admission_input, identifier, invalid_input
 
 LOGGER = logging.getLogger(__name__)
 AUTH_MESSAGE = "인증 또는 요청 범위를 확인할 수 없습니다."
 UNAVAILABLE_MESSAGE = "요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요."
+
+
+def _review_path(route):
+    return route.startswith("/v1/answers/") or route == "/v1/reviews" or route.startswith("/v1/reviews/")
 
 
 def _response(problem: ApiProblem) -> Response:
@@ -78,10 +84,13 @@ class IngressAuthentication:
         try:
             service = verify_service(request.headers.getlist("authorization"), self.registration)
             data = await request.body()
+            malformed = False
             try:
                 body = read_json(data) if data else None
             except (ValueError, RecursionError):
-                raise AuthRejected("ACTOR_ASSERTION_MISSING") from None
+                if not _review_path(route):
+                    raise AuthRejected("ACTOR_ASSERTION_MISSING") from None
+                body, malformed = None, True
             actor = verify_actor(
                 assertion_from(request.headers.getlist("x-actor-assertion"), body),
                 service,
@@ -118,6 +127,8 @@ class IngressAuthentication:
         request.state.request_id = request_id
         request.state.actor = actor
         request.state.body = body
+        request.state.body_size = len(data)
+        request.state.body_malformed = malformed
         request.state.route = route
         await self.app(scope, receive, send)
 
@@ -198,6 +209,8 @@ def create_app(
     async def database_problem(request: Request, _: Exception) -> Response:
         request_id = request.state.request_id
         LOGGER.warning("브로커 DB 작업에 실패했습니다", extra={"request_id": str(request_id)})
+        if _review_path(request.state.route):
+            return _response(review_problem(request_id, 503, "REVIEW_UNAVAILABLE"))
         return _response(ApiProblem(
             503, {"message": UNAVAILABLE_MESSAGE, "requestId": str(request_id)}, 1
         ))
@@ -271,6 +284,55 @@ def create_app(
     @app.get("/v1/conversations/{conversation_id}")
     async def read_conversation(request: Request, conversation_id: str):
         return await app.state.conversations.read(request.state.actor, identifier(conversation_id))
+
+    @app.get("/v1/analyses/{job_id}/evidence/{evidence_id}/source")
+    async def evidence_source(request: Request, job_id: str, evidence_id: str):
+        return await read_source(app.state.jobs, request.state.actor, identifier(job_id), evidence_id)
+
+    @app.get("/v1/analyses/{job_id}/blocks/{block_id}/export")
+    async def block_export(request: Request, job_id: str, block_id: str):
+        return await export_evidence(app.state.jobs, request.state.actor, identifier(job_id), block_id)
+
+    @app.get("/v1/audit/jobs/{job_id}")
+    async def audit(request: Request, job_id: str):
+        return await read_audit(app.state.jobs, request.state.actor, identifier(job_id))
+
+    def feedback_id(request, value):
+        try:
+            return identifier(value)
+        except ApiProblem:
+            raise review_problem(request.state.request_id, 404, "NOT_FOUND") from None
+
+    def feedback_body(request):
+        if request.state.body_size > 65536 or request.state.body_malformed:
+            raise review_problem(request.state.request_id)
+        body = request.state.body
+        if isinstance(body, dict):
+            body = {key: value for key, value in body.items() if key != "contextRef"}
+        return body
+
+    @app.put("/v1/answers/{answer_id}/feedback")
+    async def feedback(request: Request, answer_id: str):
+        return await submit_feedback(app.state.jobs, request.state.actor, feedback_id(request, answer_id),
+                                     feedback_body(request), request.state.request_id)
+
+    @app.get("/v1/reviews")
+    async def reviews(request: Request):
+        try:
+            limit = int(request.query_params.get("limit") or "20")
+        except ValueError:
+            raise review_problem(request.state.request_id) from None
+        return await list_reviews(app.state.jobs, request.state.actor, request.query_params.get("state", "OPEN"),
+                                  request.query_params.get("after", ""), limit, cursor_key, request.state.request_id)
+
+    @app.get("/v1/reviews/{id}")
+    async def review(request: Request, id: str):
+        return await review_detail(app.state.jobs, request.state.actor, feedback_id(request, id), request.state.request_id)
+
+    @app.post("/v1/reviews/{id}/resolve")
+    async def resolve(request: Request, id: str):
+        return await resolve_review(app.state.jobs, request.state.actor, feedback_id(request, id),
+                                    feedback_body(request), request.state.request_id)
 
     @app.delete("/v1/conversations/{conversation_id}", status_code=204)
     async def delete_conversation(request: Request, conversation_id: str):

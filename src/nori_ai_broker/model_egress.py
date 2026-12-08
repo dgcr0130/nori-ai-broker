@@ -89,7 +89,7 @@ async def consume_dispatch(pool, approval: Approval, secrets: Secrets) -> dict |
             )
             if job is None:
                 return None
-            if row["input"].get("classification") is True:
+            if row["input"].get("classification") is True or row["input"].get("writing") is True:
                 grant = await one(db, """
                     SELECT 1 FROM broker.workflow_model_approval
                     WHERE call_id = %s AND attempt = %s AND ownership = %s
@@ -253,11 +253,14 @@ async def _send_model(pool, remote, call):
     try:
         result = await invoke_approved_model(profile, ApprovedModelCall(
             call_id=call["call_id"], receive=receive, classification=call["input"].get("classification") is True,
+            writing=call["input"].get("writing") is True,
             items=tuple(payload["body"].get("input", ())),
         ))
         error = None
     except StructuredResponseError as invalid:
         result, error = {"structured": invalid.structured}, "CONTRACT_INVALID"
+        if invalid.diagnostic is not None:
+            result = {"diagnostic": invalid.diagnostic}
     except (OSError, ValueError, httpx.HTTPError, TimeoutError, RecursionError):
         # 송신 승인 이후의 통신 장애는 종료의 증거가 될 수 없습니다.
         result = None

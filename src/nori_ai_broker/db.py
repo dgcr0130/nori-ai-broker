@@ -9,7 +9,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from .registration import RegistrationRevision
 
 DATABASE_ERRORS = (Error, PoolTimeout)
-SCHEMA_VERSION = "0005_knowledge"
+SCHEMA_VERSION = "0006_answers"
 
 
 def database_url() -> str:

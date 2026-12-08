@@ -60,7 +60,9 @@ def test_independent_host_and_document_revocations_close_result_and_history(
             api.run(process_job(api, egress), timeout=30)
             restyled = api.client.get("/v1/analyses/" + changed["jobId"],
                                       headers=current_headers(signer, "reader", DOC_READ)).json()
-            assert restyled["result"]["payload"]["answer"]["citations"] == citations
+            changed_citations = restyled["result"]["payload"]["answer"]["citations"]
+            assert [row["location"] for row in changed_citations] == [row["location"] for row in citations]
+            assert [row["evidenceId"] for row in changed_citations] != [row["evidenceId"] for row in citations]
             assert len([call for call in receiver.accepted if "input" in call["data"]]) == embedded
             allowed = False
             assert read()["resultAccess"] == "DENIED"

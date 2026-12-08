@@ -17,7 +17,6 @@ from .model_gateway import Approval, EgressClient, dispatch, http_client, requeu
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .registration import RegistrationRevision
 from .scheduler import LEASE, current_time, latest_calls, owned_job, promote_waiting, reserve_stages, yield_job
-from .workflow import build_graph
 from langsmith import tracing_context
 
 LOGGER = logging.getLogger(__name__)
@@ -224,7 +223,12 @@ async def run(health: Path) -> None:
         access = AccessDecisionClient(hosts, registration) if registration is not None else None
         jobs = JobStore(pool, access=access)
         client = EgressClient(*settings, remote) if settings else None
-        graph = build_graph(jobs, client) if client else None
+        if client:
+            from .workflow import build_graph
+
+            graph = build_graph(jobs, client)
+        else:
+            graph = None
         running = set()
 
         async def execute(coroutine):

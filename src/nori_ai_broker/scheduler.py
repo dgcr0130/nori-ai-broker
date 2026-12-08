@@ -132,6 +132,13 @@ async def reserve_stages(db, job, config, now):
         if state in {"RESERVED", "CONSUMED", "COMPLETED", "UNCERTAIN", "NOT_SENT"}:
             ready = True
         elif state != "WAITING":
+            if call["stage"] == "answer.write":
+                await retire_call(db, call, now)
+                await db.execute("""
+                    UPDATE broker.job_stage SET state = 'FAILED', result = %s WHERE job_id = %s AND stage = %s
+                    """, (Jsonb({"error": "LLM_UNAVAILABLE"}), job["id"], call["stage"]))
+                ready = True
+                continue
             if call["stage"].startswith("rag.query/"):
                 await retire_call(db, call, now)
                 await db.execute("""

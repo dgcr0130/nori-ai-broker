@@ -203,13 +203,15 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             assert call["digest"] == call["input_digest"] == call["receipt"]["body"]["digest"]
             assert call["digest"] == fingerprint(call["payload"]) and received["raw"] == canonical_json(call["payload"]["body"])
             assert stage(database, accepted["jobId"], "workflow.prepare")["result"]["modelScopes"] == []
-            assert len(receiver.accepted) == 3 and receiver.denied == [] and len(host.calls) == int(tight_budget)
+            assert [call["data"]["response_format"]["json_schema"]["name"] for call in receiver.accepted].count("classification") == 3
+            assert len(receiver.accepted) == 3 + int(tight_budget) and receiver.denied == [] and len(host.calls) == int(tight_budget)
             expire_lease(database.admin, accepted["jobId"])
             api.run(run_job(store, egress), timeout=30)
             assert stage(database, accepted["jobId"], "workflow.gather")["result"]["hasFacts"]
             assert submit(api, signer, body, rights, key=key, conversation=conv) == accepted
             assert api.run(claim_job(store, uuid4())) is None
-            assert len(model_invocations) == len(receiver.accepted) == 3 and len(host.calls) == 1 + int(tight_budget)
+            expected_writing = 1 + int(tight_budget)
+            assert len(model_invocations) == len(receiver.accepted) == 3 + expected_writing and len(host.calls) == 1 + int(tight_budget)
 
             if history_window == 1:
                 submit(api, signer, {"query": "고마워"}, rights, conversation=conv)
@@ -260,8 +262,9 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             expire_lease(database.admin, first["jobId"])
             assert api.run(run_job(store, egress), timeout=30)["id"] == UUID(first["jobId"])
             status = api.client.get("/v1/analyses/" + first["jobId"], headers=current_headers(signer, "reader", permissions)).json()
-            assert status["jobStatus"] == "SUCCEEDED" and status["result"]["payload"] == {}
-            assert len(receiver.accepted) == len(host.calls) == 1
+            assert status["jobStatus"] == "SUCCEEDED"
+            assert "연결됨" in status["result"]["payload"]["answer"]["text"]
+            assert len(receiver.accepted) == 2 and len(host.calls) == 1
             assert host.calls[0]["arguments"] == {"eqp": "ETC_001"}
             assert stage(database, row["id"], "workflow.gather")["result"]["hasFacts"]
             assert submit(api, signer, body, permissions, key=key) == first
@@ -269,7 +272,7 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             followup = submit(api, signer, {"query": "목록으로"}, permissions, conversation=first["conversationId"])
             assert api.run(run_job(store, egress), timeout=30)["id"] == UUID(followup["jobId"])
             assert stage(database, followup["jobId"], "workflow.gather")["result"]["restyled"] == "LIST"
-            assert len(receiver.accepted) == 2 and len(host.calls) == 1
+            assert len(receiver.accepted) == 3 and len(host.calls) == 1
 
 
 @pytest.mark.parametrize("mode, code", [
@@ -367,14 +370,18 @@ def test_history_with_one_revoked_requirement_keeps_only_authorized_reference(
             host.denied_fields.add(("CLN_001", "runtimeState.connectionState"))
             followup = submit(api, signer, {"query": next_question}, rights, conversation=accepted["conversationId"])
             api.run(run_job(api.app.state.jobs, egress), timeout=30)
-            payload = receiver.accepted[-1]["data"]
+            payload = next(call["data"] for call in reversed(receiver.accepted)
+                           if call["data"]["response_format"]["json_schema"]["name"] == "classification")
             prompt = payload["messages"][1]["content"]
             assert "CLN_001" not in prompt and "ETC_001" in prompt
-            assert json.loads(prompt)["history"] == [{"question": None, "answer": None, "references": [
-                {"tag": "target", "kind": "HISTORY", "value": "ETC_001", "type": "EQP", "id": "h1"},
-            ]}]
-            assert len(send_decisions) == 1
-            assert {scope["resourceId"] for scope in send_decisions[0]["scopes"]} == {"ETC_001"}
-            assert send_decisions[0]["inputDigest"] == fingerprint({"path": "/chat/completions", "body": payload})
+            references = [{"tag": "target", "kind": "HISTORY", "value": "ETC_001", "type": "EQP", "id": "h1"}]
+            if revoke_before_commit:
+                # 최초 종결부터 허용된 독립 사실만 저장한 답변은 해당 범위로 다시 참조할 수 있습니다.
+                references.append({"tag": "answer", "kind": "HISTORY", "id": "a1"})
+            assert json.loads(prompt)["history"] == [{"question": None, "answer": None, "references": references}]
+            digest = fingerprint({"path": "/chat/completions", "body": payload})
+            asserted = [decision for decision in send_decisions if decision["inputDigest"] == digest]
+            assert len(asserted) == 1
+            assert {scope["resourceId"] for scope in asserted[0]["scopes"]} == {"ETC_001"}
             assert host.calls[-1]["arguments"] == {"eqp": "ETC_001"}
             assert stage(database, followup["jobId"], "workflow.gather")["result"]["hasFacts"]

@@ -10,7 +10,7 @@ import httpx
 
 from .auth import Actor
 from .json_codec import canonical_json, decode_base64url, read_json
-from .registration import HostRegistration, RegistrationRevision, SHA256
+from .registration import HostRegistration, PERMISSION, RegistrationRevision, SHA256
 
 MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 1024 * 1024
@@ -237,26 +237,85 @@ async def approve_use(client, identity: ExecutionIdentity, purpose: Purpose, bou
     )
 
 
-async def check_read_access(client, actor: Actor, job: dict, purpose: Purpose):
+async def check_read_access(client, actor: Actor, job: dict, purpose: Purpose, *, require_all_sources=False):
     if purpose.uses_delegation or actor.delegation is not None or not actor.assertion or time_ns() >= actor.expires_ns:
         return False
     if (job["owner_system"], job["owner_subject"]) != (actor.system_id, actor.subject):
         return False
     try:
         dependencies = job["result_dependencies"]
-        if (set(dependencies) - {"hostScopes", "documents"} or "hostScopes" not in dependencies
-                or not isinstance(dependencies["hostScopes"], list)):
+        if (not isinstance(dependencies, dict) or set(dependencies) - {"hostScopes", "documents", "sources"}
+                or not isinstance(dependencies.get("hostScopes", []), list)
+                or not isinstance(dependencies.get("documents", []), list)
+                or not source_permissions_allowed(dependencies, actor.permissions, require_all=require_all_sources)):
             return False
-        scopes = [Scope.load(item) for item in dependencies["hostScopes"]]
+        scopes = [Scope.load(item) for item in dependencies.get("hostScopes", [])]
         # 현재 단언의 유효기간 안에서 보고 이전 Job의 위임은 전달하지 않습니다.
         now = datetime.now(UTC)
         expires = min(now + timedelta(seconds=5), datetime.fromtimestamp(actor.expires_ns // 1_000_000_000, UTC)
                       + timedelta(microseconds=(actor.expires_ns % 1_000_000_000) // 1000))
     except (ValueError, AttributeError, TypeError, OverflowError):
         return False
+    alternatives = await active_source_scopes(dependencies, actor.permissions, lambda scope: client.decide(
+        system_id=actor.system_id, subject=actor.subject, job_id=job["id"], revision=job["revision"], purpose=purpose,
+        boundary=uuid4(), attempt=max(job["attempt"], 1), expires=expires, pdg=actor.permission_digest,
+        permissions=actor.permissions, scopes=[scope], assertion=actor.assertion,
+    ), require_all=require_all_sources)
+    if alternatives is None:
+        return False
+    scopes = list(dict.fromkeys(scopes + alternatives))
+    if not scopes:
+        return bool(dependencies.get("sources")) and not dependencies.get("documents")
     checked = await client.decide(
         system_id=actor.system_id, subject=actor.subject, job_id=job["id"], revision=job["revision"],
         purpose=purpose, boundary=uuid4(), attempt=max(job["attempt"], 1), expires=expires,
         pdg=actor.permission_digest, permissions=actor.permissions, scopes=scopes, assertion=actor.assertion,
     )
     return checked.verdict == "ALLOW"
+
+
+def source_permissions_allowed(dependencies, permissions, *, require_all=False):
+    sources = dependencies.get("sources", [])
+    if not isinstance(sources, list):
+        return False
+    for source in sources:
+        if not isinstance(source, dict) or set(source) not in ({"permissions"}, {"permissions", "grants"}):
+            return False
+        required = source["permissions"]
+        if not isinstance(required, list) or any(not isinstance(code, str) or not PERMISSION.fullmatch(code) for code in required):
+            return False
+        if required and (not set(required) <= permissions if require_all else not set(required).intersection(permissions)):
+            return False
+    return True
+
+
+async def active_source_scopes(dependencies, permissions, decide, *, require_all=False):
+    if not source_permissions_allowed(dependencies, permissions, require_all=require_all):
+        return None
+    authorized = []
+    for source in dependencies.get("sources", []):
+        if "grants" not in source:
+            continue
+        grants = source["grants"]
+        if not isinstance(grants, dict) or set(grants) != set(source["permissions"]):
+            return None
+        active = []
+        for code in source["permissions"]:
+            if code not in permissions:
+                continue
+            try:
+                scope = Scope.load(grants[code])
+            except (ValueError, TypeError):
+                return None
+            if scope.required_permissions != {code}:
+                return None
+            if (await decide(scope)).verdict == "ALLOW":
+                active.append(scope)
+                if not require_all:
+                    break
+            elif require_all:
+                return None
+        if not active:
+            return None
+        authorized.extend(active)
+    return authorized

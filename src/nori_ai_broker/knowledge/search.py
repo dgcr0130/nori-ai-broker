@@ -134,9 +134,17 @@ def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=2688):
     if len(queries) > MAX_REQUIREMENTS:
         raise ValueError("문서 라운드의 질의 상한을 확인해 주세요")
     ranked = []
+    location_keys = ("bucket", "objectKey", "revision", "section", "lineFrom", "lineTo")
     for request, vector, candidates, _ in queries:
         try:
-            hits = rank_parents(candidates, request["query"], vector, request["targets"], parent_limit=parent_limit)
+            hints = request.get("reviewHints", {})
+            words = hints.get("words", [])
+            query = " ".join([request["query"], *words])
+            hits = rank_parents(candidates, query, vector, request["targets"], parent_limit=parent_limit)
+            certified = {tuple(location[name] for name in location_keys) for location in hints.get("locations", [])}
+            if certified:
+                preferred = [row for row in candidates if tuple(row[name] for name in location_keys) in certified]
+                hits = list({_parent_key(row): row for row in [*preferred, *hits]}.values())[:parent_limit]
         except (ValueError, TypeError, KeyError):
             hits = None
         ranked.append(hits)
@@ -157,6 +165,11 @@ def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=2688):
     results = []
     for (request, vector, _, _), hits in zip(queries, ranked, strict=True):
         parents = [selected[_parent_key(row)] for row in (hits or []) if _parent_key(row) in selected]
+        hints = request.get("reviewHints", {})
+        preferred = {tuple(location[name] for name in location_keys) for location in hints.get("locations", [])}
+        certified = any(tuple(row[name] for name in location_keys) in preferred for row in parents)
+        search_ok = sufficient(request["query"], request["targets"], parents) or (hints.get("words") and
+            sufficient(" ".join(hints["words"]), request["targets"], parents))
         results.append({"id": request["id"], "parents": parents, "searched": vector is not None,
-                        "failed": hits is None, "sufficient": sufficient(request["query"], request["targets"], parents)})
+                        "failed": hits is None, "sufficient": bool(certified or search_ok)})
     return results

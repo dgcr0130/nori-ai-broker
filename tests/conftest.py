@@ -132,7 +132,9 @@ def database():
                 broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call, broker.host_query,
                 broker.workflow_model_approval, broker.rag_model_approval, broker.rag_job_index,
                 broker.rag_runtime_switch, broker.rag_ingest, broker.rag_input, broker.rag_vector,
-                broker.rag_index, broker.rag_document, broker.rag_rejection, broker.rag_object, broker.rag_state
+                broker.rag_index, broker.rag_document, broker.rag_rejection, broker.rag_object, broker.rag_state,
+                broker.answer_snapshot, broker.answer_diagnostic, broker.answer_feedback,
+                broker.answer_review, broker.answer_review_artifact
             RESTART IDENTITY
         """)
         db.execute('DELETE FROM broker.runtime_revision')
@@ -408,7 +410,13 @@ class ModelReceiver:
                         "duplicate_json": '{"decision":"first","decision":"confirmed"}',
                         "markdown_json": '```json\n{"decision":"confirmed"}\n```',
                     }.get(mode, '{"decision":"confirmed"}')
-                    if receiver.structured is not None and mode == "valid":
+                    schema = data["response_format"]["json_schema"]
+                    if mode == "valid" and schema["name"] == "writing" and "sentences" in schema["schema"]["properties"]:
+                        facts = json.loads(data["messages"][-1]["content"])["facts"]
+                        content = canonical({"sentences": [{"text": fact["text"], "requirement": fact["requirement"],
+                            "claims": [fact["claim"]], "citations": fact.get("citations", [fact["number"]])}
+                            for fact in facts]}).decode("utf-8")
+                    elif receiver.structured is not None and mode == "valid":
                         content = canonical(receiver.structured(data)).decode("utf-8")
                     value = {
                         "model": data["model"],
@@ -511,6 +519,8 @@ class ModelReceiver:
                         embedding={"weights": "a" * 64, "tokenizer": "test-tokenizer", "pooling": "cls",
                                    "normalize": True, "preprocessing": "fixed-v1", "dimensions": 2},
                     )
+                if role == "writing":
+                    profile.update(input_tokens=8192, evidence_tokens=7000, context_tokens=8320)
                 profiles[f"{name}-{role}"] = profile
         return {
             "revision": "phase2-" + secrets.token_hex(6), "registration_revision": registration.revision,

@@ -23,6 +23,7 @@ class ApprovedModelCall:
     call_id: UUID
     receive: Callable[[], Awaitable[bytes]] = field(repr=False)
     classification: bool = False
+    writing: bool = False
     items: tuple[str, ...] = field(default=(), repr=False)
 
 
@@ -50,6 +51,9 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
                             and path[2] == "resumeNeedId" and is_requirement_id(value)):
                         # 현재 Job에 결속된 참조인지 여부는 다음 계획 단계가 확인합니다.
                         return value
+                    if (valid and len(path) == 3 and path[0] == "sentences" and type(path[1]) is int
+                            and path[2] == "requirement" and is_requirement_id(value)):
+                        return value
                     return mask_text(value)
                 if isinstance(value, list):
                     return [masked(item, (*path, index)) for index, item in enumerate(value)]
@@ -72,27 +76,35 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
     @staticmethod
     def prepare(profile: ModelProfile, data: dict) -> tuple[str, dict, int]:
         classification = data.get("classification") is True
+        writing = data.get("writing") is True
+        prompt = profile.prompt
+        if writing:
+            from .answers import WRITING_PROMPT
+
+            if profile.role != "writing" or classification:
+                raise ModelInputError("등록한 작성 역할이 필요합니다")
+            prompt += f"\n\n{WRITING_PROMPT}"
         if classification and profile.role != "classification":
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - {
-            "text", "evidence", *({"classification"} if classification else set()),
+            "text", "evidence", *({"classification"} if classification else set()), *({"writing"} if writing else set()),
         }:
             raise ModelInputError("모델 입력을 확인해 주세요")
-        if len(evidence.encode("utf-8")) > profile.evidence_tokens:
+        if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
         content = text if not evidence else f"{text}\n\n{evidence}"
         # 등록 증거가 확인한 UTF-8 바이트 상한과 템플릿 특수 토큰 최대치를 적용합니다.
-        bound = len((profile.prompt + content).encode("utf-8")) + profile.template_token_overhead
+        bound = len((prompt + content).encode("utf-8")) + profile.template_token_overhead
         if bound > profile.input_tokens:
             raise ModelInputError("모델 입력 토큰 한도를 넘었습니다")
         body = {
             "model": profile.model, "stream": False, "n": 1,
-            "messages": convert_to_openai_messages([SystemMessage(content=profile.prompt), HumanMessage(content=content)]),
+            "messages": convert_to_openai_messages([SystemMessage(content=prompt), HumanMessage(content=content)]),
             "max_completion_tokens": profile.output_tokens,
             "chat_template_kwargs": {"enable_thinking": profile.thinking},
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": profile.role, "strict": True, "schema": profile._schema(classification),
+                "name": profile.role, "strict": True, "schema": profile._schema(classification, writing),
             }},
         }
         if profile.thinking:
@@ -100,16 +112,27 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         return "/chat/completions", body, bound
 
     @staticmethod
-    def parse(profile: ModelProfile, raw: bytes, *, classification=False, call_id: UUID | None = None) -> dict:
+    def parse(profile: ModelProfile, raw: bytes, *, classification=False, writing=False, call_id: UUID | None = None) -> dict:
+        diagnostic = {"reason": "RESPONSE_ENVELOPE"}
         try:
             result = read_json(raw)
             if not isinstance(result, dict) or result["model"] != profile.model:
                 raise ValueError
             usage, choices = result["usage"], result["choices"]
-            if not isinstance(choices, list) or len(choices) != 1 or choices[0]["finish_reason"] != "stop":
+            if not isinstance(choices, list) or len(choices) != 1:
                 raise ValueError
             message = choices[0]["message"]
             if message["role"] != "assistant" or message.get("tool_calls") or message.get("refusal"):
+                raise ValueError
+            content = message["content"]
+            if not isinstance(content, str) or re.search(r"<\s*/?\s*(?:think|reasoning)\s*>", content, re.I):
+                raise ValueError
+            if writing:
+                from .wire import mask_text
+
+                diagnostic["text"] = mask_text(content)[:4000].replace("\0", "")
+            if choices[0]["finish_reason"] != "stop":
+                diagnostic["reason"] = "OUTPUT_TRUNCATED" if choices[0]["finish_reason"] == "length" else "RESPONSE_ENVELOPE"
                 raise ValueError
             input_tokens, output_tokens = usage["prompt_tokens"], usage["completion_tokens"]
             if (
@@ -126,16 +149,21 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
                     or not 0 < thought_tokens <= min(profile.reasoning_tokens, output_tokens)
                 ):
                     raise ValueError
-            content = message["content"]
-            if not isinstance(content, str) or re.search(r"<\s*/?\s*(?:think|reasoning)\s*>", content, re.I):
-                raise ValueError
         except RESPONSE_EXCEPTIONS:
+            if writing:
+                raise StructuredResponseError(diagnostic=diagnostic) from None
             raise ModelResponseError(RESPONSE_ERROR) from None
         message = AIMessage(content=content, id=str(call_id) if call_id is not None else None)
         parser = StrictChatOutputParser(
-            response_schema=profile._schema(classification), classification=bool(classification),
+            response_schema=profile._schema(classification, writing), classification=bool(classification or writing),
         )
-        return parser.parse_result([ChatGeneration(message=message)])
+        try:
+            return parser.parse_result([ChatGeneration(message=message)])
+        except StructuredResponseError as failure:
+            if writing:
+                diagnostic["reason"] = "OUTPUT_SCHEMA" if failure.structured is not None else "OUTPUT_JSON"
+                raise StructuredResponseError(diagnostic=diagnostic) from None
+            raise
 
     def invoke(self, input: ApprovedModelCall, config: RunnableConfig | None = None) -> dict:
         raise NotImplementedError("모델 호출은 전용 집행기에서 비동기로 실행합니다")
@@ -143,7 +171,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
     async def ainvoke(self, input: ApprovedModelCall, config: RunnableConfig | None = None) -> dict:
         # Runnable 콜백이나 파서 invoke에 승인 입력과 응답을 전달하지 않습니다.
         raw = await input.receive()
-        return self.parse(self.profile, raw, classification=input.classification, call_id=input.call_id)
+        return self.parse(self.profile, raw, classification=input.classification, writing=input.writing, call_id=input.call_id)
 
 
 class LangChainEmbeddings(Embeddings):

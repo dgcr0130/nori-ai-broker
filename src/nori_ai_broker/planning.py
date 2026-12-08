@@ -479,6 +479,11 @@ def build_requirements(result, question, registration, references, blocked_types
             continue
         left, right = spec["clause"] if spec else (0, len(question))
         clause = question[left:right]
+        requested_span = need.span.text(question)
+        extremum = [name for name, pattern in (("LATEST", LAST), ("EARLIEST", FIRST)) if pattern.search(requested_span)]
+        if len(extremum) == 1 and any(rule.outputs[output].kind == "instant" and extremum[0] in rule.outputs[output].selectors
+                                     for output in item["outputs"]):
+            item["displaySelector"] = extremum[0]
         time_matches = [match for match in times if left <= match.start() and match.end() <= right]
         special = {"DIFFERENCE": DIFFERENCE, "COMPARE": COMPARE, "SUM": SUM}
         operation = next((name for name, pattern in special.items() if name in rule.operations and pattern.search(clause)), None)

@@ -30,9 +30,10 @@ class ModelResponseError(ValueError):
 
 
 class StructuredResponseError(ValueError):
-    def __init__(self, structured=None):
+    def __init__(self, structured=None, diagnostic=None):
         super().__init__("구조화 분류 응답 계약을 충족하지 않습니다")
         self.structured = structured
+        self.diagnostic = diagnostic
 
 
 class Configuration(BaseModel):
@@ -170,10 +171,13 @@ class ModelProfile(Configuration):
         adapter = LangChainEmbeddings if self.embedding else LangChainChatModel
         return adapter.prepare(self, data)
 
-    def _schema(self, classification):
+    def _schema(self, classification, writing=False):
         if classification:
             from .classification import CLASSIFICATION_SCHEMA
             return CLASSIFICATION_SCHEMA
+        if writing:
+            from .answers import WRITING_SCHEMA
+            return WRITING_SCHEMA
         return self.output_schema
 
     def parse(self, raw: bytes, items: int = 1, *, classification=False) -> dict:

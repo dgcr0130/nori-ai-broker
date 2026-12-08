@@ -46,6 +46,7 @@
           ],
           "evidence": "row",
           "description": "마지막 관측 연결 상태",
+          "displayValues": {"ONLINE": "연결됨", "OFFLINE": "연결 끊김"},
           "matches": []
         }
       }

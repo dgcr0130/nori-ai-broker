@@ -111,7 +111,10 @@ async def advance_round(store, job, number, requests):
         if not areas:
             results[identifier] = {"error": "DENIED"}
             continue
-        ready.append((request, stage["result"], areas, grants))
+        from ..review import search_hints
+
+        hints = await search_hints(store, job, request["query"], request["tools"])
+        ready.append((request | {"reviewHints": hints}, stage["result"], areas, grants))
 
     identity = ExecutionIdentity.from_job(job)
     candidates = []
@@ -145,8 +148,9 @@ async def advance_round(store, job, number, requests):
                 if match["failed"]:
                     results[request["id"]] = {"error": "RAG_UNAVAILABLE"}
                     continue
+                hints = request["reviewHints"]
                 if not await references_current(db, identity.system_id,
-                                                [reference(row) for row in match["parents"]], identity.permissions):
+                        [reference(row) for row in match["parents"]] + hints["documents"], identity.permissions):
                     results[request["id"]] = {"error": "DENIED"}
                     continue
                 parents = []
@@ -156,6 +160,8 @@ async def advance_round(store, job, number, requests):
                     parents.append(reference(row) | {
                         "title": row["title"], "section": row["section"], "lineFrom": row["parentFrom"],
                         "lineTo": row["parentTo"], "body": row["parentBody"], "scope": source,
+                        "children": row["parentChildren"],
+                        "reviewDocuments": hints["documents"], "reviewScopes": hints["scopes"],
                     })
                 results[request["id"]] = {"error": None if match["sufficient"] else "RAG_INSUFFICIENT", "parents": parents}
         metrics = {
@@ -178,7 +184,7 @@ async def advance_round(store, job, number, requests):
 
 
 async def authorize_query(store, job, stage, approval, generation, timeout):
-    from ..execution import _current, _stage
+    from ..execution import _current, _stage, current_source_scopes
 
     try:
         number, position = (int(part) for part in stage.removeprefix(QUERY_PREFIX).split("/"))
@@ -192,7 +198,10 @@ async def authorize_query(store, job, stage, approval, generation, timeout):
     areas, grants = await _permitted_sources(store, job, request["tools"], request["scopes"], request["dependencies"])
     if not areas:
         return False
-    scopes = list(dict.fromkeys([*_stored_scopes(grants.values()), *_stored_scopes(request["scopes"])]))
+    alternatives = await current_source_scopes(store, job, request.get("sourceGrants", []), Purpose.QUERY_RESULT)
+    if alternatives is None:
+        return False
+    scopes = list(dict.fromkeys([*_stored_scopes(grants.values()), *_stored_scopes(request["scopes"]), *alternatives]))
     identity = ExecutionIdentity.from_job(job)
     try:
         expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
@@ -283,15 +292,15 @@ def observation_request(item, rule, record):
 def supplemental_result(result, observation_scopes=()):
     error = "RAG_DENIED" if result["error"] == "DENIED" else result["error"]
     parents = result.get("parents", []) if not error else []
-    return {"error": error, "parents": parents, "documents": [reference(row) for row in parents],
-            "scopes": list({Scope.load(scope): scope for scope in
-                            [*observation_scopes, *(row["scope"] for row in parents)]}.values()) if parents else []}
+    return {"error": error, "parents": parents,
+            "documents": [ref for row in parents for ref in [reference(row), *row.get("reviewDocuments", [])]],
+            "scopes": list({Scope.load(scope): scope for scope in [*observation_scopes,
+                            *(scope for row in parents for scope in [row["scope"], *row.get("reviewScopes", [])])]
+                            }.values()) if parents else []}
 
 
 def _document_values(rule, item, parents):
-    from ..execution import _time
-
-    scopes = list({Scope.load(row["scope"]): row["scope"] for row in parents}.values())
+    scopes = list({Scope.load(scope): scope for row in parents for scope in [row["scope"], *row.get("reviewScopes", [])]}.values())
     found = {}
     for name in item["outputs"]:
         output = rule.outputs[name]
@@ -299,43 +308,56 @@ def _document_values(rule, item, parents):
             continue
         values = []
         for parent in parents:
-            if output.path is None:
-                matches = [parent["body"]] if output.kind == "string" and output.cardinality == "multiple" else []
-            else:
-                matches = [cell.partition("=")[2] for line in parent["body"].splitlines() for cell in line.split(" | ")
-                           if cell.partition("=")[0] == output.path and cell.partition("=")[2].strip()]
-            for value in matches:
-                if output.kind == "integer":
-                    if not value.isascii() or not value.isdecimal():
+            children = parent.get("children", [])
+            for child in children:
+                cells = [cell.partition("=") for line in child["body"].splitlines() for cell in line.split(" | ")]
+                matches = ([value for name, separator, value in cells if name == output.path and separator and value.strip()]
+                           if output.path else [child["body"]] if output.kind == "string"
+                           and output.cardinality == "multiple" else [])
+                for raw in matches:
+                    value = _normalize_document_value(raw, output.kind)
+                    if value is None:
                         continue
-                    value = int(value)
-                elif output.kind == "boolean":
-                    if value not in {"true", "false"}:
-                        continue
-                    value = value == "true"
-                elif output.kind == "instant":
-                    try:
-                        _time(value, UTC)
-                    except (ValueError, TypeError):
-                        continue
-                elif output.kind != "string":
-                    continue
-                values.append({"value": value, "row": None, "scopes": [parent["scope"]],
-                               "documents": [reference(parent)]})
+                    values.append({"value": value, "row": None, "scopes": [parent["scope"]] + parent.get("reviewScopes", []),
+                                   "documents": [reference(parent)] + parent.get("reviewDocuments", []), "field": output.path,
+                                   "record": {"title": parent["title"], "section": parent["section"],
+                                              "lineFrom": child["line_from"], "lineTo": child["line_to"],
+                                              "body": child["body"]}})
         if output.cardinality == "single" and len({value["value"] for value in values}) != 1:
             continue
         if output.cardinality == "single" and values:
             first = values[0]
-            values = [first | {"documents": [reference(parent) for parent in parents], "scopes": scopes}]
+            values = [first | {"documents": list({tuple(sorted(ref.items())): ref
+                                                  for value in values for ref in value["documents"]}.values()),
+                               "scopes": list({Scope.load(scope): scope for value in values
+                                               for scope in value["scopes"]}.values())}]
         if values:
             found[name] = {"values": values, "unit": output.unit, "kind": output.kind,
-                           "complete": True, "source": rule.source, "target": None, "period": None,
+                           "complete": True, "source": rule.source, "target": None, "period": None, "label": output.description,
                            "completeScopes": scopes}
     return found, scopes
 
 
+def _normalize_document_value(value, kind):
+    from ..execution import _time
+
+    if kind == "integer":
+        return int(value) if value.isascii() and value.isdecimal() else None
+    if kind == "boolean":
+        return value == "true" if value in {"true", "false"} else None
+    if kind == "instant":
+        try:
+            _time(value, UTC)
+        except (ValueError, TypeError):
+            return None
+    return value if kind in {"string", "instant"} else None
+
+
 def document_result(job, rule, item, result):
     error = item.get("error") or result.get("error")
+    source_permissions = rule.source_permissions if rule else ()
+    if source_permissions and not set(source_permissions).intersection(job["permission_codes"]):
+        error = "DENIED"
     clarification = (["outputs"] if item["missingOutputs"] else
                      ["target"] if error == "RESOURCE_NOT_FOUND" else
                      ["period"] if error == "TIME_WINDOW_REQUIRED" else
@@ -350,11 +372,11 @@ def document_result(job, rule, item, result):
     return {"id": item["id"], "intent": item["intent"], "revision": job["revision"], "inputs": [operand],
             "facts": facts, "requested": item["outputs"] + item["missingOutputs"], "scopes": scopes, "error": error,
             "clarification": clarification, "operation": None,
-            "documents": [reference(row) for row in parents], "parents": parents}
+            "documents": [ref for row in parents for ref in [reference(row), *row.get("reviewDocuments", [])]], "parents": parents}
 
 
 async def gather_documents(store, job, registration, planned, question, drive, registered_document_tools):
-    from ..execution import _execute_need
+    from ..execution import _execute_need, current_source_scopes, registered_sources
 
     completed = {}
     pending = {idx: item for idx, item in enumerate(planned["requirements"])}
@@ -408,6 +430,16 @@ async def gather_documents(store, job, registration, planned, question, drive, r
         if number < min(2, planned["searchRounds"]):
             for idx, item in sorted(document_items.items()):
                 rule = registration.intents[item["intent"]]
+                grants = registered_sources(store, job, rule)
+                if grants and await current_source_scopes(store, job, grants, Purpose.QUERY_RESULT) is None:
+                    if idx in optional:
+                        completed[idx]["supplement"] = supplemental_result({"error": "DENIED"})
+                        del optional[idx]
+                    else:
+                        completed[idx] = document_result(job, rule, item, {"error": "DENIED"})
+                        pending.pop(idx, None)
+                        insufficient.pop(idx, None)
+                    continue
                 if idx in optional:
                     request = optional[idx][1]
                     if idx in attempted_optional:
@@ -421,7 +453,7 @@ async def gather_documents(store, job, registration, planned, question, drive, r
                     pending.pop(idx, None)
                     insufficient.pop(idx, None)
                 elif len(requested) < MAX_REQUIREMENTS and request["query"]:
-                    requested.append(request)
+                    requested.append(request | {"sourceGrants": grants} if grants else request)
                     selected[idx] = item
         if not requested:
             for idx, item in document_items.items():
@@ -466,7 +498,7 @@ async def gather_documents(store, job, registration, planned, question, drive, r
                 if result["error"] != "RAG_INSUFFICIENT" or number >= min(2, planned["searchRounds"]):
                     del optional[idx]
                 continue
-            completed[idx] = document_result(job, rule, item, result)
+            completed[idx] = document_result(job, rule, item, result) | {"sources": registered_sources(store, job, rule)}
             pending.pop(idx, None)
             insufficient.pop(idx, None)
             if result["error"] == "RAG_INSUFFICIENT" and number < min(2, planned["searchRounds"]):

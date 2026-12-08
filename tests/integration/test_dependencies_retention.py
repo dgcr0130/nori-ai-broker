@@ -76,11 +76,15 @@ def test_retention_positive_or_blocks_dependent_transmission_and_keeps_independe
             plan = stage(database, accepted["jobId"], "workflow.plan")
             assert plan["state"] == "CONFIRMED", plan["result"]
             gathered = stage(database, accepted["jobId"], "workflow.gather")["result"]
-            assert len(receiver.accepted) == 1
+            assert [call["data"]["response_format"]["json_schema"]["name"] for call in receiver.accepted] == ["classification", "writing"]
             if is_header:
                 assert len(host.calls) == 2 and host.calls[0]["arguments"] == {"resource": equipment, "from": START, "to": INITIAL_END}
                 assert host.calls[1]["arguments"] == {"resource": equipment, "from": LATEST, "to": INITIAL_END}
                 assert gathered["requirements"][1]["inputs"][0]["bindings"]["from"]["row"] == "comm:2"
+                writing = json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])["facts"]
+                times = [fact for fact in writing if fact["requirement"] == gathered["requirements"][0]["id"]]
+                assert len(times) == 1 and times[0]["claim"]["value"] == LATEST
+                assert "마지막" in times[0]["text"]
             else:
                 assert sorted(call["toolId"] for call in host.calls) == sorted([comm, independent])
                 assert gathered["requirements"][1]["inputs"][0]["status"] == "DEPENDENCY_UNVERIFIED"

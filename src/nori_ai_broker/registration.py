@@ -49,6 +49,7 @@ class OutputRule:
     evidence: str
     description: str
     matches: tuple[str, ...]
+    display_values: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,9 @@ class IntentRule:
     optional_document: str | None = None
     supplemental_tool: str | None = None
     conditions: tuple[ConditionRule, ...] = ()
+    source_permissions: tuple[str, ...] = ()
+    relation_fields: Mapping[str, str] = field(default_factory=dict)
+    source_grants: Mapping[str, tuple[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -169,7 +173,9 @@ def _workflow(path: Path, host: HostRegistration | None):
     for intent_id, item in raw["intents"].items():
         if not isinstance(item, dict):
             raise ValueError
-        _keys({name: value for name, value in item.items() if name not in {"optionalDocument", "supplementalTool", "conditions"}},
+        _keys({name: value for name, value in item.items() if name not in {
+            "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
+        }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
         if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", intent_id)
@@ -199,8 +205,34 @@ def _workflow(path: Path, host: HostRegistration | None):
         if not isinstance(item["outputs"], dict) or not item["outputs"]:
             raise ValueError
         schema = dict(entry.split(":") for entry in contract.output_schema.split(",") if ":" in entry)
+        source_permissions = _strings(item.get("sourcePermissions", []))
+        if len(source_permissions) > 64 or any(not PERMISSION.fullmatch(code) for code in source_permissions):
+            raise ValueError
+        source_grants = item.get("sourceGrants", {})
+        if not isinstance(source_grants, dict) or set(source_grants) != set(source_permissions):
+            raise ValueError
+        grants = {}
+        for code, grant in source_grants.items():
+            _keys(grant, "tool resource")
+            tool_id, resource = grant["tool"], grant["resource"]
+            policy = host.tools.get(tool_id)
+            if (not policy or not policy.enabled or policy.required_permissions != {code}
+                    or not isinstance(resource, str) or not 0 < len(resource) <= 256
+                    or any(ord(char) < 32 or ord(char) == 127 for char in resource)):
+                raise ValueError
+            grants[code] = tool_id, resource
+        relation_fields = item.get("relationFields", {})
+        if relation_fields or not isinstance(relation_fields, dict):
+            _keys(relation_fields, "incident target observation time causeObservation")
+            if (tool is None or action != "INVESTIGATE" or len(set(relation_fields.values())) != len(relation_fields)
+                    or any(schema.get(path_name) != ("instant" if key == "time" else "string")
+                           for key, path_name in relation_fields.items())):
+                raise ValueError
         for output_id, output in item["outputs"].items():
-            _keys(output, "path kind unit cardinality selectors evidence description matches")
+            if not isinstance(output, dict):
+                raise ValueError
+            _keys({name: value for name, value in output.items() if name != "displayValues"},
+                  "path kind unit cardinality selectors evidence description matches")
             kind, evidence, path_ = output["kind"], output["evidence"], output["path"]
             selectors = _strings(output["selectors"], {"ONLY", "EARLIEST", "LATEST"})
             if (kind not in {"string", "instant", "integer", "boolean", "strings"}
@@ -211,8 +243,14 @@ def _workflow(path: Path, host: HostRegistration | None):
                     or {"EARLIEST", "LATEST"} & set(selectors) and (kind != "instant" or evidence != "complete")):
                 raise ValueError
             _strings([output_id, output["description"], output["unit"]])
+            display_values = output.get("displayValues", {})
+            if (not isinstance(display_values, dict) or len(display_values) > 64 or display_values and kind != "string"
+                    or any(not isinstance(label, str) or not label.strip() or len(label) > 128
+                           or "\n" in label or "\r" in label or mask_text(label) != label for label in display_values.values())):
+                raise ValueError
             outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
-                                           frozenset(selectors), evidence, output["description"], _patterns(output["matches"]))
+                                           frozenset(selectors), evidence, output["description"], _patterns(output["matches"]),
+                                           MappingProxyType(display_values))
         _strings([item["description"], item["source"]])
         conditions = []
         raw_conditions = item.get("conditions", [])
@@ -230,7 +268,8 @@ def _workflow(path: Path, host: HostRegistration | None):
             frozenset(_strings(item["operations"], {"COMPARE", "SUM", "DIFFERENCE"})),
             _patterns(item["matches"]), tool, document, item["source"], argument,
             _limit(item["maxMinutes"], 527040), _limit(item["maxOffset"], 10080, 0), MappingProxyType(outputs),
-            optional_document, supplemental, tuple(conditions),
+            optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
+            MappingProxyType(grants),
         )
     for intent in intents.values():
         for condition in intent.conditions:

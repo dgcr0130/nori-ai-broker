@@ -504,7 +504,8 @@ def test_header_postgres_proxy_browser_and_current_permissions(
                 assert sent.status_code == 202
                 job_id = UUID(sent.json()["jobId"])
                 assert api.run(run_job(store, egress), timeout=30)["id"] == job_id
-                assert len(receiver.accepted) == before + 1
+                submitted = receiver.accepted[before:]
+                assert [entry["data"]["response_format"]["json_schema"]["name"] for entry in submitted] == ["classification", "writing"]
                 found = stage(database, job_id, "workflow.gather")["result"]
                 source, dependent = found["requirements"]
                 assert source["facts"]["occurredAt"]["complete"]
@@ -516,6 +517,11 @@ def test_header_postgres_proxy_browser_and_current_permissions(
                 assert following["input"]["tool"] == tool
                 assert following["input"]["arguments"] == expected_bounds
                 assert following["result"]["items"][0]["ref"] == ("dlq:1" if dlq else "comm:2")
+                public = client.get(frontend + f"/prefix/api/ai/v1/analyses/{job_id}", headers=auth).json()["result"]
+                answer = public["payload"]["answer"]
+                assert public["status"] == "SUCCESS" and answer["citations"]
+                assert any("마지막" in sentence["text"] and LATEST in sentence["text"] for sentence in answer["sentences"])
+                assert not any("09:15:00Z" in sentence["text"] for sentence in answer["sentences"])
                 approved = header_db.execute("""
                     SELECT a.scopes FROM header_ai_approval a JOIN header_ai_consumption c USING (decision_id)
                     WHERE job_id = %s AND purpose = 'QUERY_SEND'

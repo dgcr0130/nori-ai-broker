@@ -20,6 +20,7 @@ DATA_STATES = {"SUCCESS", "EMPTY", "PARTIAL", "STALE", "CONFLICT"}
 OTHER_STATES = {"OUT_OF_RETENTION", "UNSUPPORTED"}
 ENVELOPE = {"version", "systemId", "jobId", "toolId", "status", "observedAt", "data",
             "missingFields", "warnings", "retentionMeta", "errorCode"}
+CANONICAL_ROW = re.compile(r"(?:[A-Za-z][A-Za-z0-9_-]{0,63}:){1,4}[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -31,12 +32,13 @@ class QueryResult:
     remote_unknown: bool = False
     warnings: tuple[str, ...] = ()
     missing_fields: tuple[str, ...] = ()
+    observed_at: str | None = None
 
     def stored(self):
         return {"status": self.status, "items": list(self.items),
                 "scopes": [scope.stored() for scope in self.dependencies], "retention": self.retention,
                 "warnings": list(self.warnings), "missingFields": list(self.missing_fields),
-                "remoteUnknown": self.remote_unknown}
+                "remoteUnknown": self.remote_unknown, "observedAt": self.observed_at}
 
 
 class _Stopped(Exception):
@@ -203,7 +205,7 @@ class Protocol1Client:
             return QueryResult("DENIED" if current.verdict == "DENY" else "SOURCE_UNAVAILABLE")
         if not result.dependencies:
             return QueryResult(result.status, dependencies=(resource,), retention=result.retention,
-                               warnings=result.warnings, missing_fields=result.missing_fields)
+                               warnings=result.warnings, missing_fields=result.missing_fields, observed_at=result.observed_at)
         if len(result.dependencies) <= 256:
             combined = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(),
                                          list(result.dependencies), expires=deadline)
@@ -226,7 +228,7 @@ class Protocol1Client:
                 items.append({"ref": item["ref"], "values": projection})
         return QueryResult("PARTIAL" if items else "DENIED", tuple(items),
                            tuple(scope for scope in result.dependencies if scope in allowed), result.retention,
-                           warnings=result.warnings, missing_fields=result.missing_fields)
+                           warnings=result.warnings, missing_fields=result.missing_fields, observed_at=result.observed_at)
 
 
 async def _credential_live(db, host):
@@ -288,7 +290,8 @@ def _response(response, identity, tool_id, contract, resource, deadline):
     if outcome in OTHER_STATES:
         if data is not None:
             raise ValueError
-        return QueryResult(outcome, retention=retention, warnings=tuple(warnings), missing_fields=tuple(missing))
+        return QueryResult(outcome, retention=retention, warnings=tuple(warnings), missing_fields=tuple(missing),
+                           observed_at=envelope["observedAt"])
     if not isinstance(data, dict) or data.keys() != {"items"} or not isinstance(data["items"], list) or len(data["items"]) > 100:
         raise ValueError
     if outcome == "SUCCESS" and (not data["items"] or missing or any(retention.values())):
@@ -299,6 +302,7 @@ def _response(response, identity, tool_id, contract, resource, deadline):
     items = []
     scopes = []
     seen = set()
+    fields_omitted = 0
     for item in data["items"]:
         if not isinstance(item, dict) or item.keys() != {"ref", "text", "values"}:
             raise ValueError
@@ -308,13 +312,18 @@ def _response(response, identity, tool_id, contract, resource, deadline):
         if not isinstance(item["text"], str) or not 0 < len(item["text"]) <= 4000:
             raise ValueError
         fields = _flatten(item["values"])
-        if not fields or not _typed(fields, schema):
+        if not fields or not fields.keys() <= schema.keys():
+            raise ValueError
+        absent = {name for name in fields if outcome == "PARTIAL" and (name in missing or name.rsplit(".", 1)[-1] in missing)}
+        fields_omitted += len(absent)
+        fields = {name: value for name, value in fields.items() if name not in absent}
+        if not _typed(fields, schema):
             raise ValueError
         projected = {}
-        if mask_text(ref) != ref:
+        if mask_text(ref) != ref and not CANONICAL_ROW.fullmatch(ref):
             continue
         for name, value in fields.items():
-            if (isinstance(value, str) and mask_text(value) != value
+            if (isinstance(value, str) and schema[name] != "instant" and mask_text(value) != value
                     or isinstance(value, list) and any(mask_text(part) != part for part in value)):
                 continue
             _put(projected, name, value)
@@ -323,11 +332,11 @@ def _response(response, identity, tool_id, contract, resource, deadline):
         if projected:
             items.append({"ref": ref, "values": projected})
         seen.add(ref)
-    if len(items) != len(data["items"]) or sum(len(_flatten(item["values"])) for item in items) != sum(
+    if sum(len(_flatten(item["values"])) for item in items) + fields_omitted != sum(
             len(_flatten(item["values"])) for item in data["items"]):
         outcome = "PARTIAL" if items else "DENIED"
     return QueryResult(outcome, tuple(items), tuple(scopes), retention,
-                       warnings=tuple(warnings), missing_fields=tuple(missing))
+                       warnings=tuple(warnings), missing_fields=tuple(missing), observed_at=envelope["observedAt"])
 
 
 def _fields(schema):

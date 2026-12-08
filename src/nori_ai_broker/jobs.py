@@ -7,8 +7,11 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from .auth import Actor
-from .authorization import AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, check_read_access
-from .host import Protocol1Client, _credential_live
+from .authorization import (
+    AccessDecisionClient, ExecutionIdentity, Purpose, Scope, active_source_scopes, approve_use, check_read_access,
+)
+from .host import CANONICAL_ROW, Protocol1Client, _credential_live, _instant
+from .model_contract import fingerprint
 from .knowledge.index import references_current
 from .registration import RegistrationRevision, SHA256
 from .runtime import effective_runtime, lock_gate, one
@@ -64,11 +67,14 @@ def _confirm_masked(value: object) -> None:
             _confirm_masked(item)
 
 
-def _confirm_document_metadata(items, references):
+def _confirm_document_metadata(items, references, scopes=()):
     if not isinstance(items, list):
         _confirm_masked(items)
         return
     for item in items:
+        if isinstance(item, dict) and item.get("sourceType") == "SYSTEM":
+            _confirm_system_metadata(item, scopes)
+            continue
         if not isinstance(item, dict) or item.get("sourceType") != "DOCUMENT":
             _confirm_masked(item)
             continue
@@ -88,6 +94,27 @@ def _confirm_document_metadata(items, references):
         _confirm_masked({key: value for key, value in location.items() if key != "revision"})
 
 
+def _confirm_system_metadata(item, scopes):
+    location = item.get("location")
+    if not isinstance(location, dict):
+        _confirm_masked(item)
+        return
+    row_key = "ref" if "ref" in location else "rowId"
+    row = location.get(row_key)
+    fields = location.get("fields") if "fields" in location else [location.get("field")]
+    # 불변 해시는 표시 문자열과 달리 원천 행·필드 권한에 결속된 키입니다.
+    bound = isinstance(fields, list) and any(scope.get("toolId") == location.get("toolId")
+            and (row == "aggregate" or scope.get("rowId") == row and scope.get("fieldId") in fields) for scope in scopes)
+    structured = set()
+    if bound and isinstance(row, str) and CANONICAL_ROW.fullmatch(row):
+        structured.add(row_key)
+    if bound and "observedAt" in location:
+        _instant(location["observedAt"])
+        structured.add("observedAt")
+    _confirm_masked({key: value for key, value in item.items() if key != "location"})
+    _confirm_masked({key: value for key, value in location.items() if key not in structured})
+
+
 def _confirm_requirement_ids(items):
     if not isinstance(items, list):
         _confirm_masked(items)
@@ -102,13 +129,13 @@ def _confirm_requirement_ids(items):
         _confirm_masked({key: field for key, field in item.items() if key != "id"})
 
 
-def _confirm_payload(payload, references):
+def _confirm_payload(payload, references, scopes):
     for key, value in payload.items():
         if key == "answer" and isinstance(value, dict):
-            _confirm_document_metadata(value.get("citations"), references)
+            _confirm_document_metadata(value.get("citations"), references, scopes)
             _confirm_masked({name: item for name, item in value.items() if name != "citations"})
         elif key == "evidence":
-            _confirm_document_metadata(value, references)
+            _confirm_document_metadata(value, references, scopes)
         elif key == "requirements":
             _confirm_requirement_ids(value)
         else:
@@ -124,6 +151,9 @@ class Outcome:
     clarification: dict | None = field(default=None, repr=False)
     assistant_text: str | None = field(default=None, repr=False)
     source_dependencies: dict = field(default_factory=dict, repr=False)
+    evidence: tuple = field(default_factory=tuple, repr=False)
+    diagnostics: tuple = field(default_factory=tuple, repr=False)
+    workflow_context: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         allowed_statuses = {
@@ -149,9 +179,11 @@ class Outcome:
             or self.assistant_text is not None or self.source_dependencies
         ):
             raise ValueError("취소 결과를 저장할 수 없습니다")
-        _confirm_payload(self.payload, self.source_dependencies.get("documents", []))
+        scopes = self.source_dependencies.get("hostScopes", [])
+        _confirm_payload(self.payload, self.source_dependencies.get("documents", []), scopes)
         _confirm_masked(self.clarification)
         _confirm_masked(self.assistant_text)
+        _confirm_document_metadata(list(self.evidence), self.source_dependencies.get("documents", []), scopes)
 
     def response(self) -> dict | None:
         if self.result_status is None:
@@ -290,36 +322,50 @@ class JobStore:
             return _accepted(job, conversation, message, position)
 
     async def read_job(self, actor: Actor, job_id: UUID) -> dict:
+        return await self.public_result(actor, await self.owned_result(actor, job_id), Purpose.RESULT_READ)
+
+    async def owned_result(self, actor: Actor, job_id: UUID) -> dict:
         async with self.pool.connection() as db:
             row = await (await db.execute(
                 """
-                SELECT id, owner_system, owner_subject, attempt, revision, status, created_at, terminal_at, result, result_dependencies
+                SELECT id, owner_system, owner_subject, attempt, revision, status, created_at, terminal_at,
+                       result, result_dependencies, conversation_id
                 FROM broker.job WHERE id = %s AND owner_system = %s AND owner_subject = %s
                 """,
                 (job_id, actor.system_id, actor.subject),
             )).fetchone()
             if row is None:
                 raise ApiProblem(404)
-        return await self.public_result(actor, row, Purpose.RESULT_READ)
+        return row
 
     async def public_result(self, actor: Actor, row: dict, purpose: Purpose) -> dict:
+        return job_response(row, row["id"], allowed=await self.result_allowed(actor, row, purpose))
+
+    async def result_allowed(self, actor: Actor, row: dict, purpose: Purpose, *, require_all_sources=False) -> bool:
+        if row["result_dependencies"] == {}:
+            return True
         allowed = False
-        if self.access is not None and row["result_dependencies"]:
+        if self.access is not None and isinstance(row["result_dependencies"], dict) and row["result_dependencies"]:
             host = self.access.host(actor.system_id, row["revision"])
             if host is not None:
                 async with self.pool.connection() as db:
-                    enabled = await _credential_live(db, host) and await one(
+                    current_registration = await one(db, """
+                        SELECT r.config->>'registration_revision' AS revision
+                        FROM broker.admission_gate g JOIN broker.runtime_revision r ON r.revision = g.runtime_revision
+                        """)
+                    enabled = (current_registration == {"revision": row["revision"]} and await _credential_live(db, host)
+                               and await one(
                         db, "SELECT 1 FROM broker.runtime_revocation WHERE kind = 'system' AND value = %s",
                         (actor.system_id,),
-                    ) is None
+                    ) is None)
                 if enabled:
-                    allowed = await check_read_access(self.access, actor, row, purpose)
+                    allowed = await check_read_access(self.access, actor, row, purpose, require_all_sources=require_all_sources)
                     if allowed and row["result_dependencies"].get("documents"):
                         async with self.pool.connection() as db, db.transaction():
                             await lock_gate(db)
                             allowed = await references_current(db, actor.system_id,
                                                                row["result_dependencies"]["documents"], actor.permissions)
-        return job_response(row, row["id"], allowed=allowed)
+        return allowed
 
     async def cancel_job(self, actor: Actor, job_id: UUID, request_id: UUID) -> None:
         async with self.pool.connection() as db, db.transaction():
@@ -342,7 +388,7 @@ class JobStore:
     ) -> bool:
         if attempt <= 0 or outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
             raise ValueError("실행 시도와 결과 상태를 확인해 주세요")
-        if "hostScopes" in outcome.source_dependencies and not await self._approve_result(
+        if outcome.source_dependencies and not await self._approve_result(
             job_id, attempt, worker_id, ownership, outcome.source_dependencies,
         ):
             return False
@@ -373,12 +419,12 @@ class JobStore:
             return True
 
     async def _approve_result(self, job_id, attempt, worker_id, ownership, dependencies):
-        if self.access is None or set(dependencies) - {"hostScopes", "documents"}:
+        if self.access is None or set(dependencies) - {"hostScopes", "documents", "sources"}:
             return False
         try:
-            if not isinstance(dependencies["hostScopes"], list):
+            if not isinstance(dependencies.get("hostScopes", []), list):
                 return False
-            scopes = [Scope.load(item) for item in dependencies["hostScopes"]]
+            scopes = [Scope.load(item) for item in dependencies.get("hostScopes", [])]
         except (ValueError, TypeError):
             return False
         async with self.pool.connection() as db, db.transaction():
@@ -389,6 +435,14 @@ class JobStore:
         host = self.access.host(identity.system_id, identity.revision)
         if host is None or not await self.hosts._live(identity, host):
             return False
+        alternatives = await active_source_scopes(dependencies, identity.permissions, lambda scope: approve_use(
+            self.access, identity, Purpose.RESULT_COMMIT, uuid4(), [scope], expires=identity.deadline,
+        ))
+        if alternatives is None:
+            return False
+        scopes = list(dict.fromkeys(scopes + alternatives))
+        if not scopes:
+            return bool(dependencies.get("sources")) and not dependencies.get("documents")
         result = await approve_use(
             self.access, identity, Purpose.RESULT_COMMIT, uuid4(), scopes,
             expires=identity.deadline,
@@ -418,6 +472,31 @@ class JobStore:
     @staticmethod
     async def _finish(db, job: dict, now: datetime, outcome: Outcome, request_id: UUID | None = None) -> None:
         result = outcome.response()
+        answer = outcome.payload.get("answer")
+        if answer:
+            question = await one(db, """
+                SELECT m.content, j.request_fields, j.runtime_revision FROM broker.job j
+                JOIN broker.message m ON m.id = j.request_message_id WHERE j.id = %s
+                """, (job["id"],))
+            if question is not None:
+                body = {"question": mask_text(question["content"]), "answer": answer,
+                        "evidence": list(outcome.evidence), "dependencies": outcome.source_dependencies,
+                        "context": question["request_fields"].get("context") or {}, "runtime": question["runtime_revision"],
+                        "workflow": outcome.workflow_context}
+                digest = fingerprint(body)
+                saved = await db.execute("""
+                    INSERT INTO broker.answer_snapshot
+                        (job_id, owner_system, owner_subject, registration_revision, attempt, body, digest)
+                    SELECT id, owner_system, owner_subject, revision, attempt, %s, %s
+                    FROM broker.job WHERE id = %s ON CONFLICT DO NOTHING
+                    """, (Jsonb(body), digest, job["id"]))
+                if saved.rowcount != 1:
+                    prior = await one(db, "SELECT digest FROM broker.answer_snapshot WHERE job_id = %s", (job["id"],))
+                    if prior != {"digest": digest}:
+                        raise ValueError("답변 스냅샷 무결성을 확인할 수 없습니다")
+        if outcome.diagnostics:
+            await db.execute("INSERT INTO broker.answer_diagnostic VALUES (%s, %s)",
+                             (job["id"], Jsonb(outcome.diagnostics)))
         if outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
             await db.execute("""
                 UPDATE broker.host_query SET state = 'REMOTE_UNKNOWN', ended_at = %s

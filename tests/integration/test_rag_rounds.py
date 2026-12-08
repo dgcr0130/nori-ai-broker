@@ -48,7 +48,7 @@ def test_real_worker_searches_at_most_two_rounds_and_distinguishes_unavailable(
             job, result = question(enough)
             assert result["result"]["status"] == "SUCCESS", result
             citation = result["result"]["payload"]["answer"]["citations"][0]
-            assert citation["location"]["objectKey"] == KEY and citation["location"]["lineFrom"] == 9
+            assert citation["location"]["objectKey"] == KEY and citation["location"]["lineFrom"] == 14
             expected = [(enough, 1, "SUCCESS"), (insufficient, 2, "EMPTY"), (general, 0, "SUCCESS")]
             for query, rounds, status in expected:
                 if query != enough:
@@ -161,8 +161,8 @@ def test_document_work_document_chain_uses_two_rounds_and_registered_bindings(
 
 
 @pytest.mark.parametrize(("mode", "status", "document_status", "query_calls"), [
-    ("enabled", "SUCCESS", "SUCCESS", 1),
-    ("disabled", "SUCCESS", None, 0),
+    ("enabled", "PARTIAL", "SUCCESS", 1),
+    ("disabled", "PARTIAL", None, 0),
     ("revoked", "PARTIAL", "RAG_DENIED", 0),
     ("bad_vector", "PARTIAL", "RAG_UNAVAILABLE", 1),
     ("insufficient", "PARTIAL", "RAG_INSUFFICIENT", 2),
@@ -238,13 +238,17 @@ def test_registered_optional_documents_follow_confirmed_observations(
                 SELECT digest FROM broker.model_call
                   WHERE job_id=%s AND role='query_embedding' ORDER BY ordinal
                 """, (accepted["jobId"],)).fetchall()
-            assert [row["digest"] for row in stored] == approved
+            assert all(row["digest"] in approved for row in stored)
+            assert len(stored) + int(mode == "enabled") == len(approved)
             if mode != "ordinary":
                 public = response["result"]["payload"]
                 assert public["requirements"][0]["observations"] == {"observations": ["S1F1"]}
                 assert public["requirements"][0].get("documentStatus") == document_status
-                assert bool(public["answer"]["citations"]) is (mode == "enabled")
-                assert all(cite["location"]["objectKey"] == KEY for cite in public["answer"]["citations"])
+                citations = public["answer"]["citations"]
+                assert "SYSTEM" in {cite["sourceType"] for cite in citations}
+                documents = [cite for cite in citations if cite["sourceType"] == "DOCUMENT"]
+                assert bool(documents) is (mode == "enabled")
+                assert all(cite["location"]["objectKey"] == KEY for cite in documents)
             else:
                 assert host.calls[0]["toolId"] == "tc.eqp.getConnectionState"
 
@@ -317,4 +321,4 @@ def test_tc_document_requests_only_use_the_registered_area_and_admin_requires_bo
             admin = ask(admin_question, rag_support.ADMIN_READ)
             assert admin["status"] == "SUCCESS"
             assert {row["location"]["objectKey"] for row in admin["payload"]["answer"]["citations"]} == {rag_support.ADMIN}
-            assert approvals == [{"document.user"}, {"document.admin"}]
+            assert approvals == [{"document.user"}, {"document.user"}, {"document.admin"}, {"document.admin"}]

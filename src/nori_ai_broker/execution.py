@@ -5,10 +5,11 @@ from uuid import UUID, uuid4, uuid5
 
 from psycopg.types.json import Jsonb
 
-from .authorization import ExecutionIdentity, Purpose, Scope, approve_use
+from .authorization import ExecutionIdentity, Purpose, Scope, active_source_scopes, approve_use, source_permissions_allowed
 from .classification import ContractError, classify, validate_classification
 from .host import QueryResult
 from .jobs import Outcome
+from .json_codec import read_json
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
 from .model_contract import ModelInputError, fingerprint
@@ -73,6 +74,21 @@ async def _scope_decision(store, job, scopes, purpose=Purpose.HISTORY_USE):
     return decision.verdict == "ALLOW"
 
 
+def registered_sources(store, job, rule):
+    host = store.access.host(job["owner_system"], job["revision"])
+    return [{"permissions": list(rule.source_permissions), "grants": {
+        code: Scope.for_resource(tool, resource, host.tools[tool]).stored()
+        for code, (tool, resource) in rule.source_grants.items()
+    }}] if rule.source_permissions else []
+
+
+async def current_source_scopes(store, job, sources, purpose):
+    identity = ExecutionIdentity.from_job(job)
+    return await active_source_scopes({"sources": sources}, identity.permissions, lambda scope: approve_use(
+        store.access, identity, purpose, uuid4(), [scope], expires=identity.deadline,
+    ))
+
+
 async def _documents_current(store, job, refs):
     if not refs:
         return True
@@ -98,11 +114,12 @@ async def _history(store, job):
                  WHERE conversation_id = %s AND owner_system = %s AND owner_subject = %s
                    AND admission_order < %s AND terminal_at IS NOT NULL
             )
-            SELECT j.id, j.revision, j.status, j.result, j.result_dependencies, j.position,
+            SELECT j.id, j.revision, j.status, j.result, j.result_dependencies, j.position, snapshot.body AS snapshot,
                    CASE WHEN j.position <= %s THEN q.content END AS question,
                    a.content AS answer, p.result AS plan, f.result AS gathered
               FROM prior j JOIN broker.message q ON j.request_message_id = q.id
               LEFT JOIN broker.message a ON a.response_job_id = j.id
+              LEFT JOIN broker.answer_snapshot snapshot ON snapshot.job_id = j.id
               JOIN broker.job_stage p ON p.job_id = j.id AND p.stage = %s AND p.state = 'CONFIRMED'
               JOIN broker.job_stage f ON f.job_id = j.id AND f.stage = %s AND f.state = 'CONFIRMED'
              WHERE j.position <= %s OR (j.revision = %s AND (
@@ -119,21 +136,27 @@ async def _prompt_history(store, job, registration):
     resolved = set()
     for row in await _history(store, job):
         result = row["result"] or {}
-        gathered, plan = row["gathered"], row["plan"]
+        snapshot = row["snapshot"] or {}
+        gathered, plan = snapshot.get("workflow") or row["gathered"], row["plan"]
         if not result or not gathered or not plan:
             continue
         position = row["position"]
         recent = position <= HISTORY_TURNS
         entry = {"question": None, "answer": None, "references": [], "scopes": []}
-        if result.get("clarification") and row["answer"] in {CLARIFICATION_QUESTION, OVERFLOW_QUESTION}:
-            entry["answer"] = row["answer"]
+        if result.get("clarification") and row["answer"]:
+            entry["answer"] = OVERFLOW_QUESTION if gathered.get("overflow") else CLARIFICATION_QUESTION
         requirements = gathered["requirements"]
         planned = {part["id"]: part for part in plan["requirements"]}
         dependencies = row["result_dependencies"]
+        if not source_permissions_allowed(dependencies, set(job["permission_codes"])):
+            continue
+        alternatives = await current_source_scopes(store, job, dependencies.get("sources", []), Purpose.HISTORY_USE)
+        if alternatives is None:
+            continue
         documents = dependencies.get("documents", [])
         if documents and not await _documents_current(store, job, documents):
             continue
-        whole_scopes = _stored_scopes(dependencies.get("hostScopes", []))
+        whole_scopes = _stored_scopes(dependencies.get("hostScopes", [])) + alternatives
         committed = set(whole_scopes)
         succeeded = row["status"] == "SUCCEEDED" and result.get("status") in {"SUCCESS", "EMPTY"}
         has_results = succeeded or row["status"] == "PARTIAL" and result.get("status") == "PARTIAL"
@@ -147,7 +170,7 @@ async def _prompt_history(store, job, registration):
             continue
         if row["revision"] != job["revision"]:
             continue
-        whole_allowed = (recent and has_results and set(dependencies) <= {"hostScopes", "documents"} and bool(whole_scopes)
+        whole_allowed = (recent and has_results and set(dependencies) <= {"hostScopes", "documents", "sources"} and bool(whole_scopes)
                          and await _scope_decision(store, job, whole_scopes))
         complete = bool(requirements) and not gathered["error"]
         gathered_committed = True
@@ -202,11 +225,11 @@ async def _prompt_history(store, job, registration):
                 })
         if whole_allowed:
             # 수집 이후 잘린 근거는 최종 결과의 보호 범위로 확인된 경우에만 재사용할 수 있습니다.
-            if gathered["hasFacts"] and gathered_committed:
+            if snapshot.get("evidence") and (gathered_committed or not snapshot.get("workflow")):
                 entry["references"].append({
                     "tag": "answer", "kind": "HISTORY", "id": f"a{position}",
                     "scopes": [scope.stored() for scope in whole_scopes], "sourceJob": str(row["id"]),
-                    "verified": gathered,
+                    "verified": gathered | {"snapshot": snapshot},
                     **({"documents": documents} if documents else {}),
                 })
             if succeeded and complete and row["answer"] is not None:
@@ -283,6 +306,7 @@ async def prepare_classification(store, job, registration):
             return stage["state"] == "CONFIRMED"
         await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
         await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked,
+                                          "referenceOrder": list(references),
                                           "modelScopes": [scope.stored() for scope in model_scopes],
                                           **({"modelDocuments": history_documents} if history_documents else {})})
     return True
@@ -297,6 +321,14 @@ async def authorize_classification(store, job, phase, approval, timeout):
         # 이전 준비 단계에서는 전송한 보호 문맥의 범위를 모두 참조에 저장했습니다.
         scopes = list(dict.fromkeys(scope for ref in prepared["references"].values()
                                     for scope in _stored_scopes(ref["scopes"])))
+    return await authorize_model_input(store, job, approval, timeout, scopes, documents)
+
+
+async def authorize_model_input(store, job, approval, timeout, scopes, documents, sources=()):
+    alternatives = await current_source_scopes(store, job, list(sources), Purpose.QUERY_RESULT)
+    if alternatives is None:
+        return False
+    scopes = list(dict.fromkeys(scopes + alternatives))
     identity = ExecutionIdentity.from_job(job)
     try:
         expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
@@ -343,6 +375,22 @@ async def plan_requirements(store, job, registration, preparation, raw):
     question = preparation["question"]
     validated = validate_classification(raw, question, registration)
     refs = preparation["references"]
+    if refs:
+        order = preparation.get("referenceOrder")
+        if order is None:
+            # 기존 준비 행은 객체의 순서 대신 승인한 분류 송신 배열에서 순서를 복원합니다.
+            async with store.pool.connection() as db:
+                stage = await _stage(db, job, CLASSIFICATION)
+            try:
+                document = read_json(stage["input"]["text"].encode("utf-8"))
+                order = [ref["id"] for ref in document["references"]]
+                order.extend(ref["id"] for turn in document.get("history", []) for ref in turn["references"])
+            except (KeyError, TypeError, AttributeError, ValueError):
+                raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다") from None
+        if (not isinstance(order, list) or any(not isinstance(item, str) for item in order)
+                or len(order) != len(refs) or set(order) != refs.keys()):
+            raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다")
+        refs = {key: refs[key] for key in order}
     _, _, zone, reference = resolve_references(job["request_fields"], registration, job["created_at"],
                                                lambda _type, _value: ())
     result = build_requirements(validated, question, registration, refs, preparation["blocked"], zone, reference,
@@ -396,7 +444,9 @@ def _data_facts(result, rule, requested, target, period):
         output = rule.outputs[output_id]
         values = []
         if output.evidence == "count" and complete:
-            values.append({"value": len(result["items"]), "row": None, "scopes": scopes})
+            values.append({"value": len(result["items"]), "row": None, "scopes": scopes,
+                           "rowIds": [item["ref"] for item in result["items"]], "field": output_id,
+                           "observedAt": result.get("observedAt")})
         if output.path is not None:
             for item in result["items"]:
                 value = _value(item, output.path)
@@ -405,15 +455,38 @@ def _data_facts(result, rule, requested, target, period):
                 if output.kind == "instant" and period and not _time(period[0], UTC) <= _time(value, UTC) < _time(period[1], UTC):
                     complete = False
                     continue
-                protected = [scope for scope in scopes if scope["rowId"] == item["ref"] and scope["fieldId"] == output.path]
-                if protected:
-                    values.append({"value": value, "row": item["ref"], "scopes": protected})
+                protected = [scope for scope in scopes if scope["rowId"] is None or scope["rowId"] == item["ref"]
+                             and scope["fieldId"] in {None, output.path}]
+                if any(scope["rowId"] == item["ref"] and scope["fieldId"] == output.path for scope in protected):
+                    values.append({"value": value, "row": item["ref"], "scopes": protected,
+                                   "field": output.path, "sourceValue": _value(item, output.path),
+                                   "observedAt": result.get("observedAt")})
         if values:
             facts[output_id] = {"values": values, "unit": output.unit, "kind": output.kind,
                                 "complete": complete and (output.evidence == "count" or len(values) == len(result["items"])),
-                                "source": rule.source, "target": target, "period": period,
+                                "source": rule.source, "target": target, "period": period, "label": output.description,
+                                "displayValues": dict(output.display_values),
                                 "completeScopes": scopes if complete else []}
     return facts
+
+
+def _event_records(result, rule, target, period):
+    if not rule.relation_fields or result["status"] not in USABLE:
+        return []
+    records = []
+    for item in result["items"]:
+        fields = {name: _value(item, path) for name, path in rule.relation_fields.items()}
+        if (not all(isinstance(fields[name], str) and fields[name] for name in ("incident", "target", "observation", "time"))
+                or target is not None and fields["target"] != target
+                or period and not _time(period[0], UTC) <= _time(fields["time"], UTC) < _time(period[1], UTC)):
+            continue
+        protected = [scope for scope in result["scopes"] if scope["rowId"] == item["ref"]
+                     and scope["fieldId"] in set(rule.relation_fields.values())]
+        if not {rule.relation_fields[name] for name, value in fields.items() if value} <= {item["fieldId"] for item in protected}:
+            continue
+        records.append({"record": fields, "paths": dict(rule.relation_fields), "scopes": protected,
+                        "tool": rule.source, "row": item["ref"]})
+    return records
 
 
 def _selected(bind, completed, question, rule):
@@ -571,6 +644,10 @@ async def _execute_need(store, job, registration, item, completed, question):
         need["clarification"] = (["outputs"] if item["missingOutputs"] else ["requirement"])
     if rule is None or need["error"]:
         return need
+    if rule.source_permissions:
+        need["sources"] = registered_sources(store, job, rule)
+        if await current_source_scopes(store, job, need["sources"], Purpose.QUERY_RESULT) is None:
+            return need | {"error": "DENIED"}
     if rule.document:
         return document_result(job, rule, item, {"error": "RAG_UNAVAILABLE"})
     if rule.action == "INVESTIGATE":
@@ -594,14 +671,21 @@ async def _execute_need(store, job, registration, item, completed, question):
                 source = replace(rule, source=alternate["tool"])
         requested = [values["output"]] if values["output"] else item["outputs"]
         facts = _data_facts(result, source, requested, request["target"], request["period"]) if result["status"] in USABLE else {}
+        selector = item.get("displaySelector")
+        if selector:
+            for name, fact in facts.items():
+                if fact["kind"] == "instant" and selector in source.outputs[name].selectors:
+                    fact["displaySelector"] = selector
         if request.get("documents"):
             for fact in facts.values():
                 for value in fact["values"]:
                     value["documents"] = request["documents"]
                     value["scopes"] = list({Scope.load(scope): scope for scope in value["scopes"] + request["scopes"]}.values())
+        events = _event_records(result, source, request["target"], request["period"])
         return {"status": result["status"], "target": request["target"], "period": request["period"],
                 "bindings": request["bindings"], "facts": facts, "role": values["role"],
                 "inputScopes": request["scopes"],
+                **({"eventRecords": events} if events else {}),
                 **({"documents": request["documents"]} if request.get("documents") else {}),
                 "scopes": list({Scope.load(scope): scope for scope in request["scopes"] + result["scopes"]}.values()),
                 "warnings": result["warnings"], "retention": result["retention"], "missingFields": result["missingFields"],
@@ -638,7 +722,8 @@ async def gather_requirements(store, job, registration, planned, question, drive
     if planned["answer"]:
         prior = planned["answer"]["verified"]
         return {"error": None, "requirements": prior["requirements"], "hasFacts": prior["hasFacts"],
-                "restyled": planned["presentation"], "restyledScopes": planned["answer"]["scopes"]}
+                "restyled": planned["presentation"], "restyledScopes": planned["answer"]["scopes"],
+                "restyledSnapshot": prior.get("snapshot")}
     system = store.access.registration.systems.get(job["owner_system"])
     document_tools = {source.tool for source in system.document_sources} if system else set()
     if any((registration.intents.get(item["intent"]) and registration.intents[item["intent"]].document)
@@ -670,6 +755,8 @@ async def gather_requirements(store, job, registration, planned, question, drive
 
 
 def public_outcome(gathered):
+    from .answers import instant_for_display
+
     needs = gathered["requirements"]
     supplements = [need["supplement"] for need in needs if "supplement" in need]
     errors = [need["error"] for need in needs + supplements if need["error"]]
@@ -677,6 +764,9 @@ def public_outcome(gathered):
     deps = list({Scope.load(scope): scope for scope in
                  gathered.get("restyledScopes", []) + [scope for need in needs + supplements for scope in need["scopes"]]}.values())
     source = {"hostScopes": deps} if deps else {}
+    sources = [entry for need in needs + supplements if need["scopes"] for entry in need.get("sources", [])]
+    if sources:
+        source["sources"] = sources
     documents = list({(ref["bucket"], ref["objectKey"], ref["revision"], ref["aclRevision"]): ref
                       for need in needs + supplements for ref in need.get("documents", [])}.values())
     if documents:
@@ -699,7 +789,8 @@ def public_outcome(gathered):
             for need in needs:
                 report = {"id": need["id"], "intent": need["intent"], "status": need["error"] or "SUCCESS"}
                 if need.get("investigation"):
-                    report["observations"] = {name: [value["value"] for value in fact["values"]]
+                    report["observations"] = {name: [instant_for_display(value["value"]) if fact["kind"] == "instant" else value["value"]
+                                                      for value in fact["values"]]
                                               for name, fact in need["facts"].items()}
                     if need.get("supplement"):
                         report["documentStatus"] = need["supplement"]["error"] or "SUCCESS"
@@ -723,6 +814,13 @@ def public_outcome(gathered):
         if set(errors) == {"RAG_INSUFFICIENT"}:
             text = "질문에 답할 등록 문서 근거가 부족합니다."
             return Outcome("SUCCEEDED", "EMPTY", payload=payload("NO_EVIDENCE", text), assistant_text=text)
+        if set(errors) <= {"PARTIAL", "DEPENDENCY_UNVERIFIED", "OUT_OF_RETENTION"} and any(
+                operand["status"] in {"PARTIAL", "OUT_OF_RETENTION"} for need in needs for operand in need["inputs"]):
+            retention = any("RETENTION_UNVERIFIED" in operand.get("warnings", []) for need in needs for operand in need["inputs"])
+            text = ("보존 범위가 확인되지 않아 요청하신 자료를 확정할 수 없습니다." if retention
+                    else "현재 확인된 관측만으로 요청하신 내용을 알 수 없습니다.")
+            return Outcome("PARTIAL", "PARTIAL", payload=payload("NO_EVIDENCE", text), assistant_text=text,
+                           source_dependencies=source)
         if "RAG_UNAVAILABLE" in errors:
             text = "문서 검색을 완료할 수 없습니다."
             return Outcome("FAILED", "SOURCE_UNAVAILABLE", payload=payload("NO_EVIDENCE", text), assistant_text=text)
@@ -759,6 +857,12 @@ async def _current_results(store, job, gathered):
     needs = []
     for record in gathered["requirements"]:
         current = dict(record)
+        if record.get("sources") and await current_source_scopes(store, job, record["sources"], Purpose.RESULT_COMMIT) is None:
+            needs.append(current | {"error": "DENIED", "facts": {}, "scopes": [], "inputs": [],
+                                    "documents": [], "parents": [], "sources": [],
+                                    **({"supplement": supplemental_result({"error": "DENIED"})}
+                                       if record.get("supplement") else {})})
+            continue
         documents = record.get("documents", [])
         if documents:
             async with store.pool.connection() as db:
@@ -785,6 +889,11 @@ async def _current_results(store, job, gathered):
                 if values:
                     facts[name] = fact | {"values": values, "complete": fact["complete"] and len(values) == len(fact["values"])}
             allowed = [scope for fact in facts.values() for value in fact["values"] for scope in value["scopes"]]
+            events = []
+            for event in operand.get("eventRecords", []):
+                if await _scope_decision(store, job, _stored_scopes(event["scopes"]), Purpose.RESULT_COMMIT):
+                    events.append(event)
+                    allowed.extend(event["scopes"])
             if not operand["facts"] and operand["scopes"]:
                 if await _scope_decision(store, job, _stored_scopes(operand["scopes"]), Purpose.RESULT_COMMIT):
                     allowed = operand["scopes"]
@@ -793,7 +902,8 @@ async def _current_results(store, job, gathered):
                     continue
             removed = any(fact["values"] != facts.get(name, {}).get("values") for name, fact in operand["facts"].items())
             status = "PARTIAL" if removed and facts else "DENIED" if removed else operand["status"]
-            inputs.append(operand | {"status": status, "facts": facts, "scopes": protected_args + allowed})
+            inputs.append(operand | {"status": status, "facts": facts, "scopes": protected_args + allowed,
+                                     **({"eventRecords": events} if "eventRecords" in operand else {})})
         current["inputs"] = inputs
         current["facts"] = {name: fact for item in inputs for name, fact in item["facts"].items()}
         current["scopes"] = [scope for item in inputs for scope in item["scopes"]]
@@ -811,12 +921,34 @@ async def _current_results(store, job, gathered):
     return gathered | {"requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
 
 
-async def finish_workflow(store, job, gathered):
-    if await store.commit_outcome(job["id"], job["attempt"], public_outcome(gathered),
+async def finish_workflow(store, job, gathered, prepared, result):
+    from .answers import build_result, restyled_result, verify_answer, writing_evidence
+
+    raw = result.get("structured") if result else None
+    verified, rejected = verify_answer(raw, prepared) if raw is not None else ([], [])
+    if result and result.get("error"):
+        diagnostic = (result.get("model") or {}).get("diagnostic")
+        rejected.append(diagnostic or {"reason": result["error"]})
+    writing_error = (result.get("error") or "LLM_UNAVAILABLE") if result and not verified else False
+    outcome = (restyled_result(job, gathered) if gathered.get("restyled") else build_result(
+        gathered, prepared, verified, writing_error=writing_error))
+    if rejected:
+        outcome = replace(outcome, diagnostics=tuple(rejected))
+    outcome = replace(outcome, workflow_context={key: value for key, value in gathered.items() if key != "restyledSnapshot"})
+    if await store.commit_outcome(job["id"], job["attempt"], outcome,
                                   worker_id=job["worker_id"], ownership=job["ownership"]):
         return True
     current = await _current_results(store, job, gathered)
-    if await store.commit_outcome(job["id"], job["attempt"], public_outcome(current),
+    # 승인 당시의 인용 번호는 재사용하되 현재 원천과 정확히 같은 인용으로만 확인합니다.
+    live = writing_evidence(job, current)
+    surviving = [item for item in prepared if any(
+        all(candidate[key] == item[key] for key in ("sourceType", "location", "source", "requirement", "scopes", "documents"))
+        for candidate in live)]
+    verified, _ = verify_answer(raw, surviving) if raw is not None else ([], [])
+    outcome = (restyled_result(job, current) if current.get("restyled") else build_result(
+        current, surviving, verified, writing_error=writing_error if not verified and surviving else False))
+    outcome = replace(outcome, workflow_context={key: value for key, value in current.items() if key != "restyledSnapshot"})
+    if await store.commit_outcome(job["id"], job["attempt"], outcome,
                                   worker_id=job["worker_id"], ownership=job["ownership"]):
         return True
     return await store.commit_outcome(job["id"], job["attempt"], Outcome("FAILED", "DENIED"),
