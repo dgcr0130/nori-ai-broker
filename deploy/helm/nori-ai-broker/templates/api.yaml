@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+spec:
+  replicas: {{ .Values.api.replicas }}
+  selector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        {{- include "broker.selector" . | nindent 8 }}
+        app.kubernetes.io/component: api
+    spec:
+      {{- include "broker.podSecurity" . | nindent 6 }}
+      containers:
+        - name: api
+          image: {{ include "broker.image" . | quote }}
+          command: ["python", "-m", "nori_ai_broker.api"]
+          securityContext:
+            {{- include "broker.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: NORI_BROKER_DATABASE_URL_FILE
+              value: /etc/nori-broker/database/database-url
+            - name: NORI_BROKER_REGISTRATION_FILE
+              value: /etc/nori-broker/registration/registration.json
+            - name: NORI_BROKER_CURSOR_KEY_FILE
+              value: /etc/nori-broker/credential/cursor-key
+          volumeMounts:
+            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
+            - {name: credentials, mountPath: /etc/nori-broker/credential, readOnly: true}
+          livenessProbe:
+            httpGet: {path: /health/live, port: http}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: http}
+      volumes:
+        - name: database
+          secret:
+            secretName: {{ required "database.appSecret이 필요합니다" .Values.database.appSecret | quote }}
+        - name: registration
+          configMap:
+            name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
+        - name: credentials
+          secret:
+            secretName: {{ required "api.credentialsSecret이 필요합니다" .Values.api.credentialsSecret | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-api
+spec:
+  selector:
+    {{- include "broker.selector" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

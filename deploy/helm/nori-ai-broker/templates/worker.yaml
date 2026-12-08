@@ -1,0 +1,42 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-worker
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  selector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "broker.selector" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      {{- include "broker.podSecurity" . | nindent 6 }}
+      containers:
+        - name: worker
+          image: {{ include "broker.image" . | quote }}
+          command: ["python", "-m", "nori_ai_broker.worker"]
+          securityContext:
+            {{- include "broker.containerSecurity" . | nindent 12 }}
+          env:
+            - name: NORI_BROKER_DATABASE_URL_FILE
+              value: /etc/nori-broker/database/database-url
+          volumeMounts:
+            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            - {name: health, mountPath: /tmp}
+          livenessProbe:
+            exec:
+              command: ["python", "-m", "nori_ai_broker.worker", "--probe", "live"]
+          readinessProbe:
+            exec:
+              command: ["python", "-m", "nori_ai_broker.worker", "--probe", "ready"]
+      volumes:
+        - name: database
+          secret:
+            secretName: {{ required "database.appSecret이 필요합니다" .Values.database.appSecret | quote }}
+        - name: health
+          emptyDir:
+            medium: Memory

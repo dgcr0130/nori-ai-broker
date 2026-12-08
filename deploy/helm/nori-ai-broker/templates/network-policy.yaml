@@ -1,0 +1,50 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-broker-network
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "database.namespace가 필요합니다" .Values.database.namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nori-ai-broker-postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-broker-api-ingress
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "api.hostNamespace가 필요합니다" .Values.api.hostNamespace | quote }}
+          podSelector:
+            matchLabels:
+              nori.io/ai-broker-client: "true"
+      ports:
+        - {protocol: TCP, port: 8000}

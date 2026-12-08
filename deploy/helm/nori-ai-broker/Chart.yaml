@@ -1,0 +1,6 @@
+apiVersion: v2
+name: nori-ai-broker
+description: 온프레미스 NORI AI 브로커
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

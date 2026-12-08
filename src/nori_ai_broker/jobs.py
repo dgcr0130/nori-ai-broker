@@ -1,0 +1,349 @@
+import hmac
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
+
+from .auth import Actor
+from .registration import RegistrationRevision
+from .wire import AdmissionInput, ApiProblem, identifier, mask_text
+
+START_LIMIT = timedelta(seconds=60)
+JOB_LIFETIME = timedelta(seconds=180)
+TERMINAL_EVENTS = {
+    "SUCCEEDED": "job.completed",
+    "PARTIAL": "job.partial",
+    "FAILED": "job.failed",
+    "CANCELLED": "job.cancelled",
+    "TIMED_OUT": "job.failed",
+}
+
+
+def timestamp(value: datetime | None) -> str | None:
+    return None if value is None else value.isoformat().replace("+00:00", "Z")
+
+
+def _accepted(job: UUID, conversation: UUID, message: UUID, position: int) -> dict:
+    return {
+        "jobId": str(job),
+        "conversationId": str(conversation),
+        "messageId": str(message),
+        "queuePosition": position,
+    }
+
+
+def job_response(row: dict, job_id: UUID) -> dict:
+    response = {
+        "jobId": str(job_id),
+        "jobStatus": row["status"],
+        "createdAt": timestamp(row["created_at"]),
+        "terminalAt": timestamp(row["terminal_at"]),
+    }
+    if row["result_dependencies"] != {}:
+        response["resultAccess"] = "DENIED"
+    else:
+        response["result"] = row["result"]
+    return response
+
+
+def _confirm_masked(value: object) -> None:
+    if isinstance(value, str) and mask_text(value) != value:
+        raise ValueError("보호할 답변을 저장할 수 없습니다")
+    if isinstance(value, dict):
+        for item in value.values():
+            _confirm_masked(item)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _confirm_masked(item)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    job_status: str
+    result_status: str | None = None
+    error_code: str | None = None
+    payload: dict = field(default_factory=dict, repr=False)
+    clarification: dict | None = field(default=None, repr=False)
+    assistant_text: str | None = field(default=None, repr=False)
+    source_dependencies: dict = field(default_factory=dict, repr=False)
+
+    def __post_init__(self):
+        allowed_statuses = {
+            "SUCCEEDED": {"SUCCESS", "EMPTY", "STALE", "CONFLICT", "OUT_OF_RETENTION", "UNSUPPORTED"},
+            "PARTIAL": {"PARTIAL"},
+            "FAILED": {"FAILED", "DENIED", "SOURCE_UNAVAILABLE"},
+            "CANCELLED": {None},
+            "TIMED_OUT": {"TIMEOUT"},
+        }
+        if self.result_status not in allowed_statuses.get(self.job_status, set()):
+            raise ValueError("종결 상태 조합이 잘못되었습니다")
+        errors = {
+            "FAILED": {
+                "QUEUE_TIMEOUT", "WORKER_INTERRUPTED", "LLM_UNAVAILABLE", "PLAN_INVALID",
+                "INPUT_BUDGET_EXCEEDED", "RESOURCE_NOT_FOUND", "TIME_WINDOW_REQUIRED", "CONTRACT_INVALID",
+            },
+            "PARTIAL": {None, "LLM_UNAVAILABLE"},
+        }
+        if self.error_code not in errors.get(self.result_status, {None}):
+            raise ValueError("종결 오류 조합이 잘못되었습니다")
+        if self.job_status == "CANCELLED" and (
+            self.payload or self.clarification is not None
+            or self.assistant_text is not None or self.source_dependencies
+        ):
+            raise ValueError("취소 결과를 저장할 수 없습니다")
+        _confirm_masked(self.payload)
+        _confirm_masked(self.clarification)
+        _confirm_masked(self.assistant_text)
+
+    def response(self) -> dict | None:
+        if self.result_status is None:
+            return None
+        return {
+            "status": self.result_status,
+            "errorCode": self.error_code,
+            "payload": self.payload,
+            "clarification": self.clarification,
+        }
+
+
+class JobStore:
+    def __init__(self, pool: AsyncConnectionPool):
+        self.pool = pool
+
+    async def admit_job(
+        self, actor: Actor, request: AdmissionInput, registration: RegistrationRevision, request_id: UUID
+    ) -> dict:
+        if actor.delegation is None:
+            raise ValueError("검증된 질문 위임이 필요합니다")
+
+        async with self.pool.connection() as db, db.transaction():
+            # 모든 replica가 직전 접수 커밋을 본 뒤 한도 및 대화 잠금을 같은 순서로 잡습니다.
+            gate = await (await db.execute("SELECT id FROM broker.admission_gate WHERE id FOR UPDATE")).fetchone()
+            if gate is None:
+                raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
+            if request.key_digest is not None:
+                prior = await (await db.execute(
+                    """
+                    SELECT request_digest, job_id, conversation_id, message_id, queue_position
+                    FROM broker.admission
+                    WHERE owner_system = %s AND owner_subject = %s AND key_digest = %s
+                    """,
+                    (actor.system_id, actor.subject, request.key_digest),
+                )).fetchone()
+                if prior is not None:
+                    if not hmac.compare_digest(prior["request_digest"], request.request_digest):
+                        raise ApiProblem(409, {"error": "IDEMPOTENCY_KEY_CONFLICT"})
+                    return _accepted(
+                        prior["job_id"], prior["conversation_id"], prior["message_id"], prior["queue_position"]
+                    )
+
+            system = registration.systems[actor.system_id]
+            if not system.admission_enabled:
+                raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
+            counts = await (await db.execute(
+                """
+                SELECT count(*) AS total, count(*) FILTER (WHERE owner_system = %s) AS system
+                FROM broker.reservation WHERE released_at IS NULL
+                """,
+                (actor.system_id,),
+            )).fetchone()
+            # 모델 실행이 없는 1단계 접수는 대기 예약만 만들며, 승격은 같은 DB 순서에 연결합니다.
+            if counts["total"] >= registration.queue_limit or counts["system"] >= system.queue_limit:
+                raise ApiProblem(503, {"error": "QUEUE_FULL"}, 60)
+            position = counts["total"] + 1
+
+            conversation = identifier(request.conversation_id) if request.conversation_id is not None else None
+            if conversation is not None:
+                existing = await (await db.execute(
+                    """
+                    SELECT id FROM broker.conversation
+                    WHERE id = %s AND owner_system = %s AND owner_subject = %s FOR UPDATE
+                    """,
+                    (conversation, actor.system_id, actor.subject),
+                )).fetchone()
+                if existing is None:
+                    raise ApiProblem(404)
+            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            expires = now + JOB_LIFETIME
+            if conversation is None:
+                conversation = uuid4()
+                await self._insert_conversation(db, actor, conversation, now)
+            else:
+                await db.execute(
+                    "UPDATE broker.conversation SET updated_at = %s WHERE id = %s", (now, conversation)
+                )
+
+            job, message = uuid4(), uuid4()
+            await db.execute(
+                "INSERT INTO broker.message (id, conversation_id, role, content) VALUES (%s, %s, 'user', %s)",
+                (message, conversation, request.masked_question),
+            )
+            await db.execute(
+                """
+                INSERT INTO broker.job
+                    (id, conversation_id, owner_system, owner_subject, request_message_id, path, request_fields,
+                     revision, permission_digest, delegation, created_at, starts_by, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (job, conversation, actor.system_id, actor.subject, message, request.path, Jsonb(request.fields),
+                 registration.revision, actor.permission_digest, actor.delegation, now, now + START_LIMIT, expires),
+            )
+            await db.execute(
+                "INSERT INTO broker.reservation (job_id, owner_system, reserved_at) VALUES (%s, %s, %s)",
+                (job, actor.system_id, now),
+            )
+            if request.key_digest is not None:
+                await db.execute(
+                    """
+                    INSERT INTO broker.admission
+                        (owner_system, owner_subject, key_digest, request_digest,
+                         job_id, conversation_id, message_id, queue_position, accepted_at, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (actor.system_id, actor.subject, request.key_digest, request.request_digest,
+                     job, conversation, message, position, now, expires),
+                )
+            await append_event(db, job, "job.queued", {"queuePosition": position})
+            await db.execute(
+                """
+                INSERT INTO broker.audit_event (event_type, request_id, owner_system, owner_subject, job_id)
+                VALUES ('JOB_ACCEPTED', %s, %s, %s, %s)
+                """,
+                (request_id, actor.system_id, actor.subject, job),
+            )
+            return _accepted(job, conversation, message, position)
+
+    async def read_job(self, actor: Actor, job_id: UUID) -> dict:
+        async with self.pool.connection() as db:
+            row = await (await db.execute(
+                """
+                SELECT status, created_at, terminal_at, result, result_dependencies
+                FROM broker.job WHERE id = %s AND owner_system = %s AND owner_subject = %s
+                """,
+                (job_id, actor.system_id, actor.subject),
+            )).fetchone()
+            if row is None:
+                raise ApiProblem(404)
+            return job_response(row, job_id)
+
+    async def cancel_job(self, actor: Actor, job_id: UUID, request_id: UUID) -> None:
+        async with self.pool.connection() as db, db.transaction():
+            job = await (await db.execute(
+                """
+                SELECT id, conversation_id, owner_system, owner_subject, status, attempt, expires_at
+                FROM broker.job WHERE id = %s AND owner_system = %s AND owner_subject = %s FOR UPDATE
+                """,
+                (job_id, actor.system_id, actor.subject),
+            )).fetchone()
+            if job is None or job["status"] not in ("QUEUED", "RUNNING"):
+                raise ApiProblem(404)
+            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            await self._finish(db, job, now, Outcome("CANCELLED"), request_id)
+
+    async def commit_outcome(self, job_id: UUID, attempt: int, outcome: Outcome) -> bool:
+        if attempt <= 0 or outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
+            raise ValueError("실행 시도와 결과 상태를 확인해 주세요")
+        async with self.pool.connection() as db, db.transaction():
+            job = await (await db.execute(
+                """
+                SELECT id, conversation_id, owner_system, owner_subject, status, attempt, expires_at
+                FROM broker.job WHERE id = %s FOR UPDATE
+                """,
+                (job_id,),
+            )).fetchone()
+            if job is None or job["status"] != "RUNNING" or job["attempt"] != attempt:
+                return False
+            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            if now >= job["expires_at"]:
+                await self._finish(db, job, now, Outcome("TIMED_OUT", "TIMEOUT"))
+                return False
+            await self._finish(db, job, now, outcome)
+            return True
+
+    async def expire_jobs(self, limit: int = 20) -> None:
+        async with self.pool.connection() as db, db.transaction():
+            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+            jobs = await (await db.execute(
+                """
+                SELECT id, conversation_id, owner_system, owner_subject, status
+                FROM broker.job
+                WHERE (status = 'QUEUED' AND starts_by <= %s) OR (status = 'RUNNING' AND expires_at <= %s)
+                ORDER BY starts_by, id LIMIT %s FOR UPDATE SKIP LOCKED
+                """,
+                (now, now, limit),
+            )).fetchall()
+            for job in jobs:
+                outcome = (
+                    Outcome("TIMED_OUT", "TIMEOUT") if job["status"] == "RUNNING"
+                    else Outcome("FAILED", "FAILED", "QUEUE_TIMEOUT")
+                )
+                await self._finish(db, job, now, outcome)
+
+    @staticmethod
+    async def _finish(db, job: dict, now: datetime, outcome: Outcome, request_id: UUID | None = None) -> None:
+        result = outcome.response()
+        await db.execute(
+            """
+            UPDATE broker.job SET status = %s, terminal_at = %s, result = %s, result_dependencies = %s
+            WHERE id = %s
+            """,
+            (outcome.job_status, now, Jsonb(result) if result is not None else None,
+             Jsonb(outcome.source_dependencies), job["id"]),
+        )
+        if outcome.assistant_text is not None:
+            await db.execute(
+                """
+                INSERT INTO broker.message (id, conversation_id, role, content, response_job_id)
+                VALUES (%s, %s, 'assistant', %s, %s)
+                """,
+                (uuid4(), job["conversation_id"], outcome.assistant_text, job["id"]),
+            )
+        released = await db.execute(
+            "UPDATE broker.reservation SET released_at = %s WHERE job_id = %s AND released_at IS NULL",
+            (now, job["id"]),
+        )
+        if released.rowcount != 1:
+            raise RuntimeError("Job 대기 예약 반환을 확인할 수 없습니다")
+        await append_event(
+            db, job["id"], TERMINAL_EVENTS[outcome.job_status],
+            {"jobStatus": outcome.job_status, "status": outcome.result_status, "errorCode": outcome.error_code},
+        )
+        await db.execute(
+            """
+            INSERT INTO broker.audit_event
+                (event_type, request_id, owner_system, owner_subject, job_id, reason)
+            VALUES ('JOB_TERMINAL', %s, %s, %s, %s, %s)
+            """,
+            (request_id, job["owner_system"], job["owner_subject"], job["id"],
+             outcome.error_code or outcome.job_status),
+        )
+
+    @staticmethod
+    async def _insert_conversation(db, actor: Actor, conversation_id: UUID, now: datetime) -> dict:
+        return await (await db.execute(
+            """
+            INSERT INTO broker.conversation (id, owner_system, owner_subject, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id, owner_system, owner_subject, created_at, updated_at, status
+            """,
+            (conversation_id, actor.system_id, actor.subject, now, now),
+        )).fetchone()
+
+
+async def append_event(db, job_id: UUID, event: str, payload: dict) -> int:
+    # 같은 Job의 다음 이벤트가 커밋을 앞지르지 않도록 반드시 Job 행 잠금 뒤 ID를 발급합니다.
+    row = await (await db.execute(
+        "UPDATE broker.job SET event_seq = event_seq + 1 WHERE id = %s RETURNING event_seq",
+        (job_id,),
+    )).fetchone()
+    saved = await (await db.execute(
+        """
+        INSERT INTO broker.job_event (job_id, seq, type, payload)
+        VALUES (%s, %s, %s, %s) RETURNING id
+        """,
+        (job_id, row["event_seq"], event, Jsonb(payload)),
+    )).fetchone()
+    await db.execute("SELECT pg_notify('nori_broker_job_event', %s)", (str(job_id),))
+    return saved["id"]

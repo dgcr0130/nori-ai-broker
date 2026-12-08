@@ -1,0 +1,17 @@
+image:
+  repository: ""
+  digest: ""
+
+api:
+  replicas: 1
+  registrationConfigMap: ""
+  credentialsSecret: ""
+  hostNamespace: ""
+
+worker:
+  replicas: 1
+
+database:
+  namespace: ""
+  appSecret: ""
+  migratorSecret: ""

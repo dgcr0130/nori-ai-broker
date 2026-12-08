@@ -1,0 +1,8 @@
+.git/
+.venv/
+.local/
+.env
+.env.*
+.pytest_cache/
+**/__pycache__/
+**/*.egg-info/

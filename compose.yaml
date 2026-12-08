@@ -1,0 +1,99 @@
+name: nori-ai-broker
+
+x-broker: &broker
+  image: "${NORI_BROKER_IMAGE:-nori-ai-broker:local}"
+  build: .
+  networks: [database]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs: [/tmp]
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    secrets: [postgres-password, app-password, migrator-password]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres/10-roles.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+    networks:
+      database: {}
+      test-access:
+        gw_priority: 1
+    ports:
+      - "127.0.0.1:${NORI_BROKER_POSTGRES_PORT:-0}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      start_period: 60s
+      interval: 2s
+      timeout: 2s
+      retries: 25
+
+  migrator:
+    <<: *broker
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    environment:
+      NORI_BROKER_DATABASE_URL_FILE: /run/secrets/migrator-dsn
+    secrets: [migrator-dsn]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *broker
+    command: ["python", "-m", "nori_ai_broker.api"]
+    environment:
+      NORI_BROKER_DATABASE_URL_FILE: /run/secrets/app-dsn
+      NORI_BROKER_REGISTRATION_FILE: /etc/nori-broker/registration/registration.json
+      NORI_BROKER_CURSOR_KEY_FILE: /run/secrets/cursor-key
+    secrets: [app-dsn, cursor-key]
+    volumes:
+      - "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/registration:/etc/nori-broker/registration:ro"
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
+  worker:
+    <<: *broker
+    command: ["python", "-m", "nori_ai_broker.worker"]
+    environment:
+      NORI_BROKER_DATABASE_URL_FILE: /run/secrets/app-dsn
+    secrets: [app-dsn]
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "nori_ai_broker.worker", "--probe", "ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+
+networks:
+  database:
+    internal: true
+  test-access: {}
+
+volumes:
+  postgres-data: {}
+
+secrets:
+  postgres-password:
+    file: "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/postgres-password"
+  app-password:
+    file: "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/app-password"
+  migrator-password:
+    file: "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/migrator-password"
+  app-dsn:
+    file: "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/app-dsn"
+  migrator-dsn:
+    file: "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/migrator-dsn"
+  cursor-key:
+    file: "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/cursor-key"

@@ -1,0 +1,285 @@
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from time import time_ns
+from typing import Callable
+from urllib.parse import unquote
+from uuid import uuid4
+
+import uvicorn
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
+
+from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, verify_actor, verify_service
+from .conversations import Conversations
+from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool, write_audit
+from .events import EventNotifications, stream_events, validate_cursor
+from .jobs import JobStore
+from .json_codec import decode_base64url, read_json
+from .registration import RegistrationRevision
+from .wire import ApiProblem, admission_input, identifier, invalid_input
+
+LOGGER = logging.getLogger(__name__)
+AUTH_MESSAGE = "인증 또는 요청 범위를 확인할 수 없습니다."
+UNAVAILABLE_MESSAGE = "요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요."
+
+
+def _response(problem: ApiProblem) -> Response:
+    headers = {"Retry-After": str(problem.retry_after)} if problem.retry_after else None
+    if problem.body is None:
+        return Response(status_code=problem.status, headers=headers)
+    return JSONResponse(problem.body, problem.status, headers=headers)
+
+
+def _cursor_key() -> bytes:
+    try:
+        key = decode_base64url(Path(os.environ["NORI_BROKER_CURSOR_KEY_FILE"]).read_text("utf-8").strip())
+        if len(key) < 32:
+            raise ValueError
+        return key
+    except (KeyError, OSError, ValueError):
+        raise ValueError("브로커 대화 커서 키 설정을 확인해 주세요") from None
+
+
+class IngressAuthentication:
+    def __init__(self, app, registration: RegistrationRevision, clock: Callable[[], int]):
+        self.app = app
+        self.registration = registration
+        self.clock = clock
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        root = scope.get("root_path", "")
+        path = scope["path"]
+        if b";" in scope.get("raw_path", b""):
+            path = "/".join(
+                unquote(segment.split(b";", 1)[0]) for segment in scope["raw_path"].split(b"/")
+            )
+            scope = {**scope, "path": path}
+        route = path[len(root):] if root and path.startswith(root + "/") else path
+        if not route.startswith("/v1/") and route != "/v1":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        request_id = uuid4()
+        pool = request.app.state.pool
+        service = None
+        actor = None
+        try:
+            service = verify_service(request.headers.getlist("authorization"), self.registration)
+            data = await request.body()
+            try:
+                body = read_json(data) if data else None
+            except (ValueError, RecursionError):
+                raise AuthRejected("ACTOR_ASSERTION_MISSING") from None
+            actor = verify_actor(
+                assertion_from(request.headers.getlist("x-actor-assertion"), body),
+                service,
+                job=is_job_path(scope["method"], route),
+                clock=self.clock,
+            )
+            check_body_system(body, actor.system_id)
+        except ClientDisconnect:
+            return
+        except AuthRejected as rejected:
+            try:
+                await write_audit(
+                    pool, "AUTH_REJECTED", request_id,
+                    system=service.system_id if service else None,
+                    subject=actor.subject if actor else None,
+                    reason=rejected.reason,
+                    http_status=rejected.status,
+                )
+            except DATABASE_ERRORS:
+                await self._audit_unavailable(request_id, scope, receive, send)
+                return
+            reply = JSONResponse({"message": AUTH_MESSAGE, "requestId": str(request_id)}, rejected.status)
+            await reply(scope, receive, send)
+            return
+
+        try:
+            await write_audit(
+                pool, "API_REQUEST", request_id, system=actor.system_id, subject=actor.subject
+            )
+        except DATABASE_ERRORS:
+            await self._audit_unavailable(request_id, scope, receive, send)
+            return
+
+        request.state.request_id = request_id
+        request.state.actor = actor
+        request.state.body = body
+        request.state.route = route
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _audit_unavailable(request_id, scope, receive, send):
+        LOGGER.warning("인입 감사 커밋에 실패했습니다", extra={"request_id": str(request_id)})
+        reply = JSONResponse(
+            {"message": UNAVAILABLE_MESSAGE, "requestId": str(request_id)}, 503, {"Retry-After": "1"}
+        )
+        await reply(scope, receive, send)
+
+
+def create_app(
+    *,
+    conninfo: str | None = None,
+    registration: RegistrationRevision | None = None,
+    cursor_key: bytes | None = None,
+    clock: Callable[[], int] = time_ns,
+    heartbeat: float = 15.0,
+) -> FastAPI:
+    if conninfo is None:
+        conninfo = database_url()
+    if registration is None:
+        try:
+            registration_file = Path(os.environ["NORI_BROKER_REGISTRATION_FILE"])
+        except KeyError:
+            raise ValueError("브로커 등록 파일 설정을 확인해 주세요") from None
+        registration = RegistrationRevision.from_file(registration_file)
+    if cursor_key is None:
+        cursor_key = _cursor_key()
+    if len(cursor_key) < 32 or heartbeat <= 0:
+        raise ValueError("브로커 커서 키와 이벤트 설정을 확인해 주세요")
+
+    @asynccontextmanager
+    async def lifespan(app):
+        pool = open_pool(conninfo)
+        await pool.open()
+        try:
+            if not await database_ready(pool):
+                raise RuntimeError("마이그레이션한 브로커 DB의 앱 역할이 필요합니다")
+            try:
+                await ensure_revision(pool, registration)
+            except DATABASE_ERRORS:
+                raise RuntimeError("브로커 등록 revision 저장에 실패했습니다") from None
+            app.state.pool = pool
+            app.state.jobs = JobStore(pool)
+            app.state.conversations = Conversations(app.state.jobs, cursor_key)
+            app.state.notifications = EventNotifications()
+            listener = asyncio.create_task(app.state.notifications.listen(conninfo))
+            try:
+                yield
+            finally:
+                listener.cancel()
+                with suppress(asyncio.CancelledError):
+                    await listener
+        finally:
+            await pool.close()
+
+    app = FastAPI(
+        lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
+    )
+    app.add_middleware(IngressAuthentication, registration=registration, clock=clock)
+
+    @app.exception_handler(ApiProblem)
+    async def api_problem(_: Request, problem: ApiProblem) -> Response:
+        return _response(problem)
+
+    @app.exception_handler(HTTPException)
+    async def routing_problem(_: Request, problem: HTTPException) -> Response:
+        if problem.status_code == 404:
+            return Response(status_code=404)
+        return JSONResponse({"message": "요청 경로를 확인해 주세요"}, problem.status_code, problem.headers)
+
+    async def database_problem(request: Request, _: Exception) -> Response:
+        request_id = request.state.request_id
+        LOGGER.warning("브로커 DB 작업에 실패했습니다", extra={"request_id": str(request_id)})
+        return _response(ApiProblem(
+            503, {"message": UNAVAILABLE_MESSAGE, "requestId": str(request_id)}, 1
+        ))
+
+    for error in DATABASE_ERRORS:
+        app.add_exception_handler(error, database_problem)
+
+    @app.get("/health/live")
+    async def live():
+        return {"status": "UP"}
+
+    @app.get("/health/ready")
+    async def ready():
+        if not await database_ready(app.state.pool):
+            return Response(status_code=503)
+        return {"status": "UP"}
+
+    @app.post("/v1/query", status_code=202)
+    @app.post("/v1/analyses", status_code=202)
+    @app.post("/v1/conversations/{conversation_id}/messages", status_code=202)
+    async def admit(request: Request):
+        keys = request.headers.getlist("idempotency-key")
+        if len(keys) > 1:
+            raise invalid_input()
+        actor = request.state.actor
+        data = admission_input(
+            request.state.route, request.state.body, actor.system_id,
+            request.path_params.get("conversation_id"), keys[0] if keys else None,
+        )
+        return await app.state.jobs.admit_job(actor, data, registration, request.state.request_id)
+
+    @app.get("/v1/analyses/{job_id}")
+    async def read_job(request: Request, job_id: str):
+        return await app.state.jobs.read_job(request.state.actor, identifier(job_id))
+
+    @app.post("/v1/analyses/{job_id}/cancel", status_code=204)
+    async def cancel_job(request: Request, job_id: str):
+        await app.state.jobs.cancel_job(request.state.actor, identifier(job_id), request.state.request_id)
+        return Response(status_code=204)
+
+    @app.get("/v1/analyses/{job_id}/events")
+    async def events(request: Request, job_id: str):
+        actor = request.state.actor
+        job = identifier(job_id)
+        ids = request.headers.getlist("last-event-id")
+        cursor = await validate_cursor(app.state.pool, actor, job, ids)
+        if clock() >= actor.expires_ns:
+            raise ApiProblem(404)
+        body = stream_events(
+            app.state.pool, app.state.notifications, actor, job, cursor, clock=clock, heartbeat=heartbeat
+        )
+        return StreamingResponse(
+            body, media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/v1/conversations", status_code=201)
+    async def create_conversation(request: Request):
+        return await app.state.conversations.create(request.state.actor)
+
+    @app.get("/v1/conversations")
+    async def list_conversations(request: Request):
+        try:
+            limit = int(request.query_params.get("limit") or "20")
+        except ValueError:
+            raise invalid_input() from None
+        return await app.state.conversations.list(
+            request.state.actor, request.query_params.get("after", ""), limit
+        )
+
+    @app.get("/v1/conversations/{conversation_id}")
+    async def read_conversation(request: Request, conversation_id: str):
+        return await app.state.conversations.read(request.state.actor, identifier(conversation_id))
+
+    @app.delete("/v1/conversations/{conversation_id}", status_code=204)
+    async def delete_conversation(request: Request, conversation_id: str):
+        await app.state.conversations.delete(request.state.actor, identifier(conversation_id))
+        return Response(status_code=204)
+
+    return app
+
+
+def main() -> None:
+    config = uvicorn.Config(
+        create_app, factory=True, host="0.0.0.0", port=8000,
+        access_log=False, proxy_headers=False, timeout_graceful_shutdown=5,
+    )
+    asyncio.run(uvicorn.Server(config).serve(), loop_factory=asyncio.SelectorEventLoop)
+
+
+if __name__ == "__main__":
+    main()

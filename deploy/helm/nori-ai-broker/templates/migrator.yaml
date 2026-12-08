@@ -1,0 +1,33 @@
+{{- if eq .Values.database.appSecret .Values.database.migratorSecret -}}
+{{- fail "database.appSecret과 database.migratorSecret을 각각 지정해 주세요" -}}
+{{- end -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrate-{{ .Release.Revision }}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "broker.selector" . | nindent 8 }}
+        app.kubernetes.io/component: migrator
+    spec:
+      {{- include "broker.podSecurity" . | nindent 6 }}
+      restartPolicy: Never
+      containers:
+        - name: migrator
+          image: {{ include "broker.image" . | quote }}
+          command: ["python", "-m", "alembic", "upgrade", "head"]
+          securityContext:
+            {{- include "broker.containerSecurity" . | nindent 12 }}
+          env:
+            - name: NORI_BROKER_DATABASE_URL_FILE
+              value: /etc/nori-broker/database/database-url
+          volumeMounts:
+            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+      volumes:
+        - name: database
+          secret:
+            secretName: {{ required "database.migratorSecret이 필요합니다" .Values.database.migratorSecret | quote }}

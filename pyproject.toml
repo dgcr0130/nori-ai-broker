@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools==81.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nori-ai-broker"
+version = "0.1.0"
+description = "온프레미스 NORI AI 브로커"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alembic==1.20.1",
+    "cryptography==51.0.1",
+    "fastapi==0.165.2",
+    "psycopg[binary,pool]==3.3.9",
+    "sqlalchemy==2.1.10",
+    "tzdata==2026.6",
+    "uvicorn==0.56.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = ["postgres: 격리 PostgreSQL 데이터베이스가 필요한 통합 시험"]
