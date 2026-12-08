@@ -67,7 +67,10 @@ services:
     command: ["python", "-m", "nori_ai_broker.worker"]
     environment:
       NORI_BROKER_DATABASE_URL_FILE: /run/secrets/app-dsn
+      NORI_BROKER_REGISTRATION_FILE: /etc/nori-broker/registration/registration.json
     secrets: [app-dsn]
+    volumes:
+      - "${NORI_BROKER_LOCAL_CONFIG_DIR:-./.local}/registration:/etc/nori-broker/registration:ro"
     depends_on:
       migrator:
         condition: service_completed_successfully

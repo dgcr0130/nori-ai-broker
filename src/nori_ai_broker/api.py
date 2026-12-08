@@ -14,6 +14,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
+import httpx
+
+from .authorization import AccessDecisionClient
 from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, verify_actor, verify_service
 from .conversations import Conversations
 from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool, write_audit
@@ -161,7 +164,9 @@ def create_app(
             except DATABASE_ERRORS:
                 raise RuntimeError("브로커 등록 revision 저장에 실패했습니다") from None
             app.state.pool = pool
-            app.state.jobs = JobStore(pool, phase_one_admission=phase_one_admission)
+            host_http = httpx.AsyncClient(trust_env=False, follow_redirects=False)
+            app.state.jobs = JobStore(pool, phase_one_admission=phase_one_admission,
+                                      access=AccessDecisionClient(host_http, registration))
             app.state.conversations = Conversations(app.state.jobs, cursor_key)
             app.state.notifications = EventNotifications()
             listener = asyncio.create_task(app.state.notifications.listen(conninfo))
@@ -171,6 +176,7 @@ def create_app(
                 listener.cancel()
                 with suppress(asyncio.CancelledError):
                     await listener
+                await host_http.aclose()
         finally:
             await pool.close()
 

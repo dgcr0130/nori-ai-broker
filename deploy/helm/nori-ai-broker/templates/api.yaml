@@ -35,6 +35,9 @@ spec:
             - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
             - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
             - {name: credentials, mountPath: /etc/nori-broker/credential, readOnly: true}
+            {{- if .Values.hostConnections.enabled }}
+            - {name: host-credentials, mountPath: /etc/nori-broker/host, readOnly: true}
+            {{- end }}
           livenessProbe:
             httpGet: {path: /health/live, port: http}
           readinessProbe:
@@ -49,6 +52,11 @@ spec:
         - name: credentials
           secret:
             secretName: {{ required "api.credentialsSecret이 필요합니다" .Values.api.credentialsSecret | quote }}
+        {{- if .Values.hostConnections.enabled }}
+        - name: host-credentials
+          secret:
+            secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

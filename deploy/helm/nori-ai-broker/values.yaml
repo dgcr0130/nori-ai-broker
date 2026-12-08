@@ -11,6 +11,11 @@ api:
 worker:
   replicas: 1
 
+hostConnections:
+  enabled: false
+  credentialsSecret: ""
+  targets: []
+
 modelEgress:
   enabled: false
   replicas: 1

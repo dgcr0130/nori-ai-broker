@@ -1,0 +1,31 @@
+{{- if .Values.hostConnections.enabled }}
+{{- $targets := required "hostConnections.targets에 호스트 Pod와 포트가 필요합니다" .Values.hostConnections.targets }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-host-connection-egress
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [api, worker]
+  policyTypes: [Egress]
+  egress:
+    {{- range $targets }}
+    {{- if or (lt (int .port) 1) (gt (int .port) 65535) }}
+    {{- fail "호스트 연결 포트가 잘못되었습니다" }}
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "호스트 namespace가 필요합니다" .namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ required "호스트 Pod app 이름이 필요합니다" .appName | quote }}
+      ports:
+        - {protocol: TCP, port: {{ int .port }}}
+    {{- end }}
+{{- end }}

@@ -9,10 +9,12 @@ from tempfile import gettempdir
 from time import time
 from uuid import UUID, uuid4
 
-from .db import DATABASE_ERRORS, database_ready, database_url, open_pool
+from .authorization import AccessDecisionClient
+from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool
 from .jobs import JobStore, Outcome, append_event
 from .model_gateway import Approval, EgressClient, dispatch, http_client, requeue_call, reserve_call, retire_call
 from .runtime import effective_runtime, lock_gate, one, runtime
+from .registration import RegistrationRevision
 from .scheduler import LEASE, current_time, latest_calls, owned_job, promote_waiting, reserve_stages, yield_job
 from .workflow import build_graph
 from langsmith import tracing_context
@@ -201,8 +203,11 @@ async def run(health: Path) -> None:
     if os.name != "nt":
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     settings = _egress_settings()
-    async with open_pool(database_url()) as pool, http_client() as remote:
-        jobs = JobStore(pool)
+    registration_file = os.getenv("NORI_BROKER_REGISTRATION_FILE")
+    registration = RegistrationRevision.from_file(Path(registration_file)) if registration_file else None
+    async with open_pool(database_url()) as pool, http_client() as remote, http_client() as hosts:
+        access = AccessDecisionClient(hosts, registration) if registration is not None else None
+        jobs = JobStore(pool, access=access)
         client = EgressClient(*settings, remote) if settings else None
         graph = build_graph(jobs, client) if client else None
         running = set()
@@ -218,11 +223,15 @@ async def run(health: Path) -> None:
             running.add(task)
             task.add_done_callback(running.discard)
 
+        registered = registration is None
         try:
             while not stop.is_set():
                 (health / "live").touch()
                 try:
                     if await database_ready(pool):
+                        if not registered:
+                            await ensure_revision(pool, registration)
+                            registered = True
                         await jobs.expire_jobs()
                         if graph:
                             # 한 replica가 모든 임대를 가져가지 않도록 tick마다 상한을 둡니다.

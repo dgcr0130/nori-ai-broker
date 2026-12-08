@@ -128,7 +128,7 @@ def database():
             TRUNCATE broker.admission, broker.audit_event, broker.registration_revision,
                 broker.conversation, broker.message, broker.job, broker.reservation, broker.job_event,
                 broker.runtime_change, broker.runtime_revocation, broker.model_group, broker.model_identity,
-                broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call
+                broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call, broker.host_query
             RESTART IDENTITY
         """)
         db.execute('DELETE FROM broker.runtime_revision')

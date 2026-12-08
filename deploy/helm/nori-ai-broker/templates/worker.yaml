@@ -24,6 +24,10 @@ spec:
           env:
             - name: NORI_BROKER_DATABASE_URL_FILE
               value: /etc/nori-broker/database/database-url
+            {{- if .Values.hostConnections.enabled }}
+            - name: NORI_BROKER_REGISTRATION_FILE
+              value: /etc/nori-broker/registration/registration.json
+            {{- end }}
             {{- if .Values.modelEgress.enabled }}
             - name: NORI_BROKER_EGRESS_URL
               value: {{ printf "http://%s-model-egress:8001" .Release.Name | quote }}
@@ -33,6 +37,10 @@ spec:
           volumeMounts:
             - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
             - {name: health, mountPath: /tmp}
+            {{- if .Values.hostConnections.enabled }}
+            - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
+            - {name: host-credentials, mountPath: /etc/nori-broker/host, readOnly: true}
+            {{- end }}
             {{- if .Values.modelEgress.enabled }}
             - {name: egress, mountPath: /etc/nori-broker/egress, readOnly: true}
             {{- end }}
@@ -49,6 +57,14 @@ spec:
         - name: health
           emptyDir:
             medium: Memory
+        {{- if .Values.hostConnections.enabled }}
+        - name: registration
+          configMap:
+            name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
+        - name: host-credentials
+          secret:
+            secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+        {{- end }}
         {{- if .Values.modelEgress.enabled }}
         - name: egress
           secret:

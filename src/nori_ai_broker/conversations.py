@@ -3,7 +3,8 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from .auth import Actor
-from .jobs import JobStore, job_response, timestamp
+from .authorization import Purpose
+from .jobs import JobStore, timestamp
 from .runtime import lock_gate
 from .json_codec import decode_base64url, encode_base64url
 from .wire import ApiProblem, invalid_input
@@ -76,18 +77,20 @@ class Conversations:
             rows = await (await db.execute(
                 """
                 SELECT m.id AS message_id, m.role, m.content, m.response_job_id,
+                       j.id, j.owner_system, j.owner_subject, j.attempt, j.revision,
                        j.status, j.created_at, j.terminal_at, j.result, j.result_dependencies
                 FROM broker.message m LEFT JOIN broker.job j ON j.id = m.response_job_id
                 WHERE m.conversation_id = %s ORDER BY m.seq
                 """,
                 (conversation_id,),
             )).fetchall()
-            messages = [{
-                "messageId": str(row["message_id"]),
-                "role": row["role"],
-                "content": job_response(row, row["response_job_id"]) if row["response_job_id"] else row["content"],
-            } for row in rows]
-            return {"conversation": _view(conversation), "messages": messages}
+        messages = [{
+            "messageId": str(row["message_id"]),
+            "role": row["role"],
+            "content": await self.jobs.public_result(actor, row, Purpose.HISTORY_READ)
+            if row["response_job_id"] else row["content"],
+        } for row in rows]
+        return {"conversation": _view(conversation), "messages": messages}
 
     async def delete(self, actor: Actor, conversation_id: UUID) -> None:
         async with self.jobs.pool.connection() as db, db.transaction():

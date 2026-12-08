@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, rsa
 
@@ -16,6 +17,28 @@ PRIVATE_KEY_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
 
 
 @dataclass(frozen=True)
+class ToolContract:
+    input_schema: str
+    output_schema: str
+    required_permissions: frozenset[str]
+    enabled: bool
+
+    def digest(self, tool_id: str) -> str:
+        wire = "\n".join((tool_id, self.input_schema, self.output_schema, ",".join(sorted(self.required_permissions))))
+        return sha256(wire.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class HostRegistration:
+    query_url: str
+    access_url: str
+    credential_ref: str
+    token: str = field(repr=False)
+    max_concurrent: int
+    tools: Mapping[str, ToolContract]
+
+
+@dataclass(frozen=True)
 class SystemRegistration:
     system_id: str
     issuer: str
@@ -24,6 +47,7 @@ class SystemRegistration:
     review_permission: str
     queue_limit: int
     admission_enabled: bool
+    host: HostRegistration | None = None
 
 
 @dataclass(frozen=True)
@@ -55,10 +79,11 @@ class RegistrationRevision:
         systems = {}
         fingerprints = {}
         digests = set()
+        host_digests = set()
         for system_id, config in raw["systems"].items():
             if not SYSTEM_ID.fullmatch(system_id) or not isinstance(config, dict):
                 raise ValueError
-            if config.keys() != {
+            if config.keys() - {"host"} != {
                 "issuer", "serviceTokenSha256File", "actorJwksFile",
                 "reviewPermission", "queueLimit", "admissionEnabled",
             }:
@@ -78,13 +103,75 @@ class RegistrationRevision:
             jwks = read_json((path.parent / config["actorJwksFile"]).read_bytes())
             keys = _actor_keys(jwks)
             system_queue = _queue_limit(config["queueLimit"])
+            host = _host(config["host"], path.parent) if "host" in config else None
             systems[system_id] = SystemRegistration(
-                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled
+                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled, host
             )
             fingerprints[system_id] = [issuer, digest, jwks, review, system_queue, enabled]
+            if host:
+                host_digest = sha256(host.token.encode()).hexdigest()
+                if host_digest in host_digests:
+                    raise ValueError
+                host_digests.add(host_digest)
+                fingerprints[system_id].append([
+                    host.query_url, host.access_url, host.credential_ref, host_digest,
+                    host.max_concurrent, {
+                        tool_id: [tool.digest(tool_id), tool.enabled] for tool_id, tool in host.tools.items()
+                    },
+                ])
 
+        if digests & host_digests:
+            raise ValueError
         fingerprint = sha256(canonical_json([queue_limit, fingerprints])).hexdigest()
         return cls(revision, fingerprint, queue_limit, MappingProxyType(systems))
+
+
+def _host(config: object, parent: Path) -> HostRegistration:
+    if not isinstance(config, dict) or config.keys() != {
+        "queryUrl", "accessDecisionUrl", "credentialRef", "serviceTokenFile", "maxConcurrent", "tools",
+    }:
+        raise ValueError
+    token = (parent / config["serviceTokenFile"]).read_text("utf-8").strip()
+    if not re.fullmatch(r"[!-~]{16,4096}", token):
+        raise ValueError
+    credential_ref = config["credentialRef"]
+    concurrent = config["maxConcurrent"]
+    raw_tools = config["tools"]
+    if not isinstance(credential_ref, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", credential_ref):
+        raise ValueError
+    if type(concurrent) is not int or not 1 <= concurrent <= 1024 or not isinstance(raw_tools, dict) or not raw_tools:
+        raise ValueError
+    tools = {}
+    for name, raw in raw_tools.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) or not isinstance(raw, dict):
+            raise ValueError
+        if raw.keys() != {"inputSchema", "outputSchema", "requiredPermissions", "enabled"}:
+            raise ValueError
+        required = raw["requiredPermissions"]
+        schemas = (raw["inputSchema"], raw["outputSchema"])
+        if any(not isinstance(schema, str) or not re.fullmatch(r"[A-Za-z0-9_:.,-]{1,4096}", schema) for schema in schemas):
+            raise ValueError
+        if not isinstance(required, list) or not required or any(
+            not isinstance(value, str) or not PERMISSION.fullmatch(value) for value in required
+        ) or len(required) != len(set(required)) or type(raw["enabled"]) is not bool:
+            raise ValueError
+        tools[name] = ToolContract(*schemas, frozenset(required), raw["enabled"])
+    return HostRegistration(
+        _host_url(config["queryUrl"], "/internal/ai/v1/query"),
+        _host_url(config["accessDecisionUrl"], "/internal/ai/v1/access-decisions"),
+        credential_ref, token, concurrent, MappingProxyType(tools),
+    )
+
+
+def _host_url(value: object, path: str) -> str:
+    if not isinstance(value, str) or not value.isascii() or any(c.isspace() for c in value):
+        raise ValueError
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+        raise ValueError
+    if parsed.path != path or parsed.query or parsed.fragment or parsed.port == 0:
+        raise ValueError
+    return value
 
 
 def _queue_limit(value: int) -> int:

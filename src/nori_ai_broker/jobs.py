@@ -7,9 +7,11 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from .auth import Actor
+from .authorization import AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, check_read_access
+from .host import Protocol1Client, _credential_live
 from .registration import RegistrationRevision
-from .runtime import effective_runtime, lock_gate
-from .scheduler import current_time, promote_waiting, release_job_calls, reserve_job_slots
+from .runtime import effective_runtime, lock_gate, one
+from .scheduler import current_time, owned_job, promote_waiting, release_job_calls, reserve_job_slots
 from .wire import AdmissionInput, ApiProblem, identifier, mask_text
 
 START_LIMIT = timedelta(seconds=60)
@@ -36,14 +38,14 @@ def _accepted(job: UUID, conversation: UUID, message: UUID, position: int) -> di
     }
 
 
-def job_response(row: dict, job_id: UUID) -> dict:
+def job_response(row: dict, job_id: UUID, *, allowed: bool = False) -> dict:
     response = {
         "jobId": str(job_id),
         "jobStatus": row["status"],
         "createdAt": timestamp(row["created_at"]),
         "terminalAt": timestamp(row["terminal_at"]),
     }
-    if row["result_dependencies"] != {}:
+    if row["result_dependencies"] != {} and not allowed:
         response["resultAccess"] = "DENIED"
     else:
         response["result"] = row["result"]
@@ -111,7 +113,10 @@ class Outcome:
 
 
 class JobStore:
-    def __init__(self, pool: AsyncConnectionPool, *, phase_one_admission: bool = False):
+    def __init__(self, pool: AsyncConnectionPool, *, phase_one_admission: bool = False,
+                 access: AccessDecisionClient | None = None):
+        self.access = access
+        self.hosts = Protocol1Client(pool, access) if access is not None else None
         self.pool = pool
         self.phase_one_admission = phase_one_admission
 
@@ -194,13 +199,14 @@ class JobStore:
                 """
                 INSERT INTO broker.job
                     (id, conversation_id, owner_system, owner_subject, request_message_id, path, request_fields,
-                     revision, permission_digest, delegation, created_at, starts_by, expires_at, runtime_revision, admission_order)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     revision, permission_digest, delegation, created_at, starts_by, expires_at, runtime_revision, admission_order, permission_codes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (job, conversation, actor.system_id, actor.subject, message, request.path, Jsonb(request.fields),
                  config.registration_revision if config else registration.revision,
-                 actor.permission_digest, actor.delegation, now, now + START_LIMIT, expires, active_revision, user_message['seq']),
+                 actor.permission_digest, actor.delegation, now, now + START_LIMIT, expires, active_revision, user_message['seq'],
+                 Jsonb(sorted(actor.permissions))),
             )).fetchone()
             if config is not None:
                 position = await reserve_job_slots(db, stored, request.masked_question, config, now)
@@ -234,14 +240,28 @@ class JobStore:
         async with self.pool.connection() as db:
             row = await (await db.execute(
                 """
-                SELECT status, created_at, terminal_at, result, result_dependencies
+                SELECT id, owner_system, owner_subject, attempt, revision, status, created_at, terminal_at, result, result_dependencies
                 FROM broker.job WHERE id = %s AND owner_system = %s AND owner_subject = %s
                 """,
                 (job_id, actor.system_id, actor.subject),
             )).fetchone()
             if row is None:
                 raise ApiProblem(404)
-            return job_response(row, job_id)
+        return await self.public_result(actor, row, Purpose.RESULT_READ)
+
+    async def public_result(self, actor: Actor, row: dict, purpose: Purpose) -> dict:
+        allowed = False
+        if self.access is not None and row["result_dependencies"]:
+            host = self.access.host(actor.system_id, row["revision"])
+            if host is not None:
+                async with self.pool.connection() as db:
+                    enabled = await _credential_live(db, host) and await one(
+                        db, "SELECT 1 FROM broker.runtime_revocation WHERE kind = 'system' AND value = %s",
+                        (actor.system_id,),
+                    ) is None
+                if enabled:
+                    allowed = await check_read_access(self.access, actor, row, purpose)
+        return job_response(row, row["id"], allowed=allowed)
 
     async def cancel_job(self, actor: Actor, job_id: UUID, request_id: UUID) -> None:
         async with self.pool.connection() as db, db.transaction():
@@ -264,6 +284,10 @@ class JobStore:
     ) -> bool:
         if attempt <= 0 or outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
             raise ValueError("실행 시도와 결과 상태를 확인해 주세요")
+        if "hostScopes" in outcome.source_dependencies and not await self._approve_result(
+            job_id, attempt, worker_id, ownership, outcome.source_dependencies,
+        ):
+            return False
         async with self.pool.connection() as db, db.transaction():
             await lock_gate(db)
             job = await (await db.execute(
@@ -286,6 +310,29 @@ class JobStore:
                 return False
             await self._finish(db, job, now, outcome)
             return True
+
+    async def _approve_result(self, job_id, attempt, worker_id, ownership, dependencies):
+        if self.access is None or dependencies.keys() != {"hostScopes"}:
+            return False
+        try:
+            if not isinstance(dependencies["hostScopes"], list):
+                return False
+            scopes = [Scope.load(item) for item in dependencies["hostScopes"]]
+        except (ValueError, TypeError):
+            return False
+        async with self.pool.connection() as db, db.transaction():
+            job = await owned_job(db, job_id, worker_id, ownership, await current_time(db))
+        if job is None or job["attempt"] != attempt:
+            return False
+        identity = ExecutionIdentity.from_job(job)
+        host = self.access.host(identity.system_id, identity.revision)
+        if host is None or not await self.hosts._live(identity, host):
+            return False
+        result = await approve_use(
+            self.access, identity, Purpose.RESULT_COMMIT, uuid4(), scopes,
+            expires=identity.deadline,
+        )
+        return result.verdict == "ALLOW" and await self.hosts._live(identity, host)
 
     async def expire_jobs(self, limit: int = 20) -> None:
         async with self.pool.connection() as db, db.transaction():
@@ -310,6 +357,11 @@ class JobStore:
     @staticmethod
     async def _finish(db, job: dict, now: datetime, outcome: Outcome, request_id: UUID | None = None) -> None:
         result = outcome.response()
+        if outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
+            await db.execute("""
+                UPDATE broker.host_query SET state = 'REMOTE_UNKNOWN', ended_at = %s
+                WHERE job_id = %s AND state = 'SENDING'
+                """, (now, job["id"]))
         await db.execute(
             """
             UPDATE broker.job SET status = %s, terminal_at = %s, result = %s, result_dependencies = %s,

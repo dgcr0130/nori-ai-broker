@@ -1,0 +1,328 @@
+import asyncio
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from uuid import UUID, uuid4
+
+import httpx
+
+from .authorization import (
+    AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, receive_json, request_headers, utc_text,
+)
+from .json_codec import canonical_json
+from .runtime import effective_runtime, lock_gate, one
+from .scheduler import current_time, owned_job
+
+DATA_STATES = {"SUCCESS", "EMPTY", "PARTIAL", "STALE", "CONFLICT"}
+OTHER_STATES = {"OUT_OF_RETENTION", "UNSUPPORTED"}
+ENVELOPE = {"version", "systemId", "jobId", "toolId", "status", "observedAt", "data",
+            "missingFields", "warnings", "retentionMeta", "errorCode"}
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    status: str
+    items: tuple[dict, ...] = ()
+    dependencies: tuple[Scope, ...] = ()
+    retention: dict | None = None
+    remote_unknown: bool = False
+
+
+class _Stopped(Exception):
+    pass
+
+
+class Protocol1Client:
+    def __init__(self, pool, access: AccessDecisionClient):
+        self.pool = pool
+        self.access = access
+        self.slots = {
+            system_id: asyncio.BoundedSemaphore(system.host.max_concurrent)
+            for system_id, system in access.registration.systems.items() if system.host is not None
+        }
+
+    async def query(self, identity: ExecutionIdentity, tool_id: str, arguments: dict,
+                    targets: list[dict], boundary: UUID, *, timeout: float = 10) -> QueryResult:
+        host = self.access.host(identity.system_id, identity.revision)
+        contract = host.tools.get(tool_id) if host else None
+        if not contract or not contract.enabled or not await self._live(identity, host):
+            return QueryResult("SOURCE_UNAVAILABLE")
+        try:
+            resource = _validate_query(contract.input_schema, arguments, targets)
+            deadline = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=timeout))
+            body = canonical_json({
+                "version": "1", "systemId": identity.system_id, "jobId": str(identity.job_id), "toolId": tool_id,
+                "subject": identity.subject, "delegationId": identity.delegation, "permissionDigest": identity.permission_digest,
+                "deadline": utc_text(deadline), "arguments": arguments, "targets": targets,
+            })
+        except (ValueError, TypeError, OSError, OverflowError, RecursionError):
+            return QueryResult("SOURCE_UNAVAILABLE")
+        slot = self.slots[identity.system_id]
+        if slot.locked():
+            return QueryResult("SOURCE_UNAVAILABLE")
+        await slot.acquire()
+        started = False
+        try:
+            digest = sha256(body).hexdigest()
+            scope = Scope.for_resource(tool_id, resource, contract)
+            grant = await approve_use(
+                self.access, identity, Purpose.QUERY_SEND, boundary, [scope], expires=deadline, input_digest=digest,
+            )
+            if grant.verdict != "ALLOW":
+                return QueryResult("DENIED" if grant.verdict == "DENY" else "SOURCE_UNAVAILABLE")
+
+            async def trace(event, _):
+                nonlocal started
+                if event != "http11.send_request_headers.started":
+                    return
+                if started or not await self._start(identity, host, tool_id, boundary, digest, deadline, grant.decision_id):
+                    raise _Stopped
+                started = True
+
+            response = await self._exchange(identity, host, body, deadline, grant.decision_id, trace)
+        except (_Stopped, httpx.HTTPError, TimeoutError, ValueError, TypeError, RecursionError):
+            if started:
+                await self._record(boundary, "REMOTE_UNKNOWN")
+            return QueryResult("SOURCE_UNAVAILABLE", remote_unknown=started)
+        except asyncio.CancelledError:
+            if started:
+                await self._record(boundary, "REMOTE_UNKNOWN")
+            raise
+        finally:
+            slot.release()
+
+        if not started:
+            return QueryResult("SOURCE_UNAVAILABLE")
+        if not await self._live(identity, host):
+            await self._record(boundary, "DISCARDED")
+            return QueryResult("SOURCE_UNAVAILABLE")
+        try:
+            decoded = _response(response, identity, tool_id, contract, resource, deadline)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            await self._record(boundary, "DISCARDED")
+            return QueryResult("SOURCE_UNAVAILABLE")
+        result = await self._filter_fields(identity, deadline, scope, decoded)
+        if not await self._live(identity, host) or datetime.now(UTC) >= deadline:
+            await self._record(boundary, "DISCARDED")
+            return QueryResult("SOURCE_UNAVAILABLE")
+        await self._record(boundary, "COMPLETED")
+        return result
+
+    async def _exchange(self, identity, host, body, expires, decision_id, trace):
+        headers = request_headers(host, identity.job_id, identity.subject, identity.delegation)
+        headers["X-Nori-AI-Approval"] = str(decision_id)
+        task = asyncio.create_task(receive_json(self.access.http, host.query_url, headers, body, expires, trace=trace))
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=0.05)
+                if not done and not await self._live(identity, host):
+                    raise _Stopped
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _start(self, identity, host, tool, boundary, digest, deadline, decision_id):
+        async with self.pool.connection() as db, db.transaction():
+            config = await effective_runtime(db, await lock_gate(db))
+            now = await current_time(db)
+            job = await owned_job(db, identity.job_id, identity.worker_id, identity.ownership, now)
+            if (job is None or ExecutionIdentity.from_job(job) != identity or now >= deadline
+                    or config is None or identity.system_id not in config.systems
+                    or config.registration_revision != identity.revision or not await _credential_live(db, host)):
+                return False
+            saved = await db.execute("""
+                INSERT INTO broker.host_query (boundary_id, job_id, attempt, ownership, tool_id, input_digest, deadline,
+                                               approval_id, state)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'SENDING') ON CONFLICT DO NOTHING
+                """, (boundary, identity.job_id, identity.attempt, identity.ownership, tool, digest, deadline, decision_id))
+            return saved.rowcount == 1
+
+    async def _live(self, identity, host):
+        if datetime.now(UTC) >= identity.deadline:
+            return False
+        async with self.pool.connection() as db:
+            row = await one(db, """
+                SELECT j.* FROM broker.job j
+                JOIN broker.admission_gate g ON g.id
+                JOIN broker.runtime_revision r ON r.revision = g.runtime_revision
+                WHERE j.id = %s AND j.status = 'RUNNING' AND j.lease_until > clock_timestamp()
+                  AND j.expires_at > clock_timestamp() AND r.config->'systems' ? j.owner_system
+                  AND r.config->>'registration_revision' = j.revision
+                  AND NOT EXISTS (SELECT 1 FROM broker.runtime_revocation q
+                      WHERE q.kind = 'system' AND q.value = j.owner_system)
+                """, (identity.job_id,))
+            return row is not None and ExecutionIdentity.from_job(row) == identity and await _credential_live(db, host)
+
+    async def _record(self, boundary, state):
+        async with self.pool.connection() as db:
+            await db.execute("""
+                UPDATE broker.host_query SET state = %s, ended_at = clock_timestamp()
+                WHERE boundary_id = %s AND state = 'SENDING'
+                """, (state, boundary))
+
+    async def _filter_fields(self, identity, deadline, resource, result):
+        if result.status not in DATA_STATES | OTHER_STATES:
+            return result
+        current = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(), [resource], expires=deadline)
+        if current.verdict != "ALLOW":
+            return QueryResult("DENIED" if current.verdict == "DENY" else "SOURCE_UNAVAILABLE")
+        if not result.dependencies:
+            return QueryResult(result.status, dependencies=(resource,), retention=result.retention)
+        allowed = set()
+        for scope in result.dependencies:
+            checked = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(), [scope], expires=deadline)
+            if checked.verdict == "ALLOW":
+                allowed.add(scope)
+        if len(allowed) == len(result.dependencies):
+            return result
+        items = []
+        for item in result.items:
+            projection = {}
+            for scope in result.dependencies:
+                if scope in allowed and scope.row_id == item["ref"]:
+                    _put(projection, scope.field_id, _get(item["values"], scope.field_id))
+            if projection:
+                items.append({"ref": item["ref"], "values": projection})
+        return QueryResult("PARTIAL" if items else "DENIED", tuple(items),
+                           tuple(scope for scope in result.dependencies if scope in allowed), result.retention)
+
+
+async def _credential_live(db, host):
+    return await one(db, "SELECT 1 FROM broker.runtime_revocation WHERE kind = 'credential' AND value = %s",
+                     (host.credential_ref,)) is None
+
+
+def _validate_query(schema, arguments, targets):
+    fields = _fields(schema)
+    if not isinstance(arguments, dict) or arguments.keys() != fields.keys() or not _typed(arguments, fields):
+        raise ValueError
+    resource = arguments[next(iter(fields))]
+    if not isinstance(resource, str) or not resource.strip() or len(resource) > 256 or len(targets) > 16:
+        raise ValueError
+    if any(not isinstance(item, dict) or item.keys() != {"type", "ref"} or not isinstance(item["type"], str)
+           or not item["type"] or len(item["type"]) > 256 or item["ref"] != resource for item in targets):
+        raise ValueError
+    return resource
+
+
+def _response(response, identity, tool_id, contract, resource, deadline):
+    status, envelope = response
+    if not isinstance(envelope, dict) or envelope.keys() != ENVELOPE:
+        raise ValueError
+    if (envelope["version"], envelope["systemId"], envelope["jobId"], envelope["toolId"]) != (
+        "1", identity.system_id, str(identity.job_id), tool_id,
+    ):
+        raise ValueError
+    observed_at = _instant(envelope["observedAt"])
+    if not observed_at < deadline or observed_at > datetime.now(UTC) + timedelta(seconds=1):
+        raise ValueError
+    outcome = envelope["status"]
+    if status != 200:
+        allowed = {400: "FAILED", 401: "DENIED", 403: "DENIED", 404: "FAILED", 409: "DENIED",
+                   429: "SOURCE_UNAVAILABLE", 503: "SOURCE_UNAVAILABLE", 504: "TIMEOUT"}
+        if (allowed.get(status) != outcome or envelope["data"] is not None
+                or not isinstance(envelope["errorCode"], str)):
+            raise ValueError
+        if status == 429 and envelope["errorCode"] != "SOURCE_BUSY":
+            raise ValueError
+        return QueryResult(outcome if outcome in {"DENIED", "TIMEOUT"} else "SOURCE_UNAVAILABLE")
+    if outcome not in DATA_STATES | OTHER_STATES or envelope["errorCode"] is not None:
+        raise ValueError
+    missing, warnings, retention = envelope["missingFields"], envelope["warnings"], envelope["retentionMeta"]
+    if not isinstance(missing, list) or len(missing) > 100 or any(not isinstance(field, str) or not field or len(field) > 128 for field in missing):
+        raise ValueError
+    if warnings not in ([], ["RETENTION_UNVERIFIED"]) or not isinstance(retention, dict) or retention.keys() != {"missingRanges", "unverifiedRanges"}:
+        raise ValueError
+    for ranges in retention.values():
+        if not isinstance(ranges, list) or len(ranges) > 100:
+            raise ValueError
+        for bounds in ranges:
+            if not isinstance(bounds, dict) or bounds.keys() != {"from", "to"} or _instant(bounds["from"]) >= _instant(bounds["to"]):
+                raise ValueError
+
+    data = envelope["data"]
+    if outcome in OTHER_STATES:
+        if data is not None:
+            raise ValueError
+        return QueryResult(outcome, retention=retention)
+    if not isinstance(data, dict) or data.keys() != {"items"} or not isinstance(data["items"], list) or len(data["items"]) > 100:
+        raise ValueError
+    if outcome == "SUCCESS" and (not data["items"] or missing or any(retention.values())):
+        raise ValueError
+    if outcome == "EMPTY" and data["items"]:
+        raise ValueError
+    schema = _fields(contract.output_schema)
+    items = []
+    scopes = []
+    seen = set()
+    for item in data["items"]:
+        if not isinstance(item, dict) or item.keys() != {"ref", "text", "values"}:
+            raise ValueError
+        ref = item["ref"]
+        if not isinstance(ref, str) or not 0 < len(ref) <= 256 or ref in seen:
+            raise ValueError
+        if not isinstance(item["text"], str) or not 0 < len(item["text"]) <= 4000:
+            raise ValueError
+        fields = _flatten(item["values"])
+        if not fields or not _typed(fields, schema):
+            raise ValueError
+        for name in fields:
+            scopes.append(Scope.for_resource(tool_id, resource, contract, ref, name))
+        # 설명 문자열에는 필드 밖의 자료가 들어갈 수 있으므로 소비자에는 검증한 구조만 넘깁니다.
+        items.append({"ref": ref, "values": item["values"]})
+        seen.add(ref)
+    return QueryResult(outcome, tuple(items), tuple(scopes), retention)
+
+
+def _fields(schema):
+    fields = dict(field.split(":", 1) for field in schema.split(","))
+    if any(kind not in {"string", "integer", "boolean", "instant"} for kind in fields.values()):
+        raise ValueError
+    return fields
+
+
+def _typed(values, schema):
+    for field, value in values.items():
+        kind = schema.get(field)
+        if kind == "instant":
+            _instant(value)
+        elif type(value) is not {"string": str, "integer": int, "boolean": bool}.get(kind):
+            return False
+    return True
+
+
+def _instant(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", value):
+        raise ValueError
+    return datetime.fromisoformat(value)
+
+
+def _flatten(values, parent=""):
+    if not isinstance(values, dict) or not values:
+        raise ValueError
+    result = {}
+    for key, value in values.items():
+        if "." in key or not key:
+            raise ValueError
+        name = parent + key
+        if isinstance(value, dict):
+            result.update(_flatten(value, name + "."))
+        else:
+            result[name] = value
+    return result
+
+
+def _get(values, field):
+    for part in field.split("."):
+        values = values[part]
+    return values
+
+
+def _put(values, field, value):
+    parts = field.split(".")
+    for part in parts[:-1]:
+        values = values.setdefault(part, {})
+    values[parts[-1]] = value

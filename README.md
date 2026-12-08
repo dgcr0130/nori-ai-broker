@@ -79,6 +79,13 @@ API·Worker·Migrator는 내부 Compose 네트워크를 공유합니다. 로컬 
 - NORI_BROKER_REGISTRATION_FILE은 JSON 파일 경로입니다. 최상위 키는 revision, queueLimit, systems입니다. systems의 키는 시스템 ID입니다. 값에는 issuer, serviceTokenSha256File, actorJwksFile, reviewPermission, queueLimit, admissionEnabled가 필요합니다. 자격 파일 경로는 절대 경로 또는 등록 파일 기준 상대 경로입니다. 서비스 토큰 SHA-256과 공개 JWKS를 사용합니다. 설정을 변경하면 새 revision으로 반영합니다.
 - NORI_BROKER_CURSOR_KEY_FILE은 대화 커서 서명에 쓰는 최소 32바이트의 Base64URL 키 파일입니다. 같은 배치의 API 인스턴스는 같은 키를 사용합니다. Worker는 /tmp에 상태 확인용 파일을 두며 NORI_BROKER_WORKER_HEALTH_DIR로 경로를 지정할 수 있습니다.
 
+## protocol1 호스트 등록
+
+- [격리 TC·헤더 호스트 등록 예제](examples/registrations/phase3-hosts.json)의 `host`는 선택 항목입니다. `queryUrl`과 `accessDecisionUrl`에 각 호스트의 실제 내부 POST 주소를 적습니다. 양쪽 엔드포인트는 브로커 전용 Bearer 파일을 사용합니다. `credentialRef`는 운영 철회의 식별자이며 비밀값은 별도 파일에 둡니다.
+- `tools`의 입력·출력 필드와 타입 및 필수 권한 전체는 실제 호스트 SPI의 계약과 일치해야 합니다. 해시는 도구 ID, 입력 계약, 출력 계약, 정렬된 필수 권한 목록을 LF로 결합한 UTF-8 문서의 SHA-256입니다. `enabled=false` 또는 판본이 일치하지 않는 도구는 닫힙니다.
+- 헤더, 요청과 응답의 바인딩, 실제 송신 입력 SHA-256, 실행 시도와 기한을 확인합니다. 접수 권한은 위임으로 제한하고 새 결과 열람은 현재 요청에서 검증한 actor를 사용합니다. 브로커는 호스트 위임 HMAC 키를 받지 않습니다.
+- PostgreSQL 격리 시험에서 `python -m pytest tests/integration/test_host_protocol1.py tests/integration/test_access_decisions.py`를 실행합니다. JVM 호스트 왕복은 공통 스타터의 `AiPairedCancellationTest`가 실제 Java를 띄워 같은 브로커 시험을 호출합니다.
+
 ## Helm 렌더링
 
 차트는 공통 이미지 digest를 사용합니다. API와 Worker의 replica 수는 각각 지정합니다. DB Secret의 파일 키는 database-url이며 API 자격 Secret에는 cursor-key와 등록 파일이 참조하는 파일을 둡니다. 등록 ConfigMap 키는 registration.json입니다. 차트의 egress는 지정 namespace에서 app.kubernetes.io/name=nori-ai-broker-postgres를 가진 PostgreSQL Pod와 클러스터 DNS로 제한합니다. API ingress를 쓰는 호스트 Pod에는 nori.io/ai-broker-client=true 레이블을 둡니다. NetworkPolicy를 집행할 CNI가 필요합니다. Migration Job이 스키마를 준비하면 API와 Worker가 Ready로 전환합니다.
@@ -102,7 +109,7 @@ helm lint $chart @values
 helm template broker $chart @values
 ```
 
-렌더링의 로컬 digest는 설치 시 레지스트리에서 참조할 수 있는 이미지 digest로 지정합니다.
+렌더링의 로컬 digest는 설치 시 레지스트리에서 참조할 수 있는 이미지 digest로 지정합니다. 호스트 연결을 활성화할 때는 `hostConnections.enabled=true`, `hostConnections.credentialsSecret`과 `hostConnections.targets`에 승인된 이름·namespace·TCP 포트를 지정합니다. Worker와 API가 읽을 등록의 키 참조는 등록 ConfigMap 또는 `/etc/nori-broker/host`에 둡니다.
 
 
 ## 모델 등록 및 장애 대사

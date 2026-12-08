@@ -37,6 +37,7 @@ class Actor:
     permission_digest: str = field(repr=False)
     expires_ns: int
     delegation: str | None = field(repr=False)
+    assertion: str | None = field(default=None, repr=False, compare=False)
 
 
 def is_job_path(method: str, path: str) -> bool:
@@ -145,6 +146,9 @@ def verify_actor(
     digest = claims["pdg"]
     if not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise AuthRejected("PDG_INVALID")
+    if system.host is not None and (len(permissions) != len(set(permissions)) or
+            sha256("\n".join(sorted(permissions)).encode()).hexdigest() != digest):
+        raise AuthRejected("PDG_INVALID")
     delegation = claims.get("dlg")
     if not job and "dlg" in claims:
         raise AuthRejected("DELEGATION_FORBIDDEN")
@@ -152,7 +156,7 @@ def verify_actor(
         raise AuthRejected("DELEGATION_INVALID")
     if claims.get("sys") != system.system_id:
         raise AuthRejected("SYSTEM_SCOPE_MISMATCH")
-    return Actor(system.system_id, subject, frozenset(permissions), digest, expires, delegation)
+    return Actor(system.system_id, subject, frozenset(permissions), digest, expires, delegation, None if job else assertion)
 
 
 def _numeric_date_ns(value: Decimal) -> int:
