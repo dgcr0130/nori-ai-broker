@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 
 import pytest
@@ -51,3 +52,18 @@ def test_mandatory_prompt_is_never_sliced_to_fit():
     data, used = classify("한글 질문 전부", registration, [], [{"question": "벗어나는 이력"}],
                           lambda prompt: "벗어나는 이력" not in prompt["text"])
     assert "한글 질문 전부" in data["text"] and used == []
+
+
+def test_pending_pair_can_fit_without_other_references_from_its_turn():
+    resume = {"tag": "resume", "id": "need-id"}
+    pending = {"question": None, "answer": "어느 설비인가요?", "references": [resume]}
+    mixed = pending | {"references": [resume, {"tag": "answer", "id": "a2"}]}
+    general = {"question": "안녕하세요", "answer": "안녕하세요", "references": []}
+
+    def fits(data):
+        history = json.loads(data["text"]).get("history", [])
+        return len(history) <= 1 and all(len(turn["references"]) <= 1 for turn in history)
+
+    data, selected = classify("설비를 알려 줍니다", workflow("header"), [], [general, mixed], fits)
+    assert json.loads(data["text"])["history"] == [pending]
+    assert selected == [pending]

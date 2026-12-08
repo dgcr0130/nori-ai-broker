@@ -21,6 +21,9 @@ PLAN = "workflow.plan"
 GATHER = "workflow.gather"
 CALL_PREFIX = "workflow.read/"
 USABLE = {"SUCCESS", "EMPTY", "PARTIAL"}
+HISTORY_TURNS = 12
+CLARIFICATION_QUESTION = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
+OVERFLOW_QUESTION = "질문을 최대 네 가지의 확인 항목으로 나누어 주세요."
 
 
 async def _stage(db, job, stage):
@@ -79,38 +82,77 @@ def _public_reference(ref):
 async def _history(store, job):
     async with store.pool.connection() as db:
         return await (await db.execute("""
-            SELECT j.id, j.result_dependencies, q.content AS question, a.content AS answer,
-                   p.result AS plan, f.result AS gathered
-              FROM broker.job j JOIN broker.message q ON j.request_message_id = q.id
+            WITH prior AS (
+                SELECT id, request_message_id, revision, status, result, result_dependencies,
+                       row_number() OVER (ORDER BY admission_order DESC) AS position
+                  FROM broker.job
+                 WHERE conversation_id = %s AND owner_system = %s AND owner_subject = %s
+                   AND admission_order < %s AND terminal_at IS NOT NULL
+            )
+            SELECT j.id, j.revision, j.status, j.result, j.result_dependencies, j.position,
+                   CASE WHEN j.position <= %s THEN q.content END AS question,
+                   a.content AS answer, p.result AS plan, f.result AS gathered
+              FROM prior j JOIN broker.message q ON j.request_message_id = q.id
               LEFT JOIN broker.message a ON a.response_job_id = j.id
-              LEFT JOIN broker.job_stage p ON p.job_id = j.id AND p.stage = %s
-              LEFT JOIN broker.job_stage f ON f.job_id = j.id AND f.stage = %s
-             WHERE j.conversation_id = %s AND j.owner_system = %s AND j.owner_subject = %s
-               AND j.admission_order < %s AND j.terminal_at IS NOT NULL
-             ORDER BY j.admission_order DESC LIMIT 12
-            """, (PLAN, GATHER, job["conversation_id"], job["owner_system"], job["owner_subject"],
-                  job["admission_order"]))).fetchall()
+              JOIN broker.job_stage p ON p.job_id = j.id AND p.stage = %s AND p.state = 'CONFIRMED'
+              JOIN broker.job_stage f ON f.job_id = j.id AND f.stage = %s AND f.state = 'CONFIRMED'
+             WHERE j.position <= %s OR (j.revision = %s AND (
+                   jsonb_typeof(j.result->'clarification') = 'object'
+                   OR (j.status IN ('SUCCEEDED', 'PARTIAL')
+                       AND p.result @? '$.requirements[*].resumeNeedId ? (@ != null)')))
+             ORDER BY j.position
+            """, (job["conversation_id"], job["owner_system"], job["owner_subject"], job["admission_order"],
+                  HISTORY_TURNS, PLAN, GATHER, HISTORY_TURNS, job["revision"]))).fetchall()
 
 
 async def _prompt_history(store, job, registration):
     turns = []
-    for position, row in enumerate(await _history(store, job)):
-        entry = {"question": None, "answer": row["answer"], "references": []}
-        whole_scopes = _stored_scopes(row["result_dependencies"].get("hostScopes", []))
-        allowed = await _scope_decision(store, job, whole_scopes)
-        if not allowed:
-            entry["answer"] = None
-        gathered = row["gathered"] or {}
-        complete = bool(gathered.get("hasFacts")) and all(not item["error"] for item in gathered["requirements"])
-        for record in gathered.get("requirements", []):
-            scopes = _stored_scopes(record.get("scopes", []))
-            if not await _scope_decision(store, job, scopes):
-                complete = False
-                continue
+    resolved = set()
+    for row in await _history(store, job):
+        result = row["result"] or {}
+        gathered, plan = row["gathered"], row["plan"]
+        if not result or not gathered or not plan:
+            continue
+        position = row["position"]
+        recent = position <= HISTORY_TURNS
+        entry = {"question": None, "answer": None, "references": [], "scopes": []}
+        if result.get("clarification") and row["answer"] in {CLARIFICATION_QUESTION, OVERFLOW_QUESTION}:
+            entry["answer"] = row["answer"]
+        requirements = gathered["requirements"]
+        planned = {part["id"]: part for part in plan["requirements"]}
+        dependencies = row["result_dependencies"]
+        whole_scopes = _stored_scopes(dependencies.get("hostScopes", []))
+        committed = set(whole_scopes)
+        succeeded = row["status"] == "SUCCEEDED" and result.get("status") in {"SUCCESS", "EMPTY"}
+        has_results = succeeded or row["status"] == "PARTIAL" and result.get("status") == "PARTIAL"
+        if (recent and succeeded and result["status"] == "SUCCESS" and not dependencies
+                and not plan["error"] and not gathered["error"] and not gathered["hasFacts"]
+                and row["answer"] is not None and requirements
+                and all(record["intent"] == "GENERAL_HELP" and not record["error"] and not record["scopes"]
+                        and not record["clarification"] for record in requirements)
+                and planned and all(part["intent"] == "GENERAL_HELP" and not part["error"] for part in planned.values())):
+            turns.append(entry | {"question": row["question"], "answer": row["answer"]})
+            continue
+        if row["revision"] != job["revision"]:
+            continue
+        whole_allowed = (recent and has_results and dependencies.keys() == {"hostScopes"} and bool(whole_scopes)
+                         and await _scope_decision(store, job, whole_scopes))
+        complete = bool(requirements) and not gathered["error"]
+        gathered_committed = True
+        for record in requirements:
+            part = planned.get(record["id"], {})
+            resume = part.get("resumeNeedId")
             tool = registration.intents.get(record["intent"])
-            if tool is None:
+            scopes = _stored_scopes(record["scopes"])
+            stored = set(scopes) <= committed and (bool(scopes) or not record["facts"])
+            gathered_committed = gathered_committed and stored
+            if not stored or tool is not None and not scopes or record["error"] or record["clarification"]:
+                complete = False
+            if tool is None or record["revision"] != job["revision"] or not stored:
                 continue
-            if position == 0 and record.get("facts"):
+            if resume and scopes and has_results and not record["error"] and not record["clarification"]:
+                resolved.add(resume)
+            if position == 1 and scopes and record["facts"] and (whole_allowed or await _scope_decision(store, job, scopes)):
                 inputs = [item for item in record.get("inputs", []) if item.get("status") in USABLE]
                 if len(inputs) == 1:
                     item = inputs[0]
@@ -123,23 +165,39 @@ async def _prompt_history(store, job, registration):
                                 "id": f"h{len(entry['references']) + 1}",
                                 "scopes": [scope.stored() for scope in scopes], "sourceJob": str(row["id"]),
                             })
-            if record.get("clarification"):
+            missing = record["clarification"]
+            if (entry["answer"] and part and {"target", "period", "outputs"}.intersection(missing)
+                    and record["id"] not in resolved
+                    and all(item["status"] != "DENIED" for item in record["inputs"])):
+                target, period = record.get("confirmedTarget"), record.get("confirmedPeriod")
+                # 대상이 비어 있으면 실행 전 기간 의존식이 수집 결과에 남을 수 있습니다.
+                if not isinstance(period, list):
+                    period = None
+                scopes.extend(scope for values in part["inputs"] if
+                              (target is not None and values["target"] == target
+                               or period is not None and values["period"] == period)
+                              for scope in _stored_scopes(values.get("refScopes", [])))
+                if not await _scope_decision(store, job, scopes):
+                    continue
                 entry["references"].append({
                     "tag": "resume", "kind": "HISTORY", "id": record["id"], "intent": record["intent"],
-                    "outputs": record["requested"], "missing": record["clarification"],
-                    "target": record.get("confirmedTarget"), "period": record.get("confirmedPeriod"),
+                    "outputs": record["requested"], "missing": missing,
+                    "target": target, "period": period,
                     "scopes": [scope.stored() for scope in scopes], "sourceJob": str(row["id"]),
                 })
-        if allowed and whole_scopes and gathered.get("hasFacts"):
-            entry["references"].append({
-                "tag": "answer", "kind": "HISTORY", "id": f"a{position + 1}",
-                "scopes": [scope.stored() for scope in whole_scopes], "sourceJob": str(row["id"]),
-                "verified": gathered,
-            })
-            if complete:
-                # 혼합 결과에서 철회된 대상은 문장 단위로 분리할 수 없으므로 허용 참조와 확인 질문만 유지합니다.
+        if whole_allowed:
+            # 수집 이후 잘린 근거는 최종 결과의 보호 범위로 확인된 경우에만 재사용할 수 있습니다.
+            if gathered["hasFacts"] and gathered_committed:
+                entry["references"].append({
+                    "tag": "answer", "kind": "HISTORY", "id": f"a{position}",
+                    "scopes": [scope.stored() for scope in whole_scopes], "sourceJob": str(row["id"]),
+                    "verified": gathered,
+                })
+            if succeeded and complete and row["answer"] is not None:
                 entry["question"] = row["question"]
-        if entry["references"] or entry["answer"] is not None and not whole_scopes:
+                entry["answer"] = row["answer"]
+                entry["scopes"] = whole_scopes
+        if entry["references"] or recent and entry["answer"] is not None:
             turns.append(entry)
     return turns
 
@@ -171,7 +229,8 @@ async def prepare_classification(store, job, registration):
     if window is not None:
         references["t1"] = {"id": "t1", "kind": "REQUEST", "tag": "period", "value": list(window), "scopes": []}
     history = await _prompt_history(store, job, registration)
-    public_history = [{**turn, "references": [_public_reference(ref) for ref in turn["references"]]} for turn in history]
+    public_history = [{"question": turn["question"], "answer": turn["answer"],
+                       "references": [_public_reference(ref) for ref in turn["references"]]} for turn in history]
     profiles = [pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION]]
 
     def fits(input_data):
@@ -185,12 +244,17 @@ async def prepare_classification(store, job, registration):
 
     data, included = classify(question, registration, [_public_reference(ref) for ref in references.values()],
                               public_history, fits)
+    # 질문 원문은 전체 턴으로 선택한 경우에만 해당 턴의 보호 범위를 사용합니다.
+    pair_scopes = {id(public): turn["scopes"] for public, turn in zip(public_history, history)}
+    history_refs = {ref["id"]: ref for turn in history for ref in turn["references"]}
+    history_scopes = []
     for turn in included:
+        if turn["question"] is not None:
+            history_scopes.extend(pair_scopes[id(turn)])
         for shown in turn["references"]:
-            record = next(ref for history_turn in history for ref in history_turn["references"] if ref["id"] == shown["id"])
-            prior = references.get(record["id"])
-            if prior is None:
-                references[record["id"]] = record
+            references[shown["id"]] = history_refs[shown["id"]]
+    model_scopes = list(dict.fromkeys([scope for ref in references.values() for scope in _stored_scopes(ref["scopes"])]
+                                    + history_scopes))
     async with store.pool.connection() as db, db.transaction():
         if await _current(db, job) is None:
             return False
@@ -198,13 +262,19 @@ async def prepare_classification(store, job, registration):
         if stage["state"] != "PENDING":
             return stage["state"] == "CONFIRMED"
         await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
-        await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked})
+        await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked,
+                                          "modelScopes": [scope.stored() for scope in model_scopes]})
     return True
 
 
 async def authorize_classification(store, job, phase, approval, timeout):
-    scopes = list(dict.fromkeys(scope for ref in phase["result"]["references"].values()
-                               for scope in _stored_scopes(ref["scopes"])))
+    prepared = phase["result"]
+    if "modelScopes" in prepared:
+        scopes = _stored_scopes(prepared["modelScopes"])
+    else:
+        # 이전 준비 단계에서는 전송한 보호 문맥의 범위를 모두 참조에 저장했습니다.
+        scopes = list(dict.fromkeys(scope for ref in prepared["references"].values()
+                                    for scope in _stored_scopes(ref["scopes"])))
     identity = ExecutionIdentity.from_job(job)
     try:
         expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
@@ -557,7 +627,7 @@ def public_outcome(gathered):
     source = {"hostScopes": deps} if deps else {}
     if gathered["error"] or clarification or (not needs and not gathered.get("restyled")):
         code = gathered["error"] or next((error for error in errors if error in {"RESOURCE_NOT_FOUND", "TIME_WINDOW_REQUIRED"}), "PLAN_INVALID")
-        text = "질문을 최대 네 가지의 확인 항목으로 나누어 주세요." if gathered.get("overflow") else "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
+        text = OVERFLOW_QUESTION if gathered.get("overflow") else CLARIFICATION_QUESTION
         followup = {"reason": code, "fields": list(dict.fromkeys(clarification)) or ["requirement"]}
         answer = {"answer": {"kind": "NO_EVIDENCE", "text": text, "citations": [], "sentences": []}}
         if gathered["hasFacts"]:

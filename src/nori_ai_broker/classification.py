@@ -325,12 +325,24 @@ def classify(question, registration, references, history, fits):
 
     if not fits(data(document)):
         raise ValueError("INPUT_BUDGET_EXCEEDED")
-    included = []
-    for turn in history:
-        candidate = [turn, *included]
-        if not fits(data(document | {"history": candidate})):
-            break
-        included = candidate
+    chosen = {}
+
+    def include(index, turn):
+        candidate = chosen | {index: turn}
+        ordered = [candidate[position] for position in sorted(candidate, reverse=True)]
+        if fits(data(document | {"history": ordered})):
+            chosen[index] = turn
+
+    # 혼합 턴의 다른 참조 크기와 관계없이 미해결 요구와 확인 질문을 먼저 함께 배정합니다.
+    for index, turn in enumerate(history):
+        if turn.get("answer"):
+            for ref in turn.get("references", []):
+                if ref["tag"] == "resume":
+                    selected = chosen.get(index, {}).get("references", [])
+                    include(index, {"question": None, "answer": turn["answer"], "references": [*selected, ref]})
+    for index, turn in enumerate(history):
+        include(index, turn)
+    included = [chosen[index] for index in sorted(chosen, reverse=True)]
     if included:
         document["history"] = included
     examples = select_contrast_examples(question, registration, lambda value: fits(data(document | {"examples": value})))
