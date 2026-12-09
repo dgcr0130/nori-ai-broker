@@ -1,7 +1,8 @@
 api:
-  registrationConfigMap: nori-ai-broker-registration
+  managedTcRegistration: true
   credentialsSecret: nori-ai-broker-api-credentials
   hostNamespace: tc
+  hostPodSelector: {app: tc-ui-backend}
 
 database:
   profile: gateway
@@ -12,7 +13,10 @@ database:
     port: 15432
 
 hostConnections:
-  credentialsSecret: nori-ai-broker-host-credentials
+  enabled: true
+  reuseTcGatewaySecret: true
+  targets:
+    - {namespace: tc, podLabelKey: app, appName: tc-ui-backend, port: 8080}
 
 modelEgress:
   workerCredentialSecret: nori-ai-broker-worker-credentials

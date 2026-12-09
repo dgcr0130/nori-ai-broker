@@ -1,4 +1,7 @@
 {{- if .Values.runtimeActivation.enabled }}
+{{- if .Values.api.preModel }}
+{{- fail "모델 연결 전 배포에서는 운영 활성화를 실행할 수 없습니다" }}
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -46,15 +49,11 @@ spec:
             items:
               - {key: runtime.json, path: runtime.json}
               - {key: evidence.json, path: evidence.json}
-        - name: registration
-          configMap:
-            name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
+        {{- include "broker.registrationVolume" . | nindent 8 }}
         - name: credentials
           secret:
             secretName: {{ required "api.credentialsSecret이 필요합니다" .Values.api.credentialsSecret | quote }}
         {{- if .Values.hostConnections.enabled }}
-        - name: host-credentials
-          secret:
-            secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+        {{- include "broker.hostCredentialsVolume" . | nindent 8 }}
         {{- end }}
 {{- end }}

@@ -73,34 +73,50 @@ test:
 .broker-chart-check:
   script:
     - &broker-chart-check |
+      model_egress=true
+      deploy_components='api worker model-egress'
+      deployment_count=3
+      if [ "$pre_model" = true ]; then
+        model_egress=false
+        deploy_components='api worker'
+        deployment_count=2
+      fi
       broker_helm() {
         set -- "$@" --values "$BROKER_CHART/values-tc.yaml"
         if [ -n "$values_file" ]; then
           set -- "$@" --values "$values_file"
         fi
+        if [ "$expected_database_profile" = gateway ]; then
+          set -- "$@" --set-file api.tcWorkflow=config/systems/tc.yaml
+        fi
         helm "$@" \
           --set-string "image.repository=${image_ref%@*}" \
           --set-string "image.digest=${image_ref##*@}" \
-          --set-string "image.pullSecret=$pull_secret" --set modelEgress.enabled=true
+          --set-string "image.pullSecret=$pull_secret" \
+          --set "modelEgress.enabled=$model_egress" --set "api.preModel=$pre_model"
       }
       broker_helm lint "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" --set runtimeActivation.enabled=false
       manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
         --set runtimeActivation.enabled=false)
-      runtime_manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
-        --set runtimeActivation.enabled=true --show-only templates/runtime-activation.yaml)
-      if ! printf '%s\n' "$manifest" | awk -v image="$image_ref" -v secret="$pull_secret" '
+      runtime_manifest=
+      if [ "$pre_model" = false ]; then
+        runtime_manifest=$(broker_helm template nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
+          --set runtimeActivation.enabled=true --show-only templates/runtime-activation.yaml)
+      fi
+      if ! printf '%s\n' "$manifest" | awk -v image="$image_ref" -v secret="$pull_secret" -v expected="$deployment_count" '
         /^---$/ { workload = "" }
         /^kind: Deployment$/ { workload = $2; deployments++ }
         /^kind: Job$/ { workload = $2; jobs++ }
         /^  replicas: / && workload == "Deployment" && $2 ~ /^[1-9][0-9]*$/ { replicas++ }
         /^          image: / && workload != "" && $2 == "\"" image "\"" { images++ }
         /^        - name: / && workload != "" && $3 == "\"" secret "\"" { pull_secrets++ }
-        END { exit !(deployments == 3 && replicas == 3 && jobs == 1 && images == 4 && pull_secrets == 4) }
+        END { exit !(deployments == expected && replicas == expected && jobs == 1 &&
+          images == expected + 1 && pull_secrets == images) }
       '; then
         echo '브로커 차트의 Deployment·마이그레이션 Job·이미지 설정을 확인해 주세요.' >&2
         exit 1
       fi
-      if ! printf '%s\n' "$runtime_manifest" | awk -v image="$image_ref" -v secret="$pull_secret" '
+      if [ "$pre_model" = false ] && ! printf '%s\n' "$runtime_manifest" | awk -v image="$image_ref" -v secret="$pull_secret" '
         /^kind: Job$/ { job++ }
         /^          image: / && $2 == "\"" image "\"" { digest++ }
         /^        - name: / && $3 == "\"" secret "\"" { pull_secret++ }
@@ -121,14 +137,24 @@ test:
           gsub(/"/, "", name)
           print component, volume, kind, name, key
         }
-        /^---$/ { component = ""; volumes = 0; volume = ""; kind = ""; name = ""; db_var = ""; db_secret = "" }
+        /^---$/ { component = ""; volumes = 0; volume = ""; kind = ""; name = ""; db_var = ""; db_secret = ""; managed = 0 }
+        /^kind: ConfigMap$/ { managed = 1 }
+        managed && /^  name: / { name = $2 }
+        managed && /^  (registration\.json|tc\.yaml): \|-?$/ {
+          key = $1; sub(/:$/, "", key)
+          print "chart registration data", name, key
+        }
         /^        app.kubernetes.io\/component:/ { component = $2 }
+        /^          envFrom:/ { ref("envFrom", "env", "", "") }
         /^            - name: / { db_var = $3; db_secret = "" }
         /^              value: / && db_var == "NORI_BROKER_DATABASE_PROFILE" {
           ref("db-profile", "env", $2, ""); db_var = ""
         }
         /^              value: / && db_var == "NORI_BROKER_DATABASE_URL_FILE" {
           ref("db-file", "env", $2, ""); db_var = ""
+        }
+        /^              value: / && db_var == "NORI_BROKER_PRE_MODEL" {
+          ref("pre-model", "env", $2, ""); db_var = ""
         }
         /^                  name: / && db_var ~ /^AI_GATEWAY_DB_/ { db_secret = $2 }
         /^                  key: / && db_secret != "" {
@@ -142,8 +168,7 @@ test:
         volumes && /^          configMap:$/ { kind = "configmap"; next }
         volumes && kind != "" && /^            (secretName|name): / {
           name = $2
-          key = volume == "registration" ? "registration.json" : ""
-          if (volume == "credentials" && component == "api") key = "cursor-key"
+          key = volume == "credentials" && component == "api" ? "cursor-key" : ""
           ref(volume, kind, name, key)
         }
         volumes && name != "" && /^              - \{key: / {
@@ -151,7 +176,9 @@ test:
           if ($5 == key "}") ref(volume, kind, name, key)
         }
       ')
-      if ! printf '%s\n' "$references" | awk -v profile="$expected_database_profile" '
+      if ! printf '%s\n' "$references" | awk -v profile="$expected_database_profile" -v pre_model="$pre_model" '
+        $2 == "envFrom" { invalid = 1 }
+        $2 == "pre-model" && $4 == "true" { pre_model_flags[$1]++; pre_model_count++ }
         $2 == "database" && $3 == "secret" && $5 == "database-url" { database[$1] = $4; database_volumes++ }
         $2 == "db-profile" && $4 == "gateway" { gateway[$1]++ }
         $2 == "db-file" && $4 == "/etc/nori-broker/database/database-url" { db_file[$1]++ }
@@ -160,8 +187,16 @@ test:
               $5 !~ /^AI_GATEWAY_DB_(USER|PASSWORD)$/) invalid = 1
           gateway_keys[$1, $5]++
         }
-        $3 == "secret" && $4 == "ai-gateway-config" && $2 !~ /^AI_GATEWAY_DB_(USER|PASSWORD)$/ { invalid = 1 }
-        $2 == "registration" && $3 == "configmap" && $5 == "registration.json" { registration[$1] = $4 }
+        $3 == "secret" && $4 == "ai-gateway-config" && $2 !~ /^AI_GATEWAY_DB_(USER|PASSWORD)$/ {
+          if ($2 != "host-credentials" || ($5 != "" && $5 !~ /^tc-(service-token-sha256|actor-jwks\.json|gateway-token)$/)) invalid = 1
+          if ($5 == "") tc_secrets[$1]++
+          else tc_keys[$1, $5]++
+        }
+        $2 == "registration" && $3 == "configmap" {
+          if ($5 == "") registration[$1] = $4
+          else registration_items[$1, $5]++
+        }
+        $2 == "registration" && $3 == "data" { registration_data[$4, $5]++ }
         $3 == "secret" && $2 != "models" { other_model_refs[$4] = 1 }
         $3 == "secret" && $2 != "runtime" { other_runtime_refs[$4] = 1 }
         $2 == "models" && $3 == "secret" { models[$1] = $4; model_mounts++ }
@@ -172,7 +207,7 @@ test:
         $3 == "secret" && $5 == "worker-token" { worker_token[$1] = $4; token_mounts++ }
         END {
           app = database["api"]; migrator = database["migrator"]; egress = database["model-egress"]
-          split("api worker model-egress migrator runtime-activation", components)
+          split(pre_model == "true" ? "api worker migrator" : "api worker model-egress migrator runtime-activation", components)
           for (i in components) {
             component = components[i]
             user = gateway_keys[component, "AI_GATEWAY_DB_USER"]
@@ -182,17 +217,28 @@ test:
             } else {
               if (gateway[component] || user || password || db_file[component] != 1) invalid = 1
             }
+            host = component == "api" || component == "worker" || component == "runtime-activation"
+            if (host && (registration[component] == "" || registration[component] != registration["api"])) invalid = 1
+            if (profile == "gateway" && host) {
+              if (tc_secrets[component] != 1 || tc_keys[component, "tc-service-token-sha256"] != 1 ||
+                  tc_keys[component, "tc-actor-jwks.json"] != 1 || tc_keys[component, "tc-gateway-token"] != 1 ||
+                  registration_items[component, "registration.json"] != 1 || registration_items[component, "tc.yaml"] != 1) invalid = 1
+            } else if (tc_secrets[component]) invalid = 1
           }
           if (profile == "gateway") {
-            if (database_volumes) invalid = 1
+            name = registration["api"]
+            if (database_volumes || registration_data[name, "registration.json"] != 1 ||
+                registration_data[name, "tc.yaml"] != 1) invalid = 1
           } else if (profile == "dedicated") {
             if (database_volumes != 5 || app == "" || migrator == "" || egress == "" ||
                 app == migrator || app == egress || migrator == egress ||
                 app != database["worker"] || migrator != database["runtime-activation"]) invalid = 1
           } else invalid = 1
+          if (pre_model == "true") {
+            exit !(pre_model_count == 1 && pre_model_flags["api"] == 1 && !model_mounts && !token_mounts && !invalid)
+          }
           config = runtime["runtime.json"]
-          exit !(registration["api"] != "" && registration["api"] == registration["runtime-activation"] &&
-            model_mounts == 1 && models["model-egress"] != "" && !other_model_refs[models["model-egress"]] &&
+          exit !(!pre_model_count && model_mounts == 1 && models["model-egress"] != "" && !other_model_refs[models["model-egress"]] &&
             config != "" && config == runtime["evidence.json"] && !other_runtime_refs[config] && !invalid &&
             token_mounts == 2 && worker_token["worker"] != "" && worker_token["worker"] == worker_token["model-egress"])
         }
@@ -219,11 +265,14 @@ helm-validate:
       values_file=deploy/ci/helm-values.yaml
       pull_secret=ci-harbor-pull
       expected_database_profile=dedicated
+      pre_model=false
     - *broker-chart-check
     - broker_network_configured
     - |
       values_file=
       expected_database_profile=gateway
+    - *broker-chart-check
+    - pre_model=true
     - *broker-chart-check
 
 build:
@@ -332,6 +381,15 @@ deploy:
         true|false) ;;
         *) echo 'BROKER_ACTIVATE_RUNTIME은 true 또는 false여야 합니다.' >&2; exit 1 ;;
       esac
+      pre_model=${BROKER_PRE_MODEL_DEPLOY:-false}
+      case "$pre_model" in
+        true|false) ;;
+        *) echo 'BROKER_PRE_MODEL_DEPLOY는 true 또는 false여야 합니다.' >&2; exit 1 ;;
+      esac
+      if [ "$pre_model" = true ] && [ "$activate_runtime" = true ]; then
+        echo '모델 연결 전 배포에서는 운영 활성화를 실행할 수 없습니다.' >&2
+        exit 1
+      fi
       pull_secret=${BROKER_IMAGE_PULL_SECRET:-harbor-pull-secret}
       image_ref=$(cat broker-scanned-image.ref)
       digest=${image_ref##*@}
@@ -339,8 +397,14 @@ deploy:
       printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
     - *broker-chart-check
     - |
-      inputs=$(printf '%s\n' "$references" | awk -v activate="$activate_runtime" '
-        $3 != "env" && ($1 != "runtime-activation" || activate == "true") {
+      # 운영 등록 ConfigMap의 키는 Helm 렌더링에서 이미 검증했습니다.
+      inputs=$(printf '%s\n' "$references" | awk -v activate="$activate_runtime" -v profile="$expected_database_profile" '
+        $3 == "env" || $3 == "data" { next }
+        $2 == "registration" && $3 == "configmap" {
+          if (profile == "gateway") next
+          if ($5 == "") $5 = "registration.json"
+        }
+        $1 != "runtime-activation" || activate == "true" {
           resource = $3 " " $4
           if (!(resource in keys)) keys[resource] = ""
           if ($5 != "" && !seen[resource, $5]++) keys[resource] = keys[resource] " " $5
@@ -369,16 +433,25 @@ deploy:
       done <<EOF
       $inputs
       EOF
-      if ! broker_network_configured; then
+      if [ "$pre_model" = false ] && ! broker_network_configured; then
         echo 'modelEgress.networkTargets에 승인된 모델·수신 제어 주소와 포트가 필요합니다.' >&2
         missing=1
       fi
       test "$missing" -eq 0
 
+      if [ "$pre_model" = true ]; then
+        existing_egress=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get deployment \
+          nori-ai-broker-model-egress --ignore-not-found -o name)
+        if [ -n "$existing_egress" ]; then
+          echo '모델 집행기가 배포되어 있습니다. 전체 배포 경로를 사용해 주세요.' >&2
+          exit 1
+        fi
+      fi
+
       broker_helm upgrade --install nori-ai-broker "$BROKER_CHART" --namespace "$BROKER_NAMESPACE" \
         --set runtimeActivation.enabled=false --atomic --wait --wait-for-jobs --timeout 10m
 
-      for component in api worker model-egress; do
+      for component in $deploy_components; do
         deployment="deployment/nori-ai-broker-$component"
         broker_kubectl --namespace "$BROKER_NAMESPACE" rollout status "$deployment" --timeout=120s
         spec_image=$(broker_kubectl --namespace "$BROKER_NAMESPACE" get "$deployment" \

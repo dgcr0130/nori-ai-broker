@@ -150,6 +150,9 @@ def create_app(
     heartbeat: float = 15.0,
     phase_one_admission: bool = False,
 ) -> FastAPI:
+    pre_model = os.getenv("NORI_BROKER_PRE_MODEL", "false")
+    if pre_model not in {"true", "false"}:
+        raise ValueError("NORI_BROKER_PRE_MODEL은 true 또는 false여야 합니다")
     if registration is None:
         try:
             registration_file = Path(os.environ["NORI_BROKER_REGISTRATION_FILE"])
@@ -230,6 +233,9 @@ def create_app(
     @app.post("/v1/analyses", status_code=202)
     @app.post("/v1/conversations/{conversation_id}/messages", status_code=202)
     async def admit(request: Request):
+        # 기존 DB에 운영 판본이 남아 있어도 모델 연결 전에는 새 작업을 받아서는 안 됩니다.
+        if pre_model == "true":
+            raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
         keys = request.headers.getlist("idempotency-key")
         if len(keys) > 1:
             raise invalid_input()

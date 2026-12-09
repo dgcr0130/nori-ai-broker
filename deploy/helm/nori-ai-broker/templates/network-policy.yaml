@@ -60,6 +60,6 @@ spec:
               kubernetes.io/metadata.name: {{ required "api.hostNamespace가 필요합니다" .Values.api.hostNamespace | quote }}
           podSelector:
             matchLabels:
-              nori.io/ai-broker-client: "true"
+              {{- .Values.api.hostPodSelector | default (dict "nori.io/ai-broker-client" "true") | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: 8000}

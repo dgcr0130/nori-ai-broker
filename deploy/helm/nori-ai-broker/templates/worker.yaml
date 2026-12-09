@@ -10,6 +10,10 @@ spec:
       app.kubernetes.io/component: worker
   template:
     metadata:
+      {{- if .Values.api.managedTcRegistration }}
+      annotations:
+        checksum/registration: {{ include "broker.tcRegistrationData" . | sha256sum }}
+      {{- end }}
       labels:
         {{- include "broker.selector" . | nindent 8 }}
         app.kubernetes.io/component: worker
@@ -55,12 +59,8 @@ spec:
           emptyDir:
             medium: Memory
         {{- if .Values.hostConnections.enabled }}
-        - name: registration
-          configMap:
-            name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
-        - name: host-credentials
-          secret:
-            secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+        {{- include "broker.registrationVolume" . | nindent 8 }}
+        {{- include "broker.hostCredentialsVolume" . | nindent 8 }}
         {{- end }}
         {{- if .Values.modelEgress.enabled }}
         - name: egress

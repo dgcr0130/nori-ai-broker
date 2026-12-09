@@ -1,3 +1,6 @@
+{{- if and .Values.api.preModel .Values.modelEgress.enabled }}
+{{- fail "모델 연결 전 배포에서는 모델 집행기를 배포할 수 없습니다" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,6 +13,10 @@ spec:
       app.kubernetes.io/component: api
   template:
     metadata:
+      {{- if .Values.api.managedTcRegistration }}
+      annotations:
+        checksum/registration: {{ include "broker.tcRegistrationData" . | sha256sum }}
+      {{- end }}
       labels:
         {{- include "broker.selector" . | nindent 8 }}
         app.kubernetes.io/component: api
@@ -30,6 +37,10 @@ spec:
               value: /etc/nori-broker/registration/registration.json
             - name: NORI_BROKER_CURSOR_KEY_FILE
               value: /etc/nori-broker/credential/cursor-key
+            {{- if .Values.api.preModel }}
+            - name: NORI_BROKER_PRE_MODEL
+              value: "true"
+            {{- end }}
           volumeMounts:
             {{- include "broker.databaseMount" . | nindent 12 }}
             - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
@@ -43,16 +54,12 @@ spec:
             httpGet: {path: /health/ready, port: http}
       volumes:
         {{- include "broker.databaseVolume" (dict "root" . "secret" .Values.database.appSecret) | nindent 8 }}
-        - name: registration
-          configMap:
-            name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
+        {{- include "broker.registrationVolume" . | nindent 8 }}
         - name: credentials
           secret:
             secretName: {{ required "api.credentialsSecret이 필요합니다" .Values.api.credentialsSecret | quote }}
         {{- if .Values.hostConnections.enabled }}
-        - name: host-credentials
-          secret:
-            secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+        {{- include "broker.hostCredentialsVolume" . | nindent 8 }}
         {{- end }}
 ---
 apiVersion: v1

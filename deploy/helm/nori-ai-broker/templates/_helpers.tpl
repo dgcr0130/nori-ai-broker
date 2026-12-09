@@ -74,6 +74,50 @@ capabilities:
 {{- end -}}
 {{- end -}}
 
+{{- define "broker.tcRegistrationName" -}}
+{{- printf "%s-tc-registration" .Release.Name -}}
+{{- end -}}
+
+{{- define "broker.tcRegistrationData" -}}
+registration.json: |-
+  {{- required "TC 운영 등록 JSON이 필요합니다" (.Files.Get "files/registration.tc.json") | trimSuffix "\n" | nindent 2 }}
+tc.yaml: |
+  {{- required "TC 업무 흐름을 --set-file api.tcWorkflow=config/systems/tc.yaml로 지정해 주세요" .Values.api.tcWorkflow | trimSuffix "\n" | nindent 2 }}
+{{- end -}}
+
+{{- define "broker.registrationVolume" -}}
+- name: registration
+  configMap:
+    {{- if .Values.api.managedTcRegistration }}
+    name: {{ include "broker.tcRegistrationName" . | quote }}
+    items:
+      - {key: registration.json, path: registration.json}
+      - {key: tc.yaml, path: tc.yaml}
+    {{- else }}
+    name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}
+    {{- end }}
+{{- end -}}
+
+{{- define "broker.hostCredentialsVolume" -}}
+- name: host-credentials
+  secret:
+    {{- if .Values.hostConnections.reuseTcGatewaySecret }}
+    {{- if or (ne .Release.Namespace "tc") .Values.hostConnections.credentialsSecret }}
+    {{- fail "tc namespace의 기존 Gateway Secret을 사용하려면 별도 호스트 Secret을 비워 주세요" }}
+    {{- end }}
+    secretName: "ai-gateway-config"
+    items:
+      - {key: tc-service-token-sha256, path: tc-service-token-sha256}
+      - {key: tc-actor-jwks.json, path: tc-actor-jwks.json}
+      - {key: tc-gateway-token, path: tc-gateway-token}
+    {{- else }}
+    {{- if eq .Values.hostConnections.credentialsSecret "ai-gateway-config" }}
+    {{- fail "기존 Gateway Secret의 TC 연결 키는 hostConnections.reuseTcGatewaySecret으로 연결해 주세요" }}
+    {{- end }}
+    secretName: {{ required "hostConnections.credentialsSecret이 필요합니다" .Values.hostConnections.credentialsSecret | quote }}
+    {{- end }}
+{{- end -}}
+
 {{- define "broker.databaseMount" -}}
 {{- if eq .Values.database.profile "dedicated" -}}
 - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}

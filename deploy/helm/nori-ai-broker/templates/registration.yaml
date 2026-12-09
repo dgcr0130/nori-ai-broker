@@ -1,0 +1,11 @@
+{{- if .Values.api.managedTcRegistration }}
+{{- if or (ne .Release.Namespace "tc") .Values.api.registrationConfigMap (not .Values.hostConnections.enabled) (not .Values.hostConnections.reuseTcGatewaySecret) }}
+{{- fail "TC 운영 등록에는 tc namespace와 기존 Gateway 연결 자격이 필요합니다" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "broker.tcRegistrationName" . }}
+data:
+  {{- include "broker.tcRegistrationData" . | nindent 2 }}
+{{- end }}

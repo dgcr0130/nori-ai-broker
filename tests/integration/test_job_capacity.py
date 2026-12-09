@@ -39,6 +39,21 @@ def test_production_admission_requires_shared_valid_revision(launch, database, r
         ).fetchall() == [{"accepted": False}, {"accepted": True}]
 
 
+def test_pre_model_api_is_ready_without_admitting_even_with_an_active_revision(
+    launch, database, receive_config, signers, monkeypatch,
+):
+    monkeypatch.setenv("NORI_BROKER_PRE_MODEL", "true")
+    config, activate = receive_config
+    with launch(phase_one_admission=False) as api:
+        assert api.client.get("/health/ready").status_code == 200
+        assert api.run(activate(config))
+        for path in ("/v1/query", "/v1/analyses", f"/v1/conversations/{uuid4()}/messages"):
+            response = api.client.post(path, headers=signers[0].headers(job=True), json={"query": "상태"})
+            assert response.status_code == 503
+            assert response.json() == {"error": "INFERENCE_UNAVAILABLE"}
+        assert database.admin.execute("SELECT count(*) AS total FROM broker.job").fetchone()["total"] == 0
+
+
 @pytest.fixture
 def receive_config(receiver, registration, activate):
     return receiver.config(registration), activate

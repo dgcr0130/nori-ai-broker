@@ -6,8 +6,12 @@ image:
 api:
   replicas: 1
   registrationConfigMap: ""
+  managedTcRegistration: false
+  tcWorkflow: ""
   credentialsSecret: ""
   hostNamespace: ""
+  hostPodSelector: {}
+  preModel: false
 
 worker:
   replicas: 1
@@ -15,6 +19,7 @@ worker:
 hostConnections:
   enabled: false
   credentialsSecret: ""
+  reuseTcGatewaySecret: false
   targets: []
 
 modelEgress:

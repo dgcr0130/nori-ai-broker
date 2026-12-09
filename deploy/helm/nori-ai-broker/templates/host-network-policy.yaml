@@ -24,7 +24,7 @@ spec:
               kubernetes.io/metadata.name: {{ required "호스트 namespace가 필요합니다" .namespace | quote }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: {{ required "호스트 Pod app 이름이 필요합니다" .appName | quote }}
+              {{ .podLabelKey | default "app.kubernetes.io/name" }}: {{ required "호스트 Pod app 이름이 필요합니다" .appName | quote }}
       ports:
         - {protocol: TCP, port: {{ int .port }}}
     {{- end }}
