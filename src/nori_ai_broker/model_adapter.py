@@ -11,7 +11,7 @@ from langchain_core.output_parsers import BaseOutputParser
 from langchain_core.outputs import ChatGeneration
 from langchain_core.runnables import Runnable, RunnableConfig
 
-from .classification import COMMON_POLICY, classification_request, classification_schema
+from .classification import CLASSIFICATION_OUTPUT_POLICY, COMMON_POLICY, classification_request, classification_schema
 from .json_codec import canonical_json, read_json
 from .model_contract import TEXT_LIMIT, ModelInputError, ModelProfile, ModelResponseError, StructuredResponseError
 
@@ -96,6 +96,8 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         document = classification_request(text) if classification else None
         if document is not None:
             prompt += f"\n\n{COMMON_POLICY}"
+            if document.get("classificationSchemaVersion") == 2:
+                prompt += f" {CLASSIFICATION_OUTPUT_POLICY}"
         schema = classification_schema(document) if document is not None else profile._schema(classification, writing)
         if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
@@ -115,6 +117,8 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         }
         if profile.thinking:
             body["thinking_token_budget"] = profile.reasoning_tokens
+        if document is not None and document.get("classificationSchemaVersion") == 2:
+            body["temperature"] = 0
         return "/chat/completions", body, bound
 
     @staticmethod

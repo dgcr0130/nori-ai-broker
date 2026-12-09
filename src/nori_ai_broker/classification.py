@@ -194,6 +194,12 @@ COMMON_POLICY = (
 )
 
 _SPECIAL = {"UNSUPPORTED": "WRITE", "GENERAL_HELP": "HELP", "CLARIFY": "CLARIFY"}
+CLASSIFICATION_OUTPUT_POLICY = (
+    "등록된 의도는 반드시 같은 항목의 action과 id를 함께 반환하고 요구한 등록 산출물을 넣으세요. "
+    "등록 산출물이 하나뿐인 문서 설명·안내는 그 산출물 ID를 반환하세요. "
+    "UNSUPPORTED는 실제 쓰기 요청에만 쓰며 행위는 WRITE, 산출물은 빈 배열입니다. "
+    "단일 질문에 별개 요구가 없다면 주제를 포함한 질문 전체를 span으로 지정하세요."
+)
 
 
 def classification_request(text):
@@ -233,6 +239,32 @@ def classification_schema(document):
                 set_span_limit(child)
 
     set_span_limit(schema)
+    if document.get("classificationSchemaVersion") == 2:
+        # 공통 필드를 한 번만 정의하고 의도별 선택지에서 행위·산출물의 결합을 제한합니다.
+        current = needs["items"]
+        fixed = {"action", "intent", "outputs", "missingFields", "operation"}
+        definitions = {key: value for key, value in fields.items() if key not in fixed}
+        schema["$defs"] = definitions
+        alternatives = []
+        for intent in [*intents, *({"id": key, "action": action, "outputs": {},
+                                    "fields": [], "operations": []} for key, action in _SPECIAL.items())]:
+            properties = {key: {"$ref": f"#/$defs/{key}"} for key in definitions}
+            properties["action"] = {"const": intent["action"]}
+            properties["intent"] = {"const": intent["id"]}
+            for key, allowed in (("outputs", intent["outputs"]), ("missingFields", intent["fields"])):
+                properties[key] = fields[key] | (
+                    {"items": fields[key]["items"] | {"enum": sorted(allowed)}} if allowed else {"maxItems": 0}
+                )
+            if intent["operations"]:
+                operation = deepcopy(fields["operation"])
+                variants = next(option for option in operation["anyOf"] if option["type"] == "object")["properties"]
+                variants["kind"]["enum"] = sorted(intent["operations"])
+                variants["operands"]["items"]["properties"]["output"]["enum"] = sorted(intent["outputs"])
+                properties["operation"] = operation
+            else:
+                properties["operation"] = {"type": "null"}
+            alternatives.append(current | {"properties": properties})
+        needs["items"] = {"anyOf": alternatives}
     return schema
 
 
@@ -364,7 +396,7 @@ def classify(question, registration, references, history, fits):
         for name, rule in registration.intents.items()
     ]
     document = {"intents": descriptions, "question": question, "questionLength": len(question),
-                "references": references, "maxNeeds": registration.max_needs}
+                "references": references, "maxNeeds": registration.max_needs, "classificationSchemaVersion": 2}
 
     def data(value):
         return {"text": canonical_json(value).decode("utf-8"), "classification": True}
