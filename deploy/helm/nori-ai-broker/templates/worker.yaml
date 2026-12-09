@@ -22,8 +22,7 @@ spec:
           securityContext:
             {{- include "broker.containerSecurity" . | nindent 12 }}
           env:
-            - name: NORI_BROKER_DATABASE_URL_FILE
-              value: /etc/nori-broker/database/database-url
+            {{- include "broker.databaseEnv" . | nindent 12 }}
             {{- if .Values.hostConnections.enabled }}
             - name: NORI_BROKER_REGISTRATION_FILE
               value: /etc/nori-broker/registration/registration.json
@@ -35,7 +34,7 @@ spec:
               value: /etc/nori-broker/egress/worker-token
             {{- end }}
           volumeMounts:
-            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            {{- include "broker.databaseMount" . | nindent 12 }}
             - {name: health, mountPath: /tmp}
             {{- if .Values.hostConnections.enabled }}
             - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
@@ -51,9 +50,7 @@ spec:
             exec:
               command: ["python", "-m", "nori_ai_broker.worker", "--probe", "ready"]
       volumes:
-        - name: database
-          secret:
-            secretName: {{ required "database.appSecret이 필요합니다" .Values.database.appSecret | quote }}
+        {{- include "broker.databaseVolume" (dict "root" . "secret" .Values.database.appSecret) | nindent 8 }}
         - name: health
           emptyDir:
             medium: Memory

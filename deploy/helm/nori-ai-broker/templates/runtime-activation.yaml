@@ -29,10 +29,9 @@ spec:
           securityContext:
             {{- include "broker.containerSecurity" . | nindent 12 }}
           env:
-            - name: NORI_BROKER_DATABASE_URL_FILE
-              value: /etc/nori-broker/database/database-url
+            {{- include "broker.databaseEnv" . | nindent 12 }}
           volumeMounts:
-            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            {{- include "broker.databaseMount" . | nindent 12 }}
             - {name: runtime, mountPath: /etc/nori-broker/runtime, readOnly: true}
             - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
             - {name: credentials, mountPath: /etc/nori-broker/credential, readOnly: true}
@@ -40,9 +39,7 @@ spec:
             - {name: host-credentials, mountPath: /etc/nori-broker/host, readOnly: true}
             {{- end }}
       volumes:
-        - name: database
-          secret:
-            secretName: {{ required "database.migratorSecret이 필요합니다" .Values.database.migratorSecret | quote }}
+        {{- include "broker.databaseVolume" (dict "root" . "secret" .Values.database.migratorSecret) | nindent 8 }}
         - name: runtime
           secret:
             secretName: {{ required "runtimeActivation.secret이 필요합니다" .Values.runtimeActivation.secret | quote }}

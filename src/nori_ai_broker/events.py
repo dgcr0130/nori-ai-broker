@@ -6,11 +6,12 @@ from time import monotonic, time_ns
 from typing import AsyncIterator, Callable, Sequence
 from uuid import UUID
 
-from psycopg import AsyncConnection
+from psycopg import OperationalError
+from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from .auth import NANOSECONDS, Actor
-from .db import DATABASE_ERRORS
+from .db import APP_ROLE, DATABASE_ERRORS, BrokerConnection, DatabaseSettings, connection_ready
 from .jobs import TERMINAL_EVENTS
 from .json_codec import canonical_json
 from .wire import ApiProblem
@@ -26,12 +27,14 @@ class EventNotifications:
     def __init__(self):
         self.waiters: dict[str, set[asyncio.Event]] = defaultdict(set)
 
-    async def listen(self, conninfo: str) -> None:
+    async def listen(self, settings: DatabaseSettings) -> None:
         while True:
             try:
-                async with await AsyncConnection.connect(
-                    conninfo, autocommit=True, connect_timeout=3
+                async with await BrokerConnection.connect(
+                    settings.conninfo, autocommit=True, connect_timeout=3, row_factory=dict_row,
                 ) as connection:
+                    if not await connection_ready(connection, settings, APP_ROLE):
+                        raise OperationalError("이벤트 통지 DB의 로그인과 마이그레이션 판본을 확인해 주세요")
                     await connection.execute("LISTEN nori_broker_job_event")
                     async for notification in connection.notifies():
                         for waiter in self.waiters.get(notification.payload, ()):

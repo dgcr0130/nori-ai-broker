@@ -19,7 +19,7 @@ import httpx
 from .authorization import AccessDecisionClient
 from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, verify_actor, verify_service
 from .conversations import Conversations
-from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool, write_audit
+from .db import DATABASE_ERRORS, database_ready, ensure_revision, open_pool, write_audit
 from .events import EventNotifications, stream_events, validate_cursor
 from .evidence import export_evidence, read_audit, read_source
 from .jobs import JobStore
@@ -150,8 +150,6 @@ def create_app(
     heartbeat: float = 15.0,
     phase_one_admission: bool = False,
 ) -> FastAPI:
-    if conninfo is None:
-        conninfo = database_url()
     if registration is None:
         try:
             registration_file = Path(os.environ["NORI_BROKER_REGISTRATION_FILE"])
@@ -169,7 +167,7 @@ def create_app(
         await pool.open()
         try:
             if not await database_ready(pool):
-                raise RuntimeError("마이그레이션한 브로커 DB의 앱 역할이 필요합니다")
+                raise RuntimeError("브로커 DB의 로그인과 마이그레이션 판본을 확인해 주세요")
             try:
                 await ensure_revision(pool, registration)
             except DATABASE_ERRORS:
@@ -180,7 +178,7 @@ def create_app(
                                       access=AccessDecisionClient(host_http, registration))
             app.state.conversations = Conversations(app.state.jobs, cursor_key)
             app.state.notifications = EventNotifications()
-            listener = asyncio.create_task(app.state.notifications.listen(conninfo))
+            listener = asyncio.create_task(app.state.notifications.listen(pool.settings))
             try:
                 yield
             finally:

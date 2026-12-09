@@ -4,12 +4,12 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
-from ..db import database_url, open_pool
+from ..db import open_pool
 from ..json_codec import read_json
 from ..runtime import one
 from .documents import DocumentError, validate_document
 from .index import inspection_record, record_rejection, revoke_document, stage_document, stage_reindex
-from .source import BUCKET, find_source, read_file, read_object, validate_key
+from .source import BUCKET, find_source, read_file, read_object, read_unversioned_object, validate_key
 
 
 def _arguments():
@@ -22,11 +22,15 @@ def _arguments():
             command.add_argument("--bucket", required=True)
             command.add_argument("--key", required=True)
         if name in {"inspect", "stage"}:
-            command.add_argument("--source-version", required=True)
+            command.add_argument("--source-version", required=name == "stage")
             location = command.add_mutually_exclusive_group(required=True)
             location.add_argument("--file-root", type=Path)
             location.add_argument("--s3-endpoint")
-            command.add_argument("--s3-credential-file", type=Path)
+            credentials = command.add_mutually_exclusive_group()
+            credentials.add_argument("--s3-credential-file", type=Path)
+            credentials.add_argument("--s3-credential-directory", type=Path, help="access-key와 secret-key가 있는 경로입니다")
+            command.add_argument("--s3-ca-file", type=Path)
+            command.add_argument("--s3-unversioned", action="store_true", help="S3 null 판본을 SHA-256으로 고정합니다")
         if name == "stage":
             command.add_argument("--inspection", required=True, type=Path)
             command.add_argument("--retire-key", help="공식 판본 폐기 또는 구획 이동이 확인된 기존 객체 키")
@@ -36,15 +40,34 @@ def _arguments():
 
 
 def _read(args):
+    unversioned = getattr(args, "s3_unversioned", False)
+    ca_file = getattr(args, "s3_ca_file", None)
+    credential_directory = getattr(args, "s3_credential_directory", None)
     if args.file_root:
+        if unversioned or ca_file is not None or credential_directory is not None or not args.source_version:
+            raise ValueError("파일 원천에는 원본 SHA-256을 지정해 주세요")
         raw = read_file(args.file_root, args.bucket, args.key)
         if sha256(raw).hexdigest() != args.source_version:
             raise DocumentError(1, "파일 원천의 승인된 SHA-256과 바이트가 다릅니다")
-        return raw
-    credential = read_json(args.s3_credential_file.read_bytes()) if args.s3_credential_file else None
-    if not isinstance(credential, dict) or set(credential) != {"aws_access_key_id", "aws_secret_access_key"}:
+        return raw, args.source_version
+    if credential_directory is not None:
+        credential = {"aws_access_key_id": (credential_directory / "access-key").read_text(encoding="utf-8").strip(),
+                      "aws_secret_access_key": (credential_directory / "secret-key").read_text(encoding="utf-8").strip()}
+    else:
+        credential = read_json(args.s3_credential_file.read_bytes()) if args.s3_credential_file else None
+    if (not isinstance(credential, dict) or set(credential) != {"aws_access_key_id", "aws_secret_access_key"}
+            or not all(isinstance(value, str) and value for value in credential.values())):
         raise ValueError("읽기 전용 S3 자격 참조를 확인해 주세요")
-    return read_object(args.s3_endpoint, args.bucket, args.key, args.source_version, credential)
+    if not unversioned:
+        raw = read_object(args.s3_endpoint, args.bucket, args.key, args.source_version, credential, ca_file=ca_file)
+        return raw, args.source_version
+    if args.action == "stage" and not args.source_version:
+        raise ValueError("S3 null 판본을 적재하려면 검사 때 확인한 SHA-256이 필요합니다")
+    raw = read_unversioned_object(args.s3_endpoint, args.bucket, args.key, credential, ca_file=ca_file)
+    source_version = f"sha256:{sha256(raw).hexdigest()}"
+    if args.source_version and args.source_version != source_version:
+        raise DocumentError(1, "S3 null 판본의 승인된 SHA-256과 바이트가 다릅니다")
+    return raw, source_version
 
 
 async def execute(args, pool):
@@ -79,7 +102,7 @@ async def execute(args, pool):
     try:
         if policy is None:
             raise DocumentError(1, "문서 원천의 등록 구획을 확인할 수 없습니다")
-        raw = await asyncio.to_thread(_read, args)
+        raw, source_version = await asyncio.to_thread(_read, args)
     except (OSError, DocumentError) as error:
         failure = error if isinstance(error, DocumentError) else DocumentError(1, "등록한 파일 원천을 읽을 수 없습니다")
         if args.action == "stage":
@@ -87,10 +110,10 @@ async def execute(args, pool):
         raise failure from None
     if args.action == "inspect":
         document = validate_document(raw, prefix=policy["prefix"])
-        return inspection_record(document, args.source_version)
+        return inspection_record(document, source_version)
     inspection = read_json(args.inspection.read_bytes())
     return {"candidate": await stage_document(
-        pool, args.system, args.bucket, args.key, raw, args.source_version, inspection, runtime_revision=args.runtime_revision,
+        pool, args.system, args.bucket, args.key, raw, source_version, inspection, runtime_revision=args.runtime_revision,
     )}
 
 
@@ -98,7 +121,7 @@ def main():
     args = _arguments()
 
     async def run():
-        async with open_pool(database_url()) as pool:
+        async with open_pool() as pool:
             return await execute(args, pool)
 
     try:

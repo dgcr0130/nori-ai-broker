@@ -16,7 +16,7 @@ import uvicorn
 from fastapi import FastAPI, Request, Response
 from psycopg.types.json import Jsonb
 
-from .db import DATABASE_ERRORS, database_ready, database_url, open_pool
+from .db import DATABASE_ERRORS, database_ready, open_pool
 from .json_codec import decode_base64url, read_json
 from .knowledge.index import references_current
 from .model_adapter import ApprovedModelCall, invoke_approved_model
@@ -445,7 +445,6 @@ def _approval(raw) -> Approval:
 
 
 def create_app(*, conninfo=None, secrets=None, verify=None):
-    conninfo = database_url() if conninfo is None else conninfo
     secrets = Secrets.from_environment() if secrets is None else secrets
     verify = _environment_verify() if verify is None else verify
 
@@ -453,7 +452,7 @@ def create_app(*, conninfo=None, secrets=None, verify=None):
     async def lifespan(app):
         async with open_pool(conninfo) as pool, http_client(verify) as remote:
             if not await database_ready(pool, EGRESS_ROLE):
-                raise RuntimeError("전용 모델 송신 DB 역할을 확인해 주세요")
+                raise RuntimeError("모델 집행기 DB의 로그인과 마이그레이션 판본을 확인해 주세요")
             app.state.pool, app.state.remote = pool, remote
             yield
 
@@ -500,7 +499,7 @@ def main():
             raise SystemExit("물리 그룹 ID 형식을 확인해 주세요")
 
         async def fence():
-            async with open_pool(database_url()) as pool, http_client(_environment_verify()) as remote:
+            async with open_pool() as pool, http_client(_environment_verify()) as remote:
                 if not await database_ready(pool, EGRESS_ROLE):
                     return False
                 return await fence_pool(pool, remote, Secrets.from_environment(), args.fence)

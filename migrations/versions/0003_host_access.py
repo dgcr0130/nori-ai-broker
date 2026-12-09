@@ -1,6 +1,7 @@
 from alembic import op
 
 revision = "0003_host_access"
+broker_tables = {"host_query"}
 down_revision = "0002_model_dispatch"
 
 
@@ -20,9 +21,12 @@ def upgrade():
             started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             ended_at timestamptz
         );
-        GRANT SELECT, INSERT ON broker.host_query TO nori_broker_app;
-        GRANT UPDATE (state, ended_at) ON broker.host_query TO nori_broker_app;
     """)
+    if op.get_context().config.attributes["dedicated_roles"]:
+        op.execute("""
+            GRANT SELECT, INSERT ON broker.host_query TO nori_broker_app;
+            GRANT UPDATE (state, ended_at) ON broker.host_query TO nori_broker_app;
+        """)
 
 
 def downgrade():

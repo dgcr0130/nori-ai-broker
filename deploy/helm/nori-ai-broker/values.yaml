@@ -31,7 +31,12 @@ runtimeActivation:
   secret: nori-ai-broker-runtime
 
 database:
+  profile: dedicated
+  gatewaySecret: ""
   namespace: ""
   externalPeer: null
   appSecret: ""
   migratorSecret: ""
+
+documentSource:
+  enabled: false

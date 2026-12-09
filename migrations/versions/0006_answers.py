@@ -1,6 +1,12 @@
 from alembic import op
 
 revision = "0006_answers"
+broker_tables = {
+    "answer_snapshot", "answer_diagnostic", "answer_feedback", "answer_review",
+    "answer_review_artifact",
+}
+broker_routines = {("revoke_review_artifacts", ""), ("read_job_audit", "uuid, text, text")}
+broker_triggers = {("rag_object", "revoke_review_artifacts", "revoke_review_artifacts", True)}
 down_revision = "0005_knowledge"
 branch_labels = None
 depends_on = None
@@ -89,10 +95,13 @@ def upgrade():
             ORDER BY a.id
         $$;
         REVOKE ALL ON FUNCTION broker.read_job_audit(uuid, text, text) FROM PUBLIC;
-        GRANT EXECUTE ON FUNCTION broker.read_job_audit(uuid, text, text) TO nori_broker_app;
-        GRANT SELECT, INSERT ON broker.answer_snapshot, broker.answer_review, broker.answer_diagnostic TO nori_broker_app;
-        GRANT SELECT, INSERT, UPDATE ON broker.answer_feedback, broker.answer_review_artifact TO nori_broker_app;
     """)
+    if op.get_context().config.attributes["dedicated_roles"]:
+        op.execute("""
+            GRANT EXECUTE ON FUNCTION broker.read_job_audit(uuid, text, text) TO nori_broker_app;
+            GRANT SELECT, INSERT ON broker.answer_snapshot, broker.answer_review, broker.answer_diagnostic TO nori_broker_app;
+            GRANT SELECT, INSERT, UPDATE ON broker.answer_feedback, broker.answer_review_artifact TO nori_broker_app;
+        """)
 
 
 def downgrade():

@@ -1,6 +1,11 @@
 from alembic import op
 
 revision = "0005_knowledge"
+broker_tables = {
+    "rag_state", "rag_object", "rag_document", "rag_rejection", "rag_index", "rag_vector",
+    "rag_input", "rag_ingest", "rag_runtime_switch", "rag_job_index", "rag_model_approval",
+}
+broker_routines = {("publish_rag_runtime", "text")}
 down_revision = "0004_workflow"
 
 
@@ -124,23 +129,26 @@ def upgrade():
             RETURN FOUND;
         END $$;
         REVOKE ALL ON FUNCTION broker.publish_rag_runtime(text) FROM PUBLIC;
-        GRANT EXECUTE ON FUNCTION broker.publish_rag_runtime(text) TO nori_broker_app;
-        GRANT SELECT ON broker.rag_state, broker.rag_object, broker.rag_document, broker.rag_index,
-            broker.rag_vector, broker.rag_input, broker.rag_ingest, broker.rag_runtime_switch TO nori_broker_app;
-        GRANT INSERT, UPDATE ON broker.rag_ingest, broker.rag_vector TO nori_broker_app;
-        GRANT UPDATE (generation, active_index) ON broker.rag_state TO nori_broker_app;
-        GRANT UPDATE (status, finished_at, failure) ON broker.rag_index TO nori_broker_app;
-        GRANT UPDATE (official_revision, official_source_version, acl_revision) ON broker.rag_object TO nori_broker_app;
-        GRANT SELECT, INSERT ON broker.rag_job_index, broker.rag_model_approval TO nori_broker_app;
-        DO $$
-        BEGIN
-            IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'nori_broker_egress') THEN
-                GRANT UPDATE (rag_usage) ON broker.model_call TO nori_broker_egress;
-                GRANT SELECT ON broker.rag_state, broker.rag_object, broker.rag_index,
-                    broker.rag_job_index, broker.rag_ingest, broker.rag_model_approval TO nori_broker_egress;
-            END IF;
-        END $$;
     """)
+    if op.get_context().config.attributes["dedicated_roles"]:
+        op.execute("""
+            GRANT EXECUTE ON FUNCTION broker.publish_rag_runtime(text) TO nori_broker_app;
+            GRANT SELECT ON broker.rag_state, broker.rag_object, broker.rag_document, broker.rag_index,
+                broker.rag_vector, broker.rag_input, broker.rag_ingest, broker.rag_runtime_switch TO nori_broker_app;
+            GRANT INSERT, UPDATE ON broker.rag_ingest, broker.rag_vector TO nori_broker_app;
+            GRANT UPDATE (generation, active_index) ON broker.rag_state TO nori_broker_app;
+            GRANT UPDATE (status, finished_at, failure) ON broker.rag_index TO nori_broker_app;
+            GRANT UPDATE (official_revision, official_source_version, acl_revision) ON broker.rag_object TO nori_broker_app;
+            GRANT SELECT, INSERT ON broker.rag_job_index, broker.rag_model_approval TO nori_broker_app;
+            DO $$
+            BEGIN
+                IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'nori_broker_egress') THEN
+                    GRANT UPDATE (rag_usage) ON broker.model_call TO nori_broker_egress;
+                    GRANT SELECT ON broker.rag_state, broker.rag_object, broker.rag_index,
+                        broker.rag_job_index, broker.rag_ingest, broker.rag_model_approval TO nori_broker_egress;
+                END IF;
+            END $$;
+        """)
 
 
 def downgrade():

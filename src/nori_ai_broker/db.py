@@ -1,60 +1,134 @@
+import logging
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
-from psycopg import Error
+import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from .registration import RegistrationRevision
 
-DATABASE_ERRORS = (Error, PoolTimeout)
+DATABASE_ERRORS = (psycopg.Error, PoolTimeout)
 SCHEMA_VERSION = "0006_answers"
+APP_ROLE = "nori_broker_app"
+MIGRATOR_ROLE = "nori_broker_migrator"
+GATEWAY_DATABASE = "nori_ai_gateway"
+GATEWAY_HOST = "192.168.0.150"
+GATEWAY_PORT = 15432
+IDENTITY_SQL = "SELECT current_database() AS db, current_user AS role, session_user AS login"
+VERSION_SQL = "SELECT version_num FROM broker.alembic_version"
+
+# 드라이버의 연결·롤백 진단에는 사용자나 DSN이 포함될 수 있습니다.
+for _driver_logger in ("psycopg", "psycopg.debug"):
+    logging.getLogger(_driver_logger).addFilter(lambda record: False)
 
 
-def database_url() -> str:
+@dataclass(frozen=True)
+class DatabaseSettings:
+    conninfo: str = field(repr=False)
+    name: str = "nori_ai_broker"
+    gateway_user: str | None = field(default=None, repr=False)
+
+    def identity(self, dedicated_role: str) -> tuple[str, str, str]:
+        role = self.gateway_user if self.gateway_user is not None else dedicated_role
+        return self.name, role, role
+
+
+def database_settings(conninfo: str | None = None) -> DatabaseSettings:
+    profile = os.getenv("NORI_BROKER_DATABASE_PROFILE", "dedicated")
     direct = os.getenv("NORI_BROKER_DATABASE_URL")
     file = os.getenv("NORI_BROKER_DATABASE_URL_FILE")
     try:
-        if bool(direct) == bool(file):
+        if profile == "gateway":
+            if conninfo is not None or direct is not None or file is not None:
+                raise ValueError
+            user = os.environ["AI_GATEWAY_DB_USER"]
+            password = os.environ["AI_GATEWAY_DB_PASSWORD"]
+            if not user.strip() or not password or "\0" in user or "\0" in password:
+                raise ValueError
+            return DatabaseSettings(
+                make_conninfo(
+                    host=GATEWAY_HOST, hostaddr=GATEWAY_HOST, port=GATEWAY_PORT,
+                    dbname=GATEWAY_DATABASE, user=user, password=password,
+                ),
+                GATEWAY_DATABASE,
+                user,
+            )
+        if profile != "dedicated":
             raise ValueError
-        value = direct if direct else Path(file).read_text("utf-8").strip()
-        if not value:
+        if conninfo is None:
+            if bool(direct) == bool(file):
+                raise ValueError
+            conninfo = direct if direct else Path(file).read_text("utf-8").strip()
+        if not conninfo:
             raise ValueError
-        return value
-    except (OSError, ValueError):
+        parameters = conninfo_to_dict(conninfo)
+        if parameters.get("dbname", os.getenv("PGDATABASE")) == GATEWAY_DATABASE or any(
+            GATEWAY_HOST in parameters.get(key, os.getenv(key.upper(), "")).split(",")
+            for key in ("host", "hostaddr")
+        ):
+            raise ValueError
+        return DatabaseSettings(conninfo)
+    except (KeyError, OSError, ValueError, psycopg.Error):
         raise ValueError("브로커 DB 연결 설정을 확인해 주세요") from None
 
 
-def open_pool(conninfo: str) -> AsyncConnectionPool:
-    return AsyncConnectionPool(
-        conninfo,
-        kwargs={
-            "autocommit": True,
-            "row_factory": dict_row,
-            "connect_timeout": 3,
-            "options": "-c timezone=UTC -c statement_timeout=5000",
-        },
-        min_size=1,
-        max_size=12,
-        max_waiting=64,
-        timeout=3,
-        open=False,
-    )
+def database_url() -> str:
+    return database_settings().conninfo
 
 
-async def database_ready(pool: AsyncConnectionPool, role: str = "nori_broker_app") -> bool:
+class BrokerConnection(psycopg.AsyncConnection):
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {'closed' if self.closed else 'open'}>"
+
+    @classmethod
+    async def connect(cls, conninfo="", **kwargs):
+        # 연결 실패 시 libpq가 응답에 넣은 로그인 이름을 풀의 로그로 전달하지 않습니다.
+        try:
+            return await super().connect(conninfo, **kwargs)
+        except psycopg.Error:
+            raise psycopg.OperationalError("브로커 DB 연결에 실패했습니다") from None
+
+
+class BrokerPool(AsyncConnectionPool):
+    def __init__(self, settings: DatabaseSettings):
+        self.settings = settings
+        super().__init__(
+            settings.conninfo,
+            connection_class=BrokerConnection,
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                "connect_timeout": 3,
+                "options": "-c timezone=UTC -c statement_timeout=5000 -c search_path=pg_catalog,pg_temp",
+            },
+            min_size=1,
+            max_size=12,
+            max_waiting=64,
+            timeout=3,
+            open=False,
+        )
+
+
+def open_pool(conninfo: str | None = None) -> BrokerPool:
+    return BrokerPool(database_settings(conninfo))
+
+
+async def connection_ready(connection, settings: DatabaseSettings, role: str) -> bool:
+    identity = await (await connection.execute(IDENTITY_SQL)).fetchone()
+    if identity is None or (identity["db"], identity["role"], identity["login"]) != settings.identity(role):
+        return False
+    versions = await (await connection.execute(VERSION_SQL)).fetchall()
+    return versions == [{"version_num": SCHEMA_VERSION}]
+
+
+async def database_ready(pool: BrokerPool, role: str = APP_ROLE) -> bool:
     try:
         async with pool.connection() as connection:
-            identity = await (await connection.execute(
-                "SELECT current_database() AS db, current_user AS role"
-            )).fetchone()
-            if identity != {"db": "nori_ai_broker", "role": role}:
-                return False
-            row = await (await connection.execute(
-                "SELECT version_num FROM broker.alembic_version"
-            )).fetchone()
-            return row == {"version_num": SCHEMA_VERSION}
+            return await connection_ready(connection, pool.settings, role)
     except DATABASE_ERRORS:
         return False
 

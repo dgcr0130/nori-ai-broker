@@ -100,16 +100,24 @@ API·Worker·Migrator는 내부 Compose 네트워크를 공유합니다. 로컬 
 
 `document.user`의 호스트 계약에는 `AI_DOC_READ`, `document.admin`에는 `AI_DOC_READ`와 `AI_ADMIN_DOC_READ`를 등록합니다. 다른 시스템의 버킷·prefix·권한은 각 호스트 계약을 사용합니다. 시스템별로 원천을 등록하며, 같은 버킷 안에서 겹치는 prefix는 등록할 수 없습니다. DB 마이그레이션 후 접근 제어와 `query_embedding`, `ingest_embedding` 두 모델 역할이 포함된 운영 revision을 등록합니다.
 
-- 파일 원천은 `--file-root` 아래의 `<bucket>/<objectKey>`를 읽고 SHA-256을 원천 판본으로 사용합니다. S3 원천은 TLS `--s3-endpoint`, 읽기 전용 `--s3-credential-file`, 불변 객체 VersionId를 사용합니다. 읽기 전용 자격 파일은 `aws_access_key_id`와 `aws_secret_access_key`를 포함합니다.
+- 파일 원천은 `--file-root` 아래의 `<bucket>/<objectKey>`를 읽고 SHA-256을 원천 판본으로 사용합니다. S3 원천은 HTTPS `--s3-endpoint`와 읽기 자격을 사용합니다. `--s3-credential-file`에서는 `aws_access_key_id`와 `aws_secret_access_key`를, `--s3-credential-directory`에서는 Secret에 투영된 `access-key`와 `secret-key`를 읽습니다. 사설 인증서 체인은 `--s3-ca-file`에 지정합니다.
+- S3의 기본 모드는 `--source-version`으로 지정한 불변 VersionId를 읽습니다. 기존 TC의 `null` 객체는 `--s3-unversioned`로 지정합니다. `inspect`가 반환하는 `sourceVersion`은 `sha256:<원본 해시>`입니다. 승인 후 같은 SHA-256으로 `stage`를 실행하면 검사 이후 바이트가 달라진 자료를 거부합니다.
 - 승인 담당자는 원본과 `rag-meta`의 실제 적용 판본·참조 위치, 직렬화·마스킹 후 근거의 의미 보존, 등록 구획을 비교합니다. `inspect`는 그 검사 대상의 해시와 원천 위치가 결속된 검사 JSON을 출력합니다. 확인한 검사본으로만 `stage --inspection`을 실행합니다.
 - 문서의 최신 후보를 반입하는 동안 기존 공식 판본은 계속 사용할 수 있습니다. 공식 폐기나 구획 이동이 확인되면 `revoke` 또는 `stage --retire-key <기존 객체 키>`로 이전 자료를 먼저 차단합니다. 대체 판본 검사가 실패해도 폐기한 자료는 차단 상태를 유지합니다.
-- 워커는 PostgreSQL에 저장한 적재 배치를 기존 전용 송신 경계와 물리 그룹 정원으로 보냅니다. `status`의 승인·게시 시각, 남은 임베딩 입력 수, 제외 자료의 원본 줄과 사유로 확인합니다. 운영 명령에는 migration DB 역할을 사용합니다.
+- 워커는 PostgreSQL에 저장한 적재 배치를 기존 전용 송신 경계와 물리 그룹 정원으로 보냅니다. `status`의 승인·게시 시각, 남은 임베딩 입력 수, 제외 자료의 원본 줄과 사유로 확인합니다. 운영 관리 명령은 운영 프로필의 Gateway DB 로그인으로, 격리 환경은 migration DB 역할로 실행합니다.
 
 ```powershell
 python -m nori_ai_broker.knowledge.cli inspect --system TC --bucket nori-tc --key 00.rag/user/example.md --source-version <SHA256> --file-root <ROOT>
 python -m nori_ai_broker.knowledge.cli stage --system TC --bucket nori-tc --key 00.rag/user/example.md --source-version <SHA256> --file-root <ROOT> --inspection <APPROVED-JSON>
 python -m nori_ai_broker.knowledge.cli status --system TC
 python -m nori_ai_broker.knowledge.cli revoke --system TC --bucket nori-tc --key 00.rag/user/example.md
+```
+
+TC 차트의 `documentSource`는 내부 HTTPS 호스트 `nori-ai-broker-rag.nori.local`에서 사용자·관리자 구획의 GET·HEAD만 기존 SeaweedFS S3 서비스로 전달합니다. 운영 관리 환경에서는 해당 호스트가 내부 HTTPS Gateway로 해석되게 하고 기존 사설 CA를 신뢰합니다. 객체 반입 명령은 다음과 같습니다.
+
+```powershell
+python -m nori_ai_broker.knowledge.cli inspect --system TC --bucket nori-tc --key 00.rag/user/example.md --s3-endpoint https://nori-ai-broker-rag.nori.local:443 --s3-unversioned --s3-credential-directory <S3-CREDENTIALS> --s3-ca-file <CA-PEM>
+python -m nori_ai_broker.knowledge.cli stage --system TC --bucket nori-tc --key 00.rag/user/example.md --s3-endpoint https://nori-ai-broker-rag.nori.local:443 --s3-unversioned --s3-credential-directory <S3-CREDENTIALS> --s3-ca-file <CA-PEM> --source-version sha256:<INSPECTED-HASH> --inspection <APPROVED-JSON>
 ```
 
 임베딩 공간을 바꿀 때는 새 엔드포인트·서버 풀·물리 그룹을 사용할 경우 먼저 기존 질의·적재 프로필을 유지하는 운영 revision에 해당 자원을 등록합니다. 새 임베딩 프로필 revision을 등록하고 각 대상 시스템에 대해 `python -m nori_ai_broker.knowledge.cli reindex --system TC --runtime-revision <REVISION>`을 실행합니다. 새 공간의 전량 배치가 준비되면 활성 색인과 질의 프로필을 한 트랜잭션에서 바꿉니다. 적재 실패 시 기존 유효 색인에 대한 질의를 계속 처리하며 공식 폐기와 권한 변경은 즉시 적용합니다.
@@ -146,7 +154,7 @@ helm template broker $chart @values
 - `HARBOR_CA_CERT` File 변수는 Trivy가 Harbor 사설 CA를 신뢰하는 데 사용합니다. `norisystem/nori-tc` 그룹에 상속된 변수를 사용합니다.
 - 보호된 `nori-ai-broker` 환경 범위의 `BROKER_APPROVED_KUBE_SYSTEM_UID`에 승인된 클러스터의 `kube-system` namespace UID를 지정합니다.
 - 러너의 클러스터 연결을 사용합니다. 별도 연결에는 File 변수 `KUBECONFIG`와 필요시 `BROKER_KUBE_CONTEXT`를 지정할 수 있습니다. 대상 namespace 기본값은 `BROKER_NAMESPACE=tc`입니다.
-- [TC 기본 값](deploy/helm/nori-ai-broker/values-tc.yaml)이 표준 리소스 이름과 호스트 namespace, 공유 PostgreSQL의 `192.168.0.150:15432` 접속 경로를 지정합니다. 공유 서버에는 브로커 전용 DB `nori_ai_broker`와 세 역할을 준비하고, 각각의 DSN을 아래 Secret에 등록합니다. 보호된 환경의 선택적 `BROKER_HELM_VALUES` File 변수를 그 위에 적용합니다. 이 파일에는 승인된 `modelEgress.networkTargets`의 모델·독립 수신 제어 CIDR과 TCP 포트, 필요한 경우 DB 경로와 호스트 연결을 지정합니다. 렌더링에서 모델 허용 주소가 비어 있으면 집행기에 모델 망을 열지 않으며, GitLab은 승인된 대상이 있어야 배포합니다.
+- [TC 기본 값](deploy/helm/nori-ai-broker/values-tc.yaml)은 `gateway` DB 프로필과 `192.168.0.150:15432/nori_ai_gateway`를 선택합니다. `tc/ai-gateway-config`의 두 로그인 키를 직접 읽어 `broker` 스키마를 사용합니다. 격리 배치의 `dedicated` 프로필은 별도 DB와 역할별 DSN을 사용합니다. 보호된 환경의 선택적 `BROKER_HELM_VALUES` File 변수를 그 위에 적용합니다. 승인된 `modelEgress.networkTargets`에 모델·독립 수신 제어 CIDR과 TCP 포트를, 필요한 경우 호스트 연결을 지정합니다. GitLab은 승인된 모델 대상이 있어야 배포합니다.
 - 집행기는 GitLab 배포 시 활성화합니다. 기본 이미지 pull Secret은 `harbor-pull-secret`이며 `BROKER_IMAGE_PULL_SECRET`으로 바꿀 수 있습니다. [Helm 시험 값](deploy/ci/helm-values.yaml)은 격리 렌더링에 사용합니다.
 
 표준 리소스와 파일 키는 다음과 같습니다. ConfigMap과 Secret은 브로커 Pod와 동일한 namespace에 둡니다. DB를 별도 namespace에 두는 경우에도 DB 연결 Secret은 브로커 namespace에 있습니다.
@@ -155,9 +163,7 @@ helm template broker $chart @values
 | --- | --- | --- |
 | ConfigMap | `nori-ai-broker-registration` | `registration.json` 및 등록이 참조하는 상대 경로 파일 |
 | Secret | `nori-ai-broker-api-credentials` | `cursor-key` 및 등록이 참조하는 자격 파일 |
-| Secret | `nori-ai-broker-app-dsn` | `database-url`, API·Worker의 `nori_broker_app` 연결 |
-| Secret | `nori-ai-broker-migrator-dsn` | `database-url`, 마이그레이션·운영 명령의 `nori_broker_migrator` 연결 |
-| Secret | `nori-ai-broker-egress-dsn` | `database-url`, 집행기의 `nori_broker_egress` 연결 |
+| 기존 Secret | `ai-gateway-config` | `AI_GATEWAY_DB_USER`, `AI_GATEWAY_DB_PASSWORD`. TC 운영의 API·Worker·집행기·마이그레이션·활성화에서 직접 참조 |
 | Secret | `nori-ai-broker-worker-credentials` | `worker-token`, Worker와 집행기 사이의 송신 승인 자격 |
 | Secret | `nori-ai-broker-model-credentials` | 모델·수신 제어 자격, 아래의 파일명 계약 참조 |
 | Secret | `nori-ai-broker-runtime` | `runtime.json`, `evidence.json`, 운영 활성화 요청 시 사용 |
@@ -167,7 +173,7 @@ helm template broker $chart @values
 
 ## 모델 등록 및 장애 대사
 
-집행기는 외부에 노출하지 않습니다. 차트의 `modelEgress.enabled`를 명시적으로 켜고, 집행기 DB Secret과 모델 자격 Secret을 별도로 지정합니다. Worker와 집행기에만 `worker-token` 파일을 공유합니다. 모델 자격 파일명은 `<credential>.<generation>`이며 수신 제어용 자격 파일명은 `control_credential` 값입니다. 모델과 제어 서버는 HTTPS를 사용합니다. 사이트 내부 CA가 필요하면 `modelEgress.caSecret`에 `ca.crt`를 둡니다. `modelEgress.networkTargets`에는 모델과 독립 제어 주소의 단일 IP CIDR 및 TCP 포트를 넣습니다. API와 Worker는 모델 망에 대한 직접 허용 규칙을 받지 않습니다.
+집행기는 클러스터 내부에서 Worker와 통신합니다. 차트의 `modelEgress.enabled`를 명시적으로 켜고 모델 자격 Secret을 지정합니다. `dedicated` 프로필에서는 집행기 전용 DSN Secret도 지정합니다. Worker와 집행기에만 `worker-token` 파일을 공유합니다. 모델 자격 파일명은 `<credential>.<generation>`이며 수신 제어용 자격 파일명은 `control_credential` 값입니다. 모델과 제어 서버는 HTTPS를 사용합니다. 사이트 내부 CA가 필요하면 `modelEgress.caSecret`에 `ca.crt`를 둡니다. `modelEgress.networkTargets`에는 모델과 독립 제어 주소의 단일 IP CIDR 및 TCP 포트를 넣습니다. API와 Worker는 모델 망에 대한 직접 허용 규칙을 받지 않습니다.
 
 운영 revision은 [RuntimeConfig](src/nori_ai_broker/model_contract.py)의 JSON 스키마를 따릅니다. 전체·시스템 실행/대기 한도, 시스템별 역할 후보, 모델 프로필, endpoint, 서버 풀, 물리 그룹 및 라우팅 관측 설정을 등록합니다. 물리 장치는 이름·주소·프로필 변경에도 동일한 `physical_identity`를 유지합니다. 모델측 제어자는 모델의 호출 ID별 수신과 실제 종료, 세대별 신원 차단, 입력 토큰 상한을 독립 시험으로 입증한 뒤 revision JSON 지문에 서명합니다. 각 그룹의 증거는 해당 제어자의 공개키로 검증합니다. 서버, 자격 또는 종료 증거가 준비되기 전에는 운영 revision을 활성화할 수 없습니다.
 

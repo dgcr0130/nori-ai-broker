@@ -30,8 +30,7 @@ spec:
           securityContext:
             {{- include "broker.containerSecurity" . | nindent 12 }}
           env:
-            - name: NORI_BROKER_DATABASE_URL_FILE
-              value: /etc/nori-broker/database/database-url
+            {{- include "broker.databaseEnv" . | nindent 12 }}
             - name: NORI_BROKER_MODEL_SECRET_DIR
               value: /etc/nori-broker/models
             - name: NORI_BROKER_EGRESS_TOKEN_FILE
@@ -45,16 +44,14 @@ spec:
           readinessProbe:
             httpGet: {path: /health/ready, port: http}
           volumeMounts:
-            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            {{- include "broker.databaseMount" . | nindent 12 }}
             - {name: models, mountPath: /etc/nori-broker/models, readOnly: true}
             - {name: worker, mountPath: /etc/nori-broker/egress, readOnly: true}
             {{- if .Values.modelEgress.caSecret }}
             - {name: ca, mountPath: /etc/nori-broker/ca, readOnly: true}
             {{- end }}
       volumes:
-        - name: database
-          secret:
-            secretName: {{ required "modelEgress.databaseSecret이 필요합니다" .Values.modelEgress.databaseSecret | quote }}
+        {{- include "broker.databaseVolume" (dict "root" . "secret" .Values.modelEgress.databaseSecret) | nindent 8 }}
         - name: models
           secret:
             secretName: {{ required "modelEgress.modelCredentialSecret이 필요합니다" .Values.modelEgress.modelCredentialSecret | quote }}

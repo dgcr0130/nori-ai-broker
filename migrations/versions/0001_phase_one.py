@@ -1,6 +1,10 @@
 from alembic import op
 
 revision = "0001_phase_one"
+broker_tables = {
+    "registration_revision", "admission_gate", "conversation", "message", "job", "reservation",
+    "admission", "job_event", "audit_event",
+}
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -133,16 +137,19 @@ def upgrade():
         );
 
         REVOKE ALL ON SCHEMA broker FROM PUBLIC;
-        GRANT USAGE ON SCHEMA broker TO nori_broker_app;
-        GRANT SELECT ON broker.alembic_version TO nori_broker_app;
-        GRANT SELECT, INSERT ON broker.registration_revision, broker.admission TO nori_broker_app;
-        GRANT SELECT, UPDATE ON broker.admission_gate TO nori_broker_app;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON broker.conversation TO nori_broker_app;
-        GRANT SELECT, INSERT ON broker.message, broker.job_event TO nori_broker_app;
-        GRANT SELECT, INSERT, UPDATE ON broker.job, broker.reservation TO nori_broker_app;
-        GRANT INSERT ON broker.audit_event TO nori_broker_app;
-        GRANT USAGE ON ALL SEQUENCES IN SCHEMA broker TO nori_broker_app;
     """)
+    if op.get_context().config.attributes["dedicated_roles"]:
+        op.execute("""
+            GRANT USAGE ON SCHEMA broker TO nori_broker_app;
+            GRANT SELECT ON broker.alembic_version TO nori_broker_app;
+            GRANT SELECT, INSERT ON broker.registration_revision, broker.admission TO nori_broker_app;
+            GRANT SELECT, UPDATE ON broker.admission_gate TO nori_broker_app;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON broker.conversation TO nori_broker_app;
+            GRANT SELECT, INSERT ON broker.message, broker.job_event TO nori_broker_app;
+            GRANT SELECT, INSERT, UPDATE ON broker.job, broker.reservation TO nori_broker_app;
+            GRANT INSERT ON broker.audit_event TO nori_broker_app;
+            GRANT USAGE ON ALL SEQUENCES IN SCHEMA broker TO nori_broker_app;
+        """)
 
 
 def downgrade():

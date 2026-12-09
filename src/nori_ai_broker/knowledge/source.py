@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from re import compile
@@ -75,25 +76,40 @@ def read_file(root: Path, bucket: str, key: str) -> bytes:
         return handle.read(MAX_FILE_BYTES + 1)
 
 
-def read_object(endpoint: str, bucket: str, key: str, version: str, credential: dict) -> bytes:
+def read_object(endpoint: str, bucket: str, key: str, version: str, credential: dict,
+                *, ca_file: Path | None = None) -> bytes:
+    if not isinstance(version, str) or not version or version == "null":
+        raise DocumentError(1, "S3 객체의 불변 VersionId가 필요합니다")
+    return _read_s3(endpoint, bucket, key, version, credential, ca_file)
+
+
+def read_unversioned_object(endpoint: str, bucket: str, key: str, credential: dict,
+                            *, ca_file: Path | None = None) -> bytes:
+    # 현재 객체를 읽으면 검사 도중 새로 등록된 판본을 가져올 수 있으므로 null 판본을 명시합니다.
+    return _read_s3(endpoint, bucket, key, "null", credential, ca_file)
+
+
+def _read_s3(endpoint, bucket, key, version, credential, ca_file):
     import boto3
     from botocore.config import Config
     from botocore.exceptions import BotoCoreError, ClientError
 
     validate_key(key)
-    if not isinstance(version, str) or not version or version == "null":
-        raise DocumentError(1, "S3 객체의 불변 VersionId가 필요합니다")
-    client = boto3.client("s3", endpoint_url=https_base(endpoint), config=Config(
-        connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1},
-        s3={"addressing_style": "path"},
-    ), **credential)
+    if ca_file is not None and not ca_file.is_file():
+        raise DocumentError(1, "S3 서버를 검증할 CA 파일을 찾을 수 없습니다")
+    allowed_versions = (None, "null") if version == "null" else (version,)
+    config = Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1},
+                    s3={"addressing_style": "path"})
     try:
-        response = client.get_object(Bucket=bucket, Key=key, VersionId=version)
-        with response["Body"] as stream:
-            if response.get("VersionId") != version or response["ContentLength"] > MAX_FILE_BYTES:
-                raise DocumentError(1, "객체의 원천 판본과 크기를 확인할 수 없습니다")
-            return stream.read(MAX_FILE_BYTES + 1)
+        with closing(boto3.client("s3", endpoint_url=https_base(endpoint), verify=str(ca_file) if ca_file else None,
+                                  config=config, **credential)) as client:
+            response = client.get_object(Bucket=bucket, Key=key, VersionId=version)
+            with response["Body"] as stream:
+                if response.get("VersionId") not in allowed_versions or response["ContentLength"] > MAX_FILE_BYTES:
+                    raise DocumentError(1, "객체의 원천 판본과 크기를 확인할 수 없습니다")
+                raw = stream.read(MAX_FILE_BYTES + 1)
+                if len(raw) != response["ContentLength"]:
+                    raise DocumentError(1, "객체의 원천 판본과 크기를 확인할 수 없습니다")
+                return raw
     except (BotoCoreError, ClientError):
         raise DocumentError(1, "등록한 원천에서 문서 판본을 읽을 수 없습니다") from None
-    finally:
-        client.close()

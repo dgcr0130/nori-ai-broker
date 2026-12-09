@@ -3,6 +3,8 @@ api:
   credentialsSecret: ci-broker-api
   hostNamespace: ci-host
 database:
+  profile: dedicated
+  gatewaySecret: ""
   namespace: ci-data
   # TC 운영 값을 덮어써 격리 PostgreSQL Pod 경로를 사용합니다.
   externalPeer: null

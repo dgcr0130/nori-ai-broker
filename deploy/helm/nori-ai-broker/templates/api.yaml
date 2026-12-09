@@ -25,14 +25,13 @@ spec:
             - name: http
               containerPort: 8000
           env:
-            - name: NORI_BROKER_DATABASE_URL_FILE
-              value: /etc/nori-broker/database/database-url
+            {{- include "broker.databaseEnv" . | nindent 12 }}
             - name: NORI_BROKER_REGISTRATION_FILE
               value: /etc/nori-broker/registration/registration.json
             - name: NORI_BROKER_CURSOR_KEY_FILE
               value: /etc/nori-broker/credential/cursor-key
           volumeMounts:
-            - {name: database, mountPath: /etc/nori-broker/database, readOnly: true}
+            {{- include "broker.databaseMount" . | nindent 12 }}
             - {name: registration, mountPath: /etc/nori-broker/registration, readOnly: true}
             - {name: credentials, mountPath: /etc/nori-broker/credential, readOnly: true}
             {{- if .Values.hostConnections.enabled }}
@@ -43,9 +42,7 @@ spec:
           readinessProbe:
             httpGet: {path: /health/ready, port: http}
       volumes:
-        - name: database
-          secret:
-            secretName: {{ required "database.appSecret이 필요합니다" .Values.database.appSecret | quote }}
+        {{- include "broker.databaseVolume" (dict "root" . "secret" .Values.database.appSecret) | nindent 8 }}
         - name: registration
           configMap:
             name: {{ required "api.registrationConfigMap이 필요합니다" .Values.api.registrationConfigMap | quote }}

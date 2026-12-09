@@ -4,17 +4,26 @@ api:
   hostNamespace: tc
 
 database:
+  profile: gateway
+  gatewaySecret: ai-gateway-config
   namespace: tc
   externalPeer:
     cidr: 192.168.0.150/32
     port: 15432
-  appSecret: nori-ai-broker-app-dsn
-  migratorSecret: nori-ai-broker-migrator-dsn
 
 hostConnections:
   credentialsSecret: nori-ai-broker-host-credentials
 
 modelEgress:
-  databaseSecret: nori-ai-broker-egress-dsn
   workerCredentialSecret: nori-ai-broker-worker-credentials
   modelCredentialSecret: nori-ai-broker-model-credentials
+
+documentSource:
+  enabled: true
+  hostname: nori-ai-broker-rag.nori.local
+  address: 192.168.0.203
+  port: 8333
+  gateway:
+    namespace: envoy-gateway-system
+    name: nori-gateway
+    listener: https

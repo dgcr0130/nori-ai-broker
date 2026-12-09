@@ -4,7 +4,7 @@ from pathlib import Path
 
 from psycopg.types.json import Jsonb
 
-from .db import database_url, open_pool
+from .db import DATABASE_ERRORS, MIGRATOR_ROLE, connection_ready, open_pool
 from .json_codec import read_json
 from .model_contract import RuntimeConfig, fingerprint, verify_proof
 from .registration import RegistrationRevision
@@ -58,10 +58,9 @@ async def revoke_runtime(pool, kind: str, value: str) -> None:
     if kind not in {"system", "credential"} or not value or len(value) > 128:
         raise ValueError("철회할 운영 항목을 확인해 주세요")
     async with pool.connection() as db, db.transaction():
+        if not await connection_ready(db, pool.settings, MIGRATOR_ROLE):
+            raise PermissionError("운영 항목을 철회할 DB 로그인과 마이그레이션 판본을 확인해 주세요")
         await lock_gate(db)
-        identity = await one(db, "SELECT current_user AS role")
-        if identity["role"] != "nori_broker_migrator":
-            raise PermissionError("운영 항목을 철회할 권한이 없습니다")
         await db.execute(
             "INSERT INTO broker.runtime_revocation (kind, value) VALUES (%s, %s) ON CONFLICT DO NOTHING",
             (kind, value),
@@ -74,10 +73,9 @@ async def activate_runtime(pool, raw: dict, evidence: dict, registration: Regist
     name = raw.get("revision") if isinstance(raw, dict) else None
     name = name if isinstance(name, str) and len(name) <= 128 else None
     async with pool.connection() as db, db.transaction():
+        if not await connection_ready(db, pool.settings, MIGRATOR_ROLE):
+            raise PermissionError("운영 설정을 등록할 DB 로그인과 마이그레이션 판본을 확인해 주세요")
         prior = await lock_gate(db)
-        identity = await one(db, "SELECT current_user AS role")
-        if identity["role"] != "nori_broker_migrator":
-            raise PermissionError("브로커 운영 설정을 등록할 권한이 없습니다")
         try:
             # 검증 실패의 기록을 남기면서 후보의 모든 쓰기는 함께 롤백합니다.
             async with db.transaction():
@@ -192,7 +190,7 @@ def main():
     args = parser.parse_args()
 
     async def run():
-        async with open_pool(database_url()) as db:
+        async with open_pool() as db:
             if args.command == "revoke":
                 await revoke_runtime(db, args.kind, args.value)
                 return True
@@ -203,7 +201,7 @@ def main():
 
     try:
         accepted = asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
-    except (OSError, ValueError, PermissionError):
+    except (OSError, ValueError, PermissionError, *DATABASE_ERRORS):
         raise SystemExit("브로커 운영 설정 입력과 권한을 확인해 주세요") from None
     if not accepted:
         raise SystemExit("운영 revision 또는 수신 등록 증거가 유효하지 않습니다")

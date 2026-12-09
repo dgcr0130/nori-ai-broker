@@ -10,7 +10,7 @@ from time import time
 from uuid import UUID, uuid4
 
 from .authorization import AccessDecisionClient
-from .db import DATABASE_ERRORS, database_ready, database_url, ensure_revision, open_pool
+from .db import DATABASE_ERRORS, database_ready, ensure_revision, open_pool
 from .jobs import JobStore, Outcome, append_event
 from .knowledge.index import ingest_batch
 from .model_gateway import Approval, EgressClient, dispatch, http_client, requeue_call, reserve_call, retire_call
@@ -219,7 +219,7 @@ async def run(health: Path) -> None:
     settings = _egress_settings()
     registration_file = os.getenv("NORI_BROKER_REGISTRATION_FILE")
     registration = RegistrationRevision.from_file(Path(registration_file)) if registration_file else None
-    async with open_pool(database_url()) as pool, http_client() as remote, http_client() as hosts:
+    async with open_pool() as pool, http_client() as remote, http_client() as hosts:
         access = AccessDecisionClient(hosts, registration) if registration is not None else None
         jobs = JobStore(pool, access=access)
         client = EgressClient(*settings, remote) if settings else None
