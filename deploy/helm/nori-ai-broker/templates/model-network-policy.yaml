@@ -34,9 +34,20 @@ spec:
               {{- include "broker.selector" . | nindent 14 }}
               app.kubernetes.io/component: worker
       ports: [{protocol: TCP, port: 8001}]
-  {{- with .Values.modelEgress.networkTargets }}
+  {{- if .Values.modelEgress.receiverRelease }}
+  {{- if .Values.modelEgress.networkTargets }}
+  {{- fail "모델 집행기에 독립 수신기와 직접 모델 주소를 함께 지정할 수 없습니다" }}
+  {{- end }}
   egress:
-    {{- range . }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nori-ai-model-receiver
+              app.kubernetes.io/instance: {{ .Values.modelEgress.receiverRelease | quote }}
+      ports: [{protocol: TCP, port: 8443}]
+  {{- else if .Values.modelEgress.networkTargets }}
+  egress:
+    {{- range .Values.modelEgress.networkTargets }}
     {{- if not (or (hasSuffix "/32" .cidr) (hasSuffix "/128" .cidr)) }}
     {{- fail "각 모델과 수신 제어 주소는 단일 IP CIDR이어야 합니다" }}
     {{- end }}
@@ -52,4 +63,25 @@ spec:
   {{- else }}
   egress: []
   {{- end }}
+{{- if .Values.modelEgress.receiverRelease }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-model-control-network
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "broker.selector" . | nindent 6 }}
+      app.kubernetes.io/component: model-control
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nori-ai-model-receiver
+              app.kubernetes.io/instance: {{ .Values.modelEgress.receiverRelease | quote }}
+      ports: [{protocol: TCP, port: 8443}]
+{{- end }}
 {{- end }}

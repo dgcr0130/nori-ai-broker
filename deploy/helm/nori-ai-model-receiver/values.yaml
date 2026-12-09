@@ -1,0 +1,23 @@
+image:
+  repository: ""
+  digest: ""
+  pullSecret: ""
+
+brokerRelease: nori-ai-broker
+clusterDomain: cluster.local
+configMap: ""
+stateClaim: ""
+# 신규 원장 최초 초기화에만 사용합니다.
+initialize: false
+senderSecret: ""
+senderKeys: []
+controlSecret: ""
+controlKeys: []
+upstreamSecret: ""
+upstreamKeys: []
+upstreamCaSecret: ""
+signingSecret: ""
+upstreamTargets: []
+tls:
+  secret: ""
+  clusterIssuer: ""

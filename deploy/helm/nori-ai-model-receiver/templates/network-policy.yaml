@@ -1,0 +1,45 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nori-ai-model-receiver
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  policyTypes: [Ingress, Egress]
+  {{- if .Values.initialize }}
+  ingress: []
+  egress: []
+  {{- else }}
+  {{- if not .Values.upstreamTargets }}
+  {{- fail "upstreamTargets에 승인된 상류 모델 주소와 포트가 필요합니다" }}
+  {{- end }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nori-ai-broker
+              app.kubernetes.io/instance: {{ .Values.brokerRelease | quote }}
+              app.kubernetes.io/component: model-egress
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nori-ai-broker
+              app.kubernetes.io/instance: {{ .Values.brokerRelease | quote }}
+              app.kubernetes.io/component: model-control
+      ports: [{protocol: TCP, port: 8443}]
+  egress:
+    {{- range .Values.upstreamTargets }}
+    {{- if not (or (hasSuffix "/32" .cidr) (hasSuffix "/128" .cidr)) }}
+    {{- fail "상류 모델 주소는 단일 IP CIDR이어야 합니다" }}
+    {{- end }}
+    {{- if or (lt (int .port) 1) (gt (int .port) 65535) }}
+    {{- fail "상류 모델 포트가 잘못되었습니다" }}
+    {{- end }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        - {protocol: TCP, port: {{ int .port }}}
+    {{- end }}
+  {{- end }}

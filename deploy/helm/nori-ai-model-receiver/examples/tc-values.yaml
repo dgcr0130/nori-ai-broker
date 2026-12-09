@@ -1,0 +1,20 @@
+image:
+  repository: ""
+  digest: ""
+  pullSecret: harbor-pull-secret
+
+configMap: nori-ai-model-receiver
+stateClaim: nori-ai-model-receiver
+senderSecret: nori-ai-model-receiver-sender
+senderKeys: [qwen.1, qwen.2, bge.1, bge.2]
+controlSecret: nori-ai-model-receiver-control
+controlKeys: [controller]
+upstreamSecret: nori-ai-broker-model-credentials
+upstreamKeys: [qwen.1, bge.1]
+signingSecret: nori-ai-model-receiver-signing
+upstreamTargets:
+  - {cidr: 192.168.0.77/32, port: 8000}
+  - {cidr: 192.168.0.77/32, port: 8001}
+tls:
+  secret: nori-ai-model-receiver-tls
+  clusterIssuer: nori-local-ca-issuer

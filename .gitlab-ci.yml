@@ -135,6 +135,7 @@ test:
       references=$(printf '%s\n%s\n' "$manifest" "$runtime_manifest" | awk '
         function ref(volume, kind, name, key) {
           gsub(/"/, "", name)
+          gsub(/"/, "", key)
           print component, volume, kind, name, key
         }
         /^---$/ { component = ""; volumes = 0; volume = ""; kind = ""; name = ""; db_var = ""; db_secret = ""; managed = 0 }
@@ -251,7 +252,8 @@ test:
           /^---$/ { model_policy = 0 }
           /^  name: nori-ai-broker-model-egress-network$/ { model_policy = 1 }
           model_policy && /^            cidr: / { targets++ }
-          END { exit !(targets > 0) }
+          model_policy && /^              app.kubernetes.io\/name: nori-ai-model-receiver$/ { receiver++ }
+          END { exit !(targets > 0 || receiver == 1) }
         '
       }
 
@@ -274,6 +276,11 @@ helm-validate:
     - *broker-chart-check
     - pre_model=true
     - *broker-chart-check
+    - |
+      receiver_chart=deploy/helm/nori-ai-model-receiver
+      for initialize in true false; do
+        helm lint "$receiver_chart" --namespace "$BROKER_NAMESPACE" +          --values "$receiver_chart/examples/tc-values.yaml" +          --set-string "image.repository=${image_ref%@*}" --set-string "image.digest=${image_ref##*@}" +          --set "initialize=$initialize"
+      done
 
 build:
   stage: build
@@ -434,7 +441,7 @@ deploy:
       $inputs
       EOF
       if [ "$pre_model" = false ] && ! broker_network_configured; then
-        echo 'modelEgress.networkTargets에 승인된 모델·수신 제어 주소와 포트가 필요합니다.' >&2
+        echo 'modelEgress에 독립 수신기 또는 승인된 모델·수신 제어 주소와 포트를 지정해 주세요.' >&2
         missing=1
       fi
       test "$missing" -eq 0

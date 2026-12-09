@@ -1,5 +1,7 @@
+import re
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -19,6 +21,7 @@ Bound = Annotated[int, Field(ge=1, le=100_000)]
 SlotCount = Annotated[int, Field(ge=0, le=100_000)]
 TEXT_LIMIT = 256 * 1024
 RESPONSE_LIMIT = 2 * 1024 * 1024
+SECRET_TOKEN = re.compile(r"[-._~+/=A-Za-z0-9]{32,512}")
 
 
 class ModelInputError(ValueError):
@@ -42,6 +45,13 @@ class Configuration(BaseModel):
 
 def fingerprint(value: object) -> str:
     return sha256(canonical(value)).hexdigest()
+
+
+def read_bearer(path: Path) -> str:
+    value = path.read_text("utf-8").strip()
+    if not SECRET_TOKEN.fullmatch(value):
+        raise ValueError("송신 자격 파일의 형식이 잘못되었습니다")
+    return value
 
 
 def https_base(value: str) -> str:

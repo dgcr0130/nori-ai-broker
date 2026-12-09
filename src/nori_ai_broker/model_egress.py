@@ -21,7 +21,8 @@ from .json_codec import decode_base64url, read_json
 from .knowledge.index import references_current
 from .model_adapter import ApprovedModelCall, invoke_approved_model
 from .model_contract import (
-    RESPONSE_LIMIT, ModelInputError, ModelResponseError, StructuredResponseError, canonical, fingerprint, proof_time, verify_proof,
+    RESPONSE_LIMIT, ModelInputError, ModelResponseError, StructuredResponseError, canonical, fingerprint, proof_time,
+    read_bearer, verify_proof,
 )
 from .model_gateway import Approval, http_client, reconcile_call
 from .runtime import call_allowed, effective_runtime, lock_gate, one, runtime
@@ -30,33 +31,28 @@ from .scheduler import current_time
 APPROVAL_LIMIT = 2048
 CLOCK_SKEW = timedelta(seconds=5)
 EGRESS_ROLE = "nori_broker_egress"
-SECRET_TOKEN = re.compile(r"[-._~+/=A-Za-z0-9]{32,512}")
 
 
 @dataclass(frozen=True)
-class Secrets:
+class CredentialFiles:
     directory: Path
+
+    def read(self, name: str) -> str:
+        return read_bearer(self.directory / name)
+
+
+@dataclass(frozen=True)
+class Secrets(CredentialFiles):
     internal: str = field(repr=False)
 
     @classmethod
     def from_environment(cls):
         try:
             directory = Path(os.environ["NORI_BROKER_MODEL_SECRET_DIR"])
-            internal = cls.token(Path(os.environ["NORI_BROKER_EGRESS_TOKEN_FILE"]))
+            internal = read_bearer(Path(os.environ["NORI_BROKER_EGRESS_TOKEN_FILE"]))
             return cls(directory, internal)
         except (KeyError, OSError, ValueError):
             raise ValueError("전용 모델 집행기의 자격 설정을 확인해 주세요") from None
-
-    @staticmethod
-    def token(path: Path) -> str:
-        value = path.read_text("utf-8").strip()
-        if not SECRET_TOKEN.fullmatch(value):
-            raise ValueError("송신 자격 파일의 형식이 잘못되었습니다")
-        return value
-
-    def read(self, name: str) -> str:
-        return self.token(self.directory / name)
-
 
 def _environment_verify():
     path = os.getenv("NORI_BROKER_MODEL_CA_FILE")
@@ -499,12 +495,17 @@ def main():
             raise SystemExit("물리 그룹 ID 형식을 확인해 주세요")
 
         async def fence():
+            control_secrets = CredentialFiles(Path(os.environ["NORI_BROKER_MODEL_SECRET_DIR"]))
             async with open_pool() as pool, http_client(_environment_verify()) as remote:
                 if not await database_ready(pool, EGRESS_ROLE):
                     return False
-                return await fence_pool(pool, remote, Secrets.from_environment(), args.fence)
+                return await fence_pool(pool, remote, control_secrets, args.fence)
 
-        if not asyncio.run(fence(), loop_factory=asyncio.SelectorEventLoop):
+        try:
+            reconciled = asyncio.run(fence(), loop_factory=asyncio.SelectorEventLoop)
+        except KeyError:
+            raise SystemExit("독립 수신 제어 자격의 디렉터리를 확인해 주세요") from None
+        if not reconciled:
             raise SystemExit("독립 차단 또는 원격 종료 대사가 아직 완료되지 않았습니다")
         return
 

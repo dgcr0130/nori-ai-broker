@@ -55,6 +55,15 @@ spec:
         - name: models
           secret:
             secretName: {{ required "modelEgress.modelCredentialSecret이 필요합니다" .Values.modelEgress.modelCredentialSecret | quote }}
+            {{- if .Values.modelEgress.receiverRelease }}
+            {{- if not .Values.modelEgress.senderKeys }}
+            {{- fail "modelEgress.senderKeys에 세대별 송신 키가 필요합니다" }}
+            {{- end }}
+            items:
+              {{- range .Values.modelEgress.senderKeys }}
+              - {key: {{ . | quote }}, path: {{ . | quote }}}
+              {{- end }}
+            {{- end }}
         - name: worker
           secret:
             secretName: {{ required "modelEgress.workerCredentialSecret이 필요합니다" .Values.modelEgress.workerCredentialSecret | quote }}

@@ -1,0 +1,210 @@
+import os
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .json_codec import read_json
+from .model_contract import canonical
+
+SCHEMA = """
+CREATE TABLE receiver_identity (fingerprint TEXT NOT NULL);
+CREATE TABLE receiver_credential (
+    digest TEXT PRIMARY KEY,
+    principal TEXT NOT NULL
+);
+CREATE TABLE receiver_group (
+    group_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    clock_at TEXT NOT NULL,
+    last_accept_at TEXT
+);
+CREATE TABLE receiver_fence (
+    group_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    proof BLOB NOT NULL,
+    PRIMARY KEY (group_id, generation)
+);
+CREATE TABLE receiver_call (
+    group_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    endpoint_id TEXT NOT NULL,
+    binding BLOB NOT NULL,
+    received_at TEXT NOT NULL,
+    terminal BLOB,
+    PRIMARY KEY (call_id, attempt)
+);
+CREATE INDEX receiver_pending ON receiver_call (group_id, generation) WHERE terminal IS NULL;
+"""
+
+
+class ReceiverLedger:
+    def __init__(self, path: Path, identity: str):
+        self.path = path.absolute()
+        self.identity = identity
+
+    def initialize(self, groups):
+        # 새 물리 경계의 일회성 초기화입니다. 누락된 운영 원장을 재생성하지 않습니다.
+        descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(descriptor)
+        with closing(self._open()) as db:
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            db.execute("INSERT INTO receiver_identity (fingerprint) VALUES (?)", (self.identity,))
+            now = datetime.now(UTC).isoformat()
+            db.executemany(
+                "INSERT INTO receiver_group (group_id, generation, clock_at) VALUES (?, 1, ?)",
+                [(group, now) for group in groups],
+            )
+            db.commit()
+
+    def _open(self):
+        db = sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=1, isolation_level=None)
+        try:
+            db.execute("PRAGMA synchronous=EXTRA")
+            db.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            db.close()
+            raise
+        return db
+
+    def ready(self):
+        with closing(self._open()) as db:
+            identities = db.execute("SELECT fingerprint FROM receiver_identity").fetchall()
+            return len(identities) == 1 and identities[0]["fingerprint"] == self.identity
+
+    def bind_credentials(self, credentials):
+        with self._transaction() as db:
+            for digest, principal in credentials.items():
+                db.execute("INSERT OR IGNORE INTO receiver_credential VALUES (?, ?)", (digest, principal))
+                saved = db.execute("SELECT principal FROM receiver_credential WHERE digest = ?", (digest,)).fetchone()
+                if saved["principal"] != principal:
+                    raise sqlite3.DatabaseError("이전 송신 세대 또는 다른 권한의 자격을 재사용할 수 없습니다")
+
+    @contextmanager
+    def _transaction(self):
+        # 프로세스와 연결을 넘는 송신·차단 순서입니다. 원격 I/O 전에 커밋합니다.
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT fingerprint FROM receiver_identity").fetchone()[0] != self.identity:
+                raise sqlite3.DatabaseError("수신 원장의 물리 경계가 다릅니다")
+            yield db
+
+    @staticmethod
+    def _group(db, group_id):
+        group = db.execute("SELECT * FROM receiver_group WHERE group_id = ?", (group_id,)).fetchone()
+        now = datetime.now(UTC).isoformat()
+        if now < group["clock_at"]:
+            raise sqlite3.DatabaseError("수신 원장의 시계가 이전 기록보다 느립니다")
+        return group, now
+
+    @staticmethod
+    def _call(db, binding):
+        return db.execute(
+            "SELECT * FROM receiver_call WHERE call_id = ? AND attempt = ?",
+            (binding.call_id, binding.attempt),
+        ).fetchone()
+
+    @staticmethod
+    def _fence(db, group, generation):
+        return db.execute(
+            "SELECT proof FROM receiver_fence WHERE group_id = ? AND generation = ?",
+            (group, generation),
+        ).fetchone()
+
+    @staticmethod
+    def _pending(db, group):
+        return db.execute(
+            "SELECT count(*) FROM receiver_call WHERE group_id = ? AND terminal IS NULL", (group,),
+        ).fetchone()[0]
+
+    def accept(self, binding, deadline, limit, endpoint_id):
+        with self._transaction() as db:
+            group, now = self._group(db, binding.group)
+            current = group["generation"]
+            if now >= deadline or self._call(db, binding) is not None:
+                return False
+            pending = self._pending(db, binding.group)
+            fenced = self._fence(db, binding.group, current) is not None
+            valid_generation = binding.generation == current + 1 if fenced and pending == 0 else (
+                binding.generation == current and not fenced
+            )
+            if not valid_generation or pending >= limit:
+                return False
+            db.execute(
+                """INSERT INTO receiver_call (group_id, call_id, attempt, generation, endpoint_id, binding, received_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (binding.group, binding.call_id, binding.attempt, binding.generation, endpoint_id,
+                 canonical(binding.wire()), now),
+            )
+            db.execute(
+                "UPDATE receiver_group SET generation = ?, clock_at = ?, last_accept_at = ? WHERE group_id = ?",
+                (binding.generation, now, now, binding.group),
+            )
+            return True
+
+    def complete(self, binding, observed_at, response_digest, sign):
+        with self._transaction() as db:
+            _, now = self._group(db, binding.group)
+            call = self._call(db, binding)
+            if call is None or call["binding"] != canonical(binding.wire()) or call["terminal"] is not None:
+                raise sqlite3.DatabaseError("수신한 모델 호출의 원장 결속을 확인할 수 없습니다")
+            if not call["received_at"] <= observed_at <= now:
+                raise sqlite3.DatabaseError("모델 수신과 종료의 시각 순서가 잘못되었습니다")
+            proof = sign({
+                **binding.wire(), "kind": "terminal", "sealed": True, "state": "ended",
+                "received_at": call["received_at"], "ended_at": observed_at, "observed_at": observed_at,
+                "response_sha256": response_digest,
+            })
+            db.execute(
+                "UPDATE receiver_call SET terminal = ? WHERE group_id = ? AND call_id = ? AND attempt = ?",
+                (canonical(proof), binding.group, binding.call_id, binding.attempt),
+            )
+            db.execute("UPDATE receiver_group SET clock_at = ? WHERE group_id = ?", (now, binding.group))
+            return proof
+
+    def fence(self, group_id, generation, sign):
+        with self._transaction() as db:
+            group, now = self._group(db, group_id)
+            saved = self._fence(db, group_id, generation)
+            if saved is not None:
+                return read_json(saved["proof"])
+            last = group["last_accept_at"]
+            current = group["generation"]
+            if generation != current:
+                if (
+                    generation != current + 1 or self._fence(db, group_id, current) is None
+                    or self._pending(db, group_id)
+                ):
+                    return None
+                # 브로커가 새 세대 첫 호출을 실제 송신하기 전에 소유권을 잃을 수도 있습니다.
+                last = None
+            proof = sign({
+                "kind": "fence", "group": group_id, "generation": generation, "sender": f"{group_id}:{generation}",
+                "effective_at": now, "last_accept_at": last or now,
+                "new_connections_blocked": True, "existing_connections_blocked": True, "queued_sends_blocked": True,
+            })
+            db.execute(
+                "INSERT INTO receiver_fence (group_id, generation, proof) VALUES (?, ?, ?)",
+                (group_id, generation, canonical(proof)),
+            )
+            db.execute(
+                "UPDATE receiver_group SET generation = ?, clock_at = ?, last_accept_at = ? WHERE group_id = ?",
+                (generation, now, last, group_id),
+            )
+            return proof
+
+    def terminal(self, binding, sign):
+        with self._transaction() as db:
+            _, now = self._group(db, binding.group)
+            call = self._call(db, binding)
+            if call is not None:
+                if call["binding"] == canonical(binding.wire()) and call["terminal"] is not None:
+                    return read_json(call["terminal"])
+                return None
+            if self._fence(db, binding.group, binding.generation) is None:
+                return None
+            return sign({
+                **binding.wire(), "kind": "terminal", "sealed": True, "state": "not_started", "observed_at": now,
+            })

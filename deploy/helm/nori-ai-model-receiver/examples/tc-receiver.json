@@ -1,0 +1,29 @@
+{
+  "base_url": "https://nori-ai-model-receiver.tc.svc.cluster.local:8443",
+  "groups": {
+    "gpu-77": {
+      "physical_identity": "gpu-77",
+      "control_credential": "controller",
+      "limit": 1
+    }
+  },
+  "endpoints": {
+    "qwen": {
+      "group": "gpu-77",
+      "server_identity": "qwen-77",
+      "credential": "qwen",
+      "upstream_url": "http://192.168.0.77:8000/v1",
+      "upstream_credential": "qwen.1",
+      "operations": {"chat/completions": ["qwen3.5-9b"]}
+    },
+    "bge": {
+      "group": "gpu-77",
+      "server_identity": "bge-77",
+      "credential": "bge",
+      "upstream_url": "http://192.168.0.77:8001/v1",
+      "upstream_credential": "bge.1",
+      "operations": {"embeddings": ["bge-m3"]}
+    }
+  },
+  "sender_generations": [1, 2]
+}

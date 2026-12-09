@@ -1,0 +1,20 @@
+{{- if .Values.initialize }}
+새 원장 생성 Job {{ .Release.Name }}-initialize의 완료를 확인하고 initialize=false로 배포하세요.
+기존 원장을 다시 초기화할 수 없습니다.
+{{- else }}
+수신기 주소는 https://{{ .Release.Name }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:8443입니다.
+
+모델 집행기의 receiverRelease에 {{ .Release.Name }}을 지정하고 senderKeys에는 세대별 송신 키를 지정하세요.
+모델 집행기는 수신기 인증서를 검증할 ca.crt를 사용합니다. 제어 토큰은 별도 대사 작업에 제공하세요.
+원장은 쓰기 순서와 파일 잠금이 보장되는 전용 PVC에 보존합니다. 구성·자격·인증서 변경은 같은 PVC에서 Pod를 교체해 반영합니다.
+승인된 시험에서 차단·배출·종료 증거를 확인한 후 수신기 안에서 후보 운영 등록을 대조하고 서명할 수 있습니다.
+
+  kubectl -n {{ .Release.Namespace }} exec -i deploy/{{ .Release.Name }} -- \
+    python -m nori_ai_broker.model_receiver --registration /dev/stdin < runtime.json > evidence.json
+
+원격 호출이 실제로 완료된 JSON 응답으로 관측되면 전체 응답의 해시와 서명된 종료를 원장에 먼저 기록합니다.
+보류 호출의 종료와 세대 차단은 운영자가 별도 모델 제어 작업에서 대사합니다.
+상류 응답을 잃으면 해당 호출을 보류하고 정원과 세대를 유지합니다.
+제어 작업에는 model-control 컴포넌트 라벨과 독립 제어 토큰·DB 자격·CA를 연결하고
+python -m nori_ai_broker.model_egress --fence <물리-그룹-ID>를 실행합니다.
+{{- end }}

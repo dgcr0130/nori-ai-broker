@@ -1,0 +1,5 @@
+apiVersion: v2
+name: nori-ai-model-receiver
+description: NORI AI 브로커의 독립 모델 수신 경계
+type: application
+version: 0.1.0

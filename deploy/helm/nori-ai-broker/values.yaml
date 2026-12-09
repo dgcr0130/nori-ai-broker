@@ -28,6 +28,8 @@ modelEgress:
   databaseSecret: ""
   workerCredentialSecret: ""
   modelCredentialSecret: ""
+  receiverRelease: ""
+  senderKeys: []
   caSecret: ""
   networkTargets: []
 

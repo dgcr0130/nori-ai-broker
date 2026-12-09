@@ -1,0 +1,162 @@
+{{- $image := required "image.repository가 필요합니다" .Values.image.repository -}}
+{{- $digest := required "image.digest가 필요합니다" .Values.image.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}
+{{- fail "image.digest는 SHA-256 digest여야 합니다" -}}
+{{- end -}}
+{{- $sender := required "senderSecret이 필요합니다" .Values.senderSecret -}}
+{{- $control := required "controlSecret이 필요합니다" .Values.controlSecret -}}
+{{- $upstream := required "upstreamSecret이 필요합니다" .Values.upstreamSecret -}}
+{{- $signing := required "signingSecret이 필요합니다" .Values.signingSecret -}}
+{{- $tls := required "tls.secret이 필요합니다" .Values.tls.secret -}}
+{{- if ne (len (uniq (list $sender $control $upstream $signing $tls))) 5 -}}
+{{- fail "모델 수신기 자격과 키를 별도 Secret으로 지정해 주세요" -}}
+{{- end -}}
+{{- if not (and .Values.senderKeys .Values.controlKeys .Values.upstreamKeys) -}}
+{{- fail "세대별 송신, 물리 그룹별 제어, 상류 모델 키를 각각 지정해 주세요" -}}
+{{- end -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}
+automountServiceAccountToken: false
+---
+{{- if .Values.initialize }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-initialize
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 60
+{{- else }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nori-ai-model-receiver
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- end }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nori-ai-model-receiver
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}
+      automountServiceAccountToken: false
+      {{- with .Values.image.pullSecret }}
+      imagePullSecrets:
+        - name: {{ . | quote }}
+      {{- end }}
+      {{- if .Values.initialize }}
+      restartPolicy: Never
+      {{- else }}
+      terminationGracePeriodSeconds: 25
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: model-receiver
+          image: {{ printf "%s@%s" $image $digest | quote }}
+          command: ["python", "-m", "nori_ai_broker.model_receiver"]
+          {{- if .Values.initialize }}
+          args: ["--initialize-state"]
+          {{- else }}
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: https, scheme: HTTPS}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - {name: NORI_MODEL_RECEIVER_CONFIG, value: /etc/nori-receiver/config/receiver.json}
+            - {name: NORI_MODEL_RECEIVER_STATE, value: /var/lib/nori-receiver/ledger.sqlite3}
+            - {name: NORI_MODEL_RECEIVER_SENDER_DIR, value: /etc/nori-receiver/sender}
+            - {name: NORI_MODEL_RECEIVER_CONTROL_DIR, value: /etc/nori-receiver/control}
+            - {name: NORI_MODEL_RECEIVER_UPSTREAM_DIR, value: /etc/nori-receiver/upstream}
+            - {name: NORI_MODEL_RECEIVER_SIGNING_KEY, value: /etc/nori-receiver/signing/ed25519.key}
+            {{- if .Values.upstreamCaSecret }}
+            - {name: NORI_MODEL_RECEIVER_UPSTREAM_CA, value: /etc/nori-receiver/ca/ca.crt}
+            {{- end }}
+            {{- if not .Values.initialize }}
+            - {name: NORI_MODEL_RECEIVER_TLS_CERT, value: /etc/nori-receiver/tls/tls.crt}
+            - {name: NORI_MODEL_RECEIVER_TLS_KEY, value: /etc/nori-receiver/tls/tls.key}
+            {{- end }}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/nori-receiver}
+            - {name: config, mountPath: /etc/nori-receiver/config, readOnly: true}
+            - {name: sender, mountPath: /etc/nori-receiver/sender, readOnly: true}
+            - {name: control, mountPath: /etc/nori-receiver/control, readOnly: true}
+            - {name: upstream, mountPath: /etc/nori-receiver/upstream, readOnly: true}
+            - {name: signing, mountPath: /etc/nori-receiver/signing, readOnly: true}
+            {{- if .Values.upstreamCaSecret }}
+            - {name: upstream-ca, mountPath: /etc/nori-receiver/ca, readOnly: true}
+            {{- end }}
+            {{- if not .Values.initialize }}
+            - {name: tls, mountPath: /etc/nori-receiver/tls, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ required "기존 stateClaim PVC가 필요합니다" .Values.stateClaim | quote }}
+        - name: config
+          configMap:
+            name: {{ required "configMap이 필요합니다" .Values.configMap | quote }}
+            items:
+              - {key: receiver.json, path: receiver.json}
+        - name: sender
+          secret:
+            secretName: {{ $sender | quote }}
+            items:
+              {{- range .Values.senderKeys }}
+              - {key: {{ . | quote }}, path: {{ . | quote }}}
+              {{- end }}
+        - name: control
+          secret:
+            secretName: {{ $control | quote }}
+            items:
+              {{- range .Values.controlKeys }}
+              - {key: {{ . | quote }}, path: {{ . | quote }}}
+              {{- end }}
+        - name: upstream
+          secret:
+            secretName: {{ $upstream | quote }}
+            items:
+              {{- range .Values.upstreamKeys }}
+              - {key: {{ . | quote }}, path: {{ . | quote }}}
+              {{- end }}
+        - name: signing
+          secret:
+            secretName: {{ $signing | quote }}
+            items:
+              - {key: ed25519.key, path: ed25519.key}
+        {{- if .Values.upstreamCaSecret }}
+        - name: upstream-ca
+          secret:
+            secretName: {{ .Values.upstreamCaSecret | quote }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+        {{- end }}
+        {{- if not .Values.initialize }}
+        - name: tls
+          secret:
+            secretName: {{ $tls | quote }}
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        {{- end }}

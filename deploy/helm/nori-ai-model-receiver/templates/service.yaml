@@ -1,0 +1,27 @@
+{{- if not .Values.initialize }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: nori-ai-model-receiver
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+{{- with .Values.tls.clusterIssuer }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $.Release.Name }}
+spec:
+  secretName: {{ $.Values.tls.secret | quote }}
+  dnsNames:
+    - {{ printf "%s.%s.svc.%s" $.Release.Name $.Release.Namespace $.Values.clusterDomain | quote }}
+  issuerRef:
+    name: {{ . | quote }}
+    kind: ClusterIssuer
+{{- end }}
+{{- end }}
