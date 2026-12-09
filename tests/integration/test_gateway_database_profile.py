@@ -158,6 +158,8 @@ def test_gateway_profile_migrates_and_runs_all_services(
         monkeypatch.setenv("NORI_BROKER_EGRESS_URL", egress.url)
         monkeypatch.setenv("NORI_BROKER_EGRESS_TOKEN_FILE", str(worker_token))
         monkeypatch.setenv("NORI_BROKER_REGISTRATION_FILE", str(registration_files[0]))
+        # 시험 워커는 API의 보조 스레드에서 실행하고 종료는 시험이 맡습니다.
+        monkeypatch.setattr(api.loop, "add_signal_handler", lambda *_: None)
         stopped = Event()
 
         async def run():
