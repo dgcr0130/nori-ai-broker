@@ -75,7 +75,7 @@ services:
       migrator:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-m", "nori_ai_broker.worker", "--probe", "ready"]
+      test: ["CMD", "python", "-m", "nori_ai_broker.worker_health", "ready"]
       interval: 3s
       timeout: 3s
       retries: 12

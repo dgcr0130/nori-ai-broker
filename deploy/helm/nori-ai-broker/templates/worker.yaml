@@ -47,12 +47,20 @@ spec:
             {{- if .Values.modelEgress.enabled }}
             - {name: egress, mountPath: /etc/nori-broker/egress, readOnly: true}
             {{- end }}
+          startupProbe:
+            exec:
+              command: ["python", "-m", "nori_ai_broker.worker_health", "live"]
+            periodSeconds: 2
+            failureThreshold: 30
+            timeoutSeconds: 3
           livenessProbe:
             exec:
-              command: ["python", "-m", "nori_ai_broker.worker", "--probe", "live"]
+              command: ["python", "-m", "nori_ai_broker.worker_health", "live"]
+            timeoutSeconds: 3
           readinessProbe:
             exec:
-              command: ["python", "-m", "nori_ai_broker.worker", "--probe", "ready"]
+              command: ["python", "-m", "nori_ai_broker.worker_health", "ready"]
+            timeoutSeconds: 3
       volumes:
         {{- include "broker.databaseVolume" (dict "root" . "secret" .Values.database.appSecret) | nindent 8 }}
         - name: health

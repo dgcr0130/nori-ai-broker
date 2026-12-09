@@ -5,8 +5,6 @@ import os
 import signal
 from datetime import timedelta
 from pathlib import Path
-from tempfile import gettempdir
-from time import time
 from uuid import UUID, uuid4
 
 from .authorization import AccessDecisionClient
@@ -17,11 +15,11 @@ from .model_gateway import Approval, EgressClient, dispatch, http_client, requeu
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .registration import RegistrationRevision
 from .scheduler import LEASE, current_time, latest_calls, owned_job, promote_waiting, reserve_stages, yield_job
+from .worker_health import health_directory, probe_healthy
 from langsmith import tracing_context
 
 LOGGER = logging.getLogger(__name__)
 POLL_SECONDS = 1
-PROBE_STALE_SECONDS = 15
 
 
 async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
@@ -287,15 +285,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="브로커 Job 워커")
     parser.add_argument("--probe", choices=("live", "ready"), help="워커 상태 확인")
     args = parser.parse_args()
-    health = Path(os.environ.get(
-        "NORI_BROKER_WORKER_HEALTH_DIR", str(Path(gettempdir()) / "nori-ai-broker-worker")
-    ))
+    health = health_directory()
     if args.probe:
-        try:
-            healthy = time() - (health / args.probe).stat().st_mtime < PROBE_STALE_SECONDS
-        except FileNotFoundError:
-            healthy = False
-        raise SystemExit(0 if healthy else 1)
+        raise SystemExit(0 if probe_healthy(health, args.probe) else 1)
     asyncio.run(run(health), loop_factory=asyncio.SelectorEventLoop)
 
 
