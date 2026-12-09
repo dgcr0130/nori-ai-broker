@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hmac
+import logging
 import os
 import re
 import sqlite3
@@ -28,6 +29,7 @@ from .model_contract import (
 from .model_gateway import http_client
 from .model_receiver_state import ReceiverLedger
 
+LOGGER = logging.getLogger(__name__)
 REQUEST_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 4096
 CONTROL_TIMEOUT = 3
@@ -239,27 +241,41 @@ class ModelReceiver:
             "Authorization": f"Bearer {self._upstream[endpoint_id]}", "Content-Type": "application/json",
             "Accept-Encoding": "identity", "X-Request-Id": binding.call_id, "Connection": "close",
         }
-        # 발신자 연결이 종료돼도 제한 시간 내에 같은 상류 응답의 끝을 관찰합니다.
-        async with asyncio.timeout(total):
-            async with client.stream(
-                "POST", f"{endpoint.upstream_url}/{operation}", headers=headers, content=raw,
-                timeout=httpx.Timeout(total, connect=min(total, 2.0)),
-            ) as response:
-                if (
-                    response.status_code != 200
-                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"
-                    or response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"
-                    or ("Content-Length" not in response.headers
-                        and response.headers.get("Transfer-Encoding", "").lower() != "chunked")
-                ):
-                    raise ValueError("상류 모델의 완전한 비스트리밍 응답이 필요합니다")
-                result = bytearray()
-                async for chunk in response.aiter_raw(chunk_size=65536):
-                    if len(result) + len(chunk) > RESPONSE_LIMIT:
-                        raise ValueError("상류 모델 응답 크기 한도를 넘었습니다")
-                    result.extend(chunk)
-        completed_at = datetime.now(UTC).isoformat()
-        _verify_completion(operation, data, read_json(result))
+        upstream_status = None
+        phase = "await_headers"
+        try:
+            # 발신자 연결이 종료돼도 제한 시간 내에 같은 상류 응답의 끝을 관찰합니다.
+            async with asyncio.timeout(total):
+                async with client.stream(
+                    "POST", f"{endpoint.upstream_url}/{operation}", headers=headers, content=raw,
+                    timeout=httpx.Timeout(total, connect=min(total, 2.0)),
+                ) as response:
+                    upstream_status = response.status_code
+                    phase = "response_headers"
+                    if (
+                        upstream_status != 200
+                        or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                        or response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"
+                        or ("Content-Length" not in response.headers
+                            and response.headers.get("Transfer-Encoding", "").lower() != "chunked")
+                    ):
+                        raise ValueError("상류 모델의 완전한 비스트리밍 응답이 필요합니다")
+                    phase = "response_body"
+                    result = bytearray()
+                    async for chunk in response.aiter_raw(chunk_size=65536):
+                        if len(result) + len(chunk) > RESPONSE_LIMIT:
+                            raise ValueError("상류 모델 응답 크기 한도를 넘었습니다")
+                        result.extend(chunk)
+            completed_at = datetime.now(UTC).isoformat()
+            phase = "response_contract"
+            _verify_completion(operation, data, read_json(result))
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError) as failure:
+            # 종료 증거가 없는 경우에도 어느 경계까지 도달했는지 자격과 본문을 제외하고 남깁니다.
+            LOGGER.warning(
+                "모델 서버 응답 미확인 call_id=%s attempt=%s endpoint=%s phase=%s upstream_status=%s error_type=%s",
+                binding.call_id, binding.attempt, endpoint_id, phase, upstream_status, type(failure).__name__,
+            )
+            raise
         proof = await asyncio.to_thread(self.ledger.complete, binding, completed_at, sha256(result).hexdigest(), self.sign)
         return bytes(result), proof
 
