@@ -36,8 +36,10 @@ def test_generation_schema_uses_current_intent_catalog_and_question_offsets():
     raw = classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
     assert validator.is_valid(raw)
     for changes in ({"intent": question}, {"outputs": ["guidance", "화면 이용 방법"]},
+                    {"intent": "UNSUPPORTED"}, {"intent": "explain"}, {"outputs": ["connectionState"]},
                     {"span": {"start": 0, "end": 108}}, {"missingFields": ["unknown"]}):
         assert not validator.is_valid({"needs": [raw["needs"][0] | changes], "overflowSpan": None, "presentation": None})
+    assert validator.is_valid(classification(need(question, "UNSUPPORTED", [], action="WRITE")))
 
 
 @pytest.mark.parametrize("mutate", [
