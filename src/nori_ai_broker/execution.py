@@ -249,11 +249,14 @@ async def prepare_classification(store, job, registration):
     question = message["content"]
     host = store.access.host(job["owner_system"], job["revision"])
     names = {expected["intent"] for expected in expectations(question, registration)}
-    rules = [rule for name, rule in registration.intents.items() if name in names and rule.tool]
+    rules = [rule for rule in registration.intents.values() if rule.tool and host.tools[rule.tool].enabled]
+    specific = {registration.intents[name].tool for name in names if name in registration.intents}
 
     def candidate_scopes(kind, value):
-        return [Scope.for_resource(rule.tool, value, host.tools[rule.tool])
-                for rule in rules if rule.target_type == kind and host.tools[rule.tool].enabled]
+        applicable = {rule.tool for rule in rules if rule.target_type == kind}
+        # 현재 요청의 참조는 등록 대상과 도구별 승인으로 후보를 만들고 계획에서 다시 결속합니다.
+        tools = applicable & specific if names - {"CLARIFY"} else applicable
+        return [Scope.for_resource(tool, value, host.tools[tool]) for tool in sorted(tools)]
 
     candidates, window, _, _ = resolve_references(job["request_fields"], registration, job["created_at"], candidate_scopes)
     references = {}

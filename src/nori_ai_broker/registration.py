@@ -82,6 +82,7 @@ class IntentRule:
     source_permissions: tuple[str, ...] = ()
     relation_fields: Mapping[str, str] = field(default_factory=dict)
     source_grants: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    evidence: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,7 @@ def _workflow(path: Path, host: HostRegistration | None):
             raise ValueError
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
+            "evidence",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -263,13 +265,19 @@ def _workflow(path: Path, host: HostRegistration | None):
             if not pattern or type(condition["equals"]) not in {str, int, bool}:
                 raise ValueError
             conditions.append(ConditionRule(condition["intent"], pattern, condition["output"], condition["equals"]))
+        evidence = item.get("evidence", [])
+        if not isinstance(evidence, list) or len(evidence) > 8:
+            raise ValueError
+        evidence = tuple(_patterns(group) for group in evidence)
+        if any(not 2 <= len(group) <= 4 for group in evidence):
+            raise ValueError
         intents[intent_id] = IntentRule(
             action, item["description"], target, item["periodRequired"], frozenset(_strings(item["fields"], {"target", "period"})),
             frozenset(_strings(item["operations"], {"COMPARE", "SUM", "DIFFERENCE"})),
             _patterns(item["matches"]), tool, document, item["source"], argument,
             _limit(item["maxMinutes"], 527040), _limit(item["maxOffset"], 10080, 0), MappingProxyType(outputs),
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
-            MappingProxyType(grants),
+            MappingProxyType(grants), evidence,
         )
     for intent in intents.values():
         for condition in intent.conditions:

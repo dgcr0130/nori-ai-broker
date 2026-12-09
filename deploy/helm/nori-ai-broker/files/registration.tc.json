@@ -1,5 +1,5 @@
 {
-  "revision": "tc-protocol1-v1",
+  "revision": "tc-protocol1-v2",
   "queueLimit": 10,
   "systems": {
     "TC": {

@@ -247,10 +247,12 @@ async def _send_model(pool, remote, call):
                 return raw
 
     try:
+        classification = call["input"].get("classification") is True
         result = await invoke_approved_model(profile, ApprovedModelCall(
-            call_id=call["call_id"], receive=receive, classification=call["input"].get("classification") is True,
+            call_id=call["call_id"], receive=receive, classification=classification,
             writing=call["input"].get("writing") is True,
             items=tuple(payload["body"].get("input", ())),
+            response_schema=payload["body"]["response_format"]["json_schema"]["schema"] if classification else None,
         ))
         error = None
     except StructuredResponseError as invalid:
