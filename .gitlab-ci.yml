@@ -279,7 +279,10 @@ helm-validate:
     - |
       receiver_chart=deploy/helm/nori-ai-model-receiver
       for initialize in true false; do
-        helm lint "$receiver_chart" --namespace "$BROKER_NAMESPACE" +          --values "$receiver_chart/examples/tc-values.yaml" +          --set-string "image.repository=${image_ref%@*}" --set-string "image.digest=${image_ref##*@}" +          --set "initialize=$initialize"
+        helm lint "$receiver_chart" --namespace "$BROKER_NAMESPACE" \
+          --values "$receiver_chart/examples/tc-values.yaml" \
+          --set-string "image.repository=${image_ref%@*}" --set-string "image.digest=${image_ref##*@}" \
+          --set "initialize=$initialize"
       done
 
 build:
