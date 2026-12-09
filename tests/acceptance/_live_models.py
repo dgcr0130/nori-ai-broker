@@ -41,22 +41,25 @@ class Pod(AcceptanceConfig):
     image_digest: ImageDigest
 
 
-class Target(AcceptanceConfig):
+class IsolatedCluster(AcceptanceConfig):
     context: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9:./@_-]{0,255}$")]
     cluster_uid: Uid
     production_cluster_uid: Uid
+
+    @model_validator(mode="after")
+    def isolated(self):
+        if self.cluster_uid == self.production_cluster_uid:
+            raise ValueError("운영 클러스터 UID에서는 격리 인수 시험을 실행할 수 없습니다")
+        return self
+
+
+class Target(IsolatedCluster):
     receiver: Pod
     runtime_file: str
     ca_file: str
     sender_dir: str
     group: Name
     system: Name
-
-    @model_validator(mode="after")
-    def isolated(self):
-        if self.cluster_uid == self.production_cluster_uid:
-            raise ValueError("운영 클러스터 UID에서는 실모델 인수 시험을 실행할 수 없습니다")
-        return self
 
 
 def approved(variable, config_type, missing):
@@ -102,12 +105,13 @@ def verify_pod(target, pod):
     assert selected and selected["ready"] and selected["imageID"].split("@")[-1].split("://")[-1] == pod.image_digest, (
         "시험 Pod의 컨테이너 준비 상태 또는 이미지 digest가 다릅니다"
     )
+    return document
 
 
 @contextmanager
 def forward(target, pod, port):
     verify_pod(target, pod)
-    args = [*_kubectl_args(target), "-n", pod.namespace, "port-forward",
+    args = ["kubectl", "--context", target.context, "-n", pod.namespace, "port-forward",
             f"pod/{pod.name}", "--address", "127.0.0.1", f":{port}"]
     with TemporaryDirectory() as temporary:
         log_path = Path(temporary) / "forward.log"
