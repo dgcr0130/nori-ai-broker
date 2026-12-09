@@ -87,6 +87,8 @@ class Upstream:
                 mode = upstream.mode
                 if mode == "truncated":
                     result = result[:-1]
+                elif mode == "invalid":
+                    result = b'{"unexpected":"diagnostic-private-response"}'
                 try:
                     self.send_response(500 if mode == "error" else 200)
                     self.send_header("Content-Type", "application/json")
@@ -319,8 +321,13 @@ def test_downstream_response_loss_preserves_exact_upstream_evidence(receivers):
         assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
 
 
-@pytest.mark.parametrize("failure", ["truncated", "error", "timeout"])
-def test_incomplete_upstream_cannot_release_after_restart(receivers, failure):
+@pytest.mark.parametrize(("failure", "phase", "status"), [
+    ("truncated", "response_body", 200),
+    ("error", "response_headers", 500),
+    ("timeout", "await_headers", None),
+    ("invalid", "response_contract", 200),
+])
+def test_incomplete_upstream_cannot_release_after_restart(receivers, caplog, failure, phase, status):
     receiver, upstream = receivers
     upstream.mode = failure
     if failure == "timeout":
@@ -331,6 +338,10 @@ def test_incomplete_upstream_cannot_release_after_restart(receivers, failure):
         result = client.post(PATH, content=body, headers=headers)
         assert result.status_code == 502
         assert "X-Nori-Terminal" not in result.headers
+        diagnostics = [record.getMessage() for record in caplog.records if record.name == "nori_ai_broker.model_receiver"]
+        assert len(diagnostics) == 1
+        assert f"call_id={call['call_id']} attempt=1 endpoint=qwen phase={phase} upstream_status={status}" in diagnostics[0]
+        assert upstream.token not in diagnostics[0] and "diagnostic-private-response" not in diagnostics[0]
         assert receiver.control(client, "fence", {"generation": 1}).status_code == 200
     upstream.allow.set()
     with receiver.run() as (client, _):

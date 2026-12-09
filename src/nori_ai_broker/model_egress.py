@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import hmac
+import logging
 import os
 import re
 import ssl
@@ -28,6 +29,7 @@ from .model_gateway import Approval, http_client, reconcile_call
 from .runtime import call_allowed, effective_runtime, lock_gate, one, runtime
 from .scheduler import current_time
 
+LOGGER = logging.getLogger(__name__)
 APPROVAL_LIMIT = 2048
 CLOCK_SKEW = timedelta(seconds=5)
 EGRESS_ROLE = "nori_broker_egress"
@@ -204,10 +206,11 @@ async def _send_model(pool, remote, call):
     payload = call["payload"]
     proof, result, error = None, None, "LLM_UNAVAILABLE"
     started = False
+    receiver_status = None
     usage = None
 
     async def receive() -> bytes:
-        nonlocal proof, started, usage
+        nonlocal proof, receiver_status, started, usage
         # 승인된 경로와 본문만 집행하며 어댑터가 재호출해도 같은 승인을 다시 송신하지 않습니다.
         if started:
             raise ModelResponseError("이미 집행한 모델 송신 승인입니다")
@@ -233,6 +236,7 @@ async def _send_model(pool, remote, call):
                 "POST", call["destination"].url + payload["path"], headers=headers,
                 content=canonical(payload["body"]), timeout=httpx.Timeout(total, connect=min(total, 2.0)),
             ) as response:
+                receiver_status = response.status_code
                 signed = response.headers.get("X-Nori-Terminal")
                 if signed and len(signed) <= 8192:
                     proof = read_json(decode_base64url(signed))
@@ -259,8 +263,12 @@ async def _send_model(pool, remote, call):
         result, error = {"structured": invalid.structured}, "CONTRACT_INVALID"
         if invalid.diagnostic is not None:
             result = {"diagnostic": invalid.diagnostic}
-    except (OSError, ValueError, httpx.HTTPError, TimeoutError, RecursionError):
+    except (OSError, ValueError, httpx.HTTPError, TimeoutError, RecursionError) as failure:
         # 송신 승인 이후의 통신 장애는 종료의 증거가 될 수 없습니다.
+        LOGGER.warning(
+            "모델 수신기 응답 미확인 call_id=%s attempt=%s group=%s receiver_status=%s error_type=%s",
+            call["call_id"], call["attempt"], call["group_id"], receiver_status, type(failure).__name__,
+        )
         result = None
 
     async with pool.connection() as db, db.transaction():
