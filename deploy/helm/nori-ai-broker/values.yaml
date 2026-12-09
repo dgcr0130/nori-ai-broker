@@ -32,5 +32,6 @@ runtimeActivation:
 
 database:
   namespace: ""
+  externalPeer: null
   appSecret: ""
   migratorSecret: ""

@@ -5,6 +5,9 @@ api:
 
 database:
   namespace: tc
+  externalPeer:
+    cidr: 192.168.0.150/32
+    port: 15432
   appSecret: nori-ai-broker-app-dsn
   migratorSecret: nori-ai-broker-migrator-dsn
 

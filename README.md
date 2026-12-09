@@ -116,7 +116,7 @@ python -m nori_ai_broker.knowledge.cli revoke --system TC --bucket nori-tc --key
 
 ## Helm 렌더링
 
-차트는 공통 이미지 digest를 사용합니다. API와 Worker의 replica 수는 각각 지정합니다. DB Secret의 파일 키는 database-url이며 API 자격 Secret에는 cursor-key와 등록 파일이 참조하는 파일을 둡니다. 등록 ConfigMap 키는 registration.json입니다. 차트의 egress는 지정 namespace에서 app.kubernetes.io/name=nori-ai-broker-postgres를 가진 PostgreSQL Pod와 클러스터 DNS로 제한합니다. API ingress를 쓰는 호스트 Pod에는 nori.io/ai-broker-client=true 레이블을 둡니다. NetworkPolicy를 집행할 CNI가 필요합니다. Migration Job이 스키마를 준비하면 API와 Worker가 Ready로 전환합니다.
+차트는 공통 이미지 digest를 사용합니다. API와 Worker의 replica 수는 각각 지정합니다. DB Secret의 파일 키는 database-url이며 API 자격 Secret에는 cursor-key와 등록 파일이 참조하는 파일을 둡니다. 등록 ConfigMap 키는 registration.json입니다. DB egress는 기본적으로 지정 namespace의 `app.kubernetes.io/name=nori-ai-broker-postgres` PostgreSQL Pod와 TCP 5432에 연결합니다. `database.externalPeer`를 지정한 환경은 해당 단일 IPv4 CIDR과 TCP 포트로 연결합니다. 두 환경 모두 클러스터 DNS를 허용합니다. API ingress를 쓰는 호스트 Pod에는 nori.io/ai-broker-client=true 레이블을 둡니다. NetworkPolicy를 집행할 CNI가 필요합니다. Migration Job이 스키마를 준비하면 API와 Worker가 Ready로 전환합니다.
 
 ```powershell
 $chart = 'deploy/helm/nori-ai-broker'
@@ -146,7 +146,7 @@ helm template broker $chart @values
 - `HARBOR_CA_CERT` File 변수는 Trivy가 Harbor 사설 CA를 신뢰하는 데 사용합니다. `norisystem/nori-tc` 그룹에 상속된 변수를 사용합니다.
 - 보호된 `nori-ai-broker` 환경 범위의 `BROKER_APPROVED_KUBE_SYSTEM_UID`에 승인된 클러스터의 `kube-system` namespace UID를 지정합니다.
 - 러너의 클러스터 연결을 사용합니다. 별도 연결에는 File 변수 `KUBECONFIG`와 필요시 `BROKER_KUBE_CONTEXT`를 지정할 수 있습니다. 대상 namespace 기본값은 `BROKER_NAMESPACE=tc`입니다.
-- [TC 기본 값](deploy/helm/nori-ai-broker/values-tc.yaml)이 표준 리소스 이름과 DB·호스트 namespace를 지정합니다. 보호된 환경의 선택적 `BROKER_HELM_VALUES` File 변수를 그 위에 적용합니다. 이 파일에는 승인된 `modelEgress.networkTargets`의 모델·독립 수신 제어 CIDR과 TCP 포트, 필요한 경우 DB·호스트 namespace 및 호스트 연결을 지정합니다. 렌더링에서 모델 허용 주소가 비어 있으면 집행기에 모델 망을 열지 않으며, GitLab은 승인된 대상이 있어야 배포합니다.
+- [TC 기본 값](deploy/helm/nori-ai-broker/values-tc.yaml)이 표준 리소스 이름과 호스트 namespace, 공유 PostgreSQL의 `192.168.0.150:15432` 접속 경로를 지정합니다. 공유 서버에는 브로커 전용 DB `nori_ai_broker`와 세 역할을 준비하고, 각각의 DSN을 아래 Secret에 등록합니다. 보호된 환경의 선택적 `BROKER_HELM_VALUES` File 변수를 그 위에 적용합니다. 이 파일에는 승인된 `modelEgress.networkTargets`의 모델·독립 수신 제어 CIDR과 TCP 포트, 필요한 경우 DB 경로와 호스트 연결을 지정합니다. 렌더링에서 모델 허용 주소가 비어 있으면 집행기에 모델 망을 열지 않으며, GitLab은 승인된 대상이 있어야 배포합니다.
 - 집행기는 GitLab 배포 시 활성화합니다. 기본 이미지 pull Secret은 `harbor-pull-secret`이며 `BROKER_IMAGE_PULL_SECRET`으로 바꿀 수 있습니다. [Helm 시험 값](deploy/ci/helm-values.yaml)은 격리 렌더링에 사용합니다.
 
 표준 리소스와 파일 키는 다음과 같습니다. ConfigMap과 Secret은 브로커 Pod와 동일한 namespace에 둡니다. DB를 별도 namespace에 두는 경우에도 DB 연결 Secret은 브로커 namespace에 있습니다.
