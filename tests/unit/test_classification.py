@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 from jsonschema import Draft202012Validator
 
-from nori_ai_broker.classification import CLASSIFICATION_SCHEMA, ContractError, classify, validate_classification
+from nori_ai_broker.classification import CLASSIFICATION_SCHEMA, ContractError, classification_schema, classify, validate_classification
 from nori_ai_broker.wire import mask_text
 
 from conftest import classification, explicit, need, workflow
@@ -24,6 +24,20 @@ def test_unicode_offsets_match_the_entire_masked_question():
     shifted["needs"][0]["span"]["end"] += 1
     with pytest.raises(ContractError):
         validate_classification(shifted, question, registration)
+
+
+def test_generation_schema_uses_current_intent_catalog_and_question_offsets():
+    question = "작업 취소 화면 사용법"
+    data, _ = classify(question, workflow("tc"), [], [], lambda _: True)
+    document = json.loads(data["text"])
+    assert document["questionLength"] == 12
+    assert document["questionParts"][-1] == [9, 12, "사용법"]
+    validator = Draft202012Validator(classification_schema(document))
+    raw = classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
+    assert validator.is_valid(raw)
+    for changes in ({"intent": question}, {"outputs": ["guidance", "화면 이용 방법"]},
+                    {"span": {"start": 0, "end": 108}}, {"missingFields": ["unknown"]}):
+        assert not validator.is_valid({"needs": [raw["needs"][0] | changes], "overflowSpan": None, "presentation": None})
 
 
 @pytest.mark.parametrize("mutate", [

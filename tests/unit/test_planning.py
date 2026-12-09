@@ -6,7 +6,7 @@ import pytest
 
 from nori_ai_broker.classification import ContractError, validate_classification
 from nori_ai_broker.model_contract import fingerprint
-from nori_ai_broker.planning import build_requirements, resolve_references
+from nori_ai_broker.planning import build_requirements, expectations, resolve_references
 from nori_ai_broker.registration import ConditionRule
 
 from conftest import classification, explicit, need, span, target_ref, workflow
@@ -24,6 +24,43 @@ def build(question, raw, name="tc", refs=None, fields=None, blocked=()):
     structure = validate_classification(raw, question, registration)
     return build_requirements(structure, question, registration, refs or {}, blocked, zone, reference, uuid4(),
                               (fields or {}).get("options", {}))
+
+
+@pytest.mark.parametrize(("question", "intent", "outputs", "action", "target", "period"), [
+    ("마지막 관측에서 EQP-01이 접속 중이었나요?", "connection", ["connectionState"], "READ", "EQP-01", None),
+    ("어제 EQP-01이 주고받은 메시지는 몇 건인가요?", "communications", ["count"], "READ", "EQP-01", "어제"),
+    ("어제 EQP-01이 주고받은 메시지를 보여 주세요.", "communications", ["communications"], "READ", "EQP-01", "어제"),
+    ("결과 창에서 확인·닫기를 누르는 것과 작업 취소를 실행하는 것의 차이를 출처와 함께 설명해 주세요.",
+     "explain", ["guidance"], "EXPLAIN", None, None),
+    ("어느 메뉴에서 작업을 취소하나요?", "howTo", ["guidance"], "HOW_TO", None, None),
+    ("작업 취소를 실행해 주세요.", "UNSUPPORTED", [], "WRITE", None, None),
+])
+def test_grounds_intent_in_the_requested_action_and_result(question, intent, outputs, action, target, period):
+    raw = classification(need(question, intent, outputs, action=action, period=period,
+                              target=explicit(question, target) if target else None))
+    result = build(question, raw)
+    assert result["error"] is None
+    assert [item["intent"] for item in result["requirements"]] == [intent]
+    assert result["requirements"][0].get("error") == ("UNSUPPORTED" if action == "WRITE" else None)
+    assert all(not entry["error"] for entry in result["requirements"][0]["inputs"])
+
+
+def test_compound_clause_does_not_attach_communications_period_to_connection():
+    first = "어제 EQP-01이 주고받은 메시지 건수를 알려"
+    second = "EQP-01이 마지막 관측에서 접속 중이었는지도 알려 주세요"
+    question = f"{first} 주고 {second}."
+    communication = need(question, "communications", ["count"], text=first, period="어제",
+                         target=explicit(question, "EQP-01"))
+    connection = need(question, "connection", ["connectionState"], text=second,
+                      target={"kind": "EXPLICIT", "span": span(question, "EQP-01", len(first)), "ref": None})
+    independently = expectations(question, workflow("tc"))
+    assert [item["intent"] for item in independently] == ["communications", "connection"]
+    result = build(question, classification(communication, connection))
+    inputs = [item["inputs"][0] for item in result["requirements"]]
+    assert [entry["error"] for entry in inputs] == [None, None]
+    assert inputs[0]["period"] and inputs[1]["period"] is None
+    omitted = build(question, classification(communication))
+    assert omitted["requirements"][1]["missingOutputs"] == ["connectionState"]
 
 
 def test_known_wrong_reference_id_and_request_conflict():

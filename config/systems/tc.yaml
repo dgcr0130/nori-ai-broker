@@ -17,7 +17,7 @@
   "intents": {
     "connection": {
       "action": "READ",
-      "description": "마지막 연결 관측 상태만 읽습니다. 현재 연결을 새로 시도하지 않습니다.",
+      "description": "마지막으로 관측한 접속·연결 여부를 읽습니다. 진행 작업이나 LOT는 운영 상태입니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -28,6 +28,12 @@
       ],
       "matches": [
         "연결\\s*(?:상태|여부|관측)|연결\\s*(?:됐|되었|되어|된)|접속\\s*여부"
+      ],
+      "evidence": [
+        [
+          "관측|설비|장비|EQP[-_]",
+          "접속\\s*(?:중|했|하)|붙어\\s*있|온라인|연결이\\s*(?:돼|되)"
+        ]
       ],
       "tool": "tc.eqp.getConnectionState",
       "document": null,
@@ -46,14 +52,17 @@
           ],
           "evidence": "row",
           "description": "마지막 관측 연결 상태",
-          "displayValues": {"ONLINE": "연결됨", "OFFLINE": "연결 끊김"},
+          "displayValues": {
+            "ONLINE": "연결됨",
+            "OFFLINE": "연결 끊김"
+          },
           "matches": []
         }
       }
     },
     "operational": {
       "action": "READ",
-      "description": "운영 상태와 진행 작업·LOT를 확인합니다. 연결 관측만 묻는 경우 연결 의도를 사용합니다.",
+      "description": "설비의 운영 상태, 진행 작업과 현재 LOT를 읽습니다. 접속 여부만 묻는 경우 연결입니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -62,6 +71,12 @@
       "operations": [],
       "matches": [
         "운영\\s*(?:상태|정보)|진행\\s*(?:중인\\s*)?작업|(?:현재\\s*)?LOT"
+      ],
+      "evidence": [
+        [
+          "설비|장비|EQP[-_]|지금|현재",
+          "돌아가|가동\\s*중|수행\\s*중|처리\\s*중|어떤\\s*작업"
+        ]
       ],
       "tool": "tc.eqp.getOperationalSnapshot",
       "document": null,
@@ -110,7 +125,7 @@
     },
     "registration": {
       "action": "READ",
-      "description": "설비에 저장한 IP·포트만 읽습니다. 관측 연결 상태와 구분합니다.",
+      "description": "저장된 설비 주소·IP·포트를 읽습니다. 실제 접속 관측과 구분합니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -119,6 +134,12 @@
       "operations": [],
       "matches": [
         "등록\\s*(?:IP|포트|정보|값)|설비\\s*(?:설정|등록\\s*값)"
+      ],
+      "evidence": [
+        [
+          "저장|설정|등록|입력해\\s*둔|적어\\s*둔",
+          "주소|IP|포트"
+        ]
       ],
       "tool": "tc.eqp.readRegistration",
       "document": null,
@@ -155,7 +176,7 @@
     },
     "modelDefinition": {
       "action": "READ",
-      "description": "모델에 등록된 메시지 정의를 조회합니다. 실제 발생한 통신 로그와 구분합니다.",
+      "description": "모델에 정의된 메시지 종류·형식을 읽습니다. 실제로 주고받은 메시지는 통신 조회입니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -164,6 +185,12 @@
       "operations": [],
       "matches": [
         "모델\\s*(?:정의|메시지)|메시지\\s*정의"
+      ],
+      "evidence": [
+        [
+          "모델|스키마|규격",
+          "정의|메시지\\s*(?:종류|형식)|어떤\\s*메시지"
+        ]
       ],
       "tool": "tc.model.read",
       "document": null,
@@ -212,13 +239,19 @@
     },
     "permissions": {
       "action": "READ",
-      "description": "현재 로그인한 본인이 실제 보유한 권한을 조회합니다. 권한 코드 설명은 문서 의도입니다.",
+      "description": "로그인한 본인이 가진 실제 권한을 읽습니다. 권한 코드 자체의 뜻은 설명입니다.",
       "targetType": null,
       "periodRequired": false,
       "fields": [],
       "operations": [],
       "matches": [
         "(?:내|본인|제가|내가|나는)\\s*(?:권한|가진\\s*권한)(?:\\s*코드)?"
+      ],
+      "evidence": [
+        [
+          "제\\s*계정|내\\s*계정|로그인한\\s*사용자|내가|제가",
+          "허용된\\s*권한|부여된\\s*권한|접근\\s*권한|어떤\\s*권한"
+        ]
       ],
       "tool": "tc.auth.myPermissions",
       "document": null,
@@ -241,7 +274,7 @@
     },
     "flows": {
       "action": "READ",
-      "description": "설비의 현재 모델에 등록한 Flow 업무 또는 메시지 명칭을 조회합니다.",
+      "description": "설비의 현재 모델에 등록된 Flow 업무 이름과 메시지 이름을 읽습니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -250,6 +283,12 @@
       "operations": [],
       "matches": [
         "모델\\s*Flow|Flow\\s*(?:이름|조회|목록)"
+      ],
+      "evidence": [
+        [
+          "모델|설비|장비",
+          "업무\\s*(?:흐름|플로우)|플로우\\s*(?:이름|목록)"
+        ]
       ],
       "tool": "tc.model.flows",
       "document": null,
@@ -286,7 +325,7 @@
     },
     "communications": {
       "action": "READ",
-      "description": "실제로 일어난 통신 이벤트와 시각 및 건수를 조회합니다. 모델 정의는 다른 의도입니다.",
+      "description": "실제로 주고받은 통신 메시지, 발생 시각, 건수를 읽습니다. 설비와 기간이 필요합니다.",
       "targetType": "EQP",
       "periodRequired": true,
       "fields": [
@@ -302,6 +341,12 @@
         "(?:실제\\s*)?통신\\s*(?:기록|로그|이벤트|발생|시각|건수|내역)",
         "(?:마지막|첫|최초)\\s*통신",
         "통신\\s*몇\\s*건"
+      ],
+      "evidence": [
+        [
+          "주고\\s*받|오고\\s*간|송수신|보내고\\s*받",
+          "메시지|패킷|데이터"
+        ]
       ],
       "tool": "tc.commLogs.search",
       "document": null,
@@ -347,14 +392,15 @@
           "evidence": "count",
           "description": "완전한 구간의 통신 건수",
           "matches": [
-            "건수|몇\\s*건|개수|count"
+            "건수|몇\\s*건|개수|count",
+            "몇\\s*개|얼마나\\s*많"
           ]
         }
       }
     },
     "dlq": {
       "action": "READ",
-      "description": "실제로 발생한 데드레터 큐 항목을 읽습니다.",
+      "description": "실패 후 데드레터 큐에 들어간 항목을 읽습니다. 통신 장애의 원인 조사와 구분합니다.",
       "targetType": "EQP",
       "periodRequired": true,
       "fields": [
@@ -364,6 +410,12 @@
       "operations": [],
       "matches": [
         "DLQ|데드\\s*레터\\s*큐"
+      ],
+      "evidence": [
+        [
+          "데드[\\s-]*레터|격리\\s*큐",
+          "항목|쌓|들어|조회|목록"
+        ]
       ],
       "tool": "tc.dlq.list",
       "document": null,
@@ -386,13 +438,24 @@
     },
     "explain": {
       "action": "EXPLAIN",
-      "description": "업무 용어·권한 코드가 뜻하는 바를 등록 문서로 설명합니다.",
+      "description": "업무 용어·권한 코드의 뜻과 화면 기능의 차이·규칙을 문서로 설명합니다.",
       "targetType": null,
       "periodRequired": false,
       "fields": [],
       "operations": [],
       "matches": [
         "권한\\s*코드|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐"
+      ],
+      "evidence": [
+        [
+          "차이|구분",
+          "화면|버튼|메뉴|기능|누르는|코드|용어|알람|경고",
+          "설명|뭐|알려|어떻"
+        ],
+        [
+          "용어|권한|코드",
+          "뜻하|무엇을\\s*가리|의미하"
+        ]
       ],
       "tool": null,
       "document": "document.user",
@@ -415,13 +478,19 @@
     },
     "howTo": {
       "action": "HOW_TO",
-      "description": "화면이나 업무 절차의 이용 방법을 문서에서 확인합니다.",
+      "description": "화면·절차의 이용 방법, 버튼이나 메뉴 위치, 작업 순서를 문서로 안내합니다.",
       "targetType": null,
       "periodRequired": false,
       "fields": [],
       "operations": [],
       "matches": [
         "사용법|이용\\s*방법|어떻게\\s*(?:사용|조회)|설정\\s*방법"
+      ],
+      "evidence": [
+        [
+          "어디|어떻게|어느\\s*메뉴|어떤\\s*순서|절차",
+          "누르|클릭|열|찾|설정|취소|사용|접속|조회"
+        ]
       ],
       "tool": null,
       "document": "document.user",
@@ -444,7 +513,7 @@
     },
     "investigate": {
       "action": "INVESTIGATE",
-      "description": "발생한 통신 장애를 통신 자료에서 조사합니다. 장애 원인을 자료 없이 확정하지 않습니다.",
+      "description": "실제로 발생한 통신 장애의 사실과 원인을 조사합니다. 문서의 용어 설명과 구분합니다.",
       "targetType": "EQP",
       "periodRequired": true,
       "fields": [
@@ -454,6 +523,12 @@
       "operations": [],
       "matches": [
         "장애\\s*(?:발생|원인|조사)|통신\\s*장애"
+      ],
+      "evidence": [
+        [
+          "끊겼|끊긴|끊어졌|연결이\\s*안\\s*됐|통신이\\s*실패",
+          "까닭|이유|원인|왜|조사"
+        ]
       ],
       "tool": "tc.commLogs.search",
       "document": null,

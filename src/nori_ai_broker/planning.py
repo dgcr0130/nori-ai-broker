@@ -8,7 +8,8 @@ from .classification import (
 from .model_contract import fingerprint
 from .wire import ApiProblem, EPOCH, TIME, _time, _timezone
 
-CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런데)\s+")
+CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런데)\s+"
+                    r"|(?:(?<=알려)|(?<=보여)|(?<=설명해)|(?<=확인해)|(?<=조회해)|(?<=조사해))\s*주(?:시)?고\s+")
 WRITE = re.compile(r"(?:변경|수정|등록|삭제|실행|재시작|초기화|시작|중지|정지|저장|설정)\s*(?:좀\s*)?"
                    r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|\b(?:delete|restart|update|execute|write|change)\b", re.I)
 HELP = re.compile(r"^\s*(?:안녕(?:하세요|하십니까)?|도움말|감사합니다|고마워|hello|hi|help)[!?.\s]*$", re.I)
@@ -137,6 +138,14 @@ def _clause_ranges(text):
         yield start, len(text)
 
 
+def _evidence_ranges(clause, intent):
+    # 서로 떨어진 대상·행위 단서도 같은 요청 구절에서 함께 확인합니다.
+    for group in intent.evidence:
+        matches = [re.search(pattern, clause, re.I) for pattern in group]
+        if all(matches):
+            yield min(match.start() for match in matches), max(match.end() for match in matches)
+
+
 def expectations(question, registration):
     expected = []
     for start, end in _clause_ranges(question):
@@ -144,6 +153,14 @@ def expectations(question, registration):
         write = list(WRITE.finditer(clause))
         intents = [(match.start(), match.end(), intent_id, intent) for intent_id, intent in registration.intents.items()
                    for match in _match(intent.matches, clause)]
+        direct = {intent_id for _, _, intent_id, _ in intents}
+        ranges = [(left, right) for left, right, _, _ in intents]
+        intents.extend(
+            (left, right, intent_id, intent)
+            for intent_id, intent in registration.intents.items() if intent_id not in direct
+            for left, right in _evidence_ranges(clause, intent)
+            if not any(left < finish and begin < right for begin, finish in ranges)
+        )
         # 겹친 용어는 등록 표현이 가리킨 가장 구체적인 구절을 사용합니다.
         intents.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
         selected = []
