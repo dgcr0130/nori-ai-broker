@@ -26,6 +26,7 @@ modelControl:
   groups: [gpu-77]
   controlSecret: nori-ai-model-receiver-control
   controlKeys: [controller]
+  fenceUnknownAfterSeconds: 240
 
 documentSource:
   enabled: true

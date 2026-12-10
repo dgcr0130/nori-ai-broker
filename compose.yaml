@@ -49,6 +49,8 @@ services:
     environment:
       NORI_BROKER_DATABASE_URL_FILE: /run/secrets/app-dsn
       NORI_BROKER_REGISTRATION_FILE: /etc/nori-broker/registration/registration.json
+      NORI_BROKER_SYSTEM_ADMISSION_CONCURRENCY: "8"
+      NORI_BROKER_SYSTEM_STREAM_LIMIT: "64"
       NORI_BROKER_CURSOR_KEY_FILE: /run/secrets/cursor-key
     secrets: [app-dsn, cursor-key]
     volumes:
