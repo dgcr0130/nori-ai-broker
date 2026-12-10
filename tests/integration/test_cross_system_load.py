@@ -173,9 +173,16 @@ def test_a_lost_call_blocks_b_only_until_reconcile(
         assert api.run(run_job(store, egress)) is None
         assert not b_sent(receiver, b_job, database)
         assert reconcile(egress, receiver)["released"] == 1
+        first_release = call_record(database.admin, lost)["released_at"]
+        assert first_release is not None
+        assert reconcile(egress, receiver)["released"] == 0
+        assert call_record(database.admin, lost)["released_at"] == first_release
         assert api.run(run_job(store, egress))["id"] == b_job
         sent = b_sent(receiver, b_job, database)
-        assert sent and sent[0]["endpoint"] == "b"
+        assert len(sent) == 1 and sent[0]["endpoint"] == "b"
+        assert database.admin.execute(
+            "SELECT state FROM broker.job_stage WHERE job_id = %s AND stage = 'classification'", (b_job,),
+        ).fetchone() == {"state": "CONFIRMED"}
         assert receiver.high_water == {"gpu-a": 1}
 
 

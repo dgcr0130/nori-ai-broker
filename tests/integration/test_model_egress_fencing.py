@@ -458,6 +458,98 @@ def test_reconcile_flags_rejected_error_and_stale_holds(
         assert held["receiver"] == "pending" and held["ageSeconds"] > 360 and alerts == ["STALE_HOLD"]
 
 
+def reconcile_cli_in_process(monkeypatch, capsys, receiver):
+    monkeypatch.setenv("NORI_BROKER_DATABASE_URL", os.environ["NORI_BROKER_TEST_EGRESS_DSN"])
+    monkeypatch.setenv("NORI_BROKER_MODEL_SECRET_DIR", str(receiver.path))
+    monkeypatch.setenv("NORI_BROKER_MODEL_CA_FILE", str(receiver.path / "receiver.crt"))
+    monkeypatch.delenv("NORI_BROKER_DATABASE_URL_FILE", raising=False)
+    monkeypatch.delenv("NORI_BROKER_DATABASE_PROFILE", raising=False)
+    monkeypatch.setattr(sys, "argv", [
+        "model_egress", "--reconcile", "gpu-a", "--alert-after", "360",
+        "--fence-unknown-after", "2147483647", "--sender-keys", "a.1",
+    ])
+    try:
+        model_egress.main()
+    except SystemExit as exit_status:
+        status = exit_status.code
+    else:
+        status = 0
+    output = capsys.readouterr()
+    assert len(output.out.splitlines()) == 1, "대사 CLI의 보류·반환 요약 한 줄이 필요합니다"
+    return status, json.loads(output.out)
+
+
+@pytest.mark.parametrize("outage", ["401", "RemoteProtocolError"])
+def test_reconcile_next_cycle_releases_same_hold_after_control_recovers(
+    outage, launch, receiver, registration, activate, signers, egress, database, eventually, monkeypatch, capsys,
+):
+    with launch(phase_one_admission=False) as api:
+        assert api.run(activate(receiver.config(registration)))
+        _, approval = lost_call(api, receiver, egress, signers[0], eventually)
+        assert call_record(database.admin, approval)["state"] == "UNCERTAIN"
+        real_control = model_egress._control
+        observed = []
+        unavailable = True
+
+        async def control(remote, secrets, authority, method, path, body):
+            if unavailable:
+                def interrupted(request):
+                    if outage == "401":
+                        return httpx.Response(401)
+                    raise httpx.RemoteProtocolError("제어 연결이 응답 전에 끊어졌습니다", request=request)
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(interrupted)) as failed:
+                    try:
+                        return await real_control(failed, secrets, authority, method, path, body)
+                    finally:
+                        observed.append((body["call_id"], outage))
+            proof = await real_control(remote, secrets, authority, method, path, body)
+            observed.append((body["call_id"], "200"))
+            return proof
+
+        monkeypatch.setattr(model_egress, "_control", control)
+        status, summary = reconcile_cli_in_process(monkeypatch, capsys, receiver)
+        call_id = str(approval.call_id)
+        assert status == 1 and summary["alerts"] == ["RECEIVER_ERROR"] and summary["released"] == 0
+        assert [(row["callId"], row["attempt"], row["receiver"], row["reason"]) for row in summary["held"]] == [
+            (call_id, approval.attempt, "error", outage),
+        ]
+        assert call_record(database.admin, approval)["released_at"] is None
+
+        unavailable = False
+        status, summary = reconcile_cli_in_process(monkeypatch, capsys, receiver)
+        assert (status, summary["released"]) == (0, 1), "제어 복구 다음 대사가 같은 호출을 한 번 반환해야 합니다"
+        assert summary["held"] == [] and summary["alerts"] == []
+        assert observed == [(call_id, outage), (call_id, "200")]
+        first = call_record(database.admin, approval)["released_at"]
+        assert first is not None
+        assert group_state(database.admin) == {"generation": 1, "fencing": False}
+        status, summary = reconcile_cli_in_process(monkeypatch, capsys, receiver)
+        assert (status, summary["released"]) == (0, 0)
+        assert call_record(database.admin, approval)["released_at"] == first
+
+
+def test_m1_reconcile_cli_alerts_for_stale_hold_without_auto_fence(
+    launch, receiver, registration, activate, signers, egress, database, eventually, monkeypatch, capsys,
+):
+    with launch(phase_one_admission=False) as api:
+        assert api.run(activate(receiver.config(registration)))
+        _, approval = lost_call(api, receiver, egress, signers[0], eventually)
+        receiver.control_mode = "pending"
+        database.admin.execute(
+            "UPDATE broker.model_call SET consumed_at = clock_timestamp() - interval '400 seconds' "
+            "WHERE call_id = %s AND attempt = %s", (approval.call_id, approval.attempt),
+        )
+        status, summary = reconcile_cli_in_process(monkeypatch, capsys, receiver)
+        assert summary["released"] == 0 and len(summary["held"]) == 1
+        held, = summary["held"]
+        assert (held["callId"], held["attempt"], held["receiver"]) == (str(approval.call_id), approval.attempt, "pending")
+        assert held["ageSeconds"] > 360
+        assert (status, summary["alerts"]) == (1, ["STALE_HOLD"])
+        assert call_record(database.admin, approval)["released_at"] is None
+        assert group_state(database.admin) == {"generation": 1, "fencing": False}
+
+
 def hold_unreceived(api, receiver, egress, signer, database, monkeypatch):
     job = submit(api, signer)["jobId"]
     store = api.app.state.jobs
