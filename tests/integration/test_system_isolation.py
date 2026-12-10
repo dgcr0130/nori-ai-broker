@@ -1,5 +1,8 @@
+import asyncio
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 import json
 import logging
@@ -153,6 +156,75 @@ def test_activation_ignores_runtime_registration_label(launch, registration, rec
         assert api.run(activate_workflow(receiver, registration, config=config))
 
 
+def test_cutover_stale_jobs_finish_once_before_expiry_or_promotion(
+    launch, registration, receiver, signers, database, monkeypatch,
+):
+    from nori_ai_broker import jobs, worker
+
+    a, b = signers
+    db = database.admin
+    with launch(phase_one_admission=False) as api:
+        config = receiver.config(registration, n=8, q=8, group_limit=4)
+        assert api.run(activate_workflow(receiver, registration, config=config))
+        sent, *stale = [queue(api, a) for _ in range(5)]
+        stale.append(sent)
+        current = [queue(api, b) for _ in range(2)]
+        label = "legacy-cutover"
+        db.execute("INSERT INTO broker.system_revision (system_id, revision, fingerprint) VALUES (%s,%s,%s)",
+                   (a.system, label, "0" * 64))
+        db.execute("UPDATE broker.job SET revision = %s WHERE id = ANY(%s::uuid[])", (label, stale))
+        now = db.execute("SELECT clock_timestamp() + interval '90 seconds' AS now").fetchone()["now"]
+        for job_id, offset in zip([*stale[:3], current[0]], [1, 0, -1, 0], strict=True):
+            db.execute("UPDATE broker.job SET starts_by = %s, expires_at = %s WHERE id = %s",
+                       (now + timedelta(seconds=offset), now + timedelta(seconds=30), job_id))
+        db.execute("UPDATE broker.job SET starts_by = %s, expires_at = %s WHERE id = ANY(%s::uuid[])",
+                   (now + timedelta(seconds=15), now + timedelta(seconds=30), [stale[3], current[1]]))
+        db.execute("UPDATE broker.reservation SET slot = 'WAITING' WHERE job_id = ANY(%s::uuid[])", (stale[:3],))
+        db.execute("""
+            UPDATE broker.job SET status = 'RUNNING', worker_id = %s, attempt = 1, ownership = 1,
+                started_at = created_at, lease_until = %s, starts_by = %s, expires_at = %s WHERE id = %s
+            """, (uuid4(), now, now - timedelta(seconds=1), now, stale[4]))
+        call = db.execute("SELECT call_id, state FROM broker.model_call WHERE job_id = %s", (stale[4],)).fetchone()
+        assert call["state"] == "RESERVED"
+        db.execute("UPDATE broker.model_call SET state = 'CONSUMED' WHERE call_id = %s", (call["call_id"],))
+        db.execute("""
+            INSERT INTO broker.host_query (boundary_id,job_id,attempt,ownership,tool_id,input_digest,deadline,approval_id,state)
+            VALUES (%s,%s,1,1,'example.read',%s,%s,%s,'SENDING')
+            """, (uuid4(), stale[4], "0" * 64, now, uuid4()))
+        store = api.app.state.jobs
+
+        async def fixed_time(_db):
+            return now
+
+        monkeypatch.setattr(jobs, "current_time", fixed_time)
+        monkeypatch.setattr(worker, "current_time", fixed_time)
+
+        async def tick():
+            return await asyncio.gather(store.expire_jobs(limit=1), claim_job(store, uuid4()))
+
+        _, claimed = api.run(tick())
+        api.run(store.expire_jobs())
+        assert str(claimed["id"]) == current[1]
+        for job_id in stale:
+            terminal = db.execute("SELECT status, result FROM broker.job WHERE id = %s", (job_id,)).fetchone()
+            assert terminal["result"].get("payload", {}).get("answer", {}).get("text") == T4, terminal
+            assert terminal["status"] == "FAILED"
+            assert db.execute("SELECT count(*) AS n FROM broker.job_event WHERE job_id = %s AND type = 'job.failed'",
+                              (job_id,)).fetchone()["n"] == 1
+            assert db.execute("SELECT count(*) AS n FROM broker.audit_event WHERE job_id = %s AND event_type = 'JOB_TERMINAL'",
+                              (job_id,)).fetchone()["n"] == 1
+            assert db.execute("SELECT released_at FROM broker.reservation WHERE job_id = %s",
+                              (job_id,)).fetchone()["released_at"] is not None
+        assert db.execute("SELECT result->>'errorCode' AS error FROM broker.job WHERE id = %s",
+                          (current[0],)).fetchone()["error"] == "QUEUE_TIMEOUT"
+        assert db.execute("SELECT state, released_at FROM broker.model_call WHERE call_id = %s",
+                          (call["call_id"],)).fetchone() == {"state": "UNCERTAIN", "released_at": None}
+        assert db.execute("SELECT state FROM broker.model_call WHERE job_id = %s",
+                          (stale[3],)).fetchone()["state"] == "NOT_SENT"
+        assert db.execute("SELECT state FROM broker.host_query WHERE job_id = %s",
+                          (stale[4],)).fetchone()["state"] == "REMOTE_UNKNOWN"
+
+
 @pytest.fixture
 def tc_registration(registration_files, signers):
     path, raw = registration_files
@@ -209,3 +281,138 @@ def test_contract_document_permission_change_reopens_tc(launch, receiver, databa
             assert api.app.state.jobs.access.host("TC") is not None
         assert database.admin.execute("SELECT policy FROM broker.rag_state WHERE system_id='TC'").fetchone()[
             "policy"][0]["permissions"] == ["AI_DOC_READ"]
+
+
+def test_activation_checks_unseeded_hosts_without_locking_other_admission(
+    launch, receiver, database, registration_files, signers, tc_registration, monkeypatch, caplog,
+):
+    from nori_ai_broker import contracts
+
+    a, b = signers
+    caplog.set_level(logging.INFO, logger="nori_ai_broker.contracts")
+    path, raw = registration_files
+    saved_b = deepcopy(raw["systems"]["TC"])
+    db = database.admin
+    with run_host() as seeded, run_host() as healthy, run_host() as closed, run_host() as empty:
+        tc_registration(seeded)
+        tc = Signer("TC")
+        (path.parent / "tc-test.hash").write_text(sha256(tc.service.encode()).hexdigest(), "utf-8")
+        (path.parent / "tc-test.jwks").write_text(json.dumps(tc.jwks()), "utf-8")
+        raw["systems"]["TC"].update(serviceTokenSha256File="tc-test.hash", actorJwksFile="tc-test.jwks")
+        raw["systems"]["TC"]["host"]["credentialRef"] = "seeded-tc"
+        raw["systems"][b.system] = saved_b | {"revision": saved_b["revision"] + "-read"}
+        for name, host in (("unseeded-closed", closed), ("unseeded-open", empty)):
+            signer = Signer(name)
+            (path.parent / f"{name}.hash").write_text(sha256(signer.service.encode()).hexdigest(), "utf-8")
+            (path.parent / f"{name}.jwks").write_text(json.dumps(signer.jwks()), "utf-8")
+            raw["systems"][name] = saved_b | {
+                "issuer": signer.issuer, "serviceTokenSha256File": f"{name}.hash",
+                "actorJwksFile": f"{name}.jwks", "revision": name,
+            }
+            hosted(registration_files, signer, host, "tc")
+            raw["systems"][name]["host"]["credentialRef"] = name
+        original = hosted(registration_files, b, healthy, "tc")
+        original_config = runtime(receiver, original)
+        original_config["systems"]["TC"] = original_config["systems"][a.system]
+        with launch(revision=original, phase_one_admission=False) as api:
+            assert api.run(activate_workflow(receiver, original, config=original_config))
+            initial_tc = db.execute("SELECT * FROM broker.rag_state WHERE system_id = 'TC'").fetchone()
+            assert initial_tc is not None
+            before = db.execute("SELECT * FROM broker.admission_gate").fetchone()
+            raw["systems"][b.system]["revision"] += "-sources"
+            raw["systems"][b.system]["documentSources"] = [
+                {"bucket": "nori-tc", "prefix": "00.rag/user/", "tool": "document.user", "resource": "user"},
+            ]
+            path.write_text(json.dumps(raw), "utf-8")
+            candidate = RegistrationRevision.from_file(path)
+            newer = deepcopy(original_config)
+            newer["revision"] += "-new"
+            actual_fetch = contracts.fetch_contract
+            fetched = []
+            caplog.clear()
+
+            async def exercise():
+                entered, release = asyncio.Event(), asyncio.Event()
+                admission = None
+
+                async def gated_fetch(http, system):
+                    fetched.append(system.system_id)
+                    if system.system_id == "TC":
+                        entered.set()
+                        await release.wait()
+                        raise ValueError("CONTRACT_UNAVAILABLE")
+                    if system.system_id == "unseeded-closed":
+                        raise ValueError("CONTRACT_UNAVAILABLE")
+                    return await actual_fetch(http, system)
+
+                monkeypatch.setattr(contracts, "fetch_contract", gated_fetch)
+                activation = asyncio.create_task(activate_workflow(receiver, candidate, config=newer))
+                try:
+                    await asyncio.wait_for(entered.wait(), 4)
+                    admission = asyncio.create_task(asyncio.to_thread(queue, api, b))
+                    try:
+                        await asyncio.wait_for(asyncio.shield(admission), 2)
+                    except TimeoutError:
+                        pytest.fail("A 계약 검증 중에 B가 접수 잠금을 획득하지 못했습니다")
+                    assert db.execute("SELECT * FROM broker.admission_gate").fetchone() == before
+                    assert db.execute("SELECT 1 FROM broker.rag_state WHERE system_id = %s", (b.system,)).fetchone() is None
+                finally:
+                    release.set()
+                    assert await activation
+                    if admission is not None:
+                        await admission
+
+            api.run(exercise(), timeout=15)
+            assert sorted(fetched) == ["TC", b.system, "unseeded-closed", "unseeded-open"]
+            assert "system=unseeded-closed state=CLOSED reason=CONTRACT_UNAVAILABLE" in caplog.text
+            assert "system=unseeded-open state=OPEN reason=VERIFIED" in caplog.text
+            assert f"system={a.system} state=OPEN reason=VERIFIED" in caplog.text
+            assert db.execute("SELECT * FROM broker.rag_state WHERE system_id = 'TC'").fetchone() == initial_tc
+            policy_sql = "SELECT policy, generation, registration_revision FROM broker.rag_state WHERE system_id = %s"
+            first_policy = db.execute(policy_sql, (b.system,)).fetchone()
+            assert first_policy["policy"][0]["prefix"] == "00.rag/user/"
+            assert db.execute("SELECT runtime_revision FROM broker.admission_gate").fetchone()["runtime_revision"] == newer["revision"]
+
+            def version(suffix):
+                raw["systems"][b.system]["revision"] = candidate.systems[b.system].revision + suffix
+                raw["systems"][b.system]["documentSources"][0]["prefix"] = f"00.rag/user/{suffix[1:]}/"
+                path.write_text(json.dumps(raw), "utf-8")
+                return RegistrationRevision.from_file(path), newer | {"revision": newer["revision"] + suffix}
+
+            late, late_config = version("-late")
+            fast, fast_config = version("-fast")
+
+            async def concurrent_activation():
+                verified, release = asyncio.Event(), asyncio.Event()
+
+                async def fetch_after_verification(http, system):
+                    contract = await actual_fetch(http, system)
+                    if system.revision == late.systems[b.system].revision:
+                        verified.set()
+                        await release.wait()
+                    if system.system_id == "TC":
+                        raise ValueError("CONTRACT_UNAVAILABLE")
+                    return contract
+
+                monkeypatch.setattr(contracts, "fetch_contract", fetch_after_verification)
+                activation = asyncio.create_task(activate_workflow(receiver, late, config=late_config))
+                try:
+                    await asyncio.wait_for(verified.wait(), 4)
+                    db.execute("INSERT INTO broker.system_revision (system_id,revision,fingerprint) VALUES (%s,%s,%s)",
+                               (b.system, late.systems[b.system].revision, "0" * 64))
+                    assert await asyncio.wait_for(activate_workflow(receiver, fast, config=fast_config), 5)
+                    assert db.execute("SELECT runtime_revision FROM broker.admission_gate").fetchone()[
+                        "runtime_revision"] == fast_config["revision"]
+                finally:
+                    release.set()
+                    assert await activation
+
+            api.run(concurrent_activation(), timeout=16)
+            policy = db.execute(policy_sql, (b.system,)).fetchone()
+            assert policy["policy"][0]["prefix"] == "00.rag/user/fast/"
+            assert policy["registration_revision"] == fast.systems[b.system].revision
+            assert policy["generation"] == first_policy["generation"] + 1
+            assert db.execute("SELECT * FROM broker.rag_state WHERE system_id = 'TC'").fetchone() == initial_tc
+            assert db.execute("SELECT runtime_revision FROM broker.admission_gate").fetchone()[
+                "runtime_revision"] == late_config["revision"]
+            assert f"system={b.system} reason=FINGERPRINT_MISMATCH" in caplog.text

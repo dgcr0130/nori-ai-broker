@@ -478,13 +478,45 @@ class JobStore:
             return CommitResult.DENIED
         return CommitResult.COMMITTED
 
+    def _contract_pending(self, job: dict) -> bool:
+        system = job["owner_system"]
+        return (self.access is not None and self.access.revision(system) == job["revision"]
+                and not self.access.contracts.checked(system))
+
+    async def _finish_cutover_job(self, db, job: dict, now: datetime) -> bool:
+        # 신뢰 라벨은 원격 계약 검증 상태와 독립적으로 전환 기준이 됩니다.
+        label = self.access.revision(job["owner_system"]) if self.access is not None else None
+        if label is None or label == job["revision"]:
+            return False
+        locked = await one(db, """
+            SELECT id, conversation_id, owner_system, owner_subject FROM broker.job
+            WHERE id = %s AND revision <> %s AND status IN ('QUEUED','RUNNING') FOR UPDATE
+            """, (job["id"], label))
+        if locked is not None:
+            await db.execute("""
+                UPDATE broker.host_query SET state = 'REMOTE_UNKNOWN', ended_at = %s
+                WHERE job_id = %s AND state = 'SENDING'
+                """, (now, locked["id"]))
+            await self._finish(db, locked, now, unavailable_outcome())
+        return True
+
     async def expire_jobs(self, limit: int = 20) -> None:
         async with self.pool.connection() as db, db.transaction():
             await lock_gate(db)
             now = await current_time(db)
+            if self.access is not None:
+                labels = {key: system.revision for key, system in self.access.registration.systems.items()}
+                stale = await (await db.execute("""
+                    SELECT j.id, j.owner_system, j.revision FROM broker.job j
+                    JOIN jsonb_each_text(%s) AS trusted(system_id, revision) ON trusted.system_id = j.owner_system
+                    WHERE j.status IN ('QUEUED','RUNNING') AND j.revision <> trusted.revision
+                    ORDER BY j.starts_by, j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED
+                    """, (Jsonb(labels), limit))).fetchall()
+                for job in stale:
+                    await self._finish_cutover_job(db, job, now)
             jobs = await (await db.execute(
                 """
-                SELECT id, conversation_id, owner_system, owner_subject, status
+                SELECT id, conversation_id, owner_system, owner_subject, status, revision
                 FROM broker.job
                 WHERE (status = 'QUEUED' AND starts_by <= %s) OR (status = 'RUNNING' AND expires_at <= %s)
                 ORDER BY starts_by, id LIMIT %s FOR UPDATE SKIP LOCKED
@@ -492,6 +524,8 @@ class JobStore:
                 (now, now, limit),
             )).fetchall()
             for job in jobs:
+                if await self._finish_cutover_job(db, job, now):
+                    continue
                 outcome = (
                     Outcome("TIMED_OUT", "TIMEOUT") if job["status"] == "RUNNING"
                     else Outcome("FAILED", "FAILED", "QUEUE_TIMEOUT")

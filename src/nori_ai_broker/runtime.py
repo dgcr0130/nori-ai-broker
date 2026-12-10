@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from copy import deepcopy
 from pathlib import Path
 
 import httpx
@@ -75,6 +76,36 @@ async def activate_runtime(pool, http: httpx.AsyncClient, raw: dict, evidence: d
 
     name = raw.get("revision") if isinstance(raw, dict) else None
     name = name if isinstance(name, str) and len(name) <= 128 else None
+    try:
+        config = RuntimeConfig.model_validate(raw)
+        digest = fingerprint(raw)
+        _check_activation_systems(config, registration)
+        if not isinstance(evidence, dict) or set(config.groups) != set(evidence):
+            raise ValueError
+        evidence = deepcopy(evidence)
+        for group_id, group in config.groups.items():
+            verify_proof(group.controller_key, evidence[group_id], {
+                "kind": "registration", "group": group_id, "fingerprint": digest,
+                "one_shot": True, "generation_fence": True, "per_call_termination": True,
+                "input_token_bound": "utf8_bytes_plus_registered_overhead",
+            })
+
+        for system_id in config.systems:
+            if registration.systems[system_id].document_entries and not all(
+                embedding_profile(config, system_id, role) for role in ("query_embedding", "ingest_embedding")
+            ):
+                raise ValueError("문서 원천을 등록한 시스템에 질의와 적재 프로필이 필요합니다")
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        config = None
+    else:
+        contracts = ContractRegistry(registration)
+        # 접수 잠금 아래에서는 최신 신뢰 상태와 원천 정책만 대조합니다.
+        await contracts.refresh(http)
+        candidates = {
+            (system_id, system.revision, system.fingerprint): opened.sources
+            for system_id, system in registration.systems.items()
+            if (opened := contracts.get(system_id)) is not None
+        }
     async with pool.connection() as db, db.transaction():
         if not await connection_ready(db, pool.settings, MIGRATOR_ROLE):
             raise PermissionError("운영 설정을 등록할 DB 로그인과 마이그레이션 판본을 확인해 주세요")
@@ -82,22 +113,10 @@ async def activate_runtime(pool, http: httpx.AsyncClient, raw: dict, evidence: d
         try:
             # 검증 실패의 기록을 남기면서 후보의 모든 쓰기는 함께 롤백합니다.
             async with db.transaction():
-                config = RuntimeConfig.model_validate(raw)
-                digest = fingerprint(raw)
-                if (
-                    any(
-                        system not in registration.systems or not registration.systems[system].admission_enabled
-                        for system in config.systems
-                    )
-                    or set(config.groups) != set(evidence)
-                ):
+                if config is None:
                     raise ValueError
+                _check_activation_systems(config, registration)
                 for group_id, group in config.groups.items():
-                    verify_proof(group.controller_key, evidence[group_id], {
-                        "kind": "registration", "group": group_id, "fingerprint": digest,
-                        "one_shot": True, "generation_fence": True, "per_call_termination": True,
-                        "input_token_bound": "utf8_bytes_plus_registered_overhead",
-                    })
                     await _bind(db, "physical", group_id, {"device": group.physical_identity})
                     await db.execute(
                         """INSERT INTO broker.model_group (id, authority) VALUES (%s, %s)
@@ -121,17 +140,12 @@ async def activate_runtime(pool, http: httpx.AsyncClient, raw: dict, evidence: d
                 row = await one(db, "SELECT fingerprint FROM broker.runtime_revision WHERE revision = %s", (name,))
                 if row["fingerprint"] != digest:
                     raise ValueError
-                prior_sources = await (await db.execute(
-                    "SELECT system_id FROM broker.rag_state WHERE jsonb_array_length(policy) > 0",
-                )).fetchall()
-                document_systems = (frozenset(system_id for system_id in trusted
-                                              if registration.systems[system_id].document_entries)
-                                    | trusted.intersection(item["system_id"] for item in prior_sources))
-                contracts = ContractRegistry(registration.restricted(document_systems))
-                await contracts.refresh(http)
-                verified = {system_id: () for system_id in trusted - document_systems}
-                verified.update({system_id: item.sources for system_id in document_systems
-                                 if (item := contracts.get(system_id)) is not None})
+                verified = {}
+                for system_id in trusted:
+                    system = registration.systems[system_id]
+                    sources = candidates.get((system_id, system.revision, system.fingerprint))
+                    if sources is not None:
+                        verified[system_id] = sources
                 await configure_sources(
                     db, verified, frozenset(registration.systems) | registration.invalid,
                     {system_id: item.revision for system_id, item in registration.systems.items()},
@@ -145,11 +159,6 @@ async def activate_runtime(pool, http: httpx.AsyncClient, raw: dict, evidence: d
                     target = embedding_profile(config, item["system_id"], "query_embedding")
                     if item["system_id"] in verified and target and item["space"] != target.embedding.identity:
                         changes.append(item["system_id"])
-                for system_id in config.systems:
-                    if registration.systems[system_id].document_entries and not all(
-                        embedding_profile(config, system_id, role) for role in ("query_embedding", "ingest_embedding")
-                    ):
-                        raise ValueError("문서 원천을 등록한 시스템에 질의와 적재 프로필이 필요합니다")
                 if changes:
                     await db.execute("""
                         INSERT INTO broker.rag_runtime_switch VALUES (%s,%s,%s) ON CONFLICT DO NOTHING
@@ -165,6 +174,12 @@ async def activate_runtime(pool, http: httpx.AsyncClient, raw: dict, evidence: d
             (name, accepted, reason),
         )
         return accepted
+
+
+def _check_activation_systems(config: RuntimeConfig, registration: RegistrationRevision) -> None:
+    if any(system_id not in registration.systems or not registration.systems[system_id].admission_enabled
+           for system_id in config.systems):
+        raise ValueError
 
 
 async def _bind(db, kind: str, identity: str, binding: dict) -> None:

@@ -3,12 +3,13 @@ import asyncio
 import logging
 import os
 import signal
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from .authorization import AccessDecisionClient
-from .contracts import CONTRACT_REFRESH_SECONDS, ContractRegistry, configure_contract_logging
+from .contracts import ContractRegistry, configure_contract_logging
 from .db import DATABASE_ERRORS, database_ready, ensure_system_revisions, open_pool
 from .jobs import JobStore, Outcome, append_event, unavailable_outcome
 from .knowledge.index import ingest_batch
@@ -38,6 +39,8 @@ async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
             """, (now, now, now),
         )).fetchall()
         for job in jobs:
+            if await store._finish_cutover_job(db, job, now) or store._contract_pending(job):
+                continue
             if store.access is not None and not store.access.execution_allowed(job["owner_system"], job["revision"]):
                 await store._finish(db, job, now, unavailable_outcome())
                 continue
@@ -244,22 +247,20 @@ async def run(health: Path) -> None:
             task.add_done_callback(running.discard)
 
         registered = registration is None
-        contracts = None
-        next_refresh = 0.0
-        loop = asyncio.get_running_loop()
+        refresh_task = None
         try:
             while not stop.is_set():
                 (health / "live").touch()
                 try:
                     if await database_ready(pool):
+                        if refresh_task is not None and refresh_task.done():
+                            refresh_task.result()
                         if not registered:
                             trusted = registration.restricted(await ensure_system_revisions(pool, registration))
                             contracts = ContractRegistry(trusted)
                             jobs.attach_access(AccessDecisionClient(hosts, trusted, contracts, pool=pool))
+                            refresh_task = asyncio.create_task(contracts.refresh_periodically(hosts))
                             registered = True
-                        if contracts is not None and loop.time() >= next_refresh:
-                            await contracts.refresh(hosts)
-                            next_refresh = loop.time() + CONTRACT_REFRESH_SECONDS
                         await jobs.expire_jobs()
                         if graph:
                             await ingest_batch(jobs)
@@ -284,12 +285,19 @@ async def run(health: Path) -> None:
                 except TimeoutError:
                     continue
         finally:
+            if refresh_task is not None:
+                refresh_task.cancel()
             for task in running:
                 task.cancel()
             if running:
                 await asyncio.gather(*tuple(running), return_exceptions=True)
-            (health / "ready").unlink(missing_ok=True)
-            (health / "live").unlink(missing_ok=True)
+            try:
+                if refresh_task is not None:
+                    with suppress(asyncio.CancelledError):
+                        await refresh_task
+            finally:
+                (health / "ready").unlink(missing_ok=True)
+                (health / "live").unlink(missing_ok=True)
 
 
 def main() -> None:

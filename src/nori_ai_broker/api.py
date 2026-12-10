@@ -19,7 +19,7 @@ import httpx
 from .authorization import AccessDecisionClient
 from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, verify_actor, verify_service
 from .conversations import Conversations
-from .contracts import CONTRACT_REFRESH_SECONDS, ContractRegistry, configure_contract_logging
+from .contracts import ContractRegistry, configure_contract_logging
 from .db import DATABASE_ERRORS, database_ready, ensure_system_revisions, open_pool, write_audit
 from .events import EventNotifications, stream_events, validate_cursor
 from .evidence import export_evidence, read_audit, read_source
@@ -179,28 +179,26 @@ def create_app(
             app.state.registration = registration.restricted(trusted)
             contracts = ContractRegistry(app.state.registration)
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as host_http:
+                first_started = asyncio.get_running_loop().time()
                 await contracts.refresh(host_http)
                 app.state.jobs = JobStore(pool, phase_one_admission=phase_one_admission,
                                           access=AccessDecisionClient(host_http, app.state.registration, contracts, pool=pool))
                 app.state.conversations = Conversations(app.state.jobs, cursor_key)
                 app.state.notifications = EventNotifications()
 
-                async def refresh_closed():
-                    while True:
-                        await asyncio.sleep(CONTRACT_REFRESH_SECONDS)
-                        await contracts.refresh(host_http)
-
                 listener = asyncio.create_task(app.state.notifications.listen(pool.settings))
-                refresh = asyncio.create_task(refresh_closed())
+                refresh = asyncio.create_task(contracts.refresh_periodically(host_http, first_started=first_started))
                 try:
                     yield
                 finally:
                     listener.cancel()
                     refresh.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await listener
-                    with suppress(asyncio.CancelledError):
-                        await refresh
+                    try:
+                        with suppress(asyncio.CancelledError):
+                            await listener
+                    finally:
+                        with suppress(asyncio.CancelledError):
+                            await refresh
         finally:
             await pool.close()
 

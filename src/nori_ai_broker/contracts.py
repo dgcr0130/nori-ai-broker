@@ -123,6 +123,18 @@ class ContractRegistry:
     def get(self, system_id: str) -> OpenSystem | None:
         return self._open.get(system_id)
 
+    def checked(self, system_id: str) -> bool:
+        return system_id in self._open or system_id in self._reported
+
+    async def refresh_periodically(self, http: httpx.AsyncClient, *, first_started: float | None = None) -> None:
+        loop = asyncio.get_running_loop()
+        started = first_started
+        while True:
+            if started is not None:
+                await asyncio.sleep(max(0, started + CONTRACT_REFRESH_SECONDS - loop.time()))
+            started = loop.time()
+            await self.refresh(http)
+
     async def refresh(self, http: httpx.AsyncClient) -> None:
         async with self._lock:
             await asyncio.gather(*(self._refresh(http, system) for system in self.registration.systems.values()

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
 from time import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
@@ -63,11 +63,20 @@ class Host:
                 self.approval_seen.set()
                 assert self.allow.wait(5)
             self.decisions.append(body)
+            current = {} if self.contract is None else {
+                tool["toolId"]: ToolContract(tool["inputSchema"], tool["outputSchema"],
+                                             frozenset(tool["requiredPermissions"])).digest(tool["toolId"])
+                for tool in self.contract["tools"]
+            }
             verdicts = []
             for scope in body["scopes"]:
                 field = (scope["rowId"], scope["fieldId"])
-                verdicts.append("DENY" if field in self.denied_fields
-                                else "UNKNOWN" if field in self.unknown_fields else "ALLOW")
+                if self.contract is not None and current.get(scope["toolId"]) != scope["contractDigest"]:
+                    verdicts.append("UNKNOWN")
+                elif field in self.denied_fields:
+                    verdicts.append("DENY")
+                else:
+                    verdicts.append("UNKNOWN" if field in self.unknown_fields else "ALLOW")
             echoed = {key: item for key, item in body.items() if key not in ("delegationId", "actorAssertion")}
             response = echoed | {"policyRevision": 1, "verdicts": verdicts, "decisionId": str(uuid4())}
             return 200, response | (self.error or {})
@@ -262,6 +271,23 @@ def test_protocol1_validates_busy_response_and_projects_only_current_siblings(la
             assert len(host.calls) == count
 
 
+def test_host_reply_closes_only_stale_tool_scopes():
+    from nori_ai_broker.authorization import Scope
+
+    host = Host()
+    original = ToolContract("resource:string", "value:string", frozenset(PERMISSIONS))
+    independent = "example.independent"
+    host.publish_contract("system-a", {
+        TOOL: ToolContract("resource:string", "value:string,detail:string", frozenset(PERMISSIONS)),
+        independent: original,
+    })
+    scopes = [Scope.for_resource(name, "EQP", original).wire()
+              for name in (TOOL, independent, "example.removed")]
+    status, response = host.reply("/access-decisions", {"purpose": "RESULT_READ", "scopes": scopes})
+    assert status == 200
+    assert response["verdicts"] == ["UNKNOWN", "ALLOW", "UNKNOWN"]
+
+
 @pytest.mark.skipif(not os.environ.get("NORI_PAIRED_HOST_URL"), reason="실제 Java protocol1 호스트를 붙이는 시험입니다")
 def test_java_protocol1_against_broker(launch, registration_files, receiver, signers, database, eventually):
     a, _ = signers
@@ -289,6 +315,107 @@ def test_java_protocol1_against_broker(launch, registration_files, receiver, sig
             assert run_query(api, usable).result(8).items == ({"ref": "row:1", "values": {"value": "actual-java"}},)
         finally:
             (markers / "remote-release").touch()
+
+
+@pytest.mark.skipif(not os.environ.get("NORI_PAIRED_CHANGED_HOST_URL"), reason="도구 변경이 있는 실제 Java 호스트가 필요합니다")
+def test_java_protocol1_changed_tool_closes_only_dependent_scope(launch, registration_files, receiver, signers):
+    from urllib.parse import urlsplit
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from conftest import Signer
+    from nori_ai_broker.authorization import Purpose, Scope
+    from nori_ai_broker.json_codec import decode_base64url
+    from nori_ai_broker.jobs import Outcome
+    from nori_ai_broker.runtime import lock_gate
+    from nori_ai_broker.scheduler import current_time
+
+    registered, other = signers
+    signer = Signer(registered.system)
+    signer.service = registered.service
+    # 실제 스타터는 열람 assertion을 짝 fixture의 서명 키와 정수 epoch로 검증합니다.
+    actor_path = Path(os.environ["NORI_PAIRED_MARKERS"]) / "keys" / "actor"
+    actor = json.loads(actor_path.read_text(encoding="utf-8"))
+    signer.private = ec.derive_private_key(int.from_bytes(decode_base64url(actor["d"]), "big"), ec.SECP256R1())
+    signer.kid = actor["kid"]
+    url = os.environ["NORI_PAIRED_CHANGED_HOST_URL"]
+    endpoint = urlsplit(url)
+    assert endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1" and endpoint.port and not endpoint.path
+    paired = Host()
+    paired.url = url
+    paired.token = Path(os.environ["NORI_PAIRED_CREDENTIAL"]).read_text(encoding="utf-8").strip()
+    fixtures = json.loads(Path(os.environ["NORI_PAIRED_DELEGATIONS"]).read_text(encoding="utf-8"))
+    independent = "example.independent"
+    original = ToolContract("resource:string", "value:string", frozenset(PERMISSIONS))
+    changed = ToolContract("resource:string", "value:string,detail:string", frozenset(PERMISSIONS))
+    stale_scope, independent_scope = [Scope.for_resource(tool, "EQP", original, "row:1", "value")
+                                      for tool in (TOOL, independent)]
+    assert stale_scope.contract_digest == "db96809cdd01c150b0d63f6fc41e99ec5111ddac65d39f55971cd3df36fac620"
+    assert independent_scope.contract_digest == "2b3a6b737eee4ee04d7c699ecfbef36c407bcad74c2fa6a8bbd756c9c7e62c92"
+    assert changed.digest(TOOL) == "c14a6750e8542710126c24d28f18705bea0bfc1f4d645f9d0022f77642ea06f4"
+    assert contract_digest(signer.system, "EQP_READ", {TOOL: original, independent: original}) == (
+        "a6d05599794e2150edddc90eadd7570a0fc3b20f552d3fd9dc604de426f71e83"
+    )
+    with run_host() as unrelated:
+        register(registration_files, {
+            signer.system: (paired, changed.output_schema, 8), other.system: (unrelated, "a:string,b:string", 8),
+        }, review="EQP_READ")
+        path, raw = registration_files
+        digest = contract_digest(signer.system, "EQP_READ", {TOOL: changed, independent: original})
+        assert digest == "6688226490f03abae183eeb2719f3a46841485e03be830af2de540b50a3a8173"
+        raw["systems"][signer.system]["host"]["contractDigest"] = digest
+        actor_file = path.parent / raw["systems"][signer.system]["actorJwksFile"]
+        actor_file.write_text(json.dumps({"keys": [{key: value for key, value in actor.items() if key != "d"}]}),
+                              encoding="utf-8")
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        registration = RegistrationRevision.from_file(path)
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate(registration, receiver))
+            store = api.app.state.jobs
+            assert store.access.host(signer.system).tools == {TOOL: changed, independent: original}
+            job = submit(api, signer, "healthy", fixtures["healthy"])
+            def read_headers():
+                claims = signer.claims("healthy")
+                issued = int(time())
+                claims.update(iat=issued - 1, exp=issued + 59, perm=PERMISSIONS, pdg=PDG)
+                return signer.headers(claims=claims)
+
+            async def decide(*scopes):
+                return await store.access.decide(
+                    system_id=signer.system, subject="healthy", job_id=job["id"], purpose=Purpose.RESULT_READ,
+                    boundary=uuid4(), attempt=job["attempt"], expires=datetime.now(UTC) + timedelta(seconds=8),
+                    pdg=PDG, permissions=frozenset(PERMISSIONS), scopes=scopes,
+                    assertion=read_headers()["X-Actor-Assertion"],
+                )
+
+            assert api.run(decide(stale_scope, independent_scope)).verdicts == ("UNKNOWN", "ALLOW")
+            assert api.run(decide(stale_scope)).verdicts == ("UNKNOWN",)
+            assert api.run(decide(independent_scope)).verdicts == ("ALLOW",)
+
+            async def seed_history(row, scope, text):
+                # 이전 계약으로 이미 저장되어 있던 결과를 현재 열람 판정에 공급합니다.
+                outcome = Outcome("SUCCEEDED", "SUCCESS", payload={"answer": {"text": text}},
+                                  source_dependencies={"hostScopes": [scope.stored()]})
+                async with store.pool.connection() as db, db.transaction():
+                    await lock_gate(db)
+                    await store._finish(db, row, await current_time(db), outcome)
+
+            old_text = "이전 도구의 저장 답변"
+            api.run(seed_history(job, stale_scope, old_text))
+            saved = submit(api, signer, "healthy", fixtures["healthy"])
+            api.run(seed_history(saved, independent_scope, "독립 도구의 저장 답변"))
+            denied = api.client.get(f"/v1/analyses/{job['id']}", headers=read_headers())
+            assert denied.status_code == 200 and old_text not in denied.text
+            assert denied.json().keys() == {"jobId", "jobStatus", "createdAt", "terminalAt", "resultAccess"}
+            assert denied.json()["resultAccess"] == "DENIED"
+            read = api.client.get(f"/v1/analyses/{saved['id']}", headers=read_headers())
+            assert read.status_code == 200 and read.json()["result"]["payload"]["answer"]["text"] == "독립 도구의 저장 답변"
+
+            fresh = submit(api, signer, "healthy", fixtures["healthy"])
+            result = api.run(store.hosts.query(ExecutionIdentity.from_job(fresh), independent, {"resource": "EQP"},
+                                               [{"type": "EQP", "ref": "EQP"}], uuid4()))
+            assert result.items == ({"ref": "row:1", "values": {"value": "actual-java-independent"}},)
+            assert run_query(api, submit(api, other, "unrelated")).result(8).status == "SUCCESS"
 
 
 @pytest.mark.skipif(not os.environ.get("NORI_LEGACY_JAVA_ARGS"), reason="공식 1.0.6 스타터 별도 프로세스 시험입니다")
