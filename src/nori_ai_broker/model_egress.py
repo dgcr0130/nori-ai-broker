@@ -433,14 +433,18 @@ async def reconcile_received(pool, remote, secrets, group_id: str) -> dict:
         elif recorded == "FENCE_UNRECORDED":
             outcomes[key] = "fence_unrecorded", None
 
+    return await _reconcile_summary(pool, group_id, outcomes, released)
+
+
+async def _reconcile_summary(pool, group_id, outcomes, released):
     async with pool.connection() as db:
         now = await current_time(db)
         state = await one(db, "SELECT generation, fencing FROM broker.model_group WHERE id = %s", (group_id,))
-        remaining = {(row["call_id"], row["attempt"]) for row in await (await db.execute("""
-            SELECT call_id, attempt FROM broker.model_call
-            WHERE group_id = %s AND state = 'UNCERTAIN' AND released_at IS NULL
+        remaining = await (await db.execute("""
+            SELECT call_id, attempt, generation, owner_system, consumed_at FROM broker.model_call
+            WHERE group_id = %s AND state = 'UNCERTAIN' AND released_at IS NULL ORDER BY consumed_at
             """, (group_id,),
-        )).fetchall()}
+        )).fetchall()
         # 집행기 역할은 reservation을 읽을 수 없어 모델 정원을 기다리는 호출을 model_call에서 셉니다.
         waiting = await (await db.execute("""
             SELECT owner_system, count(*) AS calls FROM broker.model_call
@@ -448,9 +452,9 @@ async def reconcile_received(pool, remote, secrets, group_id: str) -> dict:
             """, (now,),
         )).fetchall()
     held = []
-    for call in calls:
+    for call in remaining:
         key = call["call_id"], call["attempt"]
-        if key not in remaining:
+        if key not in outcomes:
             continue
         receiver, reason = outcomes[key]
         entry = {
@@ -470,7 +474,18 @@ async def reconcile_received(pool, remote, secrets, group_id: str) -> dict:
     }
 
 
-async def fence_pool(pool, remote, secrets, group_id: str) -> str:
+async def _fence_state(pool, group_id: str) -> tuple[int, bool] | None:
+    async with pool.connection() as db:
+        state = await one(db, "SELECT generation, fencing FROM broker.model_group WHERE id = %s", (group_id,))
+    return (state["generation"], state["fencing"]) if state is not None else None
+
+
+async def fence_pool(pool, remote, secrets, group_id: str, expected: tuple[int, bool], *, automatic=False) -> str:
+    observed = await _fence_state(pool, group_id)
+    if observed is None:
+        return "INCOMPLETE"
+    if observed != expected:
+        return "NOTHING_TO_DO"
     try:
         await reconcile_received(pool, remote, secrets, group_id)
     except LookupError:
@@ -482,10 +497,14 @@ async def fence_pool(pool, remote, secrets, group_id: str) -> str:
         if group is None:
             return "INCOMPLETE"
         generation = group["generation"]
+        # 대사 중 수동 실행이 새 세대를 열었으면 새 세대의 호출을 건드리지 않습니다.
+        if (generation, group["fencing"]) != expected:
+            return "NOTHING_TO_DO"
+        held_states = ["UNCERTAIN"] if automatic else ["CONSUMED", "UNCERTAIN"]
         if not group["fencing"] and not await one(db, """
             SELECT 1 FROM broker.model_call WHERE group_id = %s AND generation = %s
-              AND state IN ('CONSUMED','UNCERTAIN') AND released_at IS NULL LIMIT 1
-            """, (group_id, generation),
+              AND state = ANY(%s) AND released_at IS NULL LIMIT 1
+            """, (group_id, generation, held_states),
         ):
             return "NOTHING_TO_DO"
         await db.execute("UPDATE broker.model_group SET fencing = true WHERE id = %s", (group_id,))
@@ -539,6 +558,54 @@ async def fence_pool(pool, remote, secrets, group_id: str) -> str:
             """, (group_id, generation),
         )
         return "COMPLETED" if reopened.rowcount == 1 else "INCOMPLETE"
+
+
+async def _auto_fence_status(pool, summary, unknown_after, sender_keys):
+    held = summary["held"]
+    resuming = summary["fencing"] or any(entry["receiver"] == "fence_unrecorded" for entry in held)
+    if not resuming:
+        if not held:
+            return "NOT_NEEDED"
+        if any(entry["receiver"] != "unknown" for entry in held):
+            return "WAITING_PENDING"
+        if max(entry["ageSeconds"] for entry in held) < unknown_after:
+            return "TOO_EARLY"
+
+    group_id, generation = summary["group"], summary["generation"]
+    async with pool.connection() as db:
+        active = await one(db, "SELECT runtime_revision FROM broker.admission_gate WHERE id")
+        config = await runtime(db, active["runtime_revision"])
+        required = {
+            f"{endpoint.credential}.{generation + 1}"
+            for endpoint in config.endpoints.values() if config.pools[endpoint.pool].group == group_id
+        } if config is not None else set()
+        if not required or not required <= sender_keys:
+            return "NEXT_GENERATION_MISSING"
+        if not resuming and not await one(db, """
+            SELECT 1 FROM broker.model_call
+            WHERE group_id = %s AND generation = %s AND state = 'COMPLETED' AND released_at IS NOT NULL
+              AND receipt #>> '{body,state}' = 'ended'
+            LIMIT 1
+            """, (group_id, generation),
+        ):
+            return "NO_SUCCESS_IN_GENERATION"
+    return None
+
+
+async def _reconcile_and_fence(pool, remote, secrets, group_id, unknown_after, sender_keys):
+    summary = await reconcile_received(pool, remote, secrets, group_id)
+    status = await _auto_fence_status(pool, summary, unknown_after, sender_keys)
+    if status is None:
+        expected = (summary["generation"], summary["fencing"])
+        result = await fence_pool(pool, remote, secrets, group_id, expected, automatic=True)
+        status = "NOT_NEEDED" if result == "NOTHING_TO_DO" else result
+        outcomes = {
+            (UUID(entry["callId"]), entry["attempt"]): (entry["receiver"], entry.get("reason"))
+            for entry in summary["held"]
+        }
+        summary = await _reconcile_summary(pool, group_id, outcomes, summary["released"])
+        summary["released"] += len(outcomes) - len(summary["held"])
+    return {**summary, "fence": status}
 
 
 def _approval(raw) -> Approval:
@@ -605,21 +672,33 @@ def main():
     mode.add_argument("--fence", help="독립 수신 제어와 대사할 물리 그룹 ID")
     mode.add_argument("--reconcile", help="수신 증거로 보류 호출을 반환할 물리 그룹 ID")
     parser.add_argument("--alert-after", type=int, help="경보로 드러낼 남은 보류의 나이(초)")
+    parser.add_argument("--fence-unknown-after", type=int, help="미수신 보류의 세대 교체 기준 나이(초)")
+    parser.add_argument("--sender-keys", help="집행기에 장착한 송신 키 이름 목록(쉼표 구분)")
     args = parser.parse_args()
-    if (args.reconcile is None) != (args.alert_after is None) or (
-        args.alert_after is not None and args.alert_after < 1
-    ):
-        parser.error("--reconcile에는 1 이상의 --alert-after가 필요합니다")
+    options = (args.alert_after, args.fence_unknown_after, args.sender_keys)
+    if args.reconcile is None and any(value is not None for value in options):
+        parser.error("대사 옵션은 --reconcile과 함께 사용해 주세요")
     if args.reconcile is not None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", args.reconcile):
             raise SystemExit("물리 그룹 ID 형식을 확인해 주세요")
+        if args.alert_after is None or args.alert_after < 1 or (
+            args.fence_unknown_after is None or args.fence_unknown_after < 1
+        ):
+            parser.error("--reconcile에는 1 이상의 --alert-after와 --fence-unknown-after가 필요합니다")
+        sender_keys = set(args.sender_keys.split(",")) if args.sender_keys is not None else set()
+        if not sender_keys or any(
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.[1-9][0-9]{0,18}", key) for key in sender_keys
+        ):
+            parser.error("--reconcile의 --sender-keys에 송신 키 이름을 쉼표로 구분해 주세요")
 
         async def reconcile():
             control_secrets = CredentialFiles(Path(os.environ["NORI_BROKER_MODEL_SECRET_DIR"]))
             async with open_pool() as pool, http_client(_environment_verify()) as remote:
                 if not await database_ready(pool, EGRESS_ROLE):
                     return None
-                return await reconcile_received(pool, remote, control_secrets, args.reconcile)
+                return await _reconcile_and_fence(
+                    pool, remote, control_secrets, args.reconcile, args.fence_unknown_after, sender_keys,
+                )
 
         try:
             summary = asyncio.run(reconcile(), loop_factory=asyncio.SelectorEventLoop)
@@ -636,10 +715,10 @@ def main():
             ("RECEIVER_REJECTED", any(entry["receiver"] == "rejected" for entry in held)),
             ("RECEIVER_ERROR", any(entry["receiver"] == "error" for entry in held)),
             ("STALE_HOLD", any(entry["ageSeconds"] > args.alert_after for entry in held)),
+            ("FENCE_STOPPED", summary["fence"] in {"NEXT_GENERATION_MISSING", "NO_SUCCESS_IN_GENERATION", "INCOMPLETE"}),
             ("FENCING_ACTIVE", summary["fencing"]),
         ) if raised]
-        print(json.dumps({**summary, "fence": "DISABLED" if held else "NOT_NEEDED", "alerts": alerts},
-                         ensure_ascii=False, separators=(",", ":")))
+        print(json.dumps({**summary, "alerts": alerts}, ensure_ascii=False, separators=(",", ":")))
         if alerts:
             raise SystemExit(1)
         return
@@ -652,7 +731,10 @@ def main():
             async with open_pool() as pool, http_client(_environment_verify()) as remote:
                 if not await database_ready(pool, EGRESS_ROLE):
                     return "INCOMPLETE"
-                return await fence_pool(pool, remote, control_secrets, args.fence)
+                expected = await _fence_state(pool, args.fence)
+                if expected is None:
+                    return "INCOMPLETE"
+                return await fence_pool(pool, remote, control_secrets, args.fence, expected)
 
         try:
             reconciled = asyncio.run(fence(), loop_factory=asyncio.SelectorEventLoop)

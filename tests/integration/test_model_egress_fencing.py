@@ -29,10 +29,13 @@ def call_record(db, approval):
                       (approval.call_id, approval.attempt)).fetchone()
 
 
-def fence(egress, receiver, group="gpu-a"):
+def fence(egress, receiver, group="gpu-a", *, expected=None):
     async def apply():
+        pool = egress.app.state.pool
+        observed = await model_egress._fence_state(pool, group) if expected is None else expected
+        assert observed is not None
         async with http_client(receiver.client_context) as control:
-            return await model_egress.fence_pool(egress.app.state.pool, control, egress.secrets, group)
+            return await model_egress.fence_pool(pool, control, egress.secrets, group, observed)
     return egress.run(apply())
 
 
@@ -61,7 +64,8 @@ def reconcile(egress, receiver, group="gpu-a"):
     return egress.run(apply())
 
 
-def reconcile_command(receiver, alert_after=360, group="gpu-a"):
+def reconcile_command(receiver, alert_after=360, group="gpu-a", *, fence_unknown_after=240,
+                      sender_keys="a.1,a.2,b.1,b.2"):
     env = {
         **os.environ, "NORI_BROKER_DATABASE_URL": os.environ["NORI_BROKER_TEST_EGRESS_DSN"],
         "NORI_BROKER_MODEL_SECRET_DIR": str(receiver.path),
@@ -69,10 +73,11 @@ def reconcile_command(receiver, alert_after=360, group="gpu-a"):
     }
     env.pop("NORI_BROKER_DATABASE_URL_FILE", None)
     env.pop("NORI_BROKER_DATABASE_PROFILE", None)
-    return subprocess.run(
-        [sys.executable, "-m", "nori_ai_broker.model_egress", "--reconcile", group, "--alert-after", str(alert_after)],
-        env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
-    )
+    command = [
+        sys.executable, "-m", "nori_ai_broker.model_egress", "--reconcile", group, "--alert-after", str(alert_after),
+        "--fence-unknown-after", str(fence_unknown_after), "--sender-keys", sender_keys,
+    ]
+    return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
 
 
 def lost_call(api, receiver, egress, signer, eventually):
@@ -436,7 +441,7 @@ def test_reconcile_flags_rejected_error_and_stale_holds(
             result = reconcile_command(receiver, alert_after)
             assert result.returncode == 1, result.stderr
             summary = json.loads(result.stdout)
-            assert summary["fence"] == "DISABLED" and summary["released"] == 0
+            assert summary["fence"] == "WAITING_PENDING" and summary["released"] == 0
             assert [(held["callId"], held["attempt"], held["generation"], held["system"]) for held in summary["held"]] == [identity]
             assert call_record(database.admin, approval)["released_at"] is None
             return summary["held"][0], summary["alerts"]
@@ -453,7 +458,166 @@ def test_reconcile_flags_rejected_error_and_stale_holds(
         assert held["receiver"] == "pending" and held["ageSeconds"] > 360 and alerts == ["STALE_HOLD"]
 
 
+def hold_unreceived(api, receiver, egress, signer, database, monkeypatch):
+    job = submit(api, signer)["jobId"]
+    store = api.app.state.jobs
+    approval = api.run(next_step(store, execution(api.run(claim_job(store, uuid4())))))["approval"]
+
+    async def lost_before_send(pool, remote, call):
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model_egress, "_send_model", lost_before_send)
+        assert egress_request(egress, approval).status_code == 204
+    assert api.client.post(f"/v1/analyses/{job}/cancel", headers=signer.headers()).status_code == 204
+    database.admin.execute(
+        "UPDATE broker.model_call SET consumed_at = consumed_at - interval '2 seconds' "
+        "WHERE call_id = %s AND attempt = %s", (approval.call_id, approval.attempt),
+    )
+    row = call_record(database.admin, approval)
+    assert row["state"] == "UNCERTAIN" and row["released_at"] is None
+    assert not any(entry["key"][1] == str(approval.call_id) for entry in receiver.accepted)
+    return approval
+
+
+def test_unknown_hold_rotates_generation_automatically(
+    launch, receiver, registration_files, signers, egress, database, monkeypatch,
+):
+    from conftest import classification, need
+    from test_host_protocol1 import current_headers, run_host
+    from test_workflow import activate_workflow, hosted, submit as submit_workflow
+
+    signer, workflow_signer = signers
+    with run_host() as host:
+        registration = hosted(registration_files, workflow_signer, host, "tc")
+        config = receiver.config(registration, shared=True)
+        config["profiles"]["b-classification"].update(input_tokens=20_000, context_tokens=24_000)
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
+            store = api.app.state.jobs
+            first = submit(api, signer)["jobId"]
+            assert api.run(run_job(store, egress))["id"] == first
+            approval = hold_unreceived(api, receiver, egress, signer, database, monkeypatch)
+            pending = reconcile_command(receiver)
+            assert pending.returncode == 0, pending.stderr
+            assert json.loads(pending.stdout)["fence"] == "TOO_EARLY"
+            result = reconcile_command(receiver, fence_unknown_after=1)
+            assert result.returncode == 0, result.stderr
+            summary = json.loads(result.stdout)
+            assert (summary["fence"], summary["generation"], summary["fencing"]) == ("COMPLETED", 2, False)
+            assert summary["held"] == [] and summary["released"] == 1
+            record = call_record(database.admin, approval)
+            assert record["released_at"] is not None and record["receipt"]["body"]["state"] == "not_started"
+
+            question = "안녕하세요"
+            receiver.structured = lambda _: classification(need(question, "GENERAL_HELP", [], action="HELP"))
+            next_job = submit_workflow(api, workflow_signer, {"query": question}, [])["jobId"]
+            api.run(run_job(store, egress), timeout=30)
+            view = api.client.get(
+                f"/v1/analyses/{next_job}", headers=current_headers(workflow_signer, "reader", []),
+            ).json()
+            assert view["jobStatus"] == "SUCCEEDED"
+            assert receiver.accepted[-1]["endpoint"] == "b" and receiver.accepted[-1]["generation"] == 2
+
+
+def test_pending_hold_never_triggers_fence(
+    launch, receiver, registration, activate, signers, egress, database, eventually,
+):
+    signer = signers[0]
+    with launch(phase_one_admission=False) as api:
+        store = api.app.state.jobs
+        assert api.run(activate(receiver.config(registration)))
+        first = submit(api, signer)["jobId"]
+        assert api.run(run_job(store, egress))["id"] == first
+        _, approval = lost_call(api, receiver, egress, signer, eventually)
+        database.admin.execute(
+            "UPDATE broker.model_call SET consumed_at = consumed_at - interval '2 seconds' "
+            "WHERE call_id = %s AND attempt = %s", (approval.call_id, approval.attempt),
+        )
+        receiver.control_mode = "pending"
+        result = reconcile_command(receiver, fence_unknown_after=1)
+        assert result.returncode == 0, result.stderr
+        summary = json.loads(result.stdout)
+        assert summary["fence"] == "WAITING_PENDING" and summary["held"][0]["receiver"] == "pending"
+        assert group_state(database.admin) == {"generation": 1, "fencing": False}
+        assert call_record(database.admin, approval)["released_at"] is None
+
+
+@pytest.mark.parametrize("successful_call", [True, False], ids=["missing-key", "no-success"])
+def test_auto_fence_stops_without_next_generation_or_success(
+    successful_call, launch, receiver, registration, activate, signers, egress, database, monkeypatch,
+):
+    signer = signers[0]
+    with launch(phase_one_admission=False) as api:
+        assert api.run(activate(receiver.config(registration, shared=True)))
+        if successful_call:
+            first = submit(api, signer)["jobId"]
+            assert api.run(run_job(api.app.state.jobs, egress))["id"] == first
+        approval = hold_unreceived(api, receiver, egress, signer, database, monkeypatch)
+        sender_keys = "a.1,a.2,b.1" if successful_call else "a.1,a.2,b.1,b.2"
+        result = reconcile_command(receiver, fence_unknown_after=1, sender_keys=sender_keys)
+        assert result.returncode == 1, result.stderr
+        summary = json.loads(result.stdout)
+        assert summary["fence"] == ("NEXT_GENERATION_MISSING" if successful_call else "NO_SUCCESS_IN_GENERATION")
+        assert summary["alerts"] == ["FENCE_STOPPED"]
+        assert group_state(database.admin) == {"generation": 1, "fencing": False}
+        assert call_record(database.admin, approval)["released_at"] is None
+
+
+@pytest.mark.parametrize("interruption", ["receiver-error", "unrecorded", "stale-observation"])
 def test_interrupted_fence_is_resumed_by_next_reconcile(
+    interruption, launch, receiver, registration, activate, signers, egress, database, eventually, monkeypatch,
+):
+    signer = signers[0]
+    with launch(phase_one_admission=False) as api, ThreadPoolExecutor(max_workers=1) as threads:
+        assert api.run(activate(receiver.config(registration)))
+        if interruption == "receiver-error":
+            _, approval = lost_call(api, receiver, egress, signer, eventually)
+        else:
+            approval = hold_unreceived(api, receiver, egress, signer, database, monkeypatch)
+        receiver.control_mode = "server_error"
+        assert fence(egress, receiver) == "INCOMPLETE"
+        old_state = group_state(database.admin)
+        assert old_state == {"generation": 1, "fencing": True}
+        if interruption == "receiver-error":
+            result = reconcile_command(receiver, fence_unknown_after=1)
+            assert result.returncode == 1, result.stderr
+            summary = json.loads(result.stdout)
+            assert summary["fencing"] is True and "FENCING_ACTIVE" in summary["alerts"]
+
+        receiver.control_mode = "valid"
+        if interruption == "unrecorded":
+            deleted = database.admin.execute("DELETE FROM broker.model_fence WHERE group_id = 'gpu-a'")
+            assert deleted.rowcount == 1
+            assert reconcile(egress, receiver)["held"][0]["receiver"] == "fence_unrecorded"
+        if interruption == "stale-observation":
+            assert fence(egress, receiver) == "COMPLETED"
+            submit(api, signer)
+            store = api.app.state.jobs
+            new = api.run(next_step(store, execution(api.run(claim_job(store, uuid4())))))["approval"]
+            assert new.generation == 2
+            receiver.running.clear()
+            receiver.execute_gate.clear()
+            pending = threads.submit(egress_request, egress, new)
+            try:
+                eventually(receiver.running.is_set)
+                assert call_record(database.admin, new)["state"] == "CONSUMED"
+                assert fence(egress, receiver, expected=(old_state["generation"], old_state["fencing"])) == "NOTHING_TO_DO"
+                assert call_record(database.admin, new)["state"] == "CONSUMED"
+            finally:
+                receiver.execute_gate.set()
+                assert pending.result(timeout=8).status_code == 204
+            assert call_record(database.admin, new)["state"] == "COMPLETED"
+        else:
+            result = reconcile_command(receiver, fence_unknown_after=1)
+            assert result.returncode == 0, result.stderr
+            summary = json.loads(result.stdout)
+            assert summary["fence"] == "COMPLETED" and summary["alerts"] == []
+        assert call_record(database.admin, approval)["released_at"] is not None
+        assert group_state(database.admin) == {"generation": 2, "fencing": False}
+
+
+def test_interrupted_fence_alerts_when_next_generation_is_missing(
     launch, receiver, registration, activate, signers, egress, database, eventually,
 ):
     with launch(phase_one_admission=False) as api:
@@ -463,10 +627,11 @@ def test_interrupted_fence_is_resumed_by_next_reconcile(
         assert fence(egress, receiver) == "INCOMPLETE"
         assert group_state(database.admin) == {"generation": 1, "fencing": True}
         receiver.control_mode = "valid"
-        result = reconcile_command(receiver)
+        result = reconcile_command(receiver, fence_unknown_after=1, sender_keys="a.1")
         assert result.returncode == 1, result.stderr
         summary = json.loads(result.stdout)
-        assert summary["fencing"] is True and summary["alerts"] == ["FENCING_ACTIVE"]
+        assert summary["fencing"] is True and "FENCING_ACTIVE" in summary["alerts"]
+        assert summary["fence"] == "NEXT_GENERATION_MISSING"
         assert call_record(database.admin, approval)["released_at"] is not None
 
 
