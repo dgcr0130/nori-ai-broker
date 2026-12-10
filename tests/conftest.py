@@ -634,6 +634,21 @@ def egress(database, receiver):
 
 
 @pytest.fixture
+def real_receiver_egress(database):
+    from types import SimpleNamespace
+
+    url = os.getenv("NORI_BROKER_TEST_EGRESS_DSN")
+    if not url:
+        pytest.skip("격리 시험 DB의 전용 집행기 DSN이 필요합니다")
+
+    def connect(receiver):
+        (receiver.send_dir / "controller").write_text(receiver.controller, encoding="ascii")
+        return LiveEgress(url, SimpleNamespace(path=receiver.send_dir, client_context=receiver.verify))
+
+    return connect
+
+
+@pytest.fixture
 def model_invocations(monkeypatch):
     from nori_ai_broker.model_adapter import LangChainChatModel, LangChainEmbeddings
 
