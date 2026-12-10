@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from .auth import NANOSECONDS, Actor
-from .db import APP_ROLE, DATABASE_ERRORS, BrokerConnection, DatabaseSettings, connection_ready
+from .db import API_DB_SECONDS, APP_ROLE, DATABASE_ERRORS, BrokerConnection, DatabaseSettings, connection_ready
 from .jobs import TERMINAL_EVENTS
 from .json_codec import canonical_json
 from .wire import ApiProblem
@@ -94,7 +94,7 @@ async def stream_events(
         while clock() < actor.expires_ns:
             signal.clear()
             # Job 상태와 이번 배치를 하나의 스냅샷으로 읽어 마지막 이벤트를 건너뛰지 않습니다.
-            async with pool.connection() as db:
+            async with asyncio.timeout(API_DB_SECONDS), pool.connection() as db:
                 rows = await (await db.execute(
                     """
                     SELECT j.terminal_at, e.id, e.seq, e.type, e.payload
@@ -136,7 +136,7 @@ async def stream_events(
             except TimeoutError:
                 # 통지를 놓치거나 인증 만료에 닿은 경우에도 위 DB·시계 기준으로 돌아갑니다.
                 continue
-    except DATABASE_ERRORS:
+    except (TimeoutError, *DATABASE_ERRORS):
         LOGGER.warning("이벤트 저장소에 연결할 수 없어 스트림을 닫습니다")
     finally:
         waiters = notifications.waiters[job]

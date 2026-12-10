@@ -2,12 +2,13 @@ import asyncio
 import json
 import os
 import secrets
+import socket
 from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
-from time import time
+from time import monotonic, time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -248,6 +249,103 @@ def test_protocol1_cancellation_releases_only_local_place_and_other_host_stays_r
             recovered = submit(api, a, "recovered")
             assert run_query(api, recovered).result(5).status == "SUCCESS"
             assert len(first.calls) == 2
+
+
+@pytest.mark.parametrize("mode", ["delayed", "refused"])
+def test_host_delay_and_refusal_keep_other_system_running(
+    mode, launch, registration_files, receiver, signers, database, egress, monkeypatch,
+):
+    from conftest import classification, explicit, need
+    from nori_ai_broker.host import Protocol1Client
+    from test_model_routing import run_job
+    from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, runtime, submit as submit_query, typed_host
+
+    a, b = signers
+    question = "ETC_001 연결 상태를 알려 주세요"
+    receiver.structured = lambda _: classification(
+        need(question, "connection", ["connectionState"], target=explicit(question, "ETC_001"))
+    )
+    exchange = Protocol1Client._exchange
+    connecting = Event()
+    elapsed = []
+    connect_budgets = []
+
+    async def measure_connection(self, identity, *args):
+        if identity.system_id != a.system:
+            return await exchange(self, identity, *args)
+        started = monotonic()
+        connecting.set()
+        try:
+            return await exchange(self, identity, *args)
+        finally:
+            elapsed.append(monotonic() - started)
+
+    if mode == "refused":
+        monkeypatch.setattr(Protocol1Client, "_exchange", measure_connection)
+    with run_host() as first, run_host() as second, socket.socket() as closed_port:
+        typed_host(second, {"tc.eqp.getConnectionState": lambda args: (
+            "SUCCESS", [result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META,
+        )})
+        hosted(registration_files, a, first, "tc")
+        registration = hosted(registration_files, b, second, "tc")
+        if mode == "refused":
+            # 소켓은 포트만 선점합니다. 연결 시도는 실제 루프백에서 거절됩니다.
+            closed_port.bind(("127.0.0.1", 0))
+            path, raw = registration_files
+            refused_url = f"http://127.0.0.1:{closed_port.getsockname()[1]}/internal/ai/v1/query"
+            raw["systems"][a.system]["host"]["queryUrl"] = refused_url
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            registration = RegistrationRevision.from_file(path)
+            stream = httpx.AsyncClient.stream
+
+            def observe_connect_timeout(self, method, url, **kwargs):
+                if url == refused_url:
+                    connect_budgets.append(kwargs["timeout"].connect)
+                return stream(self, method, url, **kwargs)
+
+            monkeypatch.setattr(httpx.AsyncClient, "stream", observe_connect_timeout)
+        else:
+            first.response_status = 503
+            first.complete.clear()
+
+        with launch(revision=registration, phase_one_admission=False) as api:
+            config = runtime(receiver, registration)
+            config["systems"][b.system]["reserved_running"] = 1
+            assert api.run(activate_workflow(receiver, registration, config=config))
+            store = api.app.state.jobs
+            permissions = ["EQP_READ"]
+            a_job = submit_query(api, a, {"query": question}, permissions)["jobId"]
+            processing_a = asyncio.run_coroutine_threadsafe(run_job(store, egress), api.loop)
+            try:
+                if mode == "delayed":
+                    assert first.received.wait(4)
+                else:
+                    assert connecting.wait(4)
+                b_job = submit_query(api, b, {"query": question}, permissions)["jobId"]
+                assert str(api.run(run_job(store, egress))["id"]) == b_job
+                assert database.admin.execute(
+                    "SELECT status FROM broker.job WHERE id = %s", (b_job,),
+                ).fetchone() == {"status": "SUCCEEDED"}
+                assert len(second.calls) == 1 and second.calls[0]["jobId"] == b_job
+                if mode == "delayed":
+                    assert not processing_a.done()
+                    assert database.admin.execute(
+                        "SELECT status FROM broker.job WHERE id = %s", (a_job,),
+                    ).fetchone() == {"status": "RUNNING"}
+            finally:
+                first.complete.set()
+                assert str(processing_a.result(timeout=8)["id"]) == a_job
+            a_view = api.client.get(
+                f"/v1/analyses/{a_job}", headers=current_headers(a, "reader", permissions),
+            ).json()
+            assert a_view["result"]["status"] == "SOURCE_UNAVAILABLE"
+            if mode == "refused":
+                assert len(connect_budgets) == 1 and 0 < connect_budgets[0] <= 2
+                assert len(elapsed) == 1 and elapsed[0] <= 2.2
+                assert not first.calls
+                assert [row["purpose"] for row in first.decisions] == ["QUERY_SEND"]
+            else:
+                assert len(first.calls) == 1 and first.calls[0]["jobId"] == a_job
 
 
 def test_protocol1_validates_busy_response_and_projects_only_current_siblings(launch, registration_files, receiver, signers):

@@ -35,16 +35,19 @@ def test_reserved_fit_system_limits(slot, receiver, registration):
         RuntimeConfig.model_validate(raw)
 
 
-def test_stored_revision_without_reserved_fields_loads(receiver, registration):
+@pytest.mark.parametrize("explicit_zero", [False, True], ids=["missing", "explicit-zero"])
+def test_stored_revision_without_reserved_fields_loads(receiver, registration, explicit_zero):
     raw = receiver.config(registration)
+    if explicit_zero:
+        raw["systems"]["system-a"].update(reserved_running=0, reserved_waiting=0)
     config = RuntimeConfig.model_validate(raw)
+    assert all(limits.reserved_running == limits.reserved_waiting == 0 for limits in config.systems.values())
     assert all(
         "reserved_running" not in limits and "reserved_waiting" not in limits
         for limits in config.model_dump()["systems"].values()
     )
-    assert config.model_dump(exclude_unset=True) == RuntimeConfig.model_validate(
-        config.model_dump(exclude_unset=True),
-    ).model_dump(exclude_unset=True)
+    stored = config.model_dump()
+    assert RuntimeConfig.model_validate(stored).model_dump() == stored
     assert {name: (limits.running, limits.waiting) for name, limits in config.systems.items()} == {
         "system-a": (4, 6), "system-b": (4, 6),
     }

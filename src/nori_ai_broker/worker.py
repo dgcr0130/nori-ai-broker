@@ -22,6 +22,7 @@ from langsmith import tracing_context
 
 LOGGER = logging.getLogger(__name__)
 POLL_SECONDS = 1
+MAX_RUNNING = 8
 
 
 async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
@@ -264,15 +265,19 @@ async def run(health: Path) -> None:
                         await jobs.expire_jobs()
                         if graph:
                             await ingest_batch(jobs)
-                            # 한 replica가 모든 임대를 가져가지 않도록 tick마다 상한을 둡니다.
-                            for _ in range(max(0, 8 - len(running))):
+                            # 두 종류 모두 임대를 가져오기 전에 같은 실행 상한을 확인합니다.
+                            for _ in range(max(0, MAX_RUNNING - len(running))):
+                                if len(running) >= MAX_RUNNING:
+                                    break
                                 selected = await claim_system_call(jobs)
                                 if selected:
                                     start(_run_system_call(jobs, client, selected))
+                                if len(running) >= MAX_RUNNING:
+                                    break
                                 job = await claim_job(jobs, worker_id)
                                 if job:
                                     start(resume_job(jobs, graph, job))
-                                if (not selected and not job) or len(running) >= 8:
+                                if not selected and not job:
                                     break
                         (health / "ready").touch()
                     else:

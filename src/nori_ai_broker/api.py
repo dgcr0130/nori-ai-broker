@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import os
-from collections import Counter, defaultdict
+import re
+from collections import Counter
 from contextlib import aclosing, asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
@@ -17,12 +18,13 @@ from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
 import httpx
+from psycopg_pool import PoolTimeout
 
 from .authorization import AccessDecisionClient
 from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, verify_actor, verify_service
 from .conversations import Conversations
 from .contracts import ContractRegistry, configure_contract_logging
-from .db import DATABASE_ERRORS, database_ready, ensure_system_revisions, open_pool, write_audit
+from .db import API_DB_SECONDS, DATABASE_ERRORS, api_system, database_ready, ensure_system_revisions, open_pool, write_audit
 from .events import EventNotifications, stream_events, validate_cursor
 from .evidence import export_evidence, read_audit, read_source
 from .jobs import JobStore
@@ -34,6 +36,7 @@ from .wire import ApiProblem, admission_input, identifier, invalid_input
 LOGGER = logging.getLogger(__name__)
 AUTH_MESSAGE = "인증 또는 요청 범위를 확인할 수 없습니다."
 UNAVAILABLE_MESSAGE = "요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요."
+EVENTS_PATH = re.compile(r"/v1/analyses/[^/]+/events")
 
 
 def _review_path(route):
@@ -67,15 +70,66 @@ def _system_limit_from_env(name: str) -> int:
         raise ValueError(f"{name} 환경 변수에 1 이상의 정수를 지정해 주세요") from None
 
 
+class IngressDatabase:
+    def __init__(self, receive, deadline: float | None, pending: set[asyncio.Task]):
+        self.receive = receive
+        self.deadline = deadline
+        self.pending = pending
+
+    async def disconnected(self):
+        while (await self.receive())["type"] != "http.disconnect":
+            continue
+
+    async def run(self, operation, *args, **kwargs):
+        if self.deadline is None:
+            return await operation(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        remaining = self.deadline - loop.time()
+        if remaining <= 0:
+            raise PoolTimeout
+        # DB 작업만 분리해 취소 후 정리를 기다리는 동안 응답 헤더가 지연되지 않게 합니다.
+        task = asyncio.create_task(operation(*args, **kwargs))
+        self.pending.add(task)
+        task.add_done_callback(self._collect)
+        disconnect = asyncio.create_task(self.disconnected()) if self.receive is not None else None
+        watched = (task, disconnect) if disconnect is not None else (task,)
+        try:
+            done, _ = await asyncio.wait(watched, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if disconnect in done:
+                disconnect.result()
+                raise ClientDisconnect
+            if task in done and loop.time() < self.deadline:
+                return task.result()
+            raise PoolTimeout
+        finally:
+            if not task.done():
+                task.cancel()
+            if disconnect is not None:
+                disconnect.cancel()
+                with suppress(asyncio.CancelledError):
+                    await disconnect
+
+    def _collect(self, task):
+        self.pending.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+
 class IngressAuthentication:
-    def __init__(self, app, clock: Callable[[], int]):
+    def __init__(self, app, clock: Callable[[], int], admission_concurrency: int, stream_limit: int):
         self.app = app
         self.clock = clock
+        self.admission_concurrency = admission_concurrency
+        self.stream_limit = stream_limit
+        self.admissions: Counter[str] = Counter()
+        self.streams: Counter[str] = Counter()
+        self.unverified_audit = asyncio.Semaphore(1)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        entered = asyncio.get_running_loop().time()
         root = scope.get("root_path", "")
         path = scope["path"]
         if b";" in scope.get("raw_path", b""):
@@ -91,6 +145,15 @@ class IngressAuthentication:
         request = Request(scope, receive=receive)
         request_id = uuid4()
         pool = request.app.state.pool
+        method = scope["method"]
+        admission = is_job_path(method, route)
+        events = method == "GET" and EVENTS_PATH.fullmatch(route) is not None
+        # 접수 응답이 유실되어도 기한 내 커밋된 결과는 같은 key로 재생합니다.
+        database = IngressDatabase(
+            receive if events else None,
+            entered + API_DB_SECONDS if admission or events else None,
+            request.app.state.ingress_tasks,
+        )
         service = None
         actor = None
         try:
@@ -106,15 +169,17 @@ class IngressAuthentication:
             actor = verify_actor(
                 assertion_from(request.headers.getlist("x-actor-assertion"), body),
                 service,
-                job=is_job_path(scope["method"], route),
+                job=admission,
                 clock=self.clock,
             )
             check_body_system(body, actor.system_id)
         except ClientDisconnect:
             return
         except AuthRejected as rejected:
+            token = api_system.set(service.system_id if service else None)
             try:
-                await write_audit(
+                await database.run(
+                    write_audit if service else self._audit_unverified,
                     pool, "AUTH_REJECTED", request_id,
                     system=service.system_id if service else None,
                     subject=actor.subject if actor else None,
@@ -124,25 +189,51 @@ class IngressAuthentication:
             except DATABASE_ERRORS:
                 await self._audit_unavailable(request_id, scope, receive, send)
                 return
+            except ClientDisconnect:
+                return
+            finally:
+                api_system.reset(token)
             reply = JSONResponse({"message": AUTH_MESSAGE, "requestId": str(request_id)}, rejected.status)
             await reply(scope, receive, send)
             return
 
-        try:
-            await write_audit(
-                pool, "API_REQUEST", request_id, system=actor.system_id, subject=actor.subject
-            )
-        except DATABASE_ERRORS:
-            await self._audit_unavailable(request_id, scope, receive, send)
+        system = actor.system_id
+        slots, limit = (self.admissions, self.admission_concurrency) if admission else (self.streams, self.stream_limit)
+        limited = admission or events
+        if limited and slots[system] >= limit:
+            await _response(ApiProblem(503, {"error": "QUEUE_FULL"}, 1))(scope, receive, send)
             return
 
-        request.state.request_id = request_id
-        request.state.actor = actor
-        request.state.body = body
-        request.state.body_size = len(data)
-        request.state.body_malformed = malformed
-        request.state.route = route
-        await self.app(scope, receive, send)
+        if limited:
+            slots[system] += 1
+        token = api_system.set(system)
+        try:
+            try:
+                await database.run(write_audit, pool, "API_REQUEST", request_id, system=system, subject=actor.subject)
+            except DATABASE_ERRORS:
+                await self._audit_unavailable(request_id, scope, receive, send)
+                return
+
+            request.state.request_id = request_id
+            request.state.actor = actor
+            request.state.body = body
+            request.state.body_size = len(data)
+            request.state.body_malformed = malformed
+            request.state.route = route
+            request.state.ingress_db = database
+            await self.app(scope, receive, send)
+        except ClientDisconnect:
+            return
+        finally:
+            api_system.reset(token)
+            if limited:
+                slots[system] -= 1
+
+    async def _audit_unverified(self, *args, **kwargs):
+        if self.unverified_audit.locked():
+            raise PoolTimeout
+        async with self.unverified_audit:
+            await write_audit(*args, **kwargs)
 
     @staticmethod
     async def _audit_unavailable(request_id, scope, receive, send):
@@ -182,9 +273,6 @@ def create_app(
     if len(cursor_key) < 32 or heartbeat <= 0:
         raise ValueError("브로커 커서 키와 이벤트 설정을 확인해 주세요")
 
-    admission_slots = defaultdict(lambda: asyncio.Semaphore(admission_concurrency))
-    open_streams: Counter[str] = Counter()
-
     @asynccontextmanager
     async def lifespan(app):
         pool = open_pool(conninfo)
@@ -197,6 +285,8 @@ def create_app(
             except DATABASE_ERRORS:
                 raise RuntimeError("브로커 등록 revision 저장에 실패했습니다") from None
             app.state.pool = pool
+            app.state.ingress_tasks = set()
+            pool.limit_api_connections(trusted)
             app.state.registration = registration.restricted(trusted)
             contracts = ContractRegistry(app.state.registration)
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as host_http:
@@ -221,12 +311,17 @@ def create_app(
                         with suppress(asyncio.CancelledError):
                             await refresh
         finally:
+            pending = getattr(app.state, "ingress_tasks", ())
+            if pending:
+                await asyncio.gather(*tuple(pending), return_exceptions=True)
             await pool.close()
 
     app = FastAPI(
         lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
     )
-    app.add_middleware(IngressAuthentication, clock=clock)
+    app.add_middleware(
+        IngressAuthentication, clock=clock, admission_concurrency=admission_concurrency, stream_limit=stream_limit,
+    )
 
     @app.exception_handler(ApiProblem)
     async def api_problem(_: Request, problem: ApiProblem) -> Response:
@@ -275,11 +370,9 @@ def create_app(
             request.state.route, request.state.body, actor.system_id,
             request.path_params.get("conversation_id"), keys[0] if keys else None,
         )
-        slots = admission_slots[actor.system_id]
-        if slots.locked():
-            raise ApiProblem(503, {"error": "QUEUE_FULL"}, 1)
-        async with slots:
-            return await app.state.jobs.admit_job(actor, data, app.state.registration, request.state.request_id)
+        return await request.state.ingress_db.run(
+            app.state.jobs.admit_job, actor, data, app.state.registration, request.state.request_id,
+        )
 
     @app.get("/v1/analyses/{job_id}")
     async def read_job(request: Request, job_id: str):
@@ -291,39 +384,30 @@ def create_app(
         return Response(status_code=204)
 
     class EventStreamResponse(StreamingResponse):
-        def __init__(self, body, system_id: str):
+        def __init__(self, body):
             super().__init__(
                 body, media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
             self.events = body
-            self.system_id = system_id
 
         async def __call__(self, scope, receive, send):
-            try:
-                # 전송 중 연결이 끊겨도 반복자를 닫아 이벤트 대기 등록을 해제합니다.
-                async with aclosing(self.events):
-                    await super().__call__(scope, receive, send)
-            finally:
-                open_streams[self.system_id] -= 1
+            # 전송 중 연결이 끊겨도 반복자를 닫아 이벤트 대기 등록을 해제합니다.
+            async with aclosing(self.events):
+                await super().__call__(scope, receive, send)
 
     @app.get("/v1/analyses/{job_id}/events")
     async def events(request: Request, job_id: str):
         actor = request.state.actor
         job = identifier(job_id)
         ids = request.headers.getlist("last-event-id")
-        cursor = await validate_cursor(app.state.pool, actor, job, ids)
+        cursor = await request.state.ingress_db.run(validate_cursor, app.state.pool, actor, job, ids)
         if clock() >= actor.expires_ns:
             raise ApiProblem(404)
-        system_id = actor.system_id
-        if open_streams[system_id] >= stream_limit:
-            raise ApiProblem(503, {"error": "QUEUE_FULL"}, 1)
         body = stream_events(
             app.state.pool, app.state.notifications, actor, job, cursor, clock=clock, heartbeat=heartbeat
         )
-        response = EventStreamResponse(body, system_id)
-        open_streams[system_id] += 1
-        return response
+        return EventStreamResponse(body)
 
     @app.post("/v1/conversations", status_code=201)
     async def create_conversation(request: Request):
