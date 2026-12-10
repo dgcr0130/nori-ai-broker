@@ -11,6 +11,7 @@ import subprocess
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,7 +25,9 @@ import pytest
 from pydantic import ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from nori_ai_broker.json_codec import decode_base64url, read_json
-from nori_ai_broker.model_contract import Configuration, Name, RuntimeConfig, canonical, fingerprint, proof_time, read_bearer
+from nori_ai_broker.model_contract import (
+    RESPONSE_LIMIT, Configuration, Name, RuntimeConfig, canonical, fingerprint, proof_time, read_bearer,
+)
 from nori_ai_broker.model_contract import verify_proof
 
 KubeName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$")]
@@ -249,6 +252,129 @@ class LiveModels:
 Port = Annotated[int, Field(ge=1, le=65535)]
 Stamp = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Probe = Literal["vllm-metrics", "llama-metrics", "llama-slots"]
+FinishReason = Literal["stop", "length"]
+Count = Annotated[int, Field(ge=0)]
+VLLM_FINISH_REASONS = {"stop", "length", "abort", "error", "repetition"}
+VLLM_FINISH_METRIC = "vllm:request_success_total"
+BGE_DECODE_METRIC = b"llamacpp:n_decode_total"
+BGE_DECODE_LIMIT = 1_000_000
+METRIC_LABEL = r'([a-zA-Z_][a-zA-Z_0-9]*)="((?:[^"\\]|\\["\\n])*)"'
+METRIC_LABELS = re.compile(rf"{METRIC_LABEL}(?:,{METRIC_LABEL})*")
+METRIC_LABEL_PAIR = re.compile(METRIC_LABEL)
+METRIC_SAMPLE = re.compile(rf"{VLLM_FINISH_METRIC}\{{(.*)\}}\s+(\S+)(?:\s+[0-9]+)?")
+
+
+def _finish_counts(body):
+    counts = {}
+    for line in body.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line.startswith(VLLM_FINISH_METRIC + "{") and line.split(maxsplit=1)[:1] != [VLLM_FINISH_METRIC]:
+            continue
+        sample = METRIC_SAMPLE.fullmatch(line)
+        if sample is None or METRIC_LABELS.fullmatch(sample[1]) is None:
+            return None
+        pairs = METRIC_LABEL_PAIR.findall(sample[1])
+        labels = dict(pairs)
+        if len(pairs) != len(labels) or not {"finished_reason", "engine", "model_name"} <= labels.keys():
+            return None
+        reason = labels.pop("finished_reason")
+        series = ",".join(f'{key}="{value}"' for key, value in sorted(labels.items()))
+        value = Decimal(sample[2])
+        # Prometheus 표본에서 1건 증가를 구분할 수 있는 정수만 비교합니다.
+        if (reason not in VLLM_FINISH_REASONS or not value.is_finite() or not 0 <= value < 2**53
+                or value != value.to_integral_value() or series in counts.get(reason, {})):
+            return None
+        counts.setdefault(reason, {})[series] = int(value)
+    series_set = {series for values in counts.values() for series in values}
+    if not VLLM_FINISH_REASONS <= counts.keys() or any(values.keys() != series_set for values in counts.values()):
+        return None
+    return counts
+
+
+def _bge_decode_total(body):
+    samples = [
+        fields for line in body.splitlines() if (fields := line.split())
+        and (fields[0] == BGE_DECODE_METRIC or fields[0].startswith(BGE_DECODE_METRIC + b"{"))
+    ]
+    # 기본 출력 정밀도에서는 지수 표기가 시작되면 1회 증가를 구분할 수 없습니다.
+    if len(samples) == 1:
+        name, *values = samples[0]
+        if name == BGE_DECODE_METRIC and len(values) == 1 and re.fullmatch(rb"[0-9]{1,6}", values[0]):
+            return int(values[0])
+    return None
+
+
+async def _bge_metrics(client, endpoint, token):
+    from nori_ai_broker.model_receiver import DRAIN_TIMEOUT
+
+    try:
+        async with asyncio.timeout(DRAIN_TIMEOUT):
+            async with client.stream(
+                "GET", endpoint.upstream_url.removesuffix("/v1") + "/metrics",
+                headers={"Authorization": f"Bearer {token}", "Accept-Encoding": "identity", "Connection": "close"},
+                timeout=DRAIN_TIMEOUT,
+            ) as response:
+                if response.status_code != 200:
+                    return {}
+                starts = response.headers.get_list("Process-Start-Time-Unix")
+                if len(starts) != 1 or re.fullmatch(r"[0-9]{1,20}", starts[0]) is None:
+                    return {}
+                async for _ in response.aiter_raw(chunk_size=65536):
+                    pass
+                total = _bge_decode_total(client.body)
+                return {"process_start": starts[0], "decode_total": total}
+    except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+        return {}
+
+
+def _embedding_input_count(body):
+    try:
+        inputs = read_json(body)["input"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+    # 브로커 임베딩 경로는 모델 계약에서 정한 문자열 배치를 실제 상류 본문으로 보냅니다.
+    if isinstance(inputs, list) and inputs and all(isinstance(item, str) and item.strip() for item in inputs):
+        return len(inputs)
+    return None
+
+
+def _response_finish_reason(body):
+    try:
+        response = read_json(body)
+        choices = response["choices"]
+        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+            reason = choices[0].get("finish_reason")
+            if reason in ("stop", "length"):
+                return reason
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+    return None
+
+
+class _ProbeStream(httpx.AsyncByteStream):
+    def __init__(self, stream, body):
+        self.stream = stream
+        self.body = body
+
+    async def __aiter__(self):
+        async for chunk in self.stream:
+            if len(self.body) + len(chunk) > RESPONSE_LIMIT:
+                raise ValueError("배출 조회 응답 크기 한도를 넘었습니다")
+            self.body.extend(chunk)
+            yield chunk
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
+class _ProbeClient(httpx.AsyncClient):
+    @asynccontextmanager
+    async def stream(self, *args, **kwargs):
+        self.body = bytearray()
+        async with super().stream(*args, **kwargs) as response:
+            # 같은 응답에서 실행·대기 수와 누적 증거를 읽어 두 조회 사이의 작업을 피합니다.
+            response.stream = _ProbeStream(response.stream, self.body)
+            yield response
 
 
 class DrainSample(AcceptanceConfig):
@@ -256,6 +382,9 @@ class DrainSample(AcceptanceConfig):
     endpoint: Name
     probe: Probe
     load: Stamp | None
+    finish_counts: dict[str, dict[str, Count]] | None = None
+    decode_total: Count | None = None
+    process_start: str | None = None
 
 
 class DrainEvent(AcceptanceConfig):
@@ -264,6 +393,8 @@ class DrainEvent(AcceptanceConfig):
     call_id: Uid
     kind: Literal["sent", "headers", "body_end", "disconnect", "failed"]
     status: int | None = None
+    finish_reason: FinishReason | None = None
+    input_count: Count | None = None
 
 
 class DrainTimeline(AcceptanceConfig):
@@ -345,13 +476,25 @@ class DrainRecorder:
     async def sample(self, name, endpoint, token):
         from nori_ai_broker.model_receiver import drain_load
 
-        async with httpx.AsyncClient(trust_env=False) as client:
+        async with _ProbeClient(trust_env=False) as client:
             while True:
                 try:
                     load = await drain_load(client, endpoint, token)
+                    if endpoint.drain_probe == "llama-slots" and len(read_json(client.body)) != 1:
+                        load = None
                 except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError):
                     load = None
-                self.append(self.samples, endpoint=name, probe=endpoint.drain_probe, load=load)
+                evidence = {}
+                try:
+                    if load is not None and endpoint.drain_probe == "vllm-metrics":
+                        evidence["finish_counts"] = _finish_counts(client.body)
+                except (ValueError, ArithmeticError, RecursionError):
+                    # 실행·대기 표본이 유효해도 누적 증거를 읽지 못한 경계는 판정할 수 없습니다.
+                    evidence.clear()
+                if endpoint.drain_probe == "llama-slots":
+                    # 지표를 나중에 읽어 decode 증가를 처음 관측한 시각을 늦게 잡습니다.
+                    evidence = await _bge_metrics(client, endpoint, token)
+                self.append(self.samples, endpoint=name, probe=endpoint.drain_probe, load=load, **evidence)
                 await asyncio.sleep(self.settings.sample_interval_seconds)
 
     @asynccontextmanager
@@ -367,6 +510,7 @@ class DrainRecorder:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     def app(self):
+        from nori_ai_broker.model_receiver import REQUEST_LIMIT
         from starlette.applications import Starlette
         from starlette.requests import ClientDisconnect, Request
         from starlette.responses import JSONResponse, Response
@@ -421,10 +565,17 @@ class DrainRecorder:
 
             async def contents():
                 # 다음 청크를 요청하는 시점에는 직전 청크를 상류 연결에 기록했습니다.
+                body = bytearray() if path == "/v1/embeddings" and endpoint.drain_probe == "llama-slots" else None
                 async for chunk in request.stream():
                     if chunk:
+                        if body is not None:
+                            if len(body) + len(chunk) <= REQUEST_LIMIT:
+                                body.extend(chunk)
+                            else:
+                                body = None
                         yield chunk
-                mark("sent")
+                inputs = _embedding_input_count(body) if body is not None else None
+                mark("sent", **({"input_count": inputs} if inputs is not None else {}))
                 uploaded.set()
 
             async def relay():
@@ -440,9 +591,17 @@ class DrainRecorder:
                             (key.lower(), value) for key, value in response.headers.raw if key.lower() not in hop_headers
                         ]})
                         started = True
+                        body = bytearray() if inference and endpoint.drain_probe == "vllm-metrics" and (
+                            response.status_code == 200
+                        ) else None
                         async for chunk in response.aiter_raw():
+                            if body is not None:
+                                if len(body) + len(chunk) <= RESPONSE_LIMIT:
+                                    body.extend(chunk)
+                                else:
+                                    body = None
                             await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                        mark("body_end")
+                        mark("body_end", finish_reason=_response_finish_reason(body) if body is not None else None)
                         await send({"type": "http.response.body", "body": b""})
                 except (httpx.HTTPError, OSError, ClientDisconnect, TimeoutError):
                     mark("failed")

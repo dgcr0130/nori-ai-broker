@@ -4,6 +4,8 @@ NORI_BROKER_LIVE_DRAIN_CONFIG는 승인된 격리 클러스터의 수신기·브
 두 실측은 수신기를 강제 종료하고 같은 digest·PVC를 쓰는 새 Pod를 확인합니다.
 """
 
+import asyncio
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
@@ -26,8 +28,9 @@ from nori_ai_broker.model_contract import Name, canonical, proof_time, read_bear
 from nori_ai_broker.model_egress import _binding
 
 from _live_models import (
-    AcceptanceConfig, Call, DrainTimeline, ImageDigest, KubeName, LiveModels, Pod, Port, RecorderTarget, Target,
-    Uid, approved, forward, kubectl, read_input, verify_pod,
+    AcceptanceConfig, BGE_DECODE_LIMIT, Call, DrainTimeline, ImageDigest, KubeName, LiveModels, Pod, Port,
+    RecorderTarget, Target, Uid, VLLM_FINISH_REASONS, _ProbeClient, _bge_metrics, _embedding_input_count,
+    _finish_counts, _response_finish_reason, approved, forward, kubectl, read_input, verify_pod,
 )
 
 SETTLE_SECONDS = 180
@@ -84,11 +87,357 @@ def test_drain_timeline_rejects_incomplete_or_unordered_recorder_data():
             DrainTimeline.model_validate(invalid)
 
 
+@pytest.mark.parametrize("scenario", [
+    "external_after_send", "external_before_disconnect", "external_after_headers", "excess_load",
+    "counter_excess", "counter_shortfall", "missing_start", "missing_end", "clean_stop", "clean_length", "clean_abort",
+    "bge_clean", "bge_no_inputs", "bge_external", "bge_shortfall", "bge_missing_start", "bge_missing_end",
+    "bge_501", "bge_timeout", "bge_process_changed", "bge_counter_decrease", "bge_exponent", "bge_precision_limit",
+    "bge_slots_only", "bge_failed_test_input", "bge_decode_before_send", "bge_missing_process_header", "bge_busy_boundary",
+])
+def test_drain_timeline_rejects_external_engine_load(scenario):
+    if scenario.startswith("bge_"):
+        _check_bge_scenario(scenario)
+        return
+
+    endpoint = "qwen"
+    call_id = "fc00f83f-32ef-4690-92ea-17d76c178b87"
+    disconnect = scenario in {"external_before_disconnect", "clean_abort"}
+    reason = "abort" if disconnect else "length" if scenario == "clean_length" else "stop"
+    samples = []
+    for index, load in enumerate([0, 0, 1, 0, 0, 0, 0]):
+        counts = {key: {"engine=0": 0} for key in ("stop", "length", "abort", "error", "repetition")}
+        counts[reason]["engine=0"] = 3 + (index >= 3)
+        counts["error"]["engine=0"] = 1
+        samples.append({
+            "endpoint": endpoint, "at": index / 10, "probe": "vllm-metrics", "load": load,
+            "finish_counts": counts,
+        })
+    events = [{"endpoint": endpoint, "call_id": call_id, "at": 0.15, "kind": "sent"}]
+    if disconnect:
+        events.append({"endpoint": endpoint, "call_id": call_id, "at": 0.25, "kind": "disconnect"})
+    else:
+        events.extend([
+            {"endpoint": endpoint, "call_id": call_id, "at": 0.35, "kind": "headers", "status": 200},
+            {"endpoint": endpoint, "call_id": call_id, "at": 0.45, "kind": "body_end", "finish_reason": reason},
+        ])
+    if scenario in {"external_after_send", "external_before_disconnect"}:
+        for sample in samples[3:]:
+            sample["finish_counts"][reason]["engine=0"] = 3
+            sample["finish_counts"]["error"]["engine=0"] = 2
+    elif scenario == "external_after_headers":
+        samples[4]["load"] = 1
+        samples[-1]["finish_counts"]["error"]["engine=0"] = 2
+    elif scenario == "excess_load":
+        samples[2]["load"] = 2
+    elif scenario == "counter_excess":
+        samples[-1]["finish_counts"][reason]["engine=0"] = 5
+    elif scenario == "counter_shortfall":
+        samples[-1]["finish_counts"][reason]["engine=0"] = 3
+    elif scenario == "missing_start":
+        samples[0]["finish_counts"] = None
+    elif scenario == "missing_end":
+        samples[-1]["finish_counts"] = None
+
+    raw = {
+        "run_id": "d5eac91c-2e0d-4d5b-8d31-3c24fd902e8c", "now": 0.61, "interval": 0.05,
+        "wall_offset": 1_800_000_000, "complete": True, "proxy_ports": {endpoint: 8040},
+        "events": events, "samples": samples,
+    }
+
+    def checked_trace():
+        return _measurement_trace(
+            DrainTimeline.model_validate(raw), endpoint, 0.0, 0.6, {call_id} if events else set(), 0.11,
+        )
+
+    if scenario.startswith("clean_"):
+        trace = checked_trace()
+        (_validate_disconnect if disconnect else _validate_headers)(trace, 0.11)
+    else:
+        detail = {
+            "excess_load": "열린 호출",
+            "missing_start": "구간 시작·끝",
+            "missing_end": "구간 시작·끝",
+        }.get(scenario, "증가분")
+        with pytest.raises(pytest.skip.Exception, match=rf"^판정 불가\(외부 호출\).*{detail}"):
+            checked_trace()
+
+
+def _mock_bge_metrics(status=200, value=b"13", *, process_header=True, timeout=False):
+    from nori_ai_broker.model_receiver import ReceiverEndpoint
+
+    def reply(request):
+        assert request.url.path == "/metrics"
+        assert request.headers["Authorization"] == "Bearer test-bge"
+        if timeout:
+            raise httpx.ReadTimeout("시험 시간 초과")
+        return httpx.Response(
+            status, headers={"Process-Start-Time-Unix": "123"} if process_header else {},
+            stream=httpx.ByteStream(b"llamacpp:prompt_tokens_total 9e+07\nllamacpp:n_decode_total " + value + b"\n"),
+        )
+
+    async def read():
+        endpoint = ReceiverEndpoint.model_construct(upstream_url="http://test.invalid/v1", drain_probe="llama-slots")
+        async with _ProbeClient(transport=httpx.MockTransport(reply), trust_env=False) as client:
+            return await _bge_metrics(client, endpoint, "test-bge")
+
+    return asyncio.run(read())
+
+
+def _check_bge_scenario(scenario):
+    call_id = "fc00f83f-32ef-4690-92ea-17d76c178b87"
+    outside = "eea4bbb9-d1f3-4980-a374-9e41fbd560d1"
+    call_ids = {call_id}
+    samples = [
+        {"endpoint": "bge", "at": index / 10, "probe": "llama-slots", "load": int(index in (2, 3)),
+         "decode_total": 12 + (index >= 4), "process_start": "123"}
+        for index in range(8)
+    ]
+    events = [
+        {"endpoint": "bge", "call_id": outside, "at": 0.16, "kind": "sent", "input_count": 1},
+        {"endpoint": "bge", "call_id": outside, "at": 0.22, "kind": "headers", "status": 400},
+        {"endpoint": "bge", "call_id": outside, "at": 0.24, "kind": "body_end"},
+        {"endpoint": "bge", "call_id": call_id, "at": 0.25, "kind": "sent", "input_count": 1},
+        {"endpoint": "bge", "call_id": call_id, "at": 0.36, "kind": "headers", "status": 200},
+        {"endpoint": "bge", "call_id": call_id, "at": 0.43, "kind": "body_end"},
+    ]
+    if scenario == "bge_no_inputs":
+        del events[3:]
+        call_ids.clear()
+        for sample in samples:
+            sample["decode_total"] = 12
+    elif scenario == "bge_external":
+        for sample in samples[5:]:
+            sample["decode_total"] += 1
+    elif scenario == "bge_shortfall":
+        events[3]["input_count"] = 2
+    elif scenario == "bge_missing_start":
+        samples[0].pop("decode_total")
+    elif scenario == "bge_missing_end":
+        samples[-1].pop("decode_total")
+    elif scenario in {"bge_501", "bge_timeout", "bge_exponent", "bge_precision_limit", "bge_missing_process_header"}:
+        options = {
+            "bge_501": {"status": 501}, "bge_timeout": {"timeout": True}, "bge_exponent": {"value": b"1e+06"},
+            "bge_precision_limit": {"value": b"1000000"}, "bge_missing_process_header": {"process_header": False},
+        }
+        samples[-1].pop("decode_total")
+        samples[-1].pop("process_start")
+        samples[-1].update(_mock_bge_metrics(**options[scenario]))
+    elif scenario == "bge_process_changed":
+        samples[-1]["process_start"] = "456"
+    elif scenario == "bge_counter_decrease":
+        samples[5]["decode_total"] = 12
+    elif scenario == "bge_slots_only":
+        for sample in samples[4:]:
+            sample["decode_total"] = 12
+    elif scenario == "bge_failed_test_input":
+        events[4]["status"] = 400
+    elif scenario == "bge_decode_before_send":
+        for sample in samples[2:4]:
+            sample["decode_total"] = 13
+    elif scenario == "bge_busy_boundary":
+        samples[-2]["load"] = 1
+
+    raw = {
+        "run_id": "d5eac91c-2e0d-4d5b-8d31-3c24fd902e8c", "now": 0.71, "interval": 0.05,
+        "wall_offset": 1_800_000_000, "complete": True, "proxy_ports": {"bge": 8040},
+        "events": events, "samples": samples,
+    }
+    timeline = DrainTimeline.model_validate(raw)
+    if scenario in {"bge_clean", "bge_no_inputs"}:
+        try:
+            trace = _measurement_trace(timeline, "bge", 0.0, 0.7, call_ids, 0.11)
+        except pytest.skip.Exception as error:
+            pytest.fail(str(error))
+        if scenario == "bge_clean":
+            assert trace["first_decode_at"] == 0.4
+            assert trace["decode_upper_seconds"] == pytest.approx(0.26)
+        else:
+            assert "first_decode_at" not in trace
+        return
+
+    detail = {
+        "bge_process_changed": "시작 시각", "bge_counter_decrease": "감소",
+        "bge_slots_only": "도착을 입증", "bge_failed_test_input": "정상 종료",
+        "bge_decode_before_send": "시험 송신 이전", "bge_busy_boundary": "연속 유휴",
+        "bge_external": "증가분", "bge_shortfall": "증가분",
+    }.get(scenario, "n_decode_total")
+    with pytest.raises(pytest.skip.Exception, match=rf"^판정 불가\(외부 호출\).*{detail}"):
+        _measurement_trace(timeline, "bge", 0.0, 0.7, call_ids, 0.11)
+
+
+def test_drain_timeline_records_only_bge_metric_and_input_count():
+    assert _mock_bge_metrics() == {"decode_total": 13, "process_start": "123"}
+    assert _mock_bge_metrics(value=b"999999") == {"decode_total": 999_999, "process_start": "123"}
+    assert _mock_bge_metrics(value=b"0") == {"decode_total": 0, "process_start": "123"}
+    assert _mock_bge_metrics(value=b"13.0")["decode_total"] is None
+    assert _embedding_input_count(b'{"input":["text","more text"]}') == 2
+    assert _embedding_input_count(b'{"input":[]}') is None
+
+
+def test_drain_timeline_reads_attribution_from_the_same_engine_probe():
+    from nori_ai_broker.model_receiver import ReceiverEndpoint, drain_load
+
+    metrics = (
+        b'vllm:num_requests_running{engine="0",model_name="local-test"} 1.0\n'
+        b'vllm:num_requests_waiting{engine="0",model_name="local-test"} 0.0\n'
+        b'vllm:request_success_total{engine="0",finished_reason="stop",model_name="local-test"} 1.2e1\n'
+        b'vllm:request_success_total{finished_reason="length",model_name="local-test",engine="0"} 2.0\n'
+        b'vllm:request_success_total{engine="0",finished_reason="abort",model_name="local-test"} 0.0\n'
+        b'vllm:request_success_total{engine="0",finished_reason="error",model_name="local-test"} 0.0\n'
+        b'vllm:request_success_total{engine="0",finished_reason="repetition",model_name="local-test"} 0.0\n'
+    )
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield metrics[:100]
+            yield metrics[100:]
+
+    def reply(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, stream=Body())
+
+    requests = []
+    endpoint = ReceiverEndpoint.model_construct(upstream_url="http://test.invalid/v1", drain_probe="vllm-metrics")
+
+    async def read_probe():
+        async with _ProbeClient(transport=httpx.MockTransport(reply), trust_env=False) as client:
+            assert await drain_load(client, endpoint, "") == 1
+            return _finish_counts(client.body)
+
+    counts = asyncio.run(read_probe())
+    series = 'engine="0",model_name="local-test"'
+    assert requests == ["/metrics"]
+    assert counts == {reason: {series: count} for reason, count in (
+        ("stop", 12), ("length", 2), ("abort", 0), ("error", 0), ("repetition", 0),
+    )}
+    assert _finish_counts(metrics.replace(b'finished_reason="error"', b'finished_reason="abort"')) is None
+    assert _finish_counts(metrics.replace(b'1.2e1', b'1.2')) is None
+    assert _response_finish_reason(b'{"choices":[{"finish_reason":"length"}]}') == "length"
+    assert _response_finish_reason(b'{"choices":[{"finish_reason":"tool_calls"}]}') is None
+
+
 def _continuous(samples, max_gap):
     assert all(load is not None for _, load in samples), "배출 조회 실패로 유효한 엔진 표본이 없습니다"
     assert all(0 < right[0] - left[0] <= max_gap for left, right in zip(samples, samples[1:])), (
         "엔진 표본 공백이 허용 간격을 넘었습니다"
     )
+
+
+def _inconclusive(detail):
+    pytest.skip(f"판정 불가(외부 호출) · {detail}")
+
+
+def _check_open_calls(samples, events):
+    opened = set()
+    marks = iter(events)
+    event = next(marks, None)
+    for at, load in samples:
+        while event is not None and event.at <= at:
+            if event.kind == "sent":
+                opened.add(event.call_id)
+            elif event.kind in {"body_end", "disconnect", "failed"}:
+                opened.discard(event.call_id)
+            event = next(marks, None)
+        if load is not None and load > len(opened):
+            _inconclusive(f"실행·대기 {load:g}건이 시험의 열린 호출 {len(opened)}건을 초과했습니다")
+
+
+def _check_finish_counts(start, end, expected):
+    if not start or not end or start.keys() != VLLM_FINISH_REASONS or end.keys() != VLLM_FINISH_REASONS:
+        _inconclusive("구간 시작·끝의 vLLM 종료 카운터를 동일한 사유별로 읽지 못했습니다")
+    for reason, initial in start.items():
+        final = end[reason]
+        if not initial or initial.keys() != final.keys() or any(final[key] < count for key, count in initial.items()):
+            _inconclusive("구간 중 vLLM 종료 카운터의 시계열이 바뀌거나 초기화되었습니다")
+        delta = sum(final.values()) - sum(initial.values())
+        if delta != expected[reason]:
+            _inconclusive(f"종료 사유 {reason} 증가분 {delta}건과 시험 종료 {expected[reason]}건이 다릅니다")
+
+
+def _has_bge_metrics(sample):
+    return bool(sample.process_start) and sample.decode_total is not None and sample.decode_total < BGE_DECODE_LIMIT
+
+
+def _bge_measurement(window, events, call_ids, gap):
+    if any(entry.probe != "llama-slots" for entry in window):
+        _inconclusive("BGE 경계에 /slots 표본이 필요합니다")
+    if any(not _has_bge_metrics(entry) for entry in window):
+        _inconclusive("BGE /metrics의 정확한 n_decode_total 정수 표본과 프로세스 시작 헤더가 필요합니다")
+    start, end = window[0], window[-1]
+    if any(entry.process_start != start.process_start for entry in window):
+        _inconclusive("구간 중 BGE 프로세스 시작 시각이 바뀌었습니다")
+    if any(right.decode_total < left.decode_total for left, right in zip(window, window[1:])):
+        _inconclusive("구간 중 BGE n_decode_total 카운터가 감소했습니다")
+
+    # 시험 입력이 decode 전에 중단되면 시험 밖 decode가 그 증가분을 대신 채울 수 있습니다.
+    sent_times = []
+    expected = 0
+    for call_id in call_ids:
+        items = [event for event in events if event.call_id == call_id]
+        marks = {event.kind: event for event in items}
+        sent, headers, ended = marks.get("sent"), marks.get("headers"), marks.get("body_end")
+        if (len(items) != 3 or sent is None or headers is None or ended is None or not sent.input_count
+                or not window[1].at < sent.at < headers.at < ended.at < window[-2].at or headers.status != 200):
+            _inconclusive("BGE 시험 입력 수와 정상 종료를 함께 확인할 수 없습니다")
+        sent_times.append(sent.at)
+        expected += sent.input_count
+
+    delta = end.decode_total - start.decode_total
+    if expected and not delta:
+        _inconclusive("BGE n_decode_total 증가가 없어 시험 입력의 도착을 입증할 수 없습니다")
+    if delta != expected:
+        _inconclusive(f"BGE n_decode_total 증가분 {delta}회와 시험 입력 {expected}개가 다릅니다")
+    _continuous([(entry.at, entry.decode_total) for entry in window], gap)
+    trace = {"samples": [(entry.at, entry.load) for entry in window]}
+    if sent_times:
+        sent = min(sent_times)
+        first = next(entry.at for entry in window if entry.decode_total > start.decode_total)
+        if first <= sent:
+            _inconclusive("BGE n_decode_total이 첫 시험 송신 이전에 증가했습니다")
+        # decode가 관측되기까지 걸린 시간을 사용해 실제 도착 시각을 보수적으로 평가합니다.
+        trace.update(sent=sent, first_decode_at=first, decode_upper_seconds=first - sent + gap)
+    return trace
+
+
+def _measurement_trace(timeline, endpoint, start, end, call_ids, gap, *, single_endpoint=True):
+    window = [sample for sample in timeline.samples if sample.endpoint == endpoint and start <= sample.at <= end]
+    samples = [(entry.at, entry.load) for entry in window]
+    if (len(window) < 4 or window[0].at != start or window[-1].at != end
+            or any(entry.load != 0 for entry in (*window[:2], *window[-2:]))):
+        _inconclusive("구간 양쪽의 연속 유휴 두 표본이 필요합니다")
+    events = [event for event in timeline.events if start <= event.at <= end]
+    if window[0].probe != "vllm-metrics":
+        return _bge_measurement(window, [event for event in events if event.endpoint == endpoint], call_ids, gap)
+
+    if single_endpoint and any(event.endpoint != endpoint for event in events):
+        _inconclusive("단일 엔진 측정 구간에 다른 엔진으로 향한 프록시 송신이 있습니다")
+    events = [event for event in events if event.endpoint == endpoint]
+    if any(event.call_id not in call_ids for event in events):
+        _inconclusive("시험 호출 ID에 속하지 않는 프록시 송신이 있습니다")
+    _check_open_calls(samples, events)
+
+    assert all(entry.probe == "vllm-metrics" for entry in window), "승인된 엔진 배출 조회 방식이 다릅니다"
+
+    expected = Counter()
+    for call_id in call_ids:
+        items = [event for event in events if event.call_id == call_id]
+        trace = _call_event_trace(items)
+        sent = trace.get("sent")
+        terminal = next((event for event in items if event.kind in {"body_end", "disconnect"}), None)
+        assert sent is not None and window[1].at < sent, "구간 시작 유휴 두 표본 뒤 시험 송신이 필요합니다"
+        assert terminal is not None and sent < terminal.at < window[-2].at, "구간 종료 유휴 두 표본 전 시험 종료가 필요합니다"
+        if terminal.kind == "disconnect":
+            expected["abort"] += 1
+        elif trace["header_status"] == 200 and terminal.finish_reason is not None:
+            expected[terminal.finish_reason] += 1
+        else:
+            _inconclusive("시험 호출의 정상 종료 사유를 확인하지 못했습니다")
+
+    _check_finish_counts(window[0].finish_counts, window[-1].finish_counts, expected)
+    _continuous(samples, gap)
+    if len(call_ids) == 1:
+        return {**_call_event_trace(events), "samples": samples}
+    return {"samples": samples}
 
 
 def _validate_headers(trace, max_gap):
@@ -272,12 +621,14 @@ def _restart(case):
     return restarted
 
 
-def _wait(observe, message, seconds=SETTLE_SECONDS, *, pause=0.05):
+def _wait(observe, message, seconds=SETTLE_SECONDS, *, pause=0.05, inconclusive=False):
     until = monotonic() + seconds
     while monotonic() < until:
         if evidence := observe():
             return evidence
         sleep(pause)
+    if inconclusive:
+        _inconclusive(message)
     pytest.fail(message, pytrace=False)
 
 
@@ -331,46 +682,59 @@ def _sample_rows(timeline, endpoint, since, expected):
     return [(entry.at, entry.load) for entry in samples]
 
 
-def _idle(timeline, endpoint, since, expected, gap):
-    samples = _sample_rows(timeline, endpoint, since, expected)
-    if len(samples) < 2 or samples[-2][1] != 0 or samples[-1][1] != 0:
-        return None
-    assert timeline.now - samples[-1][0] <= gap, "최근 배출 표본이 유실되었습니다"
-    assert 0 < samples[-1][0] - samples[-2][0] <= gap, "유휴 표본 사이의 간격이 허용 범위를 넘었습니다"
-    return samples[-1][0]
+def _measurement_boundary(snapshot, endpoint, after, probe, gap, *, start=False):
+    def observed():
+        timeline = snapshot()
+        samples = [entry for entry in timeline.samples if entry.endpoint == endpoint and entry.at > after]
+        if any(entry.probe != probe for entry in samples):
+            _inconclusive("측정에 필요한 엔진 조회 방식이 다릅니다")
+        if len(samples) < 2 or [entry.load for entry in samples[-2:]] != [0, 0]:
+            return None
+        first, last = samples[-2:]
+        if not (0 < last.at - first.at <= gap and timeline.now - last.at <= gap):
+            return None
+        boundary = first if start else last
+        if probe == "vllm-metrics" and not boundary.finish_counts:
+            _inconclusive("측정 경계의 vLLM 종료 카운터를 읽지 못했습니다")
+        if probe == "llama-slots" and not _has_bge_metrics(boundary):
+            _inconclusive("측정 경계의 BGE /metrics n_decode_total과 프로세스 시작 헤더를 읽지 못했습니다")
+        return timeline, boundary.at
+
+    return _wait(observed, "측정 경계에서 연속 유휴 두 표본을 읽지 못했습니다", inconclusive=True)
 
 
 def _call_trace(timeline, endpoint, call_id, since, *, single=True):
     events = [entry for entry in timeline.events if entry.at >= since]
-    if single:
-        assert all(entry.call_id == call_id and entry.endpoint == endpoint for entry in events), "격리 구간에 외부 송신이 있습니다"
-    items = [entry for entry in events if entry.call_id == call_id]
+    if single and any(entry.call_id != call_id or entry.endpoint != endpoint for entry in events):
+        _inconclusive("격리 구간에 시험 호출 ID와 일치하지 않는 프록시 송신이 있습니다")
+    items = [entry for entry in events if entry.call_id == call_id and entry.endpoint == endpoint]
+    return {**_call_event_trace(items), "samples": _sample_rows(timeline, endpoint, since, {"vllm-metrics"})}
+
+
+def _call_event_trace(items):
     kinds = [entry.kind for entry in items]
     assert len(set(kinds)) == len(kinds) and "failed" not in kinds, "같은 바인딩의 중복 송신 또는 프록시 오류입니다"
     result = {entry.kind: entry.at for entry in items}
     result["header_status"] = next((entry.status for entry in items if entry.kind == "headers"), None)
-    result["samples"] = _sample_rows(timeline, endpoint, since, {"vllm-metrics"})
     return result
 
 
 def _launching_busy(snapshot, endpoint, call_id, since):
-    trace = _call_trace(snapshot(), endpoint, call_id, since)
+    timeline = snapshot()
+    trace = _call_trace(timeline, endpoint, call_id, since)
+    events = [entry for entry in timeline.events if entry.at >= since and entry.call_id == call_id]
+    _check_open_calls(trace["samples"], events)
     sent = trace.get("sent")
     return sent is not None and any(at > sent and load is not None and load > 0 for at, load in trace["samples"])
 
 
 def _disconnect_trace(snapshot, endpoint, call_id, since, gap):
-    def observed():
-        timeline = snapshot()
-        trace = _call_trace(timeline, endpoint, call_id, since)
-        disconnect = trace.get("disconnect")
-        if disconnect is not None and len([at for at, _ in trace["samples"] if at >= disconnect]) >= 2:
-            # 연속 유휴가 관측될 때까지 동일 프로세스의 표본을 사용합니다.
-            if [load for _, load in trace["samples"][-2:]] == [0, 0]:
-                return timeline, trace
-        return None
-
-    timeline, trace = _wait(observed, "연결 종료 후 같은 계측기의 연속 유휴 표본이 없습니다")
+    disconnect = _wait(
+        lambda: _call_trace(snapshot(), endpoint, call_id, since).get("disconnect"),
+        "독립 계측기의 수신기 연결 종료 시각이 없습니다",
+    )
+    timeline, end = _measurement_boundary(snapshot, endpoint, disconnect, "vllm-metrics", gap)
+    trace = _measurement_trace(timeline, endpoint, since, end, {call_id}, gap)
     return timeline, trace, _validate_disconnect(trace, gap)
 
 
@@ -382,22 +746,17 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
     upper_bounds = []
     with _recorder(case) as (snapshot, interval), models.connect() as (client, _):
         for prompt in case.header_prompts:
-            since = snapshot().now
-            _wait(lambda: _idle(snapshot(), profile.endpoint, since, {"vllm-metrics"}, gap), "시작 전 유휴가 두 번 필요합니다")
+            _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
             path, payload, _ = profile.prepare({"text": prompt})
             call = models.call(profile, path, payload)
             _, proof = models.infer(client, call, profile.timeout_seconds)
             assert proof["body"]["outcome"] == "completed" and proof["body"]["upstream_status"] == 200
-            _wait(
+            body_end = _wait(
                 lambda: _call_trace(snapshot(), profile.endpoint, call.binding["call_id"], since).get("body_end"),
                 "독립 계측기의 응답 본문 종료 시각이 없습니다",
             )
-            timeline = snapshot()
-            _wait(
-                lambda: _idle(snapshot(), profile.endpoint, timeline.now, {"vllm-metrics"}, gap),
-                "헤더·본문 종료 뒤 표본이 이어지지 않았습니다",
-            )
-            trace = _call_trace(snapshot(), profile.endpoint, call.binding["call_id"], since)
+            timeline, end = _measurement_boundary(snapshot, profile.endpoint, body_end, "vllm-metrics", gap)
+            trace = _measurement_trace(timeline, profile.endpoint, since, end, {call.binding["call_id"]}, gap)
             first_busy, upper = _validate_headers(trace, gap)
             upper_bounds.append(upper)
             record_property("header_timing", {
@@ -407,15 +766,8 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
         assert interval >= max(upper_bounds), "배출 주기 D가 지표에 잡히지 않은 전처리 구간의 상한보다 짧습니다"
         record_property("preprocessing_upper_seconds", max(upper_bounds))
         record_property("drain_interval_seconds", interval)
-        bge_since = snapshot().now
-        _wait(lambda: _idle(snapshot(), embedding.endpoint, bge_since, {"llama-metrics", "llama-slots"}, gap),
-              "BGE Bearer 배출 조회에서 유휴 지표·슬롯 표본을 확인하지 못했습니다")
-        record_property("bge_probe", next(
-            sample.probe for sample in snapshot().samples if sample.endpoint == embedding.endpoint and sample.at >= bge_since
-        ))
 
-        since = snapshot().now
-        _wait(lambda: _idle(snapshot(), profile.endpoint, since, {"vllm-metrics"}, gap), "분리 시험 전 유휴가 필요합니다")
+        _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
         path, payload, _ = profile.prepare({"text": case.disconnect_prompt})
         call = models.call(profile, path, payload)
         call_id = call.binding["call_id"]
@@ -433,6 +785,13 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
         other = LiveModels(restarted, directory)
         with other.connect() as (reopened, _):
             _pool_drained(other, reopened, call, restarted.control_token_file)
+
+        begin, bge_since = _measurement_boundary(
+            snapshot, embedding.endpoint, snapshot().now, "llama-slots", gap, start=True,
+        )
+        timeline, bge_end = _measurement_boundary(snapshot, embedding.endpoint, begin.now, "llama-slots", gap)
+        record_property("bge_probe", "llama-slots + llama-metrics")
+        _measurement_trace(timeline, embedding.endpoint, bge_since, bge_end, set(), gap)
 
 
 @contextmanager
@@ -536,7 +895,7 @@ def _require_drained_window(timeline, trace, proof, interval):
 def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds(drain_run, record_property):
     case, directory = drain_run.case, drain_run.directory
     models = LiveModels(case, directory)
-    profile = models.profile("classification")
+    profile, embedding = models.profile("classification"), models.profile("query_embedding")
     gap = case.recorder.max_poll_gap_seconds
     _pvc(case)
     verify_pod(case, case.egress)
@@ -552,8 +911,7 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
         group = _group(db, case.group)
         assert baseline["pending"] == 0 and group == {"generation": baseline["generation"], "fencing": False}
         with models.connect() as (client, _):
-            since = snapshot().now
-            _wait(lambda: _idle(snapshot(), profile.endpoint, since, {"vllm-metrics"}, gap), "접수 전 엔진 유휴가 필요합니다")
+            _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
             lost_job = _submit(case, directory, broker, case.interrupted_query)
             sent = _wait(lambda: _pending_call(db, lost_job, case.group), "접수 Job의 실제 모델 집행을 확인하지 못했습니다")
             lost = _receiver_call(models, sent)
@@ -621,7 +979,13 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
             ).fetchone()
             assert reservation is not None
 
-            next_since = snapshot().now
+            probes = {profile.endpoint: "vllm-metrics", embedding.endpoint: "llama-slots"}
+            next_boundary = snapshot().now
+            next_starts = {
+                endpoint: _measurement_boundary(snapshot, endpoint, next_boundary, probe, gap, start=True)[1]
+                for endpoint, probe in probes.items()
+            }
+            next_since = min(next_starts.values())
             next_job = _submit(case, directory, broker, case.following_query)
             assert next_job != lost_job
             _wait(lambda: _recorded_job(db, next_job), "실제 후속 Job 결과가 저장되지 않았습니다")
@@ -632,15 +996,35 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
             verify_proof(models.group.controller_key, following["receipt"], {
                 **_binding(following), "kind": "terminal", "sealed": True, "state": "ended", "outcome": "completed",
             })
+            following_rows = db.execute(
+                "SELECT call_id, endpoint, consumed_at FROM broker.model_call WHERE job_id = %s", (next_job,),
+            ).fetchall()
+            following_ids = {str(row["call_id"]) for row in following_rows}
+            active_endpoints = {row["endpoint"] for row in following_rows if row["consumed_at"] is not None}
+            if active_endpoints - probes.keys():
+                _inconclusive("후속 Job이 사전 측정 경계를 확보하지 않은 엔진을 사용했습니다")
+            after_job = snapshot().now
+            for endpoint, probe in probes.items():
+                if endpoint in active_endpoints or probe == "llama-slots":
+                    endpoint_ids = {str(row["call_id"]) for row in following_rows
+                                    if row["endpoint"] == endpoint and row["consumed_at"] is not None}
+                    final_timeline, end = _measurement_boundary(snapshot, endpoint, after_job, probe, gap)
+                    if any(event.call_id not in following_ids and event.endpoint != embedding.endpoint
+                           for event in final_timeline.events
+                           if next_since <= event.at <= end):
+                        _inconclusive("별도 Job 확인 구간에 시험 밖 프록시 송신이 있습니다")
+                    measured = _measurement_trace(
+                        final_timeline, endpoint, next_starts[endpoint], end, endpoint_ids, gap, single_endpoint=False,
+                    )
+                    if "first_decode_at" in measured:
+                        record_property("bge_decode_timing", {
+                            "sent": measured["sent"],
+                            "first_decode_at": measured["first_decode_at"],
+                            "decode_upper_seconds": measured["decode_upper_seconds"],
+                        })
             final_timeline = snapshot()
             next_trace = _call_trace(final_timeline, following["endpoint"], new_call, next_since, single=False)
             assert next_trace["header_status"] == 200 and "body_end" in next_trace
-            following_ids = {str(row["call_id"]) for row in db.execute(
-                "SELECT call_id FROM broker.model_call WHERE job_id = %s", (next_job,),
-            ).fetchall()}
-            assert all(event.call_id in following_ids for event in final_timeline.events if event.at >= next_since), (
-                "별도 Job 확인 구간에 외부 송신이 있습니다"
-            )
             assert [event.kind for event in final_timeline.events if event.call_id == call_id].count("sent") == 1
             final_ledger = _ledger(restarted, call_id, new_call)
             assert final_ledger["calls"][call_id] == [[attempt, proof]]
