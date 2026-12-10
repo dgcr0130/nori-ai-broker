@@ -226,6 +226,7 @@ class RoutingPolicy(Configuration):
 class RuntimeConfig(Configuration):
     revision: Name
     registration_revision: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    """서명 기록용 라벨이며 권한·등록 판정에 쓰지 않습니다."""
     running: SlotCount
     waiting: SlotCount
     systems: dict[Name, SystemLimits]

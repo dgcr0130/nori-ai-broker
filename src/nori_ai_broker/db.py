@@ -12,7 +12,8 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from .registration import RegistrationRevision
 
 DATABASE_ERRORS = (psycopg.Error, PoolTimeout)
-SCHEMA_VERSION = "0006_answers"
+SCHEMA_VERSION = "0007_system_revision"
+LOGGER = logging.getLogger(__name__)
 APP_ROLE = "nori_broker_app"
 MIGRATOR_ROLE = "nori_broker_migrator"
 GATEWAY_DATABASE = "nori_ai_gateway"
@@ -133,21 +134,28 @@ async def database_ready(pool: BrokerPool, role: str = APP_ROLE) -> bool:
         return False
 
 
-async def ensure_revision(pool: AsyncConnectionPool, registration: RegistrationRevision) -> None:
-    async with pool.connection() as connection, connection.transaction():
-        await connection.execute(
+async def ensure_system_revisions(db_or_pool, registration: RegistrationRevision) -> frozenset[str]:
+    if isinstance(db_or_pool, AsyncConnectionPool):
+        async with db_or_pool.connection() as db, db.transaction():
+            return await ensure_system_revisions(db, registration)
+    trusted = set()
+    for system_id, system in sorted(registration.systems.items()):
+        await db_or_pool.execute(
             """
-            INSERT INTO broker.registration_revision (revision, fingerprint)
-            VALUES (%s, %s) ON CONFLICT (revision) DO NOTHING
+            INSERT INTO broker.system_revision (system_id, revision, fingerprint)
+            VALUES (%s, %s, %s) ON CONFLICT (system_id, revision) DO NOTHING
             """,
-            (registration.revision, registration.fingerprint),
+            (system_id, system.revision, system.fingerprint),
         )
-        row = await (await connection.execute(
-            "SELECT fingerprint FROM broker.registration_revision WHERE revision = %s",
-            (registration.revision,),
+        row = await (await db_or_pool.execute(
+            "SELECT fingerprint FROM broker.system_revision WHERE system_id = %s AND revision = %s",
+            (system_id, system.revision),
         )).fetchone()
-        if row["fingerprint"] != registration.fingerprint:
-            raise ValueError("같은 등록 revision의 설정이 변경되었습니다")
+        if row["fingerprint"] == system.fingerprint:
+            trusted.add(system_id)
+        else:
+            LOGGER.error("system=%s reason=FINGERPRINT_MISMATCH", system_id)
+    return frozenset(trusted)
 
 
 async def write_audit(

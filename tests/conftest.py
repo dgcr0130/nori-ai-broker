@@ -21,7 +21,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from nori_ai_broker.api import create_app
-from nori_ai_broker.json_codec import encode_base64url
+from nori_ai_broker.json_codec import encode_base64url, read_json
 from nori_ai_broker.registration import HostRegistration, RegistrationRevision, ToolContract, _workflow
 
 
@@ -92,11 +92,11 @@ def registration_files(tmp_path, signers):
         (tmp_path / f"{system}.jwks").write_text(json.dumps(signer.jwks()), "utf-8")
         configs[system] = {
             "issuer": signer.issuer, "serviceTokenSha256File": f"{system}.hash",
-            "actorJwksFile": f"{system}.jwks", "reviewPermission": "AI_REVIEW",
+            "actorJwksFile": f"{system}.jwks", "revision": "test-" + secrets.token_hex(8),
             "queueLimit": 10, "admissionEnabled": True,
         }
     path = tmp_path / "registration.json"
-    raw = {"revision": "test-" + secrets.token_hex(8), "queueLimit": 10, "systems": configs}
+    raw = {"queueLimit": 10, "systems": configs}
     path.write_text(json.dumps(raw), "utf-8")
     return path, raw
 
@@ -105,6 +105,19 @@ def registration_files(tmp_path, signers):
 def registration(registration_files):
     path, _ = registration_files
     return RegistrationRevision.from_file(path)
+
+
+@pytest.fixture
+def two_system_registration(registration_files, signers):
+    def build(tmp_path, *, b_change=None):
+        path, raw = registration_files
+        if b_change:
+            b_change(raw["systems"][signers[1].system])
+            raw["systems"][signers[1].system]["revision"] += "-b"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return RegistrationRevision.from_file(path)
+
+    return build
 
 
 class TestDatabase(NamedTuple):
@@ -124,9 +137,14 @@ def database():
     with psycopg.connect(migrator, autocommit=True, row_factory=dict_row, connect_timeout=8) as db:
         identity = db.execute("SELECT current_database() AS db, current_user AS role").fetchone()
         assert identity == {"db": "nori_ai_broker", "role": "nori_broker_migrator"}
-        db.execute("UPDATE broker.admission_gate SET runtime_revision = NULL")
-        db.execute("""
-            TRUNCATE broker.admission, broker.audit_event, broker.registration_revision,
+        reset_test_database(db)
+        yield TestDatabase(app, db)
+
+
+def reset_test_database(db):
+    db.execute("UPDATE broker.admission_gate SET runtime_revision = NULL")
+    db.execute("""
+            TRUNCATE broker.admission, broker.audit_event, broker.registration_revision, broker.system_revision,
                 broker.conversation, broker.message, broker.job, broker.reservation, broker.job_event,
                 broker.runtime_change, broker.runtime_revocation, broker.model_group, broker.model_identity,
                 broker.model_fence, broker.scheduler_turn, broker.job_stage, broker.model_call, broker.host_query,
@@ -137,8 +155,7 @@ def database():
                 broker.answer_review, broker.answer_review_artifact
             RESTART IDENTITY
         """)
-        db.execute('DELETE FROM broker.runtime_revision')
-        yield TestDatabase(app, db)
+    db.execute("DELETE FROM broker.runtime_revision")
 
 
 @pytest.fixture
@@ -536,7 +553,7 @@ class ModelReceiver:
                     profile.update(input_tokens=8192, evidence_tokens=7000, context_tokens=8320)
                 profiles[f"{name}-{role}"] = profile
         return {
-            "revision": "phase2-" + secrets.token_hex(6), "registration_revision": registration.revision,
+            "revision": "phase2-" + secrets.token_hex(6), "registration_revision": "signed-test-label",
             "running": n, "waiting": q,
             "groups": groups, "pools": pools, "endpoints": endpoints, "profiles": profiles,
             "routing": {"method": "estimated_completion" if estimated else "utilization", "minimum_samples": 2},
@@ -568,9 +585,10 @@ def activate(receiver, registration):
     from nori_ai_broker.runtime import activate_runtime
 
     async def apply(config, evidence=None):
-        async with open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool:
+        async with (open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool,
+                    httpx.AsyncClient(trust_env=False) as http):
             return await activate_runtime(
-                pool, config, receiver.evidence(config) if evidence is None else evidence, registration,
+                pool, http, config, receiver.evidence(config) if evidence is None else evidence, registration,
             )
 
     return apply
@@ -633,32 +651,24 @@ def model_invocations(monkeypatch):
 
 
 CONFIG_ROOT = Path(__file__).resolve().parents[1] / "config" / "systems"
-HEADER_TOOLS = {
-    tool: ToolContract("resource:string,from:instant,to:instant", "observedAt:instant,summary:string",
-                       frozenset([permission]), True)
-    for tool, permission in (("demo.comm.events", "DEMO_READ"), ("demo.dlq.entries", "DEMO_INCIDENT_READ"))
-}
-TC_TOOLS = {
-    name: ToolContract(arguments, values, frozenset(permissions), True)
-    for name, arguments, values, permissions in (
-        ("tc.eqp.getConnectionState", "eqp:string",
-         "eqpId:string,observationStatus:string,runtimeState.connectionState:string", ["EQP_READ"]),
-        ("tc.eqp.getOperationalSnapshot", "eqp:string",
-         "activeWorks:strings,lotStatus:string,runtimeState.connectionState:string,runtimeState.eqpState:string", ["EQP_READ"]),
-        ("tc.eqp.readRegistration", "eqp:string", "eqpIp:string,eqpPort:integer", ["EQP_READ"]),
-        ("tc.model.read", "eqp:string", "modelName:string,row.mesMsgName:string,row.secsMsgName:string,row.socketMsgName:string", ["MODEL_READ"]),
-        ("tc.auth.myPermissions", "self.v1", "observedAt:instant,permissionCodes:strings", []),
-        ("tc.model.flows", "eqp:string", "identity.messageName:string,identity.workflowName:string", ["EQP_READ", "MODEL_READ"]),
-        ("tc.commLogs.search", "eqp:string,from:instant,to:instant", "direction:string,messageName:string,occurredAt:instant", ["COMM_LOG_READ"]),
-        ("tc.dlq.list", "eqp:string,from:instant,to:instant", "entry.occurredAt:instant,entry.reasonCode:string,entry.stage:string,source:string", ["DLQ_READ"]),
-        ("document.user", "document.user.v1", "permission.v1", ["AI_DOC_READ"]),
-    )
-}
+CONTRACT_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "protocol-v2"
+
+
+def _fixture_tools(name):
+    payload = read_json((CONTRACT_FIXTURES / name).read_bytes())
+    return {
+        tool["toolId"]: ToolContract(tool["inputSchema"], tool["outputSchema"], frozenset(tool["requiredPermissions"]))
+        for tool in payload["tools"]
+    }
+
+
+HEADER_TOOLS = _fixture_tools("contract-header.json")
+TC_TOOLS = _fixture_tools("contract-tc.json")
 
 
 def workflow(name):
     tools = TC_TOOLS if name == "tc" else HEADER_TOOLS
-    return _workflow(CONFIG_ROOT / f"{name}.yaml", HostRegistration("", "", "", "", 8, tools))[0]
+    return _workflow(CONFIG_ROOT / f"{name}.yaml", HostRegistration("", "", "", "", "", 8, "", tools))[0]
 
 
 def span(question, excerpt, start=0):

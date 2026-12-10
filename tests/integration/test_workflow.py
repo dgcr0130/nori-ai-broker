@@ -4,6 +4,7 @@ from hashlib import sha256
 from time import time
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import httpx
 import pytest
 
 from nori_ai_broker import execution as workflow_execution
@@ -18,7 +19,7 @@ from nori_ai_broker.runtime import activate_runtime
 from nori_ai_broker.worker import claim_job
 from nori_ai_broker.workflow import build_graph
 
-from conftest import CONFIG_ROOT, HEADER_TOOLS, TC_TOOLS, classification, explicit, need, target_ref
+from conftest import CONFIG_ROOT, HEADER_TOOLS, TC_TOOLS, classification, explicit, need, target_ref, workflow as registered_workflow
 from test_host_protocol1 import current_headers, run_host
 from test_job_capacity import execution
 from test_model_routing import run_job
@@ -29,19 +30,17 @@ pytestmark = pytest.mark.postgres
 
 def hosted(registration_files, signer, host, name):
     path, config = registration_files
-    token = path.parent / "protected-host-token"
+    token = path.parent / f"{signer.system}-protected-host-token"
     token.write_text(host.token, encoding="utf-8")
     tools = TC_TOOLS if name == "tc" else HEADER_TOOLS
+    digest = host.publish_contract(signer.system, tools)
     config["systems"][signer.system].update({
         "workflowFile": str(CONFIG_ROOT / f"{name}.yaml"),
         "host": {"queryUrl": host.url + "/internal/ai/v1/query",
                  "accessDecisionUrl": host.url + "/internal/ai/v1/access-decisions",
+                 "contractUrl": host.url + "/internal/ai/v1/contract",
                  "serviceTokenFile": str(token), "credentialRef": "protected-host",
-                 "maxConcurrent": 8, "tools": {
-                     name: {"inputSchema": contract.input_schema, "outputSchema": contract.output_schema,
-                            "requiredPermissions": sorted(contract.required_permissions), "enabled": contract.enabled}
-                     for name, contract in tools.items()},
-                 },
+                 "maxConcurrent": 8, "contractDigest": digest},
     })
     path.write_text(json.dumps(config), encoding="utf-8")
     return RegistrationRevision.from_file(path)
@@ -57,8 +56,9 @@ def runtime(receiver, registration):
 
 async def activate_workflow(receiver, registration, *, config=None):
     config = config or runtime(receiver, registration)
-    async with open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool:
-        return await activate_runtime(pool, config, receiver.evidence(config), registration)
+    async with (open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool,
+                httpx.AsyncClient(trust_env=False) as http):
+        return await activate_runtime(pool, http, config, receiver.evidence(config), registration)
 
 
 def submit(api, signer, body, permissions, *, key=None, conversation=None):
@@ -138,7 +138,7 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
         registration = hosted(registration_files, signer, host, "tc")
         config = runtime(receiver, registration)
         profile = ModelProfile.model_validate(config["profiles"]["a-classification"])
-        workflow = registration.systems[signer.system].workflow
+        workflow = registered_workflow("tc")
         base = json.loads(classify(reply, workflow, [], [], lambda _: True)[0]["text"])
 
         def bound(*history):
@@ -313,7 +313,7 @@ def test_revoked_request_reference_prepared_before_dispatch_cannot_enter_model(
             store = api.app.state.jobs
             submit(api, signer, {"query": "그 설비 연결 상태", "resourceRefs": [{"type": "EQP", "ref": "ETC_001"}]}, permissions)
             job = api.run(claim_job(store, uuid4()))
-            workflow = registration.systems[signer.system].workflow
+            workflow = registered_workflow("tc")
             assert api.run(prepare_classification(store, job, workflow))
             assert stage(database, job["id"], "workflow.prepare")["result"]["references"]["r1"]["value"] == "ETC_001"
             host.denied_fields.add((None, None))

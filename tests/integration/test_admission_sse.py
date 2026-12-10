@@ -13,7 +13,7 @@ from uuid import UUID
 import psycopg
 import pytest
 
-from nori_ai_broker.jobs import Outcome, append_event
+from nori_ai_broker.jobs import CommitResult, Outcome, append_event
 
 pytestmark = pytest.mark.postgres
 QUESTION = "설비 통신 기록을 보여 주세요"
@@ -231,14 +231,14 @@ def test_termination_is_fenced_by_attempt_and_commit_and_replayed(launch, broker
         }, assistant_text="시험 결과",
     )
     jobs = broker.app.state.jobs
-    assert not broker.run(jobs.commit_outcome(job, 2, outcome))
+    assert broker.run(jobs.commit_outcome(job, 2, outcome)) is CommitResult.STALE
     with fail_audit("JOB_TERMINAL"), pytest.raises(psycopg.Error):
         broker.run(jobs.commit_outcome(job, 1, outcome))
     assert db.execute("SELECT status, result FROM broker.job").fetchone() == {"status": "RUNNING", "result": None}
     assert count(db, "message") == 1 and count(db, "job_event") == 2
     assert db.execute("SELECT released_at FROM broker.reservation").fetchone()["released_at"] is None
-    assert broker.run(jobs.commit_outcome(job, 1, outcome))
-    assert not broker.run(jobs.commit_outcome(job, 1, outcome))
+    assert broker.run(jobs.commit_outcome(job, 1, outcome)) is CommitResult.COMMITTED
+    assert broker.run(jobs.commit_outcome(job, 1, outcome)) is CommitResult.STALE
     assert count(db, "message") == 2 and count(db, "job_event") == 3
     assert db.execute("SELECT released_at FROM broker.reservation").fetchone()["released_at"] is not None
     with launch() as reader:
@@ -360,10 +360,11 @@ def test_simultaneous_cancel_and_outcome_choose_one_terminal_commit(broker, sign
     current = broker.client.get(route, headers=signer.headers()).json()
     assert count(db, "job_event") == 3
     assert db.execute("SELECT released_at FROM broker.reservation").fetchone()["released_at"] is not None
-    if committed:
+    if committed is CommitResult.COMMITTED:
         assert current["jobStatus"] == "SUCCEEDED" and cancelled.status_code == 404
         assert count(db, "message") == 2
     else:
+        assert committed is CommitResult.STALE
         assert current["jobStatus"] == "CANCELLED" and cancelled.status_code == 204
         assert current["result"] is None and count(db, "message") == 1
 

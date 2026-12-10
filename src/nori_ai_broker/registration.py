@@ -1,3 +1,4 @@
+import logging
 import re
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -16,6 +17,10 @@ SYSTEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 PERMISSION = re.compile(r"[A-Z0-9_]{1,64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 PRIVATE_KEY_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
+REVISION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+MAX_WORKFLOW_BYTES = 64 * 1024
+HOST_TOKEN = re.compile(r"[!-~]{16,4096}")
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -23,7 +28,6 @@ class ToolContract:
     input_schema: str
     output_schema: str
     required_permissions: frozenset[str]
-    enabled: bool
 
     def digest(self, tool_id: str) -> str:
         wire = "\n".join((tool_id, self.input_schema, self.output_schema, ",".join(sorted(self.required_permissions))))
@@ -34,9 +38,11 @@ class ToolContract:
 class HostRegistration:
     query_url: str
     access_url: str
+    contract_url: str
     credential_ref: str
     token: str = field(repr=False)
     max_concurrent: int
+    contract_digest: str
     tools: Mapping[str, ToolContract]
 
 @dataclass(frozen=True)
@@ -145,9 +151,9 @@ def _mapping(loader, node):
 _UniqueYaml.add_constructor("tag:yaml.org,2002:map", _mapping)
 
 
-def _workflow(path: Path, host: HostRegistration | None):
-    data = path.read_bytes()
-    if len(data) > 64 * 1024:
+def _workflow(path: Path | bytes, host: HostRegistration | None):
+    data = path.read_bytes() if isinstance(path, Path) else path
+    if len(data) > MAX_WORKFLOW_BYTES:
         raise ValueError
     raw = yaml.load(data.decode("utf-8"), Loader=_UniqueYaml)
     _keys(raw, "timezone limits comparison identifiers intents contrasts")
@@ -218,7 +224,7 @@ def _workflow(path: Path, host: HostRegistration | None):
             _keys(grant, "tool resource")
             tool_id, resource = grant["tool"], grant["resource"]
             policy = host.tools.get(tool_id)
-            if (not policy or not policy.enabled or policy.required_permissions != {code}
+            if (not policy or policy.required_permissions != {code}
                     or not isinstance(resource, str) or not 0 < len(resource) <= 256
                     or any(ord(char) < 32 or ord(char) == 127 for char in resource)):
                 raise ValueError
@@ -324,20 +330,29 @@ class SystemRegistration:
     issuer: str
     token_digest: bytes = field(repr=False)
     actor_keys: Mapping[str, ec.EllipticCurvePublicKey | None] = field(repr=False)
-    review_permission: str
     queue_limit: int
     admission_enabled: bool
+    revision: str
+    fingerprint: str
     host: HostRegistration | None = None
-    workflow: WorkflowRegistration | None = None
-    document_sources: tuple = ()
+    workflow_file: Path | None = None
+    workflow_sha256: str | None = None
+    workflow_bytes: bytes | None = field(default=None, repr=False)
+    document_entries: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
 class RegistrationRevision:
-    revision: str
-    fingerprint: str
     queue_limit: int
     systems: Mapping[str, SystemRegistration]
+    invalid: frozenset[str] = frozenset()
+
+    def restricted(self, system_ids: frozenset[str]) -> "RegistrationRevision":
+        return RegistrationRevision(
+            self.queue_limit,
+            MappingProxyType({key: value for key, value in self.systems.items() if key in system_ids}),
+            self.invalid | (self.systems.keys() - system_ids),
+        )
 
     @classmethod
     def from_file(cls, path: Path) -> "RegistrationRevision":
@@ -349,113 +364,123 @@ class RegistrationRevision:
     @classmethod
     def _load(cls, path: Path) -> "RegistrationRevision":
         raw = read_json(path.read_bytes())
-        if not isinstance(raw, dict) or raw.keys() != {"revision", "queueLimit", "systems"}:
-            raise ValueError
-        revision = raw["revision"]
-        if not isinstance(revision, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", revision):
+        if not isinstance(raw, dict) or raw.keys() != {"queueLimit", "systems"}:
             raise ValueError
         queue_limit = _queue_limit(raw["queueLimit"])
         if not isinstance(raw["systems"], dict):
             raise ValueError
 
+        from .knowledge.source import source_path
+
         systems = {}
-        fingerprints = {}
-        digests = set()
-        host_digests = set()
+        invalid = set()
+        tokens = set()
         document_prefixes = {}
         for system_id, config in raw["systems"].items():
-            if not SYSTEM_ID.fullmatch(system_id) or not isinstance(config, dict):
+            if not SYSTEM_ID.fullmatch(system_id):
                 raise ValueError
-            if config.keys() - {"host", "workflowFile", "documentSources"} != {
-                "issuer", "serviceTokenSha256File", "actorJwksFile",
-                "reviewPermission", "queueLimit", "admissionEnabled",
-            }:
+            if not isinstance(config, dict):
+                LOGGER.error("system=%s reason=REGISTRATION_INVALID", system_id)
+                invalid.add(system_id)
+                continue
+            host_config = config.get("host")
+            token_path = host_config.get("serviceTokenFile") if isinstance(host_config, dict) else None
+            host_token = _read_credential(path.parent, token_path, HOST_TOKEN)
+            inbound_digest = _read_credential(path.parent, config.get("serviceTokenSha256File"), SHA256)
+            host_digest = sha256(host_token.encode()).hexdigest() if host_token is not None else None
+            digests = [digest for digest in (inbound_digest, host_digest) if digest is not None]
+            if len(set(digests)) != len(digests) or tokens.intersection(digests):
                 raise ValueError
-            issuer, review = config["issuer"], config["reviewPermission"]
-            enabled = config["admissionEnabled"]
-            if not isinstance(issuer, str) or not issuer.strip():
-                raise ValueError
-            if not isinstance(review, str) or not PERMISSION.fullmatch(review):
-                raise ValueError
-            if type(enabled) is not bool:
-                raise ValueError
-            digest = (path.parent / config["serviceTokenSha256File"]).read_text("utf-8").strip()
-            if not SHA256.fullmatch(digest) or digest in digests:
-                raise ValueError
-            digests.add(digest)
-            jwks = read_json((path.parent / config["actorJwksFile"]).read_bytes())
-            keys = _actor_keys(jwks)
-            system_queue = _queue_limit(config["queueLimit"])
-            host = _host(config["host"], path.parent) if "host" in config else None
-            workflow, workflow_digest = _workflow(path.parent / config["workflowFile"], host) if "workflowFile" in config else (None, None)
-            from .knowledge.source import parse_sources
-
-            sources = parse_sources(system_id, config.get("documentSources", []), host)
-            for source in sources:
-                prefixes = document_prefixes.setdefault(source.bucket, [])
-                if any(source.prefix.startswith(prefix) or prefix.startswith(source.prefix) for prefix in prefixes):
-                    raise ValueError("같은 버킷의 문서 원천 경로가 겹칩니다")
-                prefixes.append(source.prefix)
-            systems[system_id] = SystemRegistration(
-                system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), review, system_queue, enabled, host, workflow, sources,
-            )
-            fingerprints[system_id] = [issuer, digest, jwks, review, system_queue, enabled]
-            if sources:
-                fingerprints[system_id].append([source.stored() for source in sources])
-            if workflow_digest:
-                fingerprints[system_id].append(workflow_digest)
-            if host:
-                host_digest = sha256(host.token.encode()).hexdigest()
-                if host_digest in host_digests:
-                    raise ValueError
-                host_digests.add(host_digest)
-                fingerprints[system_id].append([
-                    host.query_url, host.access_url, host.credential_ref, host_digest,
-                    host.max_concurrent, {
-                        tool_id: [tool.digest(tool_id), tool.enabled] for tool_id, tool in host.tools.items()
-                    },
-                ])
-
-        if digests & host_digests:
-            raise ValueError
-        fingerprint = sha256(canonical_json([queue_limit, fingerprints])).hexdigest()
-        return cls(revision, fingerprint, queue_limit, MappingProxyType(systems))
+            tokens.update(digests)
+            entries = config.get("documentSources", [])
+            for source in entries if isinstance(entries, list) else ():
+                location = source_path(source)
+                if location is None:
+                    continue
+                bucket, prefix = location
+                prefixes = document_prefixes.setdefault(bucket, [])
+                if any(owner != system_id and (prefix.startswith(other) or other.startswith(prefix))
+                       for owner, other in prefixes):
+                    raise ValueError("같은 버킷의 시스템 간 문서 원천 경로가 겹칩니다")
+                prefixes.append((system_id, prefix))
+            try:
+                system = _system(system_id, config, path.parent, inbound_digest, host_token, host_digest)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, re.error):
+                LOGGER.error("system=%s reason=REGISTRATION_INVALID", system_id)
+                invalid.add(system_id)
+                continue
+            systems[system_id] = system
+        return cls(queue_limit, MappingProxyType(systems), frozenset(invalid))
 
 
-def _host(config: object, parent: Path) -> HostRegistration:
-    if not isinstance(config, dict) or config.keys() != {
-        "queryUrl", "accessDecisionUrl", "credentialRef", "serviceTokenFile", "maxConcurrent", "tools",
+def _read_credential(parent, filename, pattern):
+    if not isinstance(filename, str):
+        return None
+    try:
+        value = (parent / filename).read_text("utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    return value if pattern.fullmatch(value) else None
+
+
+def _system(system_id, config, parent, digest, host_token, host_digest):
+    if digest is None or config.keys() - {"host", "workflowFile", "documentSources"} != {
+        "revision", "issuer", "serviceTokenSha256File", "actorJwksFile", "queueLimit", "admissionEnabled",
     }:
         raise ValueError
-    token = (parent / config["serviceTokenFile"]).read_text("utf-8").strip()
-    if not re.fullmatch(r"[!-~]{16,4096}", token):
+    revision, issuer, enabled = config["revision"], config["issuer"], config["admissionEnabled"]
+    if (not isinstance(revision, str) or not REVISION.fullmatch(revision)
+            or not isinstance(issuer, str) or not issuer.strip() or type(enabled) is not bool):
+        raise ValueError
+    jwks = read_json((parent / config["actorJwksFile"]).read_bytes())
+    keys = _actor_keys(jwks)
+    system_queue = _queue_limit(config["queueLimit"])
+    host = _host(config["host"], host_token) if "host" in config else None
+    entries = config.get("documentSources", [])
+    if not isinstance(entries, list):
+        raise ValueError
+    sources = tuple(MappingProxyType(item) if isinstance(item, dict) else item for item in entries)
+    workflow_file = parent / config["workflowFile"] if "workflowFile" in config else None
+    if workflow_file is not None:
+        with workflow_file.open("rb") as stream:
+            workflow_bytes = stream.read(MAX_WORKFLOW_BYTES + 1)
+        if len(workflow_bytes) > MAX_WORKFLOW_BYTES:
+            raise ValueError
+    else:
+        workflow_bytes = None
+    workflow_digest = sha256(workflow_bytes).hexdigest() if workflow_bytes is not None else None
+    fingerprint = sha256(canonical_json({
+        "issuer": issuer, "serviceTokenSha256": digest, "actorJwks": jwks,
+        "queueLimit": system_queue, "admissionEnabled": enabled, "documentSources": entries,
+        "workflowSha256": workflow_digest, "host": None if host is None else {
+            "queryUrl": host.query_url, "accessDecisionUrl": host.access_url, "contractUrl": host.contract_url,
+            "credentialRef": host.credential_ref, "serviceTokenSha256": host_digest,
+            "maxConcurrent": host.max_concurrent, "contractDigest": host.contract_digest,
+        },
+    })).hexdigest()
+    return SystemRegistration(
+        system_id, issuer, bytes.fromhex(digest), MappingProxyType(keys), system_queue, enabled,
+        revision, fingerprint, host, workflow_file, workflow_digest, workflow_bytes, sources,
+    )
+
+
+def _host(config: object, token: str | None) -> HostRegistration:
+    if token is None or not isinstance(config, dict) or config.keys() != {
+        "queryUrl", "accessDecisionUrl", "contractUrl", "credentialRef", "serviceTokenFile", "maxConcurrent", "contractDigest",
+    }:
         raise ValueError
     credential_ref = config["credentialRef"]
     concurrent = config["maxConcurrent"]
-    raw_tools = config["tools"]
+    digest = config["contractDigest"]
     if not isinstance(credential_ref, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", credential_ref):
         raise ValueError
-    if type(concurrent) is not int or not 1 <= concurrent <= 1024 or not isinstance(raw_tools, dict) or not raw_tools:
+    if type(concurrent) is not int or not 1 <= concurrent <= 1024 or not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise ValueError
-    tools = {}
-    for name, raw in raw_tools.items():
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) or not isinstance(raw, dict):
-            raise ValueError
-        if raw.keys() != {"inputSchema", "outputSchema", "requiredPermissions", "enabled"}:
-            raise ValueError
-        required = raw["requiredPermissions"]
-        schemas = (raw["inputSchema"], raw["outputSchema"])
-        if any(not isinstance(schema, str) or not re.fullmatch(r"[A-Za-z0-9_:.,-]{1,4096}", schema) for schema in schemas):
-            raise ValueError
-        if not isinstance(required, list) or (not required and schemas[0] != "self.v1") or any(
-            not isinstance(value, str) or not PERMISSION.fullmatch(value) for value in required
-        ) or len(required) != len(set(required)) or type(raw["enabled"]) is not bool:
-            raise ValueError
-        tools[name] = ToolContract(*schemas, frozenset(required), raw["enabled"])
     return HostRegistration(
         _host_url(config["queryUrl"], "/internal/ai/v1/query"),
         _host_url(config["accessDecisionUrl"], "/internal/ai/v1/access-decisions"),
-        credential_ref, token, concurrent, MappingProxyType(tools),
+        _host_url(config["contractUrl"], "/internal/ai/v1/contract"),
+        credential_ref, token, concurrent, digest, MappingProxyType({}),
     )
 
 

@@ -18,7 +18,7 @@ def fixture(name):
 
 
 def system(system_id):
-    return SystemRegistration(system_id, "issuer", b"", {}, "R_REVIEW", 1, True)
+    return SystemRegistration(system_id, "issuer", b"", {}, 1, True, "fixture", "0" * 64)
 
 
 @pytest.mark.parametrize("name, system_id, review, digest", [
@@ -30,7 +30,7 @@ def system(system_id):
 def test_contract_digest_goldens(name, system_id, review, digest):
     payload = fixture(name)
     tools = {
-        item["toolId"]: ToolContract(item["inputSchema"], item["outputSchema"], frozenset(item["requiredPermissions"]), True)
+        item["toolId"]: ToolContract(item["inputSchema"], item["outputSchema"], frozenset(item["requiredPermissions"]))
         for item in payload["tools"]
     }
     assert contract_digest(system_id, review, tools) == digest
@@ -66,3 +66,9 @@ def test_validate_contract_rejects_invalid_payloads(change):
 def test_validate_contract_rejects_other_system():
     with pytest.raises(ValueError, match="^CONTRACT_INVALID$"):
         validate_contract(system("HeaderExample"), fixture("contract-s1.json"))
+
+
+def test_tc_registration_digest_matches_contract_fixture():
+    path = FIXTURES.parents[2] / "deploy/helm/nori-ai-broker/files/registration.tc.json"
+    registered = read_json(path.read_bytes())["systems"]["TC"]["host"]
+    assert registered["contractDigest"] == fixture("contract-tc.json")["contractDigest"]

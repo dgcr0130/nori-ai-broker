@@ -2,9 +2,11 @@ import argparse
 import asyncio
 from pathlib import Path
 
+import httpx
 from psycopg.types.json import Jsonb
 
-from .db import DATABASE_ERRORS, MIGRATOR_ROLE, connection_ready, open_pool
+from .contracts import ContractRegistry, configure_contract_logging
+from .db import DATABASE_ERRORS, MIGRATOR_ROLE, connection_ready, ensure_system_revisions, open_pool
 from .json_codec import read_json
 from .model_contract import RuntimeConfig, fingerprint, verify_proof
 from .registration import RegistrationRevision
@@ -67,7 +69,8 @@ async def revoke_runtime(pool, kind: str, value: str) -> None:
         )
 
 
-async def activate_runtime(pool, raw: dict, evidence: dict, registration: RegistrationRevision) -> bool:
+async def activate_runtime(pool, http: httpx.AsyncClient, raw: dict, evidence: dict,
+                           registration: RegistrationRevision) -> bool:
     from .knowledge.index import configure_sources, embedding_profile
 
     name = raw.get("revision") if isinstance(raw, dict) else None
@@ -82,8 +85,7 @@ async def activate_runtime(pool, raw: dict, evidence: dict, registration: Regist
                 config = RuntimeConfig.model_validate(raw)
                 digest = fingerprint(raw)
                 if (
-                    config.registration_revision != registration.revision
-                    or any(
+                    any(
                         system not in registration.systems or not registration.systems[system].admission_enabled
                         for system in config.systems
                     )
@@ -110,17 +112,7 @@ async def activate_runtime(pool, raw: dict, evidence: dict, registration: Regist
                     await _bind(db, "pool", pool_id, {"server": entry.server_identity, "group": entry.group})
                 for endpoint_id, entry in config.endpoints.items():
                     await _bind(db, "endpoint", endpoint_id, {"url": entry.url, "pool": entry.pool})
-                await db.execute(
-                    """INSERT INTO broker.registration_revision (revision, fingerprint)
-                       VALUES (%s, %s) ON CONFLICT (revision) DO NOTHING""",
-                    (registration.revision, registration.fingerprint),
-                )
-                registration_row = await one(
-                    db, "SELECT fingerprint FROM broker.registration_revision WHERE revision = %s",
-                    (registration.revision,),
-                )
-                if registration_row["fingerprint"] != registration.fingerprint:
-                    raise ValueError
+                trusted = await ensure_system_revisions(db, registration)
                 await db.execute(
                     """INSERT INTO broker.runtime_revision (revision, config, fingerprint, evidence)
                        VALUES (%s, %s, %s, %s) ON CONFLICT (revision) DO NOTHING""",
@@ -129,7 +121,21 @@ async def activate_runtime(pool, raw: dict, evidence: dict, registration: Regist
                 row = await one(db, "SELECT fingerprint FROM broker.runtime_revision WHERE revision = %s", (name,))
                 if row["fingerprint"] != digest:
                     raise ValueError
-                await configure_sources(db, registration)
+                prior_sources = await (await db.execute(
+                    "SELECT system_id FROM broker.rag_state WHERE jsonb_array_length(policy) > 0",
+                )).fetchall()
+                document_systems = (frozenset(system_id for system_id in trusted
+                                              if registration.systems[system_id].document_entries)
+                                    | trusted.intersection(item["system_id"] for item in prior_sources))
+                contracts = ContractRegistry(registration.restricted(document_systems))
+                await contracts.refresh(http)
+                verified = {system_id: () for system_id in trusted - document_systems}
+                verified.update({system_id: item.sources for system_id in document_systems
+                                 if (item := contracts.get(system_id)) is not None})
+                await configure_sources(
+                    db, verified, frozenset(registration.systems) | registration.invalid,
+                    {system_id: item.revision for system_id, item in registration.systems.items()},
+                )
                 activated = await (await db.execute("""
                     SELECT s.system_id, i.space FROM broker.rag_state s JOIN broker.rag_index i ON i.id = s.active_index
                       WHERE jsonb_array_length(s.policy) > 0
@@ -137,10 +143,10 @@ async def activate_runtime(pool, raw: dict, evidence: dict, registration: Regist
                 changes = []
                 for item in activated:
                     target = embedding_profile(config, item["system_id"], "query_embedding")
-                    if target and item["space"] != target.embedding.identity:
+                    if item["system_id"] in verified and target and item["space"] != target.embedding.identity:
                         changes.append(item["system_id"])
                 for system_id in config.systems:
-                    if registration.systems[system_id].document_sources and not all(
+                    if registration.systems[system_id].document_entries and not all(
                         embedding_profile(config, system_id, role) for role in ("query_embedding", "ingest_embedding")
                     ):
                         raise ValueError("문서 원천을 등록한 시스템에 질의와 적재 프로필이 필요합니다")
@@ -188,16 +194,18 @@ def main():
     revoke.add_argument("kind", choices=("system", "credential"))
     revoke.add_argument("value")
     args = parser.parse_args()
+    configure_contract_logging()
 
     async def run():
         async with open_pool() as db:
             if args.command == "revoke":
                 await revoke_runtime(db, args.kind, args.value)
                 return True
-            return await activate_runtime(
-                db, read_json(args.configuration.read_bytes()), read_json(args.evidence.read_bytes()),
-                RegistrationRevision.from_file(args.registration),
-            )
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as http:
+                return await activate_runtime(
+                    db, http, read_json(args.configuration.read_bytes()), read_json(args.evidence.read_bytes()),
+                    RegistrationRevision.from_file(args.registration),
+                )
 
     try:
         accepted = asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)

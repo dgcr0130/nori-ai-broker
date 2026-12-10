@@ -1,4 +1,11 @@
+from datetime import datetime, timedelta
 from hashlib import sha256
+from uuid import UUID
+
+import pytest
+
+from nori_ai_broker import authorization
+from nori_ai_broker.json_codec import read_json
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "protocol-v2"
@@ -16,3 +23,44 @@ DIGESTS = {
 def test_fixture_digests():
     assert sorted(path.name for path in FIXTURES.iterdir()) == sorted(DIGESTS)
     assert {name: sha256((FIXTURES / name).read_bytes()).hexdigest() for name in DIGESTS} == DIGESTS
+
+
+def _decision_request():
+    return read_json((FIXTURES / "decision-request.json").read_bytes())
+
+
+def test_decision_body_matches_golden_bytes():
+    request = _decision_request()
+    scopes = [authorization.Scope.load(scope | {"requiredPermissions": []}) for scope in request["scopes"]]
+    actual = authorization.decision_body(
+        system_id=request["systemId"], subject=request["subject"], job_id=UUID(request["jobId"]),
+        purpose=authorization.Purpose(request["purpose"]), boundary=UUID(request["boundaryId"]), attempt=request["attempt"],
+        expires=datetime.fromisoformat(request["expiresAt"]), scopes=scopes, input_digest=request["inputDigest"],
+        pdg=request["permissionDigest"], delegation=request["delegationId"], assertion=request["actorAssertion"],
+    )
+    assert actual == (FIXTURES / "decision-request.json").read_bytes()
+
+
+@pytest.mark.parametrize("suffix, verdicts, verdict, revision", [
+    ("allow", ("ALLOW", "ALLOW", "ALLOW"), "ALLOW", 7),
+    ("mixed", ("ALLOW", "DENY", "UNKNOWN"), "DENY", 7),
+    ("unavailable", ("UNKNOWN", "UNKNOWN", "UNKNOWN"), "UNKNOWN", 0),
+])
+def test_parse_decision_fixtures(suffix, verdicts, verdict, revision):
+    request = _decision_request()
+    payload = read_json((FIXTURES / f"decision-response-{suffix}.json").read_bytes())
+    bound = {key: value for key, value in request.items() if key not in {"delegationId", "actorAssertion"}}
+    expires = datetime.fromisoformat(request["expiresAt"])
+    decision = authorization.parse_decision(bound, 200, payload, expires, now=expires - timedelta(seconds=1))
+    assert (decision.verdicts, decision.verdict, decision.policy_revision) == (verdicts, verdict, revision)
+    assert decision.decision_id == (UUID(payload["decisionId"]) if revision else None)
+    assert authorization.parse_decision(bound, 200, payload, expires, now=expires).verdicts == ("UNKNOWN",) * 3
+
+
+def test_zero_revision_allows_deny_but_not_allow():
+    bound = {key: value for key, value in _decision_request().items() if key not in {"delegationId", "actorAssertion"}}
+    expires = datetime.fromisoformat(bound["expiresAt"])
+    payload = bound | {"decisionId": None, "policyRevision": 0, "verdicts": ["DENY", "UNKNOWN", "UNKNOWN"]}
+    read = lambda response: authorization.parse_decision(bound, 200, response, expires, now=expires - timedelta(seconds=1))
+    assert read(payload).verdicts == ("DENY", "UNKNOWN", "UNKNOWN")
+    assert read(payload | {"verdicts": ["ALLOW", "DENY", "UNKNOWN"]}).verdicts == ("UNKNOWN",) * 3

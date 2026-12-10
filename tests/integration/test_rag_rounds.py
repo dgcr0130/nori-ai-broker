@@ -211,7 +211,8 @@ def test_registered_optional_documents_follow_confirmed_observations(
                     assert len(host.calls) == 1
                     approved.append(request["inputDigest"])
                     if mode == "revoked":
-                        body["verdict"] = "DENY"
+                        body["verdicts"] = ["DENY" if scope["toolId"] == "document.user" else verdict
+                                            for scope, verdict in zip(request["scopes"], body["verdicts"], strict=True)]
             return status_code, body
         host.reply = reply
         registration = registration_for(registration_files, signer, host)
@@ -322,3 +323,30 @@ def test_tc_document_requests_only_use_the_registered_area_and_admin_requires_bo
             assert admin["status"] == "SUCCESS"
             assert {row["location"]["objectKey"] for row in admin["payload"]["answer"]["citations"]} == {rag_support.ADMIN}
             assert approvals == [{"document.user"}, {"document.user"}, {"document.admin"}, {"document.admin"}]
+
+
+def test_permitted_sources_precheck_runs_once_per_query_stage(
+    launch, registration_files, signers, receiver, egress, tmp_path,
+):
+    from uuid import uuid4
+
+    from nori_ai_broker.knowledge import workflow as rag
+    from nori_ai_broker.worker import claim_job
+
+    signer = signers[0]
+    with run_host() as host:
+        registration = registration_for(registration_files, signer, host)
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate_workflow(receiver, registration, config=approved_runtime(receiver, registration)), timeout=30)
+            api.run(stage_file(tmp_path, signer.system, KEY, markdown()), timeout=25)
+            api.run(process_ingest(api, egress), timeout=30)
+            store = api.app.state.jobs
+            submit(api, signer, {"query": "설비 사용법"}, DOC_READ)
+            job = api.run(claim_job(store, uuid4()))
+            requests = [{"id": "r1", "tools": ["document.user"], "scopes": [], "dependencies": [],
+                         "query": "설비 사용법"}]
+            assert api.run(rag.advance_round(store, job, 1, requests)) is None
+            before = len(host.decisions)
+            assert before > 0
+            assert api.run(rag.advance_round(store, job, 1, requests)) is None
+            assert len(host.decisions) == before

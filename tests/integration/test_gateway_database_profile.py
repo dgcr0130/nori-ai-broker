@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from threading import Event
 
+import httpx
 import psycopg
 import pytest
 from alembic import command
@@ -127,9 +128,9 @@ def test_gateway_profile_migrates_and_runs_all_services(
     assert owner.execute(broker_db.VERSION_SQL).fetchall() == [{"version_num": broker_db.SCHEMA_VERSION}]
 
     async def configure(config):
-        async with broker_db.open_pool() as pool:
-            assert not await activate_runtime(pool, config, {}, registration)
-            assert await activate_runtime(pool, config, receiver.evidence(config), registration)
+        async with broker_db.open_pool() as pool, httpx.AsyncClient(trust_env=False) as http:
+            assert not await activate_runtime(pool, http, config, {}, registration)
+            assert await activate_runtime(pool, http, config, receiver.evidence(config), registration)
 
     async def revoke():
         async with broker_db.open_pool() as pool:
@@ -248,10 +249,10 @@ def test_gateway_database_checks_block_migration_readiness_and_activation(
         _migrate()
 
     async def check():
-        async with broker_db.open_pool() as pool:
+        async with broker_db.open_pool() as pool, httpx.AsyncClient(trust_env=False) as http:
             assert not await broker_db.database_ready(pool)
             with pytest.raises(PermissionError, match="DB 로그인과 마이그레이션 판본"):
-                await activate_runtime(pool, {}, {}, registration)
+                await activate_runtime(pool, http, {}, {}, registration)
             with pytest.raises(PermissionError, match="DB 로그인과 마이그레이션 판본"):
                 await revoke_runtime(pool, "system", "system-a")
 

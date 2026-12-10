@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from nori_ai_broker.jobs import Outcome
+from nori_ai_broker.jobs import CommitResult, Outcome
 from nori_ai_broker.model_gateway import EgressClient, http_client
 from nori_ai_broker.worker import claim_job, resume_job
 from nori_ai_broker.workflow import build_graph, confirm_dispatch, next_step
@@ -59,10 +59,10 @@ def test_late_worker_approval_cannot_send_or_overwrite(
             api.run(advance())
             assert len(receiver.accepted) == 1 and receiver.accepted[0]["key"][2] == 2
             assert not api.run(confirm_dispatch(store, {**execution(old), **selected}))
-            assert not api.run(store.commit_outcome(
+            assert api.run(store.commit_outcome(
                 target, old["attempt"], Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"),
                 worker_id=old["worker_id"], ownership=old["ownership"],
-            ))
+            )) is CommitResult.STALE
             rows = database.admin.execute("SELECT attempt, state FROM broker.model_call ORDER BY attempt").fetchall()
             assert rows == [{"attempt": 1, "state": "NOT_SENT"}, {"attempt": 2, "state": "COMPLETED"}]
         finally:
