@@ -32,46 +32,6 @@ async def system_call(store, egress):
         return selected
 
 
-def block_group(db, fence_age):
-    db.execute("UPDATE broker.model_group SET fencing = true WHERE id = 'gpu-a'")
-    if fence_age is not None:
-        db.execute("""
-            WITH observed AS (SELECT clock_timestamp() - %s * interval '1 second' AS effective_at)
-            INSERT INTO broker.model_fence (group_id, generation, last_accept_at, effective_at, proof)
-            SELECT g.id, g.generation, observed.effective_at, observed.effective_at, '{}'::jsonb
-            FROM broker.model_group g CROSS JOIN observed WHERE g.id = 'gpu-a'
-            """, (fence_age,))
-
-
-@pytest.mark.parametrize("fence_age", [None, 0, 61], ids=["unrecorded", "recent", "old"])
-def test_fenced_group_fails_user_calls_fast(
-    fence_age, launch, receiver, registration, activate, signers, database,
-):
-    with launch(phase_one_admission=False) as api:
-        store = api.app.state.jobs
-        assert api.run(activate(receiver.config(registration)))
-        block_group(database.admin, fence_age)
-        job = submit(api, signers[0])["jobId"]
-        batch = api.run(enqueue_system_call(store, "system-a", "ingest_embedding", {"items": ["문서"]}))
-        assert api.run(claim_system_call(store)) is None
-        assert api.run(claim_job(store, uuid4())) is None
-        assert database.admin.execute(
-            "SELECT state FROM broker.model_call WHERE call_id = %s", (batch,),
-        ).fetchone()["state"] == "PENDING"
-        assert database.admin.execute(
-            "SELECT count(*) AS held FROM broker.model_call WHERE state = 'RESERVED'",
-        ).fetchone()["held"] == 0
-        result = api.client.get(f"/v1/analyses/{job}", headers=signers[0].headers()).json()
-        if fence_age == 61:
-            assert result["jobStatus"] == "FAILED"
-            assert result["result"]["errorCode"] == "LLM_UNAVAILABLE"
-        else:
-            assert result["jobStatus"] == "QUEUED"
-            assert database.admin.execute(
-                "SELECT slot FROM broker.reservation WHERE job_id = %s", (job,),
-            ).fetchone()["slot"] == "WAITING"
-
-
 def test_physical_group_combines_preparation_ingest_and_user_calls_with_turn(
     launch, receiver, registration, activate, signers, database, egress, eventually,
 ):

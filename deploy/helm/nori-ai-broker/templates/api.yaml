@@ -37,10 +37,6 @@ spec:
               value: /etc/nori-broker/registration/registration.json
             - name: NORI_BROKER_CURSOR_KEY_FILE
               value: /etc/nori-broker/credential/cursor-key
-            - name: NORI_BROKER_SYSTEM_ADMISSION_CONCURRENCY
-              value: "8"
-            - name: NORI_BROKER_SYSTEM_STREAM_LIMIT
-              value: "64"
             {{- if .Values.api.preModel }}
             - name: NORI_BROKER_PRE_MODEL
               value: "true"

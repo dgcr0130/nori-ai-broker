@@ -39,7 +39,6 @@ modelControl:
   controlSecret: ""
   controlKeys: []
   alertAfterSeconds: 360
-  fenceUnknownAfterSeconds: 240
 
 runtimeActivation:
   enabled: false

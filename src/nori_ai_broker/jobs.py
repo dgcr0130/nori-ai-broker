@@ -1,5 +1,5 @@
 import hmac
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from uuid import UUID, uuid4
@@ -500,13 +500,6 @@ class JobStore:
 
     @staticmethod
     async def _finish(db, job: dict, now: datetime, outcome: Outcome, request_id: UUID | None = None) -> None:
-        if outcome.job_status == "FAILED" and outcome.error_code == "LLM_UNAVAILABLE" and not outcome.payload:
-            text = "답변 모델을 일시적으로 사용할 수 없어 답변하지 못했습니다. 잠시 후 다시 질문해 주세요."
-            outcome = replace(
-                outcome,
-                payload={"answer": {"kind": "NO_EVIDENCE", "text": text, "citations": [], "sentences": []}},
-                assistant_text=text,
-            )
         result = outcome.response()
         answer = outcome.payload.get("answer")
         if answer:

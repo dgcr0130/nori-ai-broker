@@ -1,9 +1,7 @@
 import asyncio
 import logging
 import os
-from collections import Counter, defaultdict
-from contextlib import aclosing, asynccontextmanager, suppress
-from functools import partial
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from time import time_ns
 from typing import Callable
@@ -55,16 +53,6 @@ def _cursor_key() -> bytes:
         return key
     except (KeyError, OSError, ValueError):
         raise ValueError("브로커 대화 커서 키 설정을 확인해 주세요") from None
-
-
-def _system_limit_from_env(name: str) -> int:
-    try:
-        limit = int(os.environ[name])
-        if limit < 1:
-            raise ValueError
-        return limit
-    except (KeyError, ValueError):
-        raise ValueError(f"{name} 환경 변수에 1 이상의 정수를 지정해 주세요") from None
 
 
 class IngressAuthentication:
@@ -155,8 +143,6 @@ class IngressAuthentication:
 
 def create_app(
     *,
-    admission_concurrency: int,
-    stream_limit: int,
     conninfo: str | None = None,
     registration: RegistrationRevision | None = None,
     cursor_key: bytes | None = None,
@@ -164,10 +150,6 @@ def create_app(
     heartbeat: float = 15.0,
     phase_one_admission: bool = False,
 ) -> FastAPI:
-    if type(admission_concurrency) is not int or admission_concurrency < 1:
-        raise ValueError("admission_concurrency는 1 이상의 정수여야 합니다")
-    if type(stream_limit) is not int or stream_limit < 1:
-        raise ValueError("stream_limit은 1 이상의 정수여야 합니다")
     pre_model = os.getenv("NORI_BROKER_PRE_MODEL", "false")
     if pre_model not in {"true", "false"}:
         raise ValueError("NORI_BROKER_PRE_MODEL은 true 또는 false여야 합니다")
@@ -181,9 +163,6 @@ def create_app(
         cursor_key = _cursor_key()
     if len(cursor_key) < 32 or heartbeat <= 0:
         raise ValueError("브로커 커서 키와 이벤트 설정을 확인해 주세요")
-
-    admission_slots = defaultdict(lambda: asyncio.Semaphore(admission_concurrency))
-    open_streams: Counter[str] = Counter()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -277,11 +256,7 @@ def create_app(
             request.state.route, request.state.body, actor.system_id,
             request.path_params.get("conversation_id"), keys[0] if keys else None,
         )
-        slots = admission_slots[actor.system_id]
-        if slots.locked():
-            raise ApiProblem(503, {"error": "QUEUE_FULL"}, 1)
-        async with slots:
-            return await app.state.jobs.admit_job(actor, data, app.state.registration, request.state.request_id)
+        return await app.state.jobs.admit_job(actor, data, app.state.registration, request.state.request_id)
 
     @app.get("/v1/analyses/{job_id}")
     async def read_job(request: Request, job_id: str):
@@ -292,23 +267,6 @@ def create_app(
         await app.state.jobs.cancel_job(request.state.actor, identifier(job_id), request.state.request_id)
         return Response(status_code=204)
 
-    class EventStreamResponse(StreamingResponse):
-        def __init__(self, body, system_id: str):
-            super().__init__(
-                body, media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
-            self.events = body
-            self.system_id = system_id
-
-        async def __call__(self, scope, receive, send):
-            try:
-                # 전송 중 연결이 끊겨도 반복자를 닫아 이벤트 대기 등록을 해제합니다.
-                async with aclosing(self.events):
-                    await super().__call__(scope, receive, send)
-            finally:
-                open_streams[self.system_id] -= 1
-
     @app.get("/v1/analyses/{job_id}/events")
     async def events(request: Request, job_id: str):
         actor = request.state.actor
@@ -317,15 +275,13 @@ def create_app(
         cursor = await validate_cursor(app.state.pool, actor, job, ids)
         if clock() >= actor.expires_ns:
             raise ApiProblem(404)
-        system_id = actor.system_id
-        if open_streams[system_id] >= stream_limit:
-            raise ApiProblem(503, {"error": "QUEUE_FULL"}, 1)
         body = stream_events(
             app.state.pool, app.state.notifications, actor, job, cursor, clock=clock, heartbeat=heartbeat
         )
-        response = EventStreamResponse(body, system_id)
-        open_streams[system_id] += 1
-        return response
+        return StreamingResponse(
+            body, media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/conversations", status_code=201)
     async def create_conversation(request: Request):
@@ -404,13 +360,8 @@ def create_app(
 
 def main() -> None:
     configure_contract_logging()
-    factory = partial(
-        create_app,
-        admission_concurrency=_system_limit_from_env("NORI_BROKER_SYSTEM_ADMISSION_CONCURRENCY"),
-        stream_limit=_system_limit_from_env("NORI_BROKER_SYSTEM_STREAM_LIMIT"),
-    )
     config = uvicorn.Config(
-        factory, factory=True, host="0.0.0.0", port=8000,
+        create_app, factory=True, host="0.0.0.0", port=8000,
         access_log=False, proxy_headers=False, timeout_graceful_shutdown=5,
     )
     asyncio.run(uvicorn.Server(config).serve(), loop_factory=asyncio.SelectorEventLoop)

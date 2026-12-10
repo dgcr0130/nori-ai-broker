@@ -212,9 +212,6 @@ def _local_schema(node: object) -> None:
 class SystemLimits(Configuration):
     running: SlotCount
     waiting: SlotCount
-    # 보장분이 0인 운영 판본을 이전 브로커도 읽을 수 있도록 저장 설정에서 생략합니다.
-    reserved_running: SlotCount = Field(default=0, exclude_if=lambda count: count == 0)
-    reserved_waiting: SlotCount = Field(default=0, exclude_if=lambda count: count == 0)
     call_budget: Bound
     routes: dict[Role, Annotated[list[Name], Field(min_length=1, max_length=32)]]
 
@@ -258,14 +255,7 @@ class RuntimeConfig(Configuration):
             raise ValueError("endpoint의 모델 실행 풀이 필요합니다")
         if any(profile.endpoint not in self.endpoints for profile in self.profiles.values()):
             raise ValueError("모델 프로필의 endpoint가 필요합니다")
-        if (
-            sum(system.reserved_running for system in self.systems.values()) > self.running
-            or sum(system.reserved_waiting for system in self.systems.values()) > self.waiting
-        ):
-            raise ValueError("전체 정원보다 보장 자리의 합이 클 수 없습니다")
         for system in self.systems.values():
-            if system.reserved_running > system.running or system.reserved_waiting > system.waiting:
-                raise ValueError("시스템별 정원보다 보장 자리가 클 수 없습니다")
             for role, candidates in system.routes.items():
                 if len(set(candidates)) != len(candidates) or any(
                     name not in self.profiles or self.profiles[name].role != role for name in candidates

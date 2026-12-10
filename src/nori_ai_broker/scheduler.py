@@ -47,19 +47,9 @@ def has_slot(counts, config, system, slot) -> bool:
     limits = config.systems.get(system)
     if limits is None:
         return False
-    limit_field = "waiting" if slot == "WAITING" else "running"
-    reserved_field = f"reserved_{limit_field}"
-    used = counts[slot]
-    free = getattr(config, limit_field) - sum(used.values())
-    if free <= 0 or used[system] >= getattr(limits, limit_field):
-        return False
-    if used[system] < getattr(limits, reserved_field):
-        return True
-    kept = sum(
-        max(0, getattr(other_limits, reserved_field) - used[other])
-        for other, other_limits in config.systems.items() if other != system
-    )
-    return free > kept
+    if slot == "WAITING":
+        return sum(counts[slot].values()) < config.waiting and counts[slot][system] < limits.waiting
+    return sum(counts[slot].values()) < config.running and counts[slot][system] < limits.running
 
 
 async def conversation_head(db, job) -> bool:
