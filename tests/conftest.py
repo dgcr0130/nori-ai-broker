@@ -277,6 +277,7 @@ class ModelReceiver:
         self.structured = None
         self.latency = {}
         self.control_mode = "valid"
+        self.clock_offset_seconds = 0
         receiver = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -309,7 +310,7 @@ class ModelReceiver:
                     self.reply(403)
                     return
                 _, _, _, _, group, *operation = self.path.split("/")
-                now = datetime.now(UTC)
+                now = datetime.now(UTC) + timedelta(seconds=receiver.clock_offset_seconds)
                 with receiver.lock:
                     if operation == ["fence"]:
                         generation = data["generation"]
@@ -334,6 +335,12 @@ class ModelReceiver:
                         key = (group, operation[1], int(operation[2]))
                         if receiver.control_mode == "no_termination":
                             self.reply(404)
+                            return
+                        if receiver.control_mode == "pending":
+                            self.reply(409)
+                            return
+                        if receiver.control_mode == "server_error":
+                            self.reply(500)
                             return
                         done = receiver.completed.get(key)
                         received = next((entry for entry in receiver.accepted if entry["key"] == key), None)
@@ -373,7 +380,7 @@ class ModelReceiver:
                     receiver.queued.set()
                     receiver.queue_gate.wait(10)
                 with receiver.lock:
-                    now = datetime.now(UTC)
+                    now = datetime.now(UTC) + timedelta(seconds=receiver.clock_offset_seconds)
                     if (
                         token != f"Bearer {receiver.tokens.get(f'{endpoint}.{generation}')}"
                         or (group, generation) in receiver.blocked or not deadline
@@ -427,7 +434,7 @@ class ModelReceiver:
                     if data["chat_template_kwargs"]["enable_thinking"]:
                         value["choices"][0]["message"]["reasoning_content"] = "분리한 추론 내용"
                         value["usage"]["completion_tokens_details"] = {"reasoning_tokens": 2}
-                ended = datetime.now(UTC).isoformat()
+                ended = (datetime.now(UTC) + timedelta(seconds=receiver.clock_offset_seconds)).isoformat()
                 proof = {
                     "kind": "terminal", "sealed": True, "state": "ended", "group": group,
                     "sender": f"{group}:{generation}", "generation": generation, "call_id": call_id,
@@ -435,11 +442,17 @@ class ModelReceiver:
                     "received_at": entry["received_at"], "ended_at": ended, "observed_at": ended,
                     "response_sha256": "0" * 64 if mode == "body_digest" else sha256(canonical(value)).hexdigest(),
                 }
+                if mode == "failed_terminal":
+                    proof.update(outcome="truncated", upstream_status=200,
+                                 response_sha256=sha256(canonical(value)[:8]).hexdigest())
                 with receiver.lock:
                     receiver.active[group] -= 1
                     receiver.completed[key] = proof
                 if drop:
                     self.close_connection = True
+                    return
+                if mode == "failed_terminal":
+                    self.reply(502, proof=receiver.signed(proof))
                     return
                 try:
                     self.reply(200, value, receiver.signed(proof))

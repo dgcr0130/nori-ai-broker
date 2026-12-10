@@ -14,7 +14,8 @@
       "credential": "qwen",
       "upstream_url": "http://192.168.0.77:8000/v1",
       "upstream_credential": "qwen.1",
-      "operations": {"chat/completions": ["qwen3.5-9b"]}
+      "operations": {"chat/completions": ["qwen3.5-9b"]},
+      "drain_probe": "vllm-metrics"
     },
     "bge": {
       "group": "gpu-77",
@@ -22,8 +23,10 @@
       "credential": "bge",
       "upstream_url": "http://192.168.0.77:8001/v1",
       "upstream_credential": "bge.1",
-      "operations": {"embeddings": ["bge-m3"]}
+      "operations": {"embeddings": ["bge-m3"]},
+      "drain_probe": "llama-slots"
     }
   },
-  "sender_generations": [1, 2]
+  "sender_generations": [1, 2],
+  "drain_interval_seconds": 10
 }

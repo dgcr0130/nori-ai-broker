@@ -1,3 +1,5 @@
+import logging
+import re
 import secrets
 import socket
 import sqlite3
@@ -31,6 +33,7 @@ GROUP = "gpu-test"
 MODEL = "isolated-model"
 PATH = "/qwen/v1/chat/completions"
 CONTROL_PATH = f"/nori-control/v1/groups/{GROUP}"
+INTERVAL = 1
 
 
 @contextmanager
@@ -39,7 +42,10 @@ def live_server(app, cert, key):
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, ssl_certfile=cert, ssl_keyfile=key, access_log=False))
+        # 처리 중 요청이 남은 종료는 1초 뒤 처리기를 끊어 수신기 프로세스 종료를 재현합니다.
+        server = uvicorn.Server(uvicorn.Config(
+            app, ssl_certfile=cert, ssl_keyfile=key, access_log=False, timeout_graceful_shutdown=1,
+        ))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         try:
@@ -55,13 +61,22 @@ def live_server(app, cert, key):
 
 
 class Upstream:
-    def __init__(self):
+    def __init__(self, port):
         self.requests = []
         self.arrived = Event()
         self.allow = Event()
         self.allow.set()
         self.mode = "complete"
         self.token = secrets.token_urlsafe(32)
+        self.written = []
+        # 엔진 실행·대기 지표와 배출 조회 응답입니다.
+        self.probe = "vllm-metrics"
+        self.running = 0
+        self.waiting = 0
+        self.probe_status = 200
+        self.probe_body = None
+        self.probe_bearer = False
+        self.probes = []
         upstream = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -69,6 +84,17 @@ class Upstream:
 
             def log_message(self, *_):
                 pass
+
+            def do_GET(self):
+                authorized = self.headers.get("Authorization") == f"Bearer {upstream.token}"
+                upstream.probes.append((self.path, authorized))
+                status, result = upstream.probe_response(self.path, authorized)
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(result)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(result)
 
             def do_POST(self):
                 assert self.headers["Authorization"] == f"Bearer {upstream.token}"
@@ -89,6 +115,7 @@ class Upstream:
                     result = result[:-1]
                 elif mode == "invalid":
                     result = b'{"unexpected":"diagnostic-private-response"}'
+                upstream.written.append(result)
                 try:
                     self.send_response(500 if mode == "error" else 200)
                     self.send_header("Content-Type", "application/json")
@@ -99,8 +126,29 @@ class Upstream:
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
+
+    def probe_response(self, path, authorized):
+        if self.probe_bearer and not authorized:
+            return 401, b"unauthorized"
+        if self.probe_status != 200 or self.probe_body is not None:
+            return self.probe_status, self.probe_body or b""
+        if self.probe == "llama-slots" and path == "/slots":
+            return 200, canonical([{"id": slot, "is_processing": slot < self.running} for slot in range(2)])
+        if self.probe == "llama-metrics" and path == "/metrics":
+            return 200, (
+                "# TYPE llamacpp:requests_processing gauge\n"
+                f"llamacpp:requests_processing {self.running}\nllamacpp:requests_deferred {self.waiting}\n"
+            ).encode("ascii")
+        if self.probe == "vllm-metrics" and path == "/metrics":
+            labels = f'{{engine="0",model_name="{MODEL}"}}'
+            return 200, (
+                "# HELP vllm:num_requests_running Number of requests in model execution batches.\n"
+                f"vllm:num_requests_running{labels} {float(self.running)}\n"
+                f"vllm:num_requests_waiting{labels} {float(self.waiting)}\n"
+            ).encode("ascii")
+        return 404, b""
 
     @property
     def url(self):
@@ -196,16 +244,25 @@ class ReceiverTest:
         path = f"calls/{call['call_id']}/{call['attempt']}"
         return self.control(client, path, {**call, **updates})
 
+    def reconfigure(self, endpoint, **settings):
+        # 이미 초기화한 원장은 그대로 두고 다음 수신기 기동의 구성만 바꿉니다.
+        raw = self.config.model_dump()
+        raw["endpoints"]["qwen"].update(endpoint)
+        raw.update(settings)
+        self.config = ReceiverConfig.model_validate(raw)
+
+    def drain(self, probe):
+        self.reconfigure({"drain_probe": probe}, drain_interval_seconds=INTERVAL)
+
 
 @pytest.fixture
 def receivers(tmp_path):
-    with Upstream() as upstream:
+    with Upstream(0) as upstream:
         yield ReceiverTest(tmp_path, upstream), upstream
 
 
-def test_exact_registration_and_receipt_survive_restart(receivers):
-    receiver, upstream = receivers
-    runtime = {
+def runtime_for(receiver):
+    return {
         "revision": "test", "registration_revision": "host", "running": 1, "waiting": 0,
         "systems": {"host": {"running": 1, "waiting": 0, "call_budget": 1, "routes": {"classification": ["qwen"]}}},
         "routing": {"method": "utilization"},
@@ -223,6 +280,13 @@ def test_exact_registration_and_receipt_survive_restart(receivers):
             "template_token_overhead": 32, "prompt": "분류 시험", "output_schema": {"type": "object"},
         }},
     }
+
+
+def test_exact_registration_and_receipt_survive_restart(receivers):
+    receiver, upstream = receivers
+    # 서명 조건(MR8)을 만족하는 구성입니다. 공용 구성은 배출 조회 없이 둡니다.
+    receiver.drain("vllm-metrics")
+    runtime = runtime_for(receiver)
     registration = receiver.new_receiver().registration(runtime)
     verify_proof(receiver.key, registration[GROUP], {
         "kind": "registration", "group": GROUP, "fingerprint": fingerprint(runtime),
@@ -308,13 +372,13 @@ def test_downstream_response_loss_preserves_exact_upstream_evidence(receivers):
             assert client.post(PATH, content=body, headers=headers).status_code == 409
             fence = receiver.control(client, "fence", {"generation": 1})
             assert fence.status_code == 200
-            assert receiver.terminal(client, call).status_code == 404
+            assert receiver.terminal(client, call).status_code == 409
             assert client.post(PATH, content=next_body, headers=next_headers).status_code == 409
             assert upstream.requests == [("/v1/chat/completions", call["call_id"], body)]
         finally:
             upstream.allow.set()
         deadline = monotonic() + 2
-        while (proof := receiver.terminal(client, call)).status_code == 404 and monotonic() < deadline:
+        while (proof := receiver.terminal(client, call)).status_code == 409 and monotonic() < deadline:
             sleep(0.02)
         assert proof.status_code == 200
         verify_proof(receiver.key, proof.json(), {**call, "kind": "terminal", "sealed": True, "state": "ended"})
@@ -322,10 +386,8 @@ def test_downstream_response_loss_preserves_exact_upstream_evidence(receivers):
 
 
 @pytest.mark.parametrize(("failure", "phase", "status"), [
-    ("truncated", "response_body", 200),
     ("error", "response_headers", 500),
     ("timeout", "await_headers", None),
-    ("invalid", "response_contract", 200),
 ])
 def test_incomplete_upstream_cannot_release_after_restart(receivers, caplog, failure, phase, status):
     receiver, upstream = receivers
@@ -345,11 +407,248 @@ def test_incomplete_upstream_cannot_release_after_restart(receivers, caplog, fai
         assert receiver.control(client, "fence", {"generation": 1}).status_code == 200
     upstream.allow.set()
     with receiver.run() as (client, _):
-        assert receiver.terminal(client, call).status_code == 404
+        assert receiver.terminal(client, call).status_code == 409
         assert client.post(PATH, content=body, headers=headers).status_code == 409
         assert client.post(PATH, content=next_body, headers=next_headers).status_code == 409
         assert receiver.control(client, "fence", {"generation": 2}).status_code == 409
     assert upstream.requests == [("/v1/chat/completions", call["call_id"], body)]
+
+
+def _proof(result):
+    return read_json(decode_base64url(result.headers["X-Nori-Terminal"]))
+
+
+def _approval(call, started):
+    return {**call, "group_id": GROUP, "consumed_at": started, "deadline": proof_time(call["deadline"])}
+
+
+def _receiver_logs(caplog):
+    return [record.getMessage() for record in caplog.records if record.name == "nori_ai_broker.model_receiver"]
+
+
+def _settled(receiver, client, call, seconds):
+    deadline = monotonic() + seconds
+    while (result := receiver.terminal(client, call)).status_code == 409 and monotonic() < deadline:
+        sleep(0.05)
+    return result
+
+
+def _drained(receiver, result, call, started):
+    assert result.status_code == 200
+    terminal = verify_proof(receiver.key, result.json(), {
+        **call, "kind": "terminal", "sealed": True, "state": "ended", "outcome": "pool_drained",
+    })
+    assert terminal["upstream_status"] is None and terminal["response_sha256"] is None
+    assert terminal["ended_at"] == terminal["observed_at"]
+    assert _terminal(result.json(), receiver.key, _approval(call, started), datetime.now(UTC)) == terminal
+
+
+@pytest.mark.parametrize(("failure", "phase", "outcome"), [
+    ("truncated", "response_body", "truncated"),
+    ("invalid", "response_contract", "contract_invalid"),
+])
+def test_upstream_failure_after_success_headers_records_terminal(receivers, caplog, failure, phase, outcome):
+    receiver, upstream = receivers
+    upstream.mode = failure
+    call, headers, body = receiver.call()
+    next_call, next_headers, next_body = receiver.call()
+    started = datetime.now(UTC)
+    with receiver.run() as (client, _):
+        result = client.post(PATH, content=body, headers=headers)
+        assert result.status_code == 502
+        proof = _proof(result)
+        terminal = verify_proof(receiver.key, proof, {
+            **call, "kind": "terminal", "sealed": True, "state": "ended", "outcome": outcome, "upstream_status": 200,
+        })
+        # 절단 응답은 전송 계층이 넘겨준 바이트까지의 해시이므로 형식만, 계약 위반은 전체 본문의 해시를 확인합니다.
+        assert re.fullmatch(r"[0-9a-f]{64}", terminal["response_sha256"])
+        if failure == "invalid":
+            assert terminal["response_sha256"] == sha256(upstream.written[0]).hexdigest()
+        assert _terminal(proof, receiver.key, _approval(call, started), datetime.now(UTC)) == terminal
+        diagnostics = _receiver_logs(caplog)
+        assert len(diagnostics) == 1
+        assert f"phase={phase} upstream_status=200" in diagnostics[0] and f"outcome={outcome}" in diagnostics[0]
+        assert upstream.token not in diagnostics[0] and "diagnostic-private-response" not in diagnostics[0]
+    upstream.mode = "complete"
+    with receiver.run() as (client, _):
+        assert receiver.terminal(client, call).json() == proof
+        assert client.post(PATH, content=body, headers=headers).status_code == 409
+        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
+    assert [request[1] for request in upstream.requests] == [call["call_id"], next_call["call_id"]]
+
+
+def test_upstream_unreachable_records_terminal(receivers, caplog):
+    receiver, upstream = receivers
+    port = upstream.server.server_port
+    upstream.server.shutdown()
+    upstream.server.server_close()
+    call, headers, body = receiver.call()
+    next_call, next_headers, next_body = receiver.call()
+    with receiver.run() as (client, _):
+        result = client.post(PATH, content=body, headers=headers)
+        assert result.status_code == 502
+        terminal = verify_proof(receiver.key, _proof(result), {
+            **call, "kind": "terminal", "sealed": True, "state": "ended", "outcome": "upstream_unreachable",
+        })
+        assert terminal["upstream_status"] is None and terminal["response_sha256"] is None
+        diagnostics = _receiver_logs(caplog)
+        assert len(diagnostics) == 1
+        assert "phase=await_headers upstream_status=None" in diagnostics[0]
+        assert "outcome=upstream_unreachable" in diagnostics[0]
+        with Upstream(port) as revived:
+            revived.token = upstream.token
+            assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
+        assert revived.requests == [("/v1/chat/completions", next_call["call_id"], next_body)]
+    assert upstream.requests == []
+
+
+def test_terminal_query_distinguishes_pending_and_unknown(receivers):
+    receiver, upstream = receivers
+    upstream.allow.clear()
+    call, headers, body = receiver.call()
+    unsent, _, _ = receiver.call()
+    with receiver.run() as (client, _), ThreadPoolExecutor() as executor:
+        request = executor.submit(client.post, PATH, content=body, headers=headers)
+        try:
+            assert upstream.arrived.wait(2)
+            assert receiver.terminal(client, call).status_code == 409
+            assert receiver.terminal(client, unsent).status_code == 404
+            assert receiver.control(client, "fence", {"generation": 1}).status_code == 200
+            assert receiver.terminal(client, call).status_code == 409
+            verify_proof(receiver.key, receiver.terminal(client, unsent).json(), {
+                **unsent, "kind": "terminal", "sealed": True, "state": "not_started",
+            })
+        finally:
+            upstream.allow.set()
+        assert request.result(timeout=5).status_code == 200
+        assert receiver.terminal(client, call).json()["body"]["state"] == "ended"
+
+
+@pytest.mark.parametrize(("failure", "phase"), [("silent", "await_headers"), ("error", "response_headers")])
+def test_detached_call_settles_after_isolated_drain(receivers, caplog, failure, phase):
+    receiver, upstream = receivers
+    caplog.set_level(logging.INFO, logger="nori_ai_broker.model_receiver")
+    receiver.drain("vllm-metrics")
+    if failure == "silent":
+        receiver.reconfigure({"timeout_seconds": 1})
+        upstream.allow.clear()
+    else:
+        upstream.mode = "error"
+    upstream.running = 1
+    call, headers, body = receiver.call()
+    next_call, next_headers, next_body = receiver.call()
+    started = datetime.now(UTC)
+    with receiver.run() as (client, _):
+        result = client.post(PATH, content=body, headers=headers)
+        assert result.status_code == 502 and "X-Nori-Terminal" not in result.headers
+        assert f"phase={phase}" in _receiver_logs(caplog)[0]
+        sleep(3 * INTERVAL)
+        assert receiver.terminal(client, call).status_code == 409
+        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 409
+        upstream.running = 0
+        _drained(receiver, _settled(receiver, client, call, 3 * INTERVAL + 1), call, started)
+        assert "drain_settled endpoint=qwen calls=1" in _receiver_logs(caplog)
+        upstream.mode = "complete"
+        upstream.allow.set()
+        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
+    assert [request[1] for request in upstream.requests] == [call["call_id"], next_call["call_id"]]
+
+
+def test_restart_detached_call_settles_after_drain(receivers):
+    receiver, upstream = receivers
+    receiver.drain("vllm-metrics")
+    upstream.allow.clear()
+    upstream.running = 1
+    call, headers, body = receiver.call()
+    next_call, next_headers, next_body = receiver.call()
+    started = datetime.now(UTC)
+    with ThreadPoolExecutor() as executor:
+        with receiver.run() as (client, _):
+            request = executor.submit(client.post, PATH, content=body, headers=headers)
+            assert upstream.arrived.wait(2)
+        # 상류 처리 중 수신기가 종료되어 이 호출의 관측이 끊깁니다.
+        request.exception(timeout=10)
+    with receiver.run() as (client, _):
+        sleep(3 * INTERVAL)
+        assert receiver.terminal(client, call).status_code == 409
+        assert client.post(PATH, content=body, headers=headers).status_code == 409
+        upstream.running = 0
+        _drained(receiver, _settled(receiver, client, call, 3 * INTERVAL + 1), call, started)
+        upstream.allow.set()
+        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
+    assert [request[1] for request in upstream.requests] == [call["call_id"], next_call["call_id"]]
+
+
+@pytest.mark.parametrize(("status", "content"), [
+    (401, b"diagnostic-private-metrics"),
+    (500, b"diagnostic-private-metrics"),
+    (200, b"diagnostic-private-metrics vllm:num_requests_running"),
+])
+def test_drain_probe_failure_keeps_hold(receivers, caplog, status, content):
+    receiver, upstream = receivers
+    receiver.drain("vllm-metrics")
+    upstream.mode = "error"
+    upstream.probe_status = status
+    upstream.probe_body = content
+    call, headers, body = receiver.call()
+    with receiver.run() as (client, _):
+        assert client.post(PATH, content=body, headers=headers).status_code == 502
+        sleep(4 * INTERVAL)
+        assert receiver.terminal(client, call).status_code == 409
+    logs = _receiver_logs(caplog)
+    failures = [line for line in logs if line.startswith("drain_probe_failed endpoint=qwen error_type=")]
+    assert len(failures) >= 2
+    assert all(upstream.token not in line and "diagnostic-private-metrics" not in line for line in logs)
+    assert upstream.probes and all(path == "/metrics" for path, _ in upstream.probes)
+
+
+def test_drain_probe_config_keeps_ledger_identity(receivers):
+    receiver, _ = receivers
+    receiver.drain("vllm-metrics")
+    assert receiver.new_receiver().ledger.ready()
+    with receiver.run() as (client, _):
+        assert client.get("/health/ready").status_code == 204
+
+
+def test_registration_requires_drain_probe_and_unit_group_limit(receivers):
+    receiver, _ = receivers
+    runtime = runtime_for(receiver)
+    with pytest.raises(ValueError):
+        receiver.new_receiver().registration(runtime)
+    receiver.drain("vllm-metrics")
+    raw = receiver.config.model_dump()
+    raw["groups"][GROUP]["limit"] = 2
+    wide = ModelReceiver(
+        ReceiverConfig.model_validate(raw), receiver.state, receiver.send_dir, receiver.control_dir,
+        receiver.upstream_dir, receiver.signing_key,
+    )
+    with pytest.raises(ValueError):
+        wide.registration(runtime)
+    registration = receiver.new_receiver().registration(runtime)
+    verify_proof(receiver.key, registration[GROUP], {
+        "kind": "registration", "group": GROUP, "fingerprint": fingerprint(runtime),
+    })
+
+
+@pytest.mark.parametrize(("probe", "path"), [("llama-slots", "/slots"), ("llama-metrics", "/metrics")])
+def test_llama_probes_read_idle_state(receivers, probe, path):
+    receiver, upstream = receivers
+    receiver.drain(probe)
+    upstream.probe = probe
+    upstream.probe_bearer = True
+    upstream.mode = "error"
+    upstream.running = 1
+    assert httpx.get(upstream.url.removesuffix("/v1") + path, trust_env=False).status_code == 401
+    call, headers, body = receiver.call()
+    started = datetime.now(UTC)
+    with receiver.run() as (client, _):
+        assert client.post(PATH, content=body, headers=headers).status_code == 502
+        sleep(3 * INTERVAL)
+        assert receiver.terminal(client, call).status_code == 409
+        upstream.running = 0
+        _drained(receiver, _settled(receiver, client, call, 3 * INTERVAL + 1), call, started)
+    assert len(upstream.probes) > 2
+    assert all(seen == path and authorized for seen, authorized in upstream.probes[1:])
 
 
 def test_next_generation_can_fence_before_its_first_request(receivers):

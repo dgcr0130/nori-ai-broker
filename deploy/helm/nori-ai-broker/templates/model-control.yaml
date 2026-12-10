@@ -1,0 +1,86 @@
+{{- if .Values.modelControl.enabled }}
+{{- $control := .Values.modelControl }}
+{{- if not $control.groups }}
+{{- fail "modelControl.groups에 대사할 물리 그룹이 필요합니다" }}
+{{- end }}
+{{- if not $control.controlSecret }}
+{{- fail "modelControl.controlSecret에 수신 제어 자격 Secret이 필요합니다" }}
+{{- end }}
+{{- if not $control.controlKeys }}
+{{- fail "modelControl.controlKeys에 마운트할 제어 키 이름이 필요합니다" }}
+{{- end }}
+{{- if not .Values.modelEgress.receiverRelease }}
+{{- fail "modelControl에는 modelEgress.receiverRelease가 필요합니다" }}
+{{- end }}
+{{- if not .Values.modelEgress.senderKeys }}
+{{- fail "modelControl에는 modelEgress.senderKeys가 필요합니다" }}
+{{- end }}
+{{- range $group := $control.groups }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $.Release.Name }}-model-control-{{ $group }}
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 50
+      template:
+        metadata:
+          labels:
+            {{- include "broker.selector" $ | nindent 12 }}
+            app.kubernetes.io/component: model-control
+        spec:
+          {{- include "broker.podSecurity" $ | nindent 10 }}
+          restartPolicy: Never
+          containers:
+            - name: model-control
+              image: {{ include "broker.image" $ | quote }}
+              command:
+                - python
+                - -m
+                - nori_ai_broker.model_egress
+                - --reconcile
+                - {{ $group | quote }}
+                - --alert-after
+                - {{ $control.alertAfterSeconds | int | toString | quote }}
+              securityContext:
+                {{- include "broker.containerSecurity" $ | nindent 16 }}
+              env:
+                {{- include "broker.databaseEnv" $ | nindent 16 }}
+                - name: NORI_BROKER_MODEL_SECRET_DIR
+                  value: /etc/nori-broker/models
+                {{- if $.Values.modelEgress.caSecret }}
+                - name: NORI_BROKER_MODEL_CA_FILE
+                  value: /etc/nori-broker/ca/ca.crt
+                {{- end }}
+              volumeMounts:
+                {{- include "broker.databaseMount" $ | nindent 16 }}
+                - {name: control, mountPath: /etc/nori-broker/models, readOnly: true}
+                {{- if $.Values.modelEgress.caSecret }}
+                - {name: ca, mountPath: /etc/nori-broker/ca, readOnly: true}
+                {{- end }}
+          volumes:
+            {{- include "broker.databaseVolume" (dict "root" $ "secret" $.Values.modelEgress.databaseSecret) | nindent 12 }}
+            - name: control
+              secret:
+                secretName: {{ $control.controlSecret | quote }}
+                items:
+                  {{- range $control.controlKeys }}
+                  - {key: {{ . | quote }}, path: {{ . | quote }}}
+                  {{- end }}
+            {{- if $.Values.modelEgress.caSecret }}
+            - name: ca
+              secret:
+                secretName: {{ $.Values.modelEgress.caSecret | quote }}
+                items:
+                  - {key: ca.crt, path: ca.crt}
+            {{- end }}
+{{- end }}
+{{- end }}

@@ -22,6 +22,11 @@ modelEgress:
   workerCredentialSecret: nori-ai-broker-worker-credentials
   modelCredentialSecret: nori-ai-broker-model-credentials
 
+modelControl:
+  groups: [gpu-77]
+  controlSecret: nori-ai-model-receiver-control
+  controlKeys: [controller]
+
 documentSource:
   enabled: true
   hostname: nori-ai-broker-rag.nori.local

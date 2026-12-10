@@ -144,7 +144,7 @@ class ReceiverLedger:
             )
             return True
 
-    def complete(self, binding, observed_at, response_digest, sign):
+    def complete(self, binding, observed_at, sign, *, outcome, upstream_status, response_digest):
         with self._transaction() as db:
             _, now = self._group(db, binding.group)
             call = self._call(db, binding)
@@ -152,17 +152,41 @@ class ReceiverLedger:
                 raise sqlite3.DatabaseError("수신한 모델 호출의 원장 결속을 확인할 수 없습니다")
             if not call["received_at"] <= observed_at <= now:
                 raise sqlite3.DatabaseError("모델 수신과 종료의 시각 순서가 잘못되었습니다")
-            proof = sign({
-                **binding.wire(), "kind": "terminal", "sealed": True, "state": "ended",
-                "received_at": call["received_at"], "ended_at": observed_at, "observed_at": observed_at,
-                "response_sha256": response_digest,
-            })
+            proof = sign(_ended(binding.wire(), call["received_at"], observed_at, outcome, upstream_status, response_digest))
             db.execute(
                 "UPDATE receiver_call SET terminal = ? WHERE group_id = ? AND call_id = ? AND attempt = ?",
                 (canonical(proof), binding.group, binding.call_id, binding.attempt),
             )
             db.execute("UPDATE receiver_group SET clock_at = ? WHERE group_id = ?", (now, binding.group))
             return proof
+
+    def unterminated(self):
+        with self._transaction() as db:
+            rows = db.execute("SELECT call_id, attempt, endpoint_id FROM receiver_call WHERE terminal IS NULL")
+            return {(row["call_id"], row["attempt"]): row["endpoint_id"] for row in rows}
+
+    def settle_drained(self, group_id, calls, observed_at, sign):
+        # 그룹 격리와 엔진 배출을 확인한 분리 호출만 저장된 결속으로 종결합니다.
+        settled = 0
+        with self._transaction() as db:
+            _, now = self._group(db, group_id)
+            for call_id, attempt in calls:
+                call = db.execute(
+                    "SELECT * FROM receiver_call WHERE call_id = ? AND attempt = ? AND group_id = ? AND terminal IS NULL",
+                    (call_id, attempt, group_id),
+                ).fetchone()
+                if call is None:
+                    continue
+                if not call["received_at"] <= observed_at <= now:
+                    raise sqlite3.DatabaseError("모델 수신과 배출 확인의 시각 순서가 잘못되었습니다")
+                proof = sign(_ended(read_json(call["binding"]), call["received_at"], observed_at, "pool_drained", None, None))
+                db.execute(
+                    "UPDATE receiver_call SET terminal = ? WHERE call_id = ? AND attempt = ?",
+                    (canonical(proof), call_id, attempt),
+                )
+                settled += 1
+            db.execute("UPDATE receiver_group SET clock_at = ? WHERE group_id = ?", (now, group_id))
+        return settled
 
     def fence(self, group_id, generation, sign):
         with self._transaction() as db:
@@ -196,15 +220,26 @@ class ReceiverLedger:
             return proof
 
     def terminal(self, binding, sign):
+        """증거가 있으면 ("proof", 증거), 수신했지만 미종결이면 ("pending", None), 그 밖에는 ("unknown", None)입니다."""
         with self._transaction() as db:
             _, now = self._group(db, binding.group)
             call = self._call(db, binding)
             if call is not None:
-                if call["binding"] == canonical(binding.wire()) and call["terminal"] is not None:
-                    return read_json(call["terminal"])
-                return None
+                if call["binding"] != canonical(binding.wire()):
+                    return "unknown", None
+                if call["terminal"] is None:
+                    return "pending", None
+                return "proof", read_json(call["terminal"])
             if self._fence(db, binding.group, binding.generation) is None:
-                return None
-            return sign({
+                return "unknown", None
+            return "proof", sign({
                 **binding.wire(), "kind": "terminal", "sealed": True, "state": "not_started", "observed_at": now,
             })
+
+
+def _ended(wire, received_at, observed_at, outcome, upstream_status, response_digest):
+    return {
+        **wire, "kind": "terminal", "sealed": True, "state": "ended", "received_at": received_at,
+        "ended_at": observed_at, "observed_at": observed_at, "response_sha256": response_digest,
+        "outcome": outcome, "upstream_status": upstream_status,
+    }

@@ -33,6 +33,13 @@ modelEgress:
   caSecret: ""
   networkTargets: []
 
+modelControl:
+  enabled: false
+  groups: []
+  controlSecret: ""
+  controlKeys: []
+  alertAfterSeconds: 360
+
 runtimeActivation:
   enabled: false
   secret: nori-ai-broker-runtime

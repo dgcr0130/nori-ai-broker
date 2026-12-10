@@ -2,12 +2,14 @@ import argparse
 import asyncio
 import hmac
 import logging
+import math
 import os
 import re
 import sqlite3
 import ssl
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from collections import defaultdict
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
@@ -34,10 +36,18 @@ REQUEST_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 4096
 CONTROL_TIMEOUT = 3
 UPLOAD_TIMEOUT = 5
+DRAIN_TIMEOUT = 2
 OPERATIONS = {"chat/completions", "embeddings"}
+# 조회 방식별 (상류 경로, 상류 Bearer 사용, 실행·대기 지표 이름)입니다. llama-slots는 JSON 배열을 읽습니다.
+DRAIN_PROBES = {
+    "vllm-metrics": ("/metrics", False, ("vllm:num_requests_running", "vllm:num_requests_waiting")),
+    "llama-slots": ("/slots", True, ()),
+    "llama-metrics": ("/metrics", True, ("llamacpp:requests_processing", "llamacpp:requests_deferred")),
+}
 Counter = Annotated[int, Field(ge=1, le=2**63 - 1)]
 CredentialFile = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
 Operation = Literal["chat/completions", "embeddings"]
+DrainProbe = Literal["vllm-metrics", "llama-slots", "llama-metrics"]
 
 
 class ReceiverGroup(Configuration):
@@ -54,6 +64,7 @@ class ReceiverEndpoint(Configuration):
     upstream_credential: CredentialFile
     operations: dict[Operation, Annotated[list[str], Field(min_length=1)]]
     timeout_seconds: Annotated[int, Field(ge=1, le=180)] = 180
+    drain_probe: DrainProbe | None = None
 
     @field_validator("upstream_url")
     @classmethod
@@ -74,6 +85,7 @@ class ReceiverConfig(Configuration):
     groups: Annotated[dict[Name, ReceiverGroup], Field(min_length=1)]
     endpoints: Annotated[dict[Name, ReceiverEndpoint], Field(min_length=1)]
     sender_generations: Annotated[list[Counter], Field(min_length=1, max_length=128)]
+    drain_interval_seconds: Annotated[int, Field(ge=1, le=60)] = 10
 
     @field_validator("base_url")
     @classmethod
@@ -182,10 +194,14 @@ class ModelReceiver:
             "base_url": config.base_url, "controller_key": self.public_key,
             "groups": {name: group.model_dump(exclude={"limit"}) for name, group in config.groups.items()},
             "endpoints": {
-                name: endpoint.model_dump(exclude={"timeout_seconds"}) for name, endpoint in config.endpoints.items()
+                name: endpoint.model_dump(exclude={"timeout_seconds", "drain_probe"})
+                for name, endpoint in config.endpoints.items()
             },
         })
         self.ledger = ReceiverLedger(state, identity)
+        # 프로세스 메모리의 관측 상태입니다. 재기동하면 원장의 미종결 호출은 모두 분리 상태가 됩니다.
+        self.active = {}
+        self.detached = {}
 
     def sign(self, body):
         return {"body": body, "signature": encode_base64url(self._signer.sign(canonical(body)))}
@@ -193,6 +209,12 @@ class ModelReceiver:
     def registration(self, raw):
         runtime = RuntimeConfig.model_validate(raw)
         config = self.config
+        # 관측을 잃은 호출의 격리·배출 복구(D21)를 입증할 수 있는 구성만 운영 등록에 서명합니다.
+        if (
+            any(endpoint.drain_probe is None for endpoint in config.endpoints.values())
+            or any(group.limit != 1 for group in config.groups.values())
+        ):
+            raise ValueError("모든 endpoint의 배출 조회와 수신기 물리 그룹 한도 1이 필요합니다")
         if set(runtime.groups) != set(config.groups) or set(runtime.endpoints) != set(config.endpoints):
             raise ValueError("등록할 물리 그룹 및 endpoint가 수신기 구성과 다릅니다")
         for name, group in runtime.groups.items():
@@ -243,6 +265,7 @@ class ModelReceiver:
         }
         upstream_status = None
         phase = "await_headers"
+        result = bytearray()
         try:
             # 발신자 연결이 종료돼도 제한 시간 내에 같은 상류 응답의 끝을 관찰합니다.
             async with asyncio.timeout(total):
@@ -261,7 +284,6 @@ class ModelReceiver:
                     ):
                         raise ValueError("상류 모델의 완전한 비스트리밍 응답이 필요합니다")
                     phase = "response_body"
-                    result = bytearray()
                     async for chunk in response.aiter_raw(chunk_size=65536):
                         if len(result) + len(chunk) > RESPONSE_LIMIT:
                             raise ValueError("상류 모델 응답 크기 한도를 넘었습니다")
@@ -270,14 +292,130 @@ class ModelReceiver:
             phase = "response_contract"
             _verify_completion(operation, data, read_json(result))
         except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError) as failure:
+            outcome = _failure_outcome(phase, failure)
             # 종료 증거가 없는 경우에도 어느 경계까지 도달했는지 자격과 본문을 제외하고 남깁니다.
             LOGGER.warning(
-                "모델 서버 응답 미확인 call_id=%s attempt=%s endpoint=%s phase=%s upstream_status=%s error_type=%s",
+                "모델 서버 응답 미확인 call_id=%s attempt=%s endpoint=%s phase=%s upstream_status=%s error_type=%s%s",
                 binding.call_id, binding.attempt, endpoint_id, phase, upstream_status, type(failure).__name__,
+                f" outcome={outcome}" if outcome else "",
             )
-            raise
-        proof = await asyncio.to_thread(self.ledger.complete, binding, completed_at, sha256(result).hexdigest(), self.sign)
+            if outcome is None:
+                raise
+            proof = await asyncio.to_thread(
+                self.ledger.complete, binding, datetime.now(UTC).isoformat(), self.sign, outcome=outcome,
+                upstream_status=upstream_status,
+                response_digest=None if outcome == "upstream_unreachable" else sha256(result).hexdigest(),
+            )
+            return None, proof
+        proof = await asyncio.to_thread(
+            self.ledger.complete, binding, completed_at, self.sign, outcome="completed", upstream_status=200,
+            response_digest=sha256(result).hexdigest(),
+        )
         return bytes(result), proof
+
+    async def drain(self, client):
+        """관측을 잃은 호출을 그룹 격리와 엔진 실행·대기 0의 연속 두 관측 뒤 `pool_drained`로 종결합니다."""
+        started = datetime.now(UTC)
+        interval = timedelta(seconds=self.config.drain_interval_seconds)
+        first_idle = {}
+        while True:
+            await asyncio.sleep(self.config.drain_interval_seconds)
+            try:
+                pending = await asyncio.to_thread(self.ledger.unterminated)
+            except sqlite3.Error as error:
+                LOGGER.warning("drain_ledger_failed error_type=%s", type(error).__name__)
+                continue
+            self.detached = {key: since for key, since in self.detached.items() if key in pending}
+            targets = defaultdict(list)
+            for key, endpoint_id in pending.items():
+                if key not in self.active and self.config.endpoints[endpoint_id].drain_probe is not None:
+                    targets[endpoint_id].append(key)
+            first_idle = {endpoint_id: at for endpoint_id, at in first_idle.items() if endpoint_id in targets}
+            for endpoint_id, calls in targets.items():
+                group = self.config.endpoints[endpoint_id].group
+                since = max(self.detached.get(key, started) for key in calls)
+                t1 = first_idle.pop(endpoint_id, None)
+                if self._group_active(group):
+                    continue
+                try:
+                    load = await drain_load(client, self.config.endpoints[endpoint_id], self._upstream[endpoint_id])
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError) as failure:
+                    LOGGER.warning("drain_probe_failed endpoint=%s error_type=%s", endpoint_id, type(failure).__name__)
+                    continue
+                now = datetime.now(UTC)
+                if load != 0 or self._group_active(group):
+                    continue
+                if t1 is None or t1 < since + interval:
+                    if now >= since + interval:
+                        first_idle[endpoint_id] = now
+                    continue
+                if now < t1 + interval:
+                    first_idle[endpoint_id] = t1
+                    continue
+                try:
+                    count = await asyncio.to_thread(self.ledger.settle_drained, group, calls, now.isoformat(), self.sign)
+                except sqlite3.Error as error:
+                    LOGGER.warning("drain_ledger_failed error_type=%s", type(error).__name__)
+                    continue
+                LOGGER.info("drain_settled endpoint=%s calls=%s", endpoint_id, count)
+
+    def _group_active(self, group):
+        return any(self.config.endpoints[endpoint_id].group == group for endpoint_id in self.active.values())
+
+
+async def drain_load(client, endpoint, token):
+    """상류 엔진의 실행+대기 수를 돌려줍니다. 0이면 유휴입니다. 조회 실패·형식 오류는 예외입니다."""
+    path, bearer, names = DRAIN_PROBES[endpoint.drain_probe]
+    headers = {"Accept-Encoding": "identity", "Connection": "close"}
+    if bearer:
+        headers["Authorization"] = f"Bearer {token}"
+    body = bytearray()
+    async with asyncio.timeout(DRAIN_TIMEOUT):
+        async with client.stream(
+            "GET", endpoint.upstream_url.removesuffix("/v1") + path, headers=headers, timeout=DRAIN_TIMEOUT,
+        ) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_raw(chunk_size=65536):
+                if len(body) + len(chunk) > RESPONSE_LIMIT:
+                    raise ValueError("배출 조회 응답 크기 한도를 넘었습니다")
+                body.extend(chunk)
+    if not names:
+        slots = read_json(body)
+        if not isinstance(slots, list) or not slots or any(
+            not isinstance(slot, dict) or type(slot.get("is_processing")) is not bool for slot in slots
+        ):
+            raise ValueError("배출 조회 슬롯 형식이 잘못되었습니다")
+        return sum(slot["is_processing"] for slot in slots)
+    samples = {name: [] for name in names}
+    for line in body.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "{" in line:
+            name, fields = line[:line.index("{")], line[line.rindex("}") + 1:].split()
+        else:
+            name, *fields = line.split()
+        if name in samples:
+            if not fields:
+                raise ValueError("배출 지표 값이 없습니다")
+            value = float(fields[0])
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("배출 지표 값이 잘못되었습니다")
+            samples[name].append(value)
+    if any(not values for values in samples.values()):
+        raise ValueError("배출 지표 표본이 없습니다")
+    return sum(sum(values) for values in samples.values())
+
+
+def _failure_outcome(phase, failure):
+    # 성공 헤더 뒤의 실패와 요청을 보내지 못한 연결 실패만 종료로 기록합니다(D19). 나머지는 분리 상태로 둡니다.
+    if phase == "response_body":
+        return "truncated"
+    if phase == "response_contract":
+        return "contract_invalid"
+    if phase == "await_headers" and isinstance(failure, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "upstream_unreachable"
+    return None
 
 
 def _header(request, name):
@@ -347,7 +485,16 @@ def create_app(receiver):
         await asyncio.to_thread(receiver.bind_credentials)
         async with http_client(receiver.verify) as client:
             app.state.client = client
-            yield
+            if not any(endpoint.drain_probe for endpoint in receiver.config.endpoints.values()):
+                yield
+                return
+            drain = asyncio.create_task(receiver.drain(client))
+            try:
+                yield
+            finally:
+                drain.cancel()
+                with suppress(asyncio.CancelledError):
+                    await drain
 
     app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
 
@@ -385,8 +532,10 @@ def create_app(receiver):
                 raise ValueError
         except (ValueError, OverflowError):
             return Response(status_code=400)
-        proof = await asyncio.to_thread(receiver.ledger.terminal, binding, receiver.sign)
-        return _reply(proof) if proof is not None else Response(status_code=404)
+        state, proof = await asyncio.to_thread(receiver.ledger.terminal, binding, receiver.sign)
+        if state == "proof":
+            return _reply(proof)
+        return Response(status_code=409 if state == "pending" else 404)
 
     @app.post("/{endpoint_id}/v1/{operation:path}")
     async def infer(endpoint_id: str, operation: str, request: Request):
@@ -414,16 +563,30 @@ def create_app(receiver):
         except (ValueError, RecursionError):
             return Response(status_code=400)
         limit = receiver.config.groups[binding.group].limit
-        if not await asyncio.to_thread(receiver.ledger.accept, binding, deadline, limit, endpoint_id):
+        key = (binding.call_id, binding.attempt)
+        if key in receiver.active:
             return Response(status_code=409)
+        # 수락 전에 관측 중으로 표시해 배출 루프가 수락 직후의 호출을 분리 호출로 보지 않게 합니다.
+        receiver.active[key] = endpoint_id
+        accepted = observed = False
         try:
-            result, proof = await receiver.observe(app.state.client, endpoint_id, operation, binding, raw, data)
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError):
-            # 상류 응답을 확인하지 못한 호출은 살아 있는 예약으로 남겨 중복 전달을 막습니다.
-            return Response(status_code=502)
-        return Response(
-            result, media_type="application/json", headers={"X-Nori-Terminal": encode_base64url(canonical(proof))},
-        )
+            accepted = await asyncio.to_thread(receiver.ledger.accept, binding, deadline, limit, endpoint_id)
+            if not accepted:
+                return Response(status_code=409)
+            try:
+                result, proof = await receiver.observe(app.state.client, endpoint_id, operation, binding, raw, data)
+            except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError):
+                # 상류 응답을 확인하지 못한 호출은 살아 있는 예약으로 남겨 중복 전달을 막습니다.
+                return Response(status_code=502)
+            observed = True
+        finally:
+            del receiver.active[key]
+            if accepted and not observed:
+                receiver.detached[key] = datetime.now(UTC)
+        terminal = {"X-Nori-Terminal": encode_base64url(canonical(proof))}
+        if result is None:
+            return Response(status_code=502, headers=terminal)
+        return Response(result, media_type="application/json", headers=terminal)
 
     return app
 
