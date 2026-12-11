@@ -5,15 +5,18 @@ NORI_BROKER_LIVE_DRAIN_CONFIG는 승인된 격리 클러스터의 수신기·브
 """
 
 import asyncio
+import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 from time import monotonic, sleep
+from types import SimpleNamespace
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -989,21 +992,155 @@ class DrainCase(Target):
 class DrainRun:
     case: DrainCase
     directory: Path
+    evidence: Path
 
 
 @pytest.fixture(scope="module")
-def drain_run():
+def drain_run(pytestconfig):
     case, directory = approved(
         "NORI_BROKER_LIVE_DRAIN_CONFIG", DrainCase,
         "승인된 격리 클러스터·후보 A digest·독립 계측·브로커 DB/제어 접속 파일이 필요합니다",
     )
-    return DrainRun(case, directory)
+    return DrainRun(case, directory, _drain_evidence_directory(pytestconfig.getoption("xmlpath")))
+
+
+def _drain_evidence_directory(xmlpath):
+    if not xmlpath or not Path(xmlpath).is_absolute():
+        pytest.fail("실측에 이번 호출 전용의 JUnit 절대 경로가 필요합니다", pytrace=False)
+    junit = Path(xmlpath)
+    if junit.exists() or junit.is_symlink():
+        pytest.fail("기존 JUnit 경로를 실측에 다시 쓸 수 없습니다", pytrace=False)
+    evidence = junit.with_name(junit.name + ".recorder")
+    try:
+        evidence.mkdir(mode=0o700)
+    except OSError:
+        pytest.fail("이번 호출 전용 계측 증거 디렉터리를 생성할 수 없습니다", pytrace=False)
+    return evidence
 
 
 def test_drain_timeline_live_fixture_skips_without_approval(monkeypatch):
     monkeypatch.delenv("NORI_BROKER_LIVE_DRAIN_CONFIG", raising=False)
     with pytest.raises(pytest.skip.Exception, match="NORI_BROKER_LIVE_DRAIN_CONFIG 미지정"):
-        drain_run.__wrapped__()
+        drain_run.__wrapped__(None)
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "wrong_run"])
+def test_drain_timeline_recorder_persists_evidence_before_close(monkeypatch, tmp_path, outcome):
+    junit = tmp_path / "drain.xml"
+    output = _drain_evidence_directory(junit) / "AC1.json"
+    run_id = str(uuid4())
+    case = SimpleNamespace(
+        candidate_digest="sha256:" + "a" * 64, receiver=object(),
+        recorder=SimpleNamespace(pod=object(), observation_port=8080, run_id=run_id, max_poll_gap_seconds=0.2),
+    )
+    windows = [
+        ("header_timing", "qwen", "classification", 1.0, 2.0),
+        ("qwen_disconnect_prefill", "qwen", "classification", 3.0, 4.0),
+        ("bge_decode_timing", "bge", "query_embedding", 5.0, 6.0),
+    ]
+    call_ids = [str(uuid4()) for _ in windows]
+    secret = "synthetic-label-must-stay-in-memory"
+    series = f'engine="0",model_name="{secret}"'
+    cache = {"engine": "0", "num_gpu_blocks": "120", "unrecognized": secret}
+    latest = {
+        "run_id": run_id, "now": 7.0, "interval": 0.05, "wall_offset": 1_800_000_000,
+        "complete": True, "proxy_ports": {"qwen": 8040, "bge": 8041},
+        "events": [
+            {"endpoint": endpoint, "call_id": call_id, "kind": "sent", "at": (start + end) / 2}
+            for (_, endpoint, _, start, end), call_id in zip(windows, call_ids)
+        ],
+        "samples": [
+            {"endpoint": "qwen", "probe": "vllm-metrics", "at": 1.0, "load": 0, "process_start": "1700000000.0",
+             "prompt_tokens": {series: 100}, "finish_counts": {"stop": {series: 0}}, "cache_config": cache},
+            {"endpoint": "qwen", "probe": "vllm-metrics", "at": 2.0, "load": None, "process_start": secret},
+            {"endpoint": "bge", "probe": "llama-slots", "at": 6.0, "load": 0, "decode_total": 14},
+        ],
+    }
+    initial = {**latest, "now": 0.0, "samples": [], "events": []}
+    replies = iter((initial, latest if outcome != "wrong_run" else {**latest, "run_id": str(uuid4())}))
+    real_client = httpx.Client
+
+    def response(request):
+        assert request.url.path == f"/_nori_drain/{run_id}"
+        return httpx.Response(200, json=next(replies))
+
+    def client(**kwargs):
+        return real_client(transport=httpx.MockTransport(response), **kwargs)
+
+    closed = []
+
+    @contextmanager
+    def forward_recorder(*_):
+        try:
+            yield 8080
+        finally:
+            closed.append(output.is_file())
+
+    monkeypatch.setattr(httpx, "Client", client)
+    monkeypatch.setitem(globals(), "forward", forward_recorder)
+    monkeypatch.setitem(globals(), "verify_pod", lambda *_: {"status": {"podIP": "192.0.2.1"}})
+    monkeypatch.setitem(globals(), "_exec", lambda *_: canonical({
+        "endpoints": {"qwen": ["http://192.0.2.1:8040/v1", "vllm-metrics"]}, "interval": 5,
+    }))
+    properties = {}
+
+    def run():
+        with _recorder(case, output, properties.__setitem__) as (snapshot, _, _, _):
+            assert not output.exists()
+            assert snapshot().now == latest["now"]
+            for (name, endpoint, role, start, end), call_id in zip(windows, call_ids):
+                timing = {"engine_series": series, "prompt_tokens": 100} if endpoint == "qwen" else {"decode_delta": 1}
+                _record_measurement(properties.__setitem__, name, endpoint, start, end, {call_id: role}, timing)
+            if outcome == "failure":
+                raise RuntimeError("synthetic measurement failure")
+
+    if outcome == "success":
+        run()
+    else:
+        with pytest.raises(RuntimeError if outcome == "failure" else AssertionError):
+            run()
+
+    assert closed == [True]
+    saved = output.read_bytes()
+    recorded = DrainTimeline.model_validate(read_json(saved))
+    assert properties["recorder_run"] == recorded.run_id == run_id
+    assert junit.parent / properties["recorder_snapshot"] == output
+    assert properties["recorder_snapshot_sha256"] == sha256(saved).hexdigest()
+    assert properties["candidate_digest"] == case.candidate_digest
+    if outcome == "wrong_run":
+        assert recorded.now == initial["now"] and not recorded.events
+        assert not any(name in properties for name, *_ in windows)
+        return
+    assert recorded.now == latest["now"] and secret.encode() not in saved
+    assert recorded.samples[0].cache_config == {**QWEN_TEST_CACHE, "sha256": fingerprint(cache)}
+    assert recorded.samples[1].load is None and recorded.samples[1].process_start is None
+    assert recorded.samples[2].decode_total == 14
+    for (name, endpoint, role, start, end), call_id, event in zip(windows, call_ids, recorded.events, strict=True):
+        bound = read_json(properties[name].encode())
+        assert (bound["start"], bound["end"], bound["calls"]) == (start, end, {call_id: role})
+        assert bound["endpoint"] == endpoint == event.endpoint and event.call_id == call_id and start < event.at < end
+        if endpoint == "qwen":
+            assert secret not in properties[name] and bound["engine_series"] in recorded.samples[0].prompt_tokens
+            assert bound["prompt_tokens"] == 100
+        else:
+            assert bound["decode_delta"] == 1
+    with pytest.raises(FileExistsError):
+        _save_recorder_evidence(recorded, output, properties.__setitem__)
+    assert output.read_bytes() == saved
+
+
+def test_drain_timeline_recorder_rejects_missing_or_occupied_junit_path(tmp_path):
+    for path in (None, Path("relative.xml")):
+        with pytest.raises(pytest.fail.Exception, match="JUnit 절대 경로"):
+            _drain_evidence_directory(path)
+    junit = tmp_path / "drain.xml"
+    _drain_evidence_directory(junit)
+    with pytest.raises(pytest.fail.Exception, match="전용 계측 증거 디렉터리"):
+        _drain_evidence_directory(junit)
+    junit.write_bytes(b"previous result")
+    with pytest.raises(pytest.fail.Exception, match="기존 JUnit"):
+        _drain_evidence_directory(junit)
+    assert junit.read_bytes() == b"previous result"
 
 
 def _exec(case, pod, *command):
@@ -1080,8 +1217,55 @@ def _pool_drained(models, client, call, token_file):
     return proof
 
 
+def _qwen_series_evidence(series):
+    digest = f"sha256:{fingerprint(series)}"
+    if series.startswith('engine="0",model_name="'):
+        return f'engine="0",model_name="{digest}"'
+    return digest
+
+
+def _save_recorder_evidence(timeline, path, record_property):
+    evidence = timeline.model_dump(mode="json")
+    # 상류 지표의 자유 형식 라벨은 원문 대신 지문을 보존해 같은 구간의 동일성만 드러냅니다.
+    for sample in evidence["samples"]:
+        if sample["prompt_tokens"] is not None:
+            sample["prompt_tokens"] = {
+                _qwen_series_evidence(key): value for key, value in sample["prompt_tokens"].items()
+            }
+        if sample["finish_counts"] is not None:
+            sample["finish_counts"] = {
+                reason: {_qwen_series_evidence(key): value for key, value in counts.items()}
+                for reason, counts in sample["finish_counts"].items() if reason in VLLM_FINISH_REASONS
+            }
+        if sample["cache_config"] is not None:
+            cache = sample["cache_config"]
+            sample["cache_config"] = {"sha256": fingerprint(cache)}
+            for key in ("engine", "num_gpu_blocks"):
+                value = cache.get(key, "")
+                if re.fullmatch(r"[0-9]{1,20}", value):
+                    sample["cache_config"][key] = value
+        if sample["process_start"] is not None and not re.fullmatch(
+            r"[0-9]{1,20}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?", sample["process_start"],
+        ):
+            sample["process_start"] = None
+    data = canonical(evidence)
+    with path.open("xb") as output:
+        output.write(data)
+    record_property("recorder_run", timeline.run_id)
+    record_property("recorder_snapshot", path.parent.name + "/" + path.name)
+    record_property("recorder_snapshot_sha256", sha256(data).hexdigest())
+
+
+def _record_measurement(record_property, name, endpoint, start, end, calls, timing):
+    if "engine_series" in timing:
+        timing = {**timing, "engine_series": _qwen_series_evidence(timing["engine_series"])}
+    record_property(name, canonical({
+        "endpoint": endpoint, "start": start, "end": end, "calls": calls, **timing,
+    }).decode("utf-8"))
+
+
 @contextmanager
-def _recorder(case):
+def _recorder(case, evidence, record_property):
     recorder = case.recorder
     pod = verify_pod(case, recorder.pod)
     ip = ip_address(pod["status"]["podIP"])
@@ -1090,12 +1274,20 @@ def _recorder(case):
         base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10,
     ) as client:
         path = f"/_nori_drain/{recorder.run_id}"
+        latest = None
 
         def snapshot():
+            nonlocal latest
             result = client.get(path)
             assert result.status_code == 200, "독립 상류 계측기의 실행 ID 또는 접근 경계를 확인해 주세요"
             timeline = DrainTimeline.model_validate(read_json(result.content))
             assert timeline.run_id == recorder.run_id and timeline.interval < recorder.max_poll_gap_seconds
+            if latest is not None:
+                assert (timeline.wall_offset == latest.wall_offset and timeline.now >= latest.now
+                        and len(timeline.samples) >= len(latest.samples) and len(timeline.events) >= len(latest.events)), (
+                    "같은 실행 ID의 계측 기록이 측정 중 끊겼습니다"
+                )
+            latest = timeline
             return timeline
 
         def tokenize(endpoint, body):
@@ -1122,12 +1314,17 @@ def _recorder(case):
             finally:
                 client.delete(next_path).raise_for_status()
 
-        configured = read_json(_exec(case, case.receiver, "python", "-c", RECEIVER_BOUNDARY))
         initial = snapshot()
-        for endpoint, (url, probe) in configured["endpoints"].items():
-            assert url == f"http://{authority}:{initial.proxy_ports[endpoint]}/v1", "수신 상류는 승인한 계측 Pod여야 합니다"
-            assert probe in {"vllm-metrics", "llama-slots", "llama-metrics"}
-        yield snapshot, configured["interval"], tokenize, arm_qwen
+        try:
+            configured = read_json(_exec(case, case.receiver, "python", "-c", RECEIVER_BOUNDARY))
+            for endpoint, (url, probe) in configured["endpoints"].items():
+                assert url == f"http://{authority}:{initial.proxy_ports[endpoint]}/v1", "수신 상류는 승인한 계측 Pod여야 합니다"
+                assert probe in {"vllm-metrics", "llama-slots", "llama-metrics"}
+            yield snapshot, configured["interval"], tokenize, arm_qwen
+        finally:
+            # 실패·판정 불가에도 포트 포워드가 닫히기 전에 마지막으로 검증한 표본을 보존합니다.
+            _save_recorder_evidence(latest, evidence, record_property)
+            record_property("candidate_digest", case.candidate_digest)
 
 
 def _sample_rows(timeline, endpoint, since, expected):
@@ -1227,7 +1424,7 @@ def _disconnect_trace(snapshot, endpoint, call_id, since, gap, expected_tokens):
     timeline, end = _measurement_boundary(snapshot, endpoint, disconnect, "vllm-metrics", gap)
     trace = _measurement_trace(timeline, endpoint, since, end, {call_id}, gap,
                                qwen_prompt_tokens={call_id: expected_tokens})
-    return timeline, trace, _validate_disconnect(trace, gap)
+    return timeline, end, trace, _validate_disconnect(trace, gap)
 
 
 def test_non_streaming_headers_follow_engine_completion(drain_run, record_property):
@@ -1236,7 +1433,8 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
     profile, embedding = models.profile("classification"), models.profile("query_embedding")
     gap = case.recorder.max_poll_gap_seconds
     upper_bounds = []
-    with _recorder(case) as (snapshot, interval, tokenize, _), models.connect() as (client, _):
+    with (_recorder(case, drain_run.evidence / "AC1.json", record_property) as (snapshot, interval, tokenize, _),
+          models.connect() as (client, _)):
         prompts = []
         for prompt in (*case.header_prompts, case.disconnect_prompt):
             path, payload, _ = profile.prepare({"text": prompt})
@@ -1245,21 +1443,21 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
         for path, payload, expected_tokens in prompts[:-1]:
             _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
             call = models.call(profile, path, payload)
+            call_id = call.binding["call_id"]
             _, proof = models.infer(client, call, profile.timeout_seconds)
             assert proof["body"]["outcome"] == "completed" and proof["body"]["upstream_status"] == 200
             body_end = _wait(
-                lambda: _call_trace(snapshot(), profile.endpoint, call.binding["call_id"], since).get("body_end"),
+                lambda: _call_trace(snapshot(), profile.endpoint, call_id, since).get("body_end"),
                 "독립 계측기의 응답 본문 종료 시각이 없습니다",
             )
             timeline, end = _measurement_boundary(snapshot, profile.endpoint, body_end, "vllm-metrics", gap)
             trace = _measurement_trace(
-                timeline, profile.endpoint, since, end, {call.binding["call_id"]}, gap,
-                qwen_prompt_tokens={call.binding["call_id"]: expected_tokens},
+                timeline, profile.endpoint, since, end, {call_id}, gap, qwen_prompt_tokens={call_id: expected_tokens},
             )
             first_busy, upper = _validate_headers(trace, gap)
             upper_bounds.append(upper)
-            record_property("header_timing", {
-                "call": call.binding["call_id"], "sent": trace["sent"], "headers": trace["headers"],
+            _record_measurement(record_property, "header_timing", profile.endpoint, since, end, {call_id: profile.role}, {
+                "call": call_id, "sent": trace["sent"], "headers": trace["headers"],
                 "body_end": trace["body_end"], "first_busy_after_send": first_busy, "preprocessing_upper": upper,
                 "prompt_tokens": expected_tokens, "prompt_delta": trace["prompt_delta"],
                 "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
@@ -1281,16 +1479,15 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
             restarted = _restart(case)
             drain_run.case = restarted
             assert isinstance(future.exception(timeout=profile.timeout_seconds + 5), httpx.HTTPError)
-        timeline, trace, residual = _disconnect_trace(
+        _, end, trace, residual = _disconnect_trace(
             snapshot, profile.endpoint, call_id, since, gap, expected_tokens,
         )
-        record_property("qwen_disconnect_prefill", {
+        _record_measurement(record_property, "qwen_disconnect_prefill", profile.endpoint, since, end, {call_id: profile.role}, {
             "prompt_tokens": expected_tokens, "prompt_delta": trace["prompt_delta"], "prefill_at": trace["prefill_at"],
             "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
         })
         record_property("disconnect_at", trace["disconnect"])
         record_property("residual_upper_seconds", residual)
-        record_property("recorder_run", timeline.run_id)
         other = LiveModels(restarted, directory)
         with other.connect() as (reopened, _):
             _pool_drained(other, reopened, call, restarted.control_token_file)
@@ -1308,7 +1505,8 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
                 timeline, embedding.endpoint, bge_since, bge_end, {bge_call.binding["call_id"]}, gap,
             )
             assert measured["input_count"] == len(items)
-            record_property("bge_decode_timing", _bge_timing(measured))
+            _record_measurement(record_property, "bge_decode_timing", embedding.endpoint, bge_since, bge_end,
+                                {bge_call.binding["call_id"]: embedding.role}, _bge_timing(measured))
         record_property("bge_probe", "llama-slots + llama-metrics")
 
 
@@ -1441,7 +1639,8 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
     _pvc(case)
     verify_pod(case, case.egress)
     verify_pod(case, case.control)
-    with (_recorder(case) as (snapshot, interval, tokenize, arm_qwen), _read_only_database(case, directory) as db,
+    with (_recorder(case, drain_run.evidence / "AC2.json", record_property) as (snapshot, interval, tokenize, arm_qwen),
+          _read_only_database(case, directory) as db,
           forward(case, case.broker, case.broker_port) as port, httpx.Client(
               base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10,
           ) as broker):
@@ -1495,10 +1694,15 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
 
             _wait(uncertain, "관측 상실 호출이 브로커 보류에 도달하지 못했습니다")
             proof = _pool_drained(other, client, lost, restarted.control_token_file)
-            timeline, trace, residual = _disconnect_trace(
+            timeline, disconnect_end, trace, residual = _disconnect_trace(
                 snapshot, profile.endpoint, call_id, since, gap, lost_tokens,
             )
             _require_drained_window(timeline, trace, proof, interval)
+            _record_measurement(record_property, "qwen_disconnect_prefill", profile.endpoint, since, disconnect_end,
+                                {call_id: profile.role}, {
+                "prompt_tokens": lost_tokens, "prompt_delta": trace["prompt_delta"], "prefill_at": trace["prefill_at"],
+                "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
+            })
             held, = _classification_rows(db, lost_job, case.group)
             already_released = held["released_at"] is not None
             assert not already_released, "증거 전 정원 반환 또는 승인되지 않은 자동 대사가 발생했습니다"
@@ -1566,13 +1770,15 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
                     final_timeline, endpoint, next_starts[endpoint], end, set(by_endpoint[endpoint]), gap,
                     single_endpoint=False, qwen_prompt_tokens=qwen_tokens if probe == "vllm-metrics" else None,
                 )
+                roles = {key: row["role"] for key, row in by_endpoint[endpoint].items()}
                 if endpoint == embedding.endpoint:
                     inputs = [_embedding_input_count(canonical(row["payload"]["body"]))
                               for row in by_endpoint[endpoint].values()]
                     assert all(inputs) and measured["input_count"] == sum(inputs)
-                    record_property("bge_decode_timing", _bge_timing(measured))
+                    _record_measurement(record_property, "bge_decode_timing", endpoint, next_starts[endpoint], end,
+                                        roles, _bge_timing(measured))
                 else:
-                    record_property("qwen_following_prefill", {
+                    _record_measurement(record_property, "qwen_following_prefill", endpoint, next_starts[endpoint], end, roles, {
                         "prompt_tokens": measured["prompt_tokens"], "prompt_delta": measured["prompt_delta"],
                         "engine_series": measured["qwen_series"], "num_gpu_blocks": measured["qwen_gpu_blocks"],
                         "prompt_tokens_by_call": qwen_tokens,
@@ -1586,13 +1792,9 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
             assert final_ledger["generation"] == group["generation"] and final_ledger["pending"] == 0
             assert _group(db, case.group) == group
         for key, value in {
-            "candidate_digest": case.candidate_digest, "recorder_run": timeline.run_id, "lost_job": str(lost_job),
+            "lost_job": str(lost_job),
             "lost_call": call_id, "attempt": attempt, "generation": group["generation"],
             "receiver_pod_uid": restarted.receiver.uid, "disconnect_at": trace["disconnect"],
-            "qwen_disconnect_prefill": {
-                "prompt_tokens": lost_tokens, "prompt_delta": trace["prompt_delta"], "prefill_at": trace["prefill_at"],
-                "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
-            },
             "residual_upper_seconds": residual, "drain_interval_seconds": interval,
             "reconcile_interval_seconds": case.reconcile_interval_seconds, "reconcile_commit_at": first["committed_at"],
             "first_release_at": first["released_at"], "job_reservation": reservation,
