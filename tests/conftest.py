@@ -173,9 +173,13 @@ def wait_for(predicate, seconds=4):
 
 
 class LiveBroker:
-    def __init__(self, conninfo, registration, cursor_key, heartbeat, clock, phase_one_admission=True):
+    def __init__(
+        self, conninfo, registration, cursor_key, heartbeat, clock, phase_one_admission=True, *,
+        admission_concurrency=8, stream_limit=64,
+    ):
         self.app = create_app(
             conninfo=conninfo, registration=registration, cursor_key=cursor_key,
+            admission_concurrency=admission_concurrency, stream_limit=stream_limit,
             heartbeat=heartbeat, phase_one_admission=phase_one_admission, **({"clock": clock} if clock is not None else {}),
         )
         config = uvicorn.Config(
@@ -216,8 +220,14 @@ class LiveBroker:
 def launch(database, registration):
     cursor_key = secrets.token_bytes(32)
 
-    def launch_server(revision=registration, *, heartbeat=0.1, clock=None, phase_one_admission=True):
-        return LiveBroker(database[0], revision, cursor_key, heartbeat, clock, phase_one_admission)
+    def launch_server(
+        revision=registration, *, heartbeat=0.1, clock=None, phase_one_admission=True,
+        admission_concurrency=8, stream_limit=64,
+    ):
+        return LiveBroker(
+            database[0], revision, cursor_key, heartbeat, clock, phase_one_admission,
+            admission_concurrency=admission_concurrency, stream_limit=stream_limit,
+        )
 
     return launch_server
 
@@ -410,7 +420,8 @@ class ModelReceiver:
                     receiver.last[(group, generation)] = now
                     entry = {
                         "key": key, "endpoint": endpoint, "generation": generation, "connection": conn,
-                        "received_at": now.isoformat(), "data": data, "raw": raw, "path": self.path,
+                        "received_at": now.isoformat(), "received_monotonic": monotonic(),
+                        "data": data, "raw": raw, "path": self.path,
                     }
                     receiver.accepted.append(entry)
                     receiver.active[group] = receiver.active.get(group, 0) + 1

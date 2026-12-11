@@ -3,7 +3,7 @@ import logging
 import re
 from collections import defaultdict
 from time import monotonic, time_ns
-from typing import AsyncIterator, Callable, Sequence
+from typing import AsyncIterator, Awaitable, Callable, Sequence
 from uuid import UUID
 
 from psycopg import OperationalError
@@ -75,8 +75,26 @@ async def validate_cursor(
     return cursor
 
 
+async def fetch_event_batch(pool: AsyncConnectionPool, actor: Actor, job_id: UUID, cursor: int) -> list[dict]:
+    # Job 상태와 이번 배치를 하나의 스냅샷으로 읽어 마지막 이벤트를 건너뛰지 않습니다.
+    async with pool.connection() as db:
+        return await (await db.execute(
+            """
+            SELECT j.terminal_at, e.id, e.seq, e.type, e.payload
+            FROM broker.job j LEFT JOIN LATERAL (
+                SELECT id, seq, type, payload FROM broker.job_event
+                WHERE job_id = j.id AND id > %s AND NOT external_suppressed
+                ORDER BY id LIMIT %s
+            ) e ON true
+            WHERE j.id = %s AND j.owner_system = %s AND j.owner_subject = %s
+            ORDER BY e.id
+            """,
+            (cursor, BATCH_SIZE, job_id, actor.system_id, actor.subject),
+        )).fetchall()
+
+
 async def stream_events(
-    pool: AsyncConnectionPool,
+    poll: Callable[[int], Awaitable[list[dict]]],
     notifications: EventNotifications,
     actor: Actor,
     job_id: UUID,
@@ -93,22 +111,7 @@ async def stream_events(
         connected = False
         while clock() < actor.expires_ns:
             signal.clear()
-            # Job 상태와 이번 배치를 하나의 스냅샷으로 읽어 마지막 이벤트를 건너뛰지 않습니다.
-            async with pool.connection() as db:
-                rows = await (await db.execute(
-                    """
-                    SELECT j.terminal_at, e.id, e.seq, e.type, e.payload
-                    FROM broker.job j LEFT JOIN LATERAL (
-                        SELECT id, seq, type, payload FROM broker.job_event
-                        WHERE job_id = j.id AND id > %s AND NOT external_suppressed
-                        ORDER BY id LIMIT %s
-                    ) e ON true
-                    WHERE j.id = %s AND j.owner_system = %s AND j.owner_subject = %s
-                    ORDER BY e.id
-                    """,
-                    (cursor, BATCH_SIZE, job_id, actor.system_id, actor.subject),
-                )).fetchall()
-
+            rows = await poll(cursor)
             if not rows or clock() >= actor.expires_ns:
                 return
             if not connected:
@@ -136,7 +139,7 @@ async def stream_events(
             except TimeoutError:
                 # 통지를 놓치거나 인증 만료에 닿은 경우에도 위 DB·시계 기준으로 돌아갑니다.
                 continue
-    except DATABASE_ERRORS:
+    except (TimeoutError, *DATABASE_ERRORS):
         LOGGER.warning("이벤트 저장소에 연결할 수 없어 스트림을 닫습니다")
     finally:
         waiters = notifications.waiters[job]

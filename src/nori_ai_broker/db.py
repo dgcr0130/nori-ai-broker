@@ -1,5 +1,8 @@
+import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
@@ -12,6 +15,9 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from .registration import RegistrationRevision
 
 DATABASE_ERRORS = (psycopg.Error, PoolTimeout)
+API_DB_SECONDS = 3
+API_SYSTEM_CONNECTIONS = 6
+api_system = ContextVar[str | None]("api_system", default=None)
 SCHEMA_VERSION = "0007_system_revision"
 LOGGER = logging.getLogger(__name__)
 APP_ROLE = "nori_broker_app"
@@ -97,6 +103,7 @@ class BrokerConnection(psycopg.AsyncConnection):
 class BrokerPool(AsyncConnectionPool):
     def __init__(self, settings: DatabaseSettings):
         self.settings = settings
+        self._api_connections: dict[str, asyncio.Semaphore] = {}
         super().__init__(
             settings.conninfo,
             connection_class=BrokerConnection,
@@ -112,6 +119,20 @@ class BrokerPool(AsyncConnectionPool):
             timeout=3,
             open=False,
         )
+
+    def limit_api_connections(self, systems: frozenset[str]) -> None:
+        self._api_connections = {system: asyncio.Semaphore(API_SYSTEM_CONNECTIONS) for system in systems}
+
+    @asynccontextmanager
+    async def connection(self, timeout: float | None = None):
+        slots = self._api_connections.get(api_system.get())
+        if slots is None:
+            async with super().connection(timeout) as connection:
+                yield connection
+            return
+        # 롤백과 풀 반환이 끝나기 전에는 같은 시스템에 여유 자리를 내주지 않습니다.
+        async with slots, super().connection(timeout) as connection:
+            yield connection
 
 
 def open_pool(conninfo: str | None = None) -> BrokerPool:
