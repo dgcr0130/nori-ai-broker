@@ -24,16 +24,20 @@ from psycopg.rows import dict_row
 from pydantic import Field, ValidationError, model_validator
 
 from nori_ai_broker.json_codec import read_json
-from nori_ai_broker.model_contract import Name, canonical, proof_time, read_bearer, verify_proof
+from nori_ai_broker.model_contract import Name, canonical, fingerprint, proof_time, read_bearer, verify_proof
 from nori_ai_broker.model_egress import _binding
 
 from _live_models import (
-    AcceptanceConfig, BGE_DECODE_LIMIT, Call, DrainTimeline, ImageDigest, KubeName, LiveModels, Pod, Port,
-    RecorderTarget, Target, Uid, VLLM_FINISH_REASONS, _ProbeClient, _bge_metrics, _embedding_input_count,
-    _finish_counts, _response_finish_reason, approved, forward, kubectl, read_input, verify_pod,
+    AcceptanceConfig, BGE_DECODE_LIMIT, Call, DrainRecorder, DrainTimeline, ImageDigest, KubeName, LiveModels, Pod,
+    Port, QWEN_CHAT_PATH, QWEN_TOKENIZE_TIMEOUT, RecorderSettings, RecorderTarget, Target, Uid,
+    VLLM_COUNTER_LIMIT, VLLM_FINISH_REASONS, _ProbeClient, _bge_metrics, _embedding_input_count, _finish_counts,
+    _qwen_response_evidence, _valid_qwen_token_count, _vllm_prompt_evidence,
+    approved, forward, kubectl, read_input, verify_pod,
 )
 
 SETTLE_SECONDS = 180
+QWEN_TEST_SERIES = 'engine="0",model_name="local-test"'
+QWEN_TEST_CACHE = {"engine": "0", "num_gpu_blocks": "120"}
 
 
 @pytest.mark.parametrize(("boundary", "reason"), [
@@ -105,12 +109,13 @@ def test_drain_timeline_rejects_external_engine_load(scenario):
     reason = "abort" if disconnect else "length" if scenario == "clean_length" else "stop"
     samples = []
     for index, load in enumerate([0, 0, 1, 0, 0, 0, 0]):
-        counts = {key: {"engine=0": 0} for key in ("stop", "length", "abort", "error", "repetition")}
-        counts[reason]["engine=0"] = 3 + (index >= 3)
-        counts["error"]["engine=0"] = 1
+        counts = {key: {QWEN_TEST_SERIES: 0} for key in VLLM_FINISH_REASONS}
+        counts[reason][QWEN_TEST_SERIES] = 3 + (index >= 3)
+        counts["error"][QWEN_TEST_SERIES] = 1
         samples.append({
             "endpoint": endpoint, "at": index / 10, "probe": "vllm-metrics", "load": load,
-            "finish_counts": counts,
+            "finish_counts": counts, "prompt_tokens": {QWEN_TEST_SERIES: 200 + (3071 if index >= 2 else 0)},
+            "process_start": "1700000000", "cache_config": QWEN_TEST_CACHE,
         })
     events = [{"endpoint": endpoint, "call_id": call_id, "at": 0.15, "kind": "sent"}]
     if disconnect:
@@ -118,21 +123,22 @@ def test_drain_timeline_rejects_external_engine_load(scenario):
     else:
         events.extend([
             {"endpoint": endpoint, "call_id": call_id, "at": 0.35, "kind": "headers", "status": 200},
-            {"endpoint": endpoint, "call_id": call_id, "at": 0.45, "kind": "body_end", "finish_reason": reason},
+            {"endpoint": endpoint, "call_id": call_id, "at": 0.45, "kind": "body_end",
+             "finish_reason": reason, "prompt_tokens": 3071},
         ])
     if scenario in {"external_after_send", "external_before_disconnect"}:
         for sample in samples[3:]:
-            sample["finish_counts"][reason]["engine=0"] = 3
-            sample["finish_counts"]["error"]["engine=0"] = 2
+            sample["finish_counts"][reason][QWEN_TEST_SERIES] = 3
+            sample["finish_counts"]["error"][QWEN_TEST_SERIES] = 2
     elif scenario == "external_after_headers":
         samples[4]["load"] = 1
-        samples[-1]["finish_counts"]["error"]["engine=0"] = 2
+        samples[-1]["finish_counts"]["error"][QWEN_TEST_SERIES] = 2
     elif scenario == "excess_load":
         samples[2]["load"] = 2
     elif scenario == "counter_excess":
-        samples[-1]["finish_counts"][reason]["engine=0"] = 5
+        samples[-1]["finish_counts"][reason][QWEN_TEST_SERIES] = 5
     elif scenario == "counter_shortfall":
-        samples[-1]["finish_counts"][reason]["engine=0"] = 3
+        samples[-1]["finish_counts"][reason][QWEN_TEST_SERIES] = 3
     elif scenario == "missing_start":
         samples[0]["finish_counts"] = None
     elif scenario == "missing_end":
@@ -145,8 +151,10 @@ def test_drain_timeline_rejects_external_engine_load(scenario):
     }
 
     def checked_trace():
+        timeline = DrainTimeline.model_validate(raw)
         return _measurement_trace(
-            DrainTimeline.model_validate(raw), endpoint, 0.0, 0.6, {call_id} if events else set(), 0.11,
+            timeline, endpoint, 0.0, 0.6, {call_id}, 0.11,
+            qwen_prompt_tokens={call_id: 3071},
         )
 
     if scenario.startswith("clean_"):
@@ -160,6 +168,321 @@ def test_drain_timeline_rejects_external_engine_load(scenario):
         }.get(scenario, "증가분")
         with pytest.raises(pytest.skip.Exception, match=rf"^판정 불가\(외부 호출\).*{detail}"):
             checked_trace()
+
+
+@pytest.mark.parametrize("scenario", [
+    "residual_counted", "residual_after_idle", "competing_abort",
+])
+def test_drain_timeline_attributes_disconnected_qwen(scenario):
+    call_id = "fc00f83f-32ef-4690-92ea-17d76c178b87"
+    loads = [0, 0, 1, int(scenario != "residual_after_idle"), 1, 0, 0]
+    samples = [
+        {"endpoint": "qwen", "at": index / 10, "probe": "vllm-metrics", "load": load,
+         "finish_counts": {reason: {QWEN_TEST_SERIES: (1 + int(scenario == "competing_abort"))
+                                    if reason == "abort" and index >= 5 else 0} for reason in VLLM_FINISH_REASONS},
+         "prompt_tokens": {QWEN_TEST_SERIES: 200 + (3071 if index >= 2 else 0)},
+         "process_start": "1700000000", "cache_config": QWEN_TEST_CACHE}
+        for index, load in enumerate(loads)
+    ]
+    timeline = DrainTimeline.model_validate({
+        "run_id": "d5eac91c-2e0d-4d5b-8d31-3c24fd902e8c", "now": 0.61, "interval": 0.05,
+        "wall_offset": 1_800_000_000, "complete": True, "proxy_ports": {"qwen": 8040}, "samples": samples,
+        "events": [
+            {"endpoint": "qwen", "call_id": call_id, "at": 0.15, "kind": "sent"},
+            {"endpoint": "qwen", "call_id": call_id, "at": 0.25, "kind": "disconnect"},
+        ],
+    })
+    def validate():
+        trace = _measurement_trace(timeline, "qwen", 0.0, 0.6, {call_id}, 0.11, qwen_prompt_tokens={call_id: 3071})
+        return _validate_disconnect(trace, 0.11)
+
+    if scenario != "competing_abort":
+        try:
+            assert validate() == pytest.approx(0.25)
+        except pytest.skip.Exception as error:
+            pytest.fail(str(error))
+    else:
+        with pytest.raises(pytest.skip.Exception, match=r"^판정 불가\(외부 호출\).*종료 사유 abort"):
+            validate()
+
+
+@pytest.mark.parametrize(("scenario", "detail"), [
+    ("external_abort", "미달"),
+    ("residual", None),
+    ("excess", "초과"),
+    ("shortfall", "미달"),
+    ("missing", "읽지 못했습니다"),
+    ("decrease", "감소"),
+    ("process_changed", "시작 시각"),
+    ("late", "단절 전에"),
+    ("before_send", "송신 이전"),
+])
+def test_drain_timeline_qwen_prompt_tokens(scenario, detail):
+    call_id = "fc00f83f-32ef-4690-92ea-17d76c178b87"
+    expected = 3071
+    deltas = {
+        "external_abort": [0, 0, 29, 29, 29, 29, 29],
+        "excess": [0, 0, expected, expected + 31, expected + 31, expected + 31, expected + 31],
+        "shortfall": [0, 0, 0, 0, 0, 0, 0],
+        "late": [0, 0, 0, expected, expected, expected, expected],
+        "before_send": [0, expected, expected, expected, expected, expected, expected],
+    }.get(scenario, [0, 0, expected, expected, expected, expected, expected])
+    loads = [0, 0, 1, 1, 1, 0, 0] if scenario != "external_abort" else [0, 0, 1, 0, 0, 0, 0]
+    samples = [
+        {"endpoint": "qwen", "at": index / 10, "probe": "vllm-metrics", "load": load,
+         "finish_counts": {reason: {QWEN_TEST_SERIES: int(scenario == "external_abort" and reason == "abort" and index >= 3)}
+                           for reason in VLLM_FINISH_REASONS},
+         "prompt_tokens": {QWEN_TEST_SERIES: 10_000 + delta},
+         "process_start": "1700000000", "cache_config": QWEN_TEST_CACHE}
+        for index, (load, delta) in enumerate(zip(loads, deltas, strict=True))
+    ]
+    if scenario == "missing":
+        del samples[3]["prompt_tokens"]
+    elif scenario == "decrease":
+        samples[3]["prompt_tokens"][QWEN_TEST_SERIES] -= 1
+    elif scenario == "process_changed":
+        samples[3]["process_start"] = "1700000001"
+    timeline = DrainTimeline.model_validate({
+        "run_id": "d5eac91c-2e0d-4d5b-8d31-3c24fd902e8c", "now": 0.61, "interval": 0.05,
+        "wall_offset": 1_800_000_000, "complete": True, "proxy_ports": {"qwen": 8040}, "samples": samples,
+        "events": [
+            {"endpoint": "qwen", "call_id": call_id, "at": 0.15, "kind": "sent"},
+            {"endpoint": "qwen", "call_id": call_id, "at": 0.25, "kind": "disconnect"},
+        ],
+    })
+
+    def measured():
+        return _measurement_trace(timeline, "qwen", 0.0, 0.6, {call_id}, 0.11, qwen_prompt_tokens={call_id: expected})
+
+    if detail is None:
+        trace = measured()
+        assert trace["prompt_delta"] == expected
+        assert trace["prefill_at"] == 0.2
+        assert _validate_disconnect(trace, 0.11) == pytest.approx(0.25)
+    else:
+        with pytest.raises(pytest.skip.Exception, match=rf"^판정 불가\(외부 호출\).*{detail}"):
+            measured()
+
+    if scenario in {"residual", "external_abort", "late"}:
+        before_close = timeline.model_copy(update={"now": 0.21, "events": timeline.events[:1], "samples": timeline.samples[:3]})
+        assert _disconnect_ready(lambda: before_close, "qwen", call_id, 0.0, expected, 0.11) == (scenario == "residual")
+
+
+@pytest.mark.parametrize("scenario", ["fresh_writing", "usage_mismatch", "tokenize_failure", "tokenize_format"])
+def test_drain_timeline_calibrates_actual_following_job(scenario):
+    rows = {}
+    prepared = {}
+    expected = {}
+    events = []
+    requests = []
+    for index, (role, count) in enumerate((("classification", 53), ("writing", 89))):
+        call_id = str(uuid4())
+        body = {"model": "local-test", "messages": [{"role": "user", "content": role}],
+                "chat_template_kwargs": {"enable_thinking": False}}
+        payload = {"path": "/chat/completions", "body": body}
+        prepared[fingerprint(payload)] = count
+        if role == "writing" and scenario == "fresh_writing":
+            content = f"{role}: {uuid4()}"
+            payload = {**payload, "body": {**body, "messages": [{"role": "user", "content": content}]}}
+        rows[call_id] = {"payload": payload, "digest": fingerprint(payload), "role": role}
+        expected[call_id] = count
+        for kind, at, extra in (
+            ("sent", 0.15, {}), ("headers", 0.23, {"status": 200}),
+            ("body_end", 0.24, {
+                "finish_reason": "stop", "prompt_tokens": count + (role == "writing" and scenario == "usage_mismatch"),
+            }),
+        ):
+            events.append({"endpoint": "qwen", "call_id": call_id, "kind": kind, "at": round(at + index * 0.2, 2), **extra})
+
+    series = QWEN_TEST_SERIES
+    timeline = DrainTimeline.model_validate({
+        "run_id": str(uuid4()), "now": 0.61, "interval": 0.05, "wall_offset": 1_800_000_000,
+        "complete": True, "proxy_ports": {"qwen": 8040}, "events": events,
+        "samples": [
+            {"endpoint": "qwen", "at": index / 10, "probe": "vllm-metrics", "load": int(index in {2, 4}),
+             "process_start": "1700000000", "cache_config": QWEN_TEST_CACHE,
+             "prompt_tokens": {series: 200 + (53 if index >= 2 else 0) + (89 if index >= 4 else 0)},
+             "finish_counts": {reason: {series: int(index >= 3) + int(index >= 5) if reason == "stop" else 0}
+                               for reason in VLLM_FINISH_REASONS}}
+            for index in range(7)
+        ],
+    })
+
+    def tokenize(endpoint, body):
+        requests.append((endpoint, body))
+        if body["messages"][0]["content"].startswith("writing"):
+            if scenario == "tokenize_failure":
+                return None
+            if scenario == "tokenize_format":
+                return {"count": "89"}
+            return 89
+        return 53
+
+    def measured():
+        counts = _following_qwen_tokens("qwen", rows, tokenize)
+        return _measurement_trace(timeline, "qwen", 0.0, 0.6, set(rows), 0.11, qwen_prompt_tokens=counts)
+
+    if scenario == "fresh_writing":
+        assert list(rows.values())[-1]["digest"] not in prepared
+        try:
+            assert measured()["prompt_delta"] == sum(expected.values())
+        except pytest.skip.Exception as error:
+            pytest.fail(str(error))
+        assert requests == [("qwen", row["payload"]["body"]) for row in rows.values()]
+    else:
+        detail = "보정 불일치" if scenario == "usage_mismatch" else "토큰화 실패"
+        with pytest.raises(pytest.skip.Exception, match=rf"^판정 불가\({detail}\)"):
+            measured()
+
+
+@pytest.mark.parametrize("scenario", ["two_engines", "engine_changed", "model_changed", "cache_changed"])
+def test_drain_timeline_rejects_qwen_engine_change(scenario):
+    call_id = str(uuid4())
+    primary = QWEN_TEST_SERIES
+    samples = []
+    for index, load in enumerate([0, 0, 1, 0, 0, 0]):
+        series = primary
+        if index == 2 and scenario == "engine_changed":
+            series = 'engine="1",model_name="local-test"'
+        if index == 2 and scenario == "model_changed":
+            series = 'engine="0",model_name="other-model"'
+        tokens = {series: 100 + 31 * (index >= 2)}
+        if scenario == "two_engines":
+            tokens['engine="1",model_name="local-test"'] = 10
+        samples.append({
+            "endpoint": "qwen", "at": index / 10, "probe": "vllm-metrics", "load": load,
+            "process_start": "1700000000", "prompt_tokens": tokens,
+            "cache_config": {"engine": "0", "num_gpu_blocks": "121" if scenario == "cache_changed" and index == 2 else "120"},
+            "finish_counts": {reason: {key: 0 for key in tokens} for reason in VLLM_FINISH_REASONS},
+        })
+    timeline = DrainTimeline.model_validate({
+        "run_id": str(uuid4()), "now": 0.51, "interval": 0.05, "wall_offset": 1_800_000_000,
+        "complete": True, "proxy_ports": {"qwen": 8040}, "samples": samples,
+        "events": [
+            {"endpoint": "qwen", "call_id": call_id, "at": 0.15, "kind": "sent"},
+            {"endpoint": "qwen", "call_id": call_id, "at": 0.25, "kind": "disconnect"},
+        ],
+    })
+    detail = {"two_engines": 'engine="0"', "engine_changed": 'engine="0"',
+              "model_changed": "model_name", "cache_changed": "cache_config_info"}[scenario]
+    with pytest.raises(pytest.skip.Exception, match=rf"^판정 불가\(외부 호출\).*{detail}"):
+        _measurement_trace(timeline, "qwen", 0.0, 0.5, {call_id}, 0.11, qwen_prompt_tokens={call_id: 31})
+
+
+@pytest.mark.parametrize("scenario", ["success", "http_error", "timeout", "wrong_count", "wrong_type", "invalid_json"])
+def test_drain_timeline_recorder_tokenizes_before_upstream_send(scenario, tmp_path):
+    run_id, call_id = str(uuid4()), str(uuid4())
+    (tmp_path / "probe").write_text(uuid4().hex, encoding="utf-8")
+    recorder = DrainRecorder(RecorderSettings.model_validate({
+        "run_id": run_id, "observation_port": 8041, "sample_interval_seconds": 0.05,
+        "endpoints": {"qwen": {
+            "port": 8040, "probe_token_file": "probe",
+            "engine": {"group": "local", "server_identity": "local", "credential": "local",
+                       "upstream_url": "http://127.0.0.1:8042/v1", "upstream_credential": "probe",
+                       "operations": {"chat/completions": ["local-test"]}, "drain_probe": "vllm-metrics"},
+        }},
+    }), tmp_path)
+    body = {"model": "local-test", "messages": [{"role": "user", "content": "시험 입력"}],
+            "chat_template_kwargs": {"enable_thinking": False},
+            "add_generation_prompt": False, "continue_final_message": True, "add_special_tokens": True,
+            "chat_template": "{{ messages }}",
+            "tools": [{"type": "function", "function": {"name": "test"}}],
+            "n": 1, "stream": False, "max_completion_tokens": 20}
+    paths = []
+
+    def upstream(request):
+        assert request.url.host == "127.0.0.1" and request.url.port == 8042
+        paths.append(request.url.path)
+        status = 200
+        if request.url.path == "/tokenize":
+            assert "Authorization" not in request.headers
+            assert read_json(request.content) == {
+                key: value for key, value in body.items() if key not in {"n", "stream", "max_completion_tokens"}
+            }
+            if scenario == "timeout":
+                raise httpx.ReadTimeout("시험 제한 시간")
+            data = {"count": 2, "tokens": [10, 11], "max_model_len": 512}
+            if scenario == "http_error":
+                status = 503
+            elif scenario == "wrong_count":
+                data["count"] = 3
+            elif scenario == "wrong_type":
+                data["count"] = "2"
+            raw = b"{" if scenario == "invalid_json" else canonical(data)
+        else:
+            assert request.url.path == QWEN_CHAT_PATH and request.content == canonical(body)
+            raw = b'{"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":2}}'
+        return httpx.Response(status, headers={"Content-Type": "application/json"}, stream=httpx.ByteStream(raw))
+
+    async def observe():
+        app = httpx.ASGITransport(app=recorder.app())
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(upstream), trust_env=False) as recorder.client,
+            httpx.AsyncClient(transport=app, trust_env=False) as client,
+        ):
+            observation = f"http://127.0.0.1:8041/_nori_drain/{run_id}"
+            direct = await client.post(f"{observation}/tokenize/qwen", content=canonical(body))
+            assert (await client.post(f"{observation}/tokenize-next/qwen")).status_code == 204
+            inference = await client.post(
+                f"http://127.0.0.1:8040{QWEN_CHAT_PATH}",
+                headers={"X-Request-Id": call_id}, content=canonical(body),
+            )
+            snapshot = await client.get(observation)
+            return direct, inference, DrainTimeline.model_validate(snapshot.json())
+
+    direct, inference, timeline = asyncio.run(observe())
+    assert all(event.call_id == call_id for event in timeline.events)
+    if scenario == "success":
+        assert direct.json() == {"count": 2} and inference.status_code == 200
+        assert paths == ["/tokenize", "/tokenize", QWEN_CHAT_PATH]
+        events = [event for event in timeline.events if event.kind != "disconnect"]
+        assert [event.kind for event in events] == ["tokenized", "sent", "headers", "body_end"]
+        assert events[0].at <= events[1].at
+        assert events[0].prompt_tokens == events[-1].prompt_tokens == 2
+    else:
+        assert direct.status_code == inference.status_code == 502
+        assert paths == ["/tokenize", "/tokenize"]
+        with pytest.raises(pytest.skip.Exception, match=r"^판정 불가\(토큰화 실패\)"):
+            _preflight_event(lambda: timeline, "qwen", 0)
+
+
+def test_drain_timeline_requires_bge_call_for_acceptance():
+    samples = [
+        {"endpoint": "bge", "at": index / 10, "probe": "llama-slots", "load": 0,
+         "decode_total": 12, "process_start": "123"}
+        for index in range(4)
+    ]
+    timeline = DrainTimeline.model_validate({
+        "run_id": "d5eac91c-2e0d-4d5b-8d31-3c24fd902e8c", "now": 0.31, "interval": 0.05,
+        "wall_offset": 1_800_000_000, "complete": True, "proxy_ports": {"bge": 8040},
+        "events": [], "samples": samples,
+    })
+    with pytest.raises(AssertionError, match="실제 BGE 호출"):
+        _measurement_trace(timeline, "bge", 0.0, 0.3, set(), 0.11)
+
+
+def test_drain_timeline_reads_following_job_calls_by_role():
+    consumed = datetime.now(UTC)
+    rows = [
+        {"call_id": uuid4(), "role": role, "endpoint": endpoint, "group_id": "gpu-77", "consumed_at": consumed}
+        for role, endpoint in (("classification", "qwen"), ("query_embedding", "bge"))
+    ]
+
+    class ReadOnlyCalls:
+        def execute(self, sql, _params):
+            self.rows = rows[:1] if "c.role = 'classification'" in sql else rows
+            return self
+
+        def fetchall(self):
+            return self.rows
+
+    actual = _call_rows(ReadOnlyCalls(), uuid4(), "gpu-77")
+    roles = {"classification": "qwen", "query_embedding": "bge"}
+    assert _following_calls(actual, roles, "gpu-77") == {
+        row["endpoint"]: {str(row["call_id"]): row} for row in rows
+    }
+    with pytest.raises(AssertionError, match="BGE 질의 임베딩"):
+        _following_calls(actual[:1], roles, "gpu-77")
 
 
 def _mock_bge_metrics(status=200, value=b"13", *, process_header=True, timeout=False):
@@ -243,16 +566,18 @@ def _check_bge_scenario(scenario):
         "events": events, "samples": samples,
     }
     timeline = DrainTimeline.model_validate(raw)
-    if scenario in {"bge_clean", "bge_no_inputs"}:
+    if scenario == "bge_no_inputs":
+        # 빈 구간의 증가분 검증도 유지하되 실측 합격에는 양의 호출이 필요합니다.
+        assert "first_decode_at" not in _bge_measurement(timeline.samples, timeline.events, call_ids, 0.11)
+        return
+    if scenario == "bge_clean":
         try:
             trace = _measurement_trace(timeline, "bge", 0.0, 0.7, call_ids, 0.11)
         except pytest.skip.Exception as error:
             pytest.fail(str(error))
-        if scenario == "bge_clean":
-            assert trace["first_decode_at"] == 0.4
-            assert trace["decode_upper_seconds"] == pytest.approx(0.26)
-        else:
-            assert "first_decode_at" not in trace
+        assert trace["first_decode_at"] == 0.4
+        assert trace["decode_upper_seconds"] == pytest.approx(0.26)
+        assert trace["input_count"] == trace["decode_delta"] == 1
         return
 
     detail = {
@@ -285,6 +610,9 @@ def test_drain_timeline_reads_attribution_from_the_same_engine_probe():
         b'vllm:request_success_total{engine="0",finished_reason="abort",model_name="local-test"} 0.0\n'
         b'vllm:request_success_total{engine="0",finished_reason="error",model_name="local-test"} 0.0\n'
         b'vllm:request_success_total{engine="0",finished_reason="repetition",model_name="local-test"} 0.0\n'
+        b'vllm:prompt_tokens_total{model_name="local-test",engine="0"} 9.007199254740991e+15\n'
+        b'vllm:cache_config_info{num_gpu_blocks="120",engine="0"} 1.0\n'
+        b'process_start_time_seconds 1.7e+09\n'
     )
 
     class Body(httpx.AsyncByteStream):
@@ -302,18 +630,29 @@ def test_drain_timeline_reads_attribution_from_the_same_engine_probe():
     async def read_probe():
         async with _ProbeClient(transport=httpx.MockTransport(reply), trust_env=False) as client:
             assert await drain_load(client, endpoint, "") == 1
-            return _finish_counts(client.body)
+            return _finish_counts(client.body), _vllm_prompt_evidence(client.body)
 
-    counts = asyncio.run(read_probe())
-    series = 'engine="0",model_name="local-test"'
+    counts, prompt = asyncio.run(read_probe())
+    series = QWEN_TEST_SERIES
     assert requests == ["/metrics"]
     assert counts == {reason: {series: count} for reason, count in (
         ("stop", 12), ("length", 2), ("abort", 0), ("error", 0), ("repetition", 0),
     )}
+    assert prompt == {"prompt_tokens": {series: VLLM_COUNTER_LIMIT - 1}, "process_start": "1.7e+09",
+                      "cache_config": QWEN_TEST_CACHE}
+    for value in (b'9.007199254740992e+15', b'1000.1', b'NaN'):
+        assert _vllm_prompt_evidence(metrics.replace(b'9.007199254740991e+15', value))["prompt_tokens"] is None
     assert _finish_counts(metrics.replace(b'finished_reason="error"', b'finished_reason="abort"')) is None
     assert _finish_counts(metrics.replace(b'1.2e1', b'1.2')) is None
-    assert _response_finish_reason(b'{"choices":[{"finish_reason":"length"}]}') == "length"
-    assert _response_finish_reason(b'{"choices":[{"finish_reason":"tool_calls"}]}') is None
+    wrong_waiting = b'vllm:num_requests_waiting{engine="1",model_name="local-test"} 0.0'
+    assert _vllm_prompt_evidence(
+        metrics.replace(b'vllm:num_requests_waiting{engine="0",model_name="local-test"} 0.0', wrong_waiting),
+    )["prompt_tokens"] is None
+    assert _vllm_prompt_evidence(metrics.replace(b'num_gpu_blocks="120"', b'num_gpu_blocks="None"'))["cache_config"] is None
+    assert _qwen_response_evidence(b'{"choices":[{"finish_reason":"length"}],"usage":{"prompt_tokens":31}}') == {
+        "finish_reason": "length", "prompt_tokens": 31,
+    }
+    assert _qwen_response_evidence(b'{"choices":[{"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":true}}') == {}
 
 
 def _continuous(samples, max_gap):
@@ -327,7 +666,8 @@ def _inconclusive(detail):
     pytest.skip(f"판정 불가(외부 호출) · {detail}")
 
 
-def _check_open_calls(samples, events):
+def _check_open_calls(samples, events, *, engine_ends=None):
+    engine_ends = engine_ends or {}
     opened = set()
     marks = iter(events)
     event = next(marks, None)
@@ -335,14 +675,19 @@ def _check_open_calls(samples, events):
         while event is not None and event.at <= at:
             if event.kind == "sent":
                 opened.add(event.call_id)
-            elif event.kind in {"body_end", "disconnect", "failed"}:
+            elif event.kind in {"body_end", "failed"} or (
+                event.kind == "disconnect" and event.call_id not in engine_ends
+            ):
                 opened.discard(event.call_id)
             event = next(marks, None)
+        for call_id, ended in engine_ends.items():
+            if ended <= at:
+                opened.discard(call_id)
         if load is not None and load > len(opened):
             _inconclusive(f"실행·대기 {load:g}건이 시험의 열린 호출 {len(opened)}건을 초과했습니다")
 
 
-def _check_finish_counts(start, end, expected):
+def _check_finish_counts(start, end, expected, *, disconnected=False):
     if not start or not end or start.keys() != VLLM_FINISH_REASONS or end.keys() != VLLM_FINISH_REASONS:
         _inconclusive("구간 시작·끝의 vLLM 종료 카운터를 동일한 사유별로 읽지 못했습니다")
     for reason, initial in start.items():
@@ -350,8 +695,48 @@ def _check_finish_counts(start, end, expected):
         if not initial or initial.keys() != final.keys() or any(final[key] < count for key, count in initial.items()):
             _inconclusive("구간 중 vLLM 종료 카운터의 시계열이 바뀌거나 초기화되었습니다")
         delta = sum(final.values()) - sum(initial.values())
-        if delta != expected[reason]:
-            _inconclusive(f"종료 사유 {reason} 증가분 {delta}건과 시험 종료 {expected[reason]}건이 다릅니다")
+        # HTTP 취소는 vLLM 0.19의 종료 통계를 거치지 않을 수 있습니다.
+        allowed = {0, 1} if reason == "abort" and disconnected else {expected[reason]}
+        if delta not in allowed:
+            _inconclusive(f"종료 사유 {reason} 증가분 {delta}건이 허용 범위 {sorted(allowed)}와 다릅니다")
+
+
+def _qwen_prompt_deltas(window):
+    if not window or any(not sample.prompt_tokens or not sample.process_start for sample in window):
+        _inconclusive("Qwen 입력 토큰·실행·대기 시계열 또는 프로세스 시작 시각을 읽지 못했습니다")
+    start = window[0]
+    previous = start.prompt_tokens
+    baseline = sum(previous.values())
+    deltas = []
+    for sample in window:
+        counts = sample.prompt_tokens
+        if len(counts) != 1 or not next(iter(counts)).startswith('engine="0",model_name="'):
+            _inconclusive('Qwen 지표에 engine="0" 시계열 한 개가 필요합니다')
+        if sample.process_start != start.process_start:
+            _inconclusive("구간 중 Qwen 프로세스 시작 시각이 바뀌었습니다")
+        if counts.keys() != start.prompt_tokens.keys():
+            _inconclusive("구간 중 Qwen model_name이 바뀌었습니다")
+        if (not sample.cache_config or sample.cache_config.get("engine") != "0"
+                or not sample.cache_config.get("num_gpu_blocks") or sample.cache_config != start.cache_config):
+            _inconclusive("구간 중 Qwen cache_config_info가 누락되거나 바뀌었습니다")
+        if not sample.finish_counts or any(values.keys() != counts.keys() for values in sample.finish_counts.values()):
+            _inconclusive("Qwen 종료 카운터의 엔진·모델 시계열을 확인하지 못했습니다")
+        if any(count >= VLLM_COUNTER_LIMIT for count in counts.values()):
+            _inconclusive("Qwen prompt_tokens_total의 정수 정밀도가 바뀌었습니다")
+        if any(counts[key] < count for key, count in previous.items()):
+            _inconclusive("구간 중 Qwen prompt_tokens_total이 감소했습니다")
+        deltas.append((sample.at, sum(counts.values()) - baseline))
+        previous = counts
+    return deltas
+
+
+def _check_qwen_prompt_progress(deltas, sent, expected):
+    if any(delta for at, delta in deltas if sent is None or at <= sent):
+        _inconclusive("Qwen prompt_tokens_total이 시험 송신 이전에 증가했습니다")
+    delta = deltas[-1][1]
+    if delta > expected:
+        _inconclusive(f"Qwen prompt_tokens_total 증가분 {delta}개가 시험 입력 {expected}개를 초과했습니다")
+    return delta
 
 
 def _has_bge_metrics(sample):
@@ -395,11 +780,16 @@ def _bge_measurement(window, events, call_ids, gap):
         if first <= sent:
             _inconclusive("BGE n_decode_total이 첫 시험 송신 이전에 증가했습니다")
         # decode가 관측되기까지 걸린 시간을 사용해 실제 도착 시각을 보수적으로 평가합니다.
-        trace.update(sent=sent, first_decode_at=first, decode_upper_seconds=first - sent + gap)
+        trace.update(sent=sent, first_decode_at=first, decode_upper_seconds=first - sent + gap,
+                     input_count=expected, decode_delta=delta)
     return trace
 
 
-def _measurement_trace(timeline, endpoint, start, end, call_ids, gap, *, single_endpoint=True):
+def _bge_timing(measured):
+    return {key: measured[key] for key in ("sent", "first_decode_at", "decode_upper_seconds", "input_count", "decode_delta")}
+
+
+def _measurement_trace(timeline, endpoint, start, end, call_ids, gap, *, single_endpoint=True, qwen_prompt_tokens=None):
     window = [sample for sample in timeline.samples if sample.endpoint == endpoint and start <= sample.at <= end]
     samples = [(entry.at, entry.load) for entry in window]
     if (len(window) < 4 or window[0].at != start or window[-1].at != end
@@ -407,6 +797,7 @@ def _measurement_trace(timeline, endpoint, start, end, call_ids, gap, *, single_
         _inconclusive("구간 양쪽의 연속 유휴 두 표본이 필요합니다")
     events = [event for event in timeline.events if start <= event.at <= end]
     if window[0].probe != "vllm-metrics":
+        assert call_ids, "인수 측정에 실제 BGE 호출이 필요합니다"
         return _bge_measurement(window, [event for event in events if event.endpoint == endpoint], call_ids, gap)
 
     if single_endpoint and any(event.endpoint != endpoint for event in events):
@@ -414,11 +805,15 @@ def _measurement_trace(timeline, endpoint, start, end, call_ids, gap, *, single_
     events = [event for event in events if event.endpoint == endpoint]
     if any(event.call_id not in call_ids for event in events):
         _inconclusive("시험 호출 ID에 속하지 않는 프록시 송신이 있습니다")
-    _check_open_calls(samples, events)
-
     assert all(entry.probe == "vllm-metrics" for entry in window), "승인된 엔진 배출 조회 방식이 다릅니다"
+    if (not call_ids or qwen_prompt_tokens is None or call_ids != qwen_prompt_tokens.keys()
+            or any(not _valid_qwen_token_count(count) for count in qwen_prompt_tokens.values())):
+        _require_qwen_tokens(None)
 
-    expected = Counter()
+    expected_finishes = Counter()
+    engine_ends = {}
+    sent_times = []
+    disconnected = None
     for call_id in call_ids:
         items = [event for event in events if event.call_id == call_id]
         trace = _call_event_trace(items)
@@ -426,18 +821,42 @@ def _measurement_trace(timeline, endpoint, start, end, call_ids, gap, *, single_
         terminal = next((event for event in items if event.kind in {"body_end", "disconnect"}), None)
         assert sent is not None and window[1].at < sent, "구간 시작 유휴 두 표본 뒤 시험 송신이 필요합니다"
         assert terminal is not None and sent < terminal.at < window[-2].at, "구간 종료 유휴 두 표본 전 시험 종료가 필요합니다"
+        sent_times.append(sent)
         if terminal.kind == "disconnect":
-            expected["abort"] += 1
+            if len(call_ids) != 1:
+                _inconclusive("Qwen 측정 구간에는 시험 호출 한 건이 필요합니다")
+            disconnected = terminal.at
+            engine_ends[call_id] = _disconnect_idle_times(samples, terminal.at)[0]
         elif trace["header_status"] == 200 and terminal.finish_reason is not None:
-            expected[terminal.finish_reason] += 1
+            if terminal.prompt_tokens != qwen_prompt_tokens[call_id]:
+                usage = terminal.prompt_tokens if terminal.prompt_tokens is not None else "누락 또는 형식 오류"
+                pytest.skip(f"판정 불가(보정 불일치) · Qwen 호출 {call_id}의 상류 usage.prompt_tokens는 "
+                            f"{usage}이며 /tokenize 값은 {qwen_prompt_tokens[call_id]}입니다")
+            expected_finishes[terminal.finish_reason] += 1
         else:
             _inconclusive("시험 호출의 정상 종료 사유를 확인하지 못했습니다")
 
-    _check_finish_counts(window[0].finish_counts, window[-1].finish_counts, expected)
+    _check_finish_counts(window[0].finish_counts, window[-1].finish_counts, expected_finishes,
+                         disconnected=disconnected is not None)
+    expected_tokens = sum(qwen_prompt_tokens.values())
+    deltas = _qwen_prompt_deltas(window)
+    first_sent = min(sent_times)
+    delta = _check_qwen_prompt_progress(deltas, first_sent, expected_tokens)
+    if delta < expected_tokens:
+        _inconclusive(f"Qwen prompt_tokens_total 증가분 {delta}개가 시험 입력 {expected_tokens}개에 미달했습니다")
+    measured = {"samples": samples, "prompt_tokens": expected_tokens, "prompt_delta": delta,
+                "qwen_series": next(iter(window[0].prompt_tokens)),
+                "qwen_gpu_blocks": window[0].cache_config["num_gpu_blocks"]}
+    if disconnected is not None:
+        prefill_at = next((at for at, count in deltas if first_sent < at < disconnected and count == expected_tokens), None)
+        if prefill_at is None:
+            _inconclusive("Qwen 연결 단절 전에 시험 입력 토큰 수만큼 증가한 표본이 없습니다")
+        measured["prefill_at"] = prefill_at
+    _check_open_calls(samples, events, engine_ends=engine_ends)
     _continuous(samples, gap)
     if len(call_ids) == 1:
-        return {**_call_event_trace(events), "samples": samples}
-    return {"samples": samples}
+        measured.update(_call_event_trace(events))
+    return measured
 
 
 def _validate_headers(trace, max_gap):
@@ -461,6 +880,15 @@ def _validate_headers(trace, max_gap):
     return first_busy, first_busy + max_gap
 
 
+def _disconnect_idle_times(samples, closed):
+    idle = []
+    for at, load in reversed(samples):
+        if at < closed or load != 0:
+            break
+        idle.append(at)
+    return idle[::-1]
+
+
 def _validate_disconnect(trace, max_gap):
     sent, closed = trace.get("sent"), trace.get("disconnect")
     assert sent is not None and closed is not None and sent < closed, "송신 및 수신기 연결 종료 시각이 필요합니다"
@@ -471,13 +899,7 @@ def _validate_disconnect(trace, max_gap):
     _continuous(samples, max_gap)
     before = [(at, load) for at, load in samples if sent <= at < closed]
     assert before and before[-1][1] > 0 and closed - before[-1][0] <= max_gap, "연결 종료 직전 비유휴 표본이 필요합니다"
-    after = [(at, load) for at, load in samples if at >= closed]
-    idle = []
-    for at, load in after:
-        if load == 0:
-            idle.append(at)
-        else:
-            idle.clear()
+    idle = _disconnect_idle_times(samples, closed)
     assert len(idle) >= 2, "연결 종료 뒤 연속 두 유휴가 필요합니다"
     # 종료와 인접한 같은 시계에서 마지막 비유휴 이후 최초 유휴의 관측 상한을 구합니다.
     return idle[0] - closed
@@ -578,6 +1000,12 @@ def drain_run():
     return DrainRun(case, directory)
 
 
+def test_drain_timeline_live_fixture_skips_without_approval(monkeypatch):
+    monkeypatch.delenv("NORI_BROKER_LIVE_DRAIN_CONFIG", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="NORI_BROKER_LIVE_DRAIN_CONFIG 미지정"):
+        drain_run.__wrapped__()
+
+
 def _exec(case, pod, *command):
     verify_pod(case, pod)
     return kubectl(case, "-n", pod.namespace, "exec", pod.name, "-c", pod.container, "--", *command)
@@ -661,19 +1089,45 @@ def _recorder(case):
     with forward(case, recorder.pod, recorder.observation_port) as port, httpx.Client(
         base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10,
     ) as client:
+        path = f"/_nori_drain/{recorder.run_id}"
+
         def snapshot():
-            result = client.get(f"/_nori_drain/{recorder.run_id}")
+            result = client.get(path)
             assert result.status_code == 200, "독립 상류 계측기의 실행 ID 또는 접근 경계를 확인해 주세요"
             timeline = DrainTimeline.model_validate(read_json(result.content))
             assert timeline.run_id == recorder.run_id and timeline.interval < recorder.max_poll_gap_seconds
             return timeline
+
+        def tokenize(endpoint, body):
+            try:
+                reply = client.post(f"{path}/tokenize/{endpoint}", content=canonical(body),
+                                    timeout=QWEN_TOKENIZE_TIMEOUT + 2)
+                if reply.status_code == 200:
+                    return read_json(reply.content)["count"]
+            except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError, RecursionError):
+                return None
+            return None
+
+        @contextmanager
+        def arm_qwen(endpoint):
+            next_path = f"{path}/tokenize-next/{endpoint}"
+            try:
+                armed = client.post(next_path).status_code == 204
+            except httpx.HTTPError:
+                armed = False
+            if not armed:
+                _require_qwen_tokens(None)
+            try:
+                yield
+            finally:
+                client.delete(next_path).raise_for_status()
 
         configured = read_json(_exec(case, case.receiver, "python", "-c", RECEIVER_BOUNDARY))
         initial = snapshot()
         for endpoint, (url, probe) in configured["endpoints"].items():
             assert url == f"http://{authority}:{initial.proxy_ports[endpoint]}/v1", "수신 상류는 승인한 계측 Pod여야 합니다"
             assert probe in {"vllm-metrics", "llama-slots", "llama-metrics"}
-        yield snapshot, configured["interval"]
+        yield snapshot, configured["interval"], tokenize, arm_qwen
 
 
 def _sample_rows(timeline, endpoint, since, expected):
@@ -696,6 +1150,10 @@ def _measurement_boundary(snapshot, endpoint, after, probe, gap, *, start=False)
         boundary = first if start else last
         if probe == "vllm-metrics" and not boundary.finish_counts:
             _inconclusive("측정 경계의 vLLM 종료 카운터를 읽지 못했습니다")
+        if probe == "vllm-metrics":
+            deltas = _qwen_prompt_deltas([first, last])
+            if start and deltas[-1][1] != 0:
+                _inconclusive("구간 시작 유휴 두 표본 사이에 Qwen 입력 토큰이 증가했습니다")
         if probe == "llama-slots" and not _has_bge_metrics(boundary):
             _inconclusive("측정 경계의 BGE /metrics n_decode_total과 프로세스 시작 헤더를 읽지 못했습니다")
         return timeline, boundary.at
@@ -719,22 +1177,56 @@ def _call_event_trace(items):
     return result
 
 
-def _launching_busy(snapshot, endpoint, call_id, since):
+def _disconnect_ready(snapshot, endpoint, call_id, since, expected_tokens, gap):
     timeline = snapshot()
     trace = _call_trace(timeline, endpoint, call_id, since)
     events = [entry for entry in timeline.events if entry.at >= since and entry.call_id == call_id]
     _check_open_calls(trace["samples"], events)
+    if {"headers", "disconnect"} & trace.keys():
+        _inconclusive("Qwen 입력 토큰 증가 확인 전에 상류 응답 또는 연결 종료가 관측됐습니다")
+    window = [sample for sample in timeline.samples if sample.endpoint == endpoint and sample.at >= since]
+    deltas = _qwen_prompt_deltas(window)
+    _continuous(trace["samples"], gap)
     sent = trace.get("sent")
-    return sent is not None and any(at > sent and load is not None and load > 0 for at, load in trace["samples"])
+    delta = _check_qwen_prompt_progress(deltas, sent, expected_tokens)
+    at, load = trace["samples"][-1]
+    return sent is not None and at > sent and load > 0 and delta == expected_tokens and timeline.now - at <= gap
 
 
-def _disconnect_trace(snapshot, endpoint, call_id, since, gap):
+def _require_qwen_tokens(count):
+    if not _valid_qwen_token_count(count):
+        pytest.skip("판정 불가(토큰화 실패) · Qwen /tokenize에서 유효한 입력 토큰 수를 얻지 못했습니다")
+    return count
+
+
+def _following_qwen_tokens(endpoint, rows, tokenize):
+    counts = {}
+    for call_id, row in rows.items():
+        payload = row["payload"]
+        body = payload["body"]
+        assert payload["path"] == QWEN_CHAT_PATH.removeprefix("/v1") and fingerprint(payload) == row["digest"], (
+            "후속 Qwen 호출의 경로·본문과 승인 해시가 다릅니다"
+        )
+        counts[call_id] = _require_qwen_tokens(tokenize(endpoint, body))
+    return counts
+
+
+def _preflight_event(snapshot, endpoint, since):
+    for entry in snapshot().events:
+        if entry.at >= since and entry.endpoint == endpoint and entry.kind == "tokenized":
+            _require_qwen_tokens(entry.prompt_tokens)
+            return entry
+    return None
+
+
+def _disconnect_trace(snapshot, endpoint, call_id, since, gap, expected_tokens):
     disconnect = _wait(
         lambda: _call_trace(snapshot(), endpoint, call_id, since).get("disconnect"),
         "독립 계측기의 수신기 연결 종료 시각이 없습니다",
     )
     timeline, end = _measurement_boundary(snapshot, endpoint, disconnect, "vllm-metrics", gap)
-    trace = _measurement_trace(timeline, endpoint, since, end, {call_id}, gap)
+    trace = _measurement_trace(timeline, endpoint, since, end, {call_id}, gap,
+                               qwen_prompt_tokens={call_id: expected_tokens})
     return timeline, trace, _validate_disconnect(trace, gap)
 
 
@@ -744,10 +1236,14 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
     profile, embedding = models.profile("classification"), models.profile("query_embedding")
     gap = case.recorder.max_poll_gap_seconds
     upper_bounds = []
-    with _recorder(case) as (snapshot, interval), models.connect() as (client, _):
-        for prompt in case.header_prompts:
-            _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
+    with _recorder(case) as (snapshot, interval, tokenize, _), models.connect() as (client, _):
+        prompts = []
+        for prompt in (*case.header_prompts, case.disconnect_prompt):
             path, payload, _ = profile.prepare({"text": prompt})
+            prompts.append((path, payload, _require_qwen_tokens(tokenize(profile.endpoint, payload))))
+        assert len({tokens for _, _, tokens in prompts}) == len(prompts), "Qwen 시험 질문은 입력 토큰 수가 서로 달라야 합니다"
+        for path, payload, expected_tokens in prompts[:-1]:
+            _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
             call = models.call(profile, path, payload)
             _, proof = models.infer(client, call, profile.timeout_seconds)
             assert proof["body"]["outcome"] == "completed" and proof["body"]["upstream_status"] == 200
@@ -756,42 +1252,64 @@ def test_non_streaming_headers_follow_engine_completion(drain_run, record_proper
                 "독립 계측기의 응답 본문 종료 시각이 없습니다",
             )
             timeline, end = _measurement_boundary(snapshot, profile.endpoint, body_end, "vllm-metrics", gap)
-            trace = _measurement_trace(timeline, profile.endpoint, since, end, {call.binding["call_id"]}, gap)
+            trace = _measurement_trace(
+                timeline, profile.endpoint, since, end, {call.binding["call_id"]}, gap,
+                qwen_prompt_tokens={call.binding["call_id"]: expected_tokens},
+            )
             first_busy, upper = _validate_headers(trace, gap)
             upper_bounds.append(upper)
             record_property("header_timing", {
                 "call": call.binding["call_id"], "sent": trace["sent"], "headers": trace["headers"],
                 "body_end": trace["body_end"], "first_busy_after_send": first_busy, "preprocessing_upper": upper,
+                "prompt_tokens": expected_tokens, "prompt_delta": trace["prompt_delta"],
+                "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
             })
         assert interval >= max(upper_bounds), "배출 주기 D가 지표에 잡히지 않은 전처리 구간의 상한보다 짧습니다"
         record_property("preprocessing_upper_seconds", max(upper_bounds))
         record_property("drain_interval_seconds", interval)
 
         _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
-        path, payload, _ = profile.prepare({"text": case.disconnect_prompt})
+        path, payload, expected_tokens = prompts[-1]
         call = models.call(profile, path, payload)
         call_id = call.binding["call_id"]
         with ThreadPoolExecutor(max_workers=1) as thread:
             future = thread.submit(models.infer, client, call, profile.timeout_seconds)
-            _wait(lambda: _launching_busy(snapshot, profile.endpoint, call_id, since), "분리 직전 엔진 비유휴가 필요합니다")
+            _wait(lambda: _disconnect_ready(snapshot, profile.endpoint, call_id, since, expected_tokens, gap),
+                  "단절 전 Qwen 시험 입력 토큰 수와 일치하는 증가 및 비유휴를 확인하지 못했습니다",
+                  seconds=profile.timeout_seconds, inconclusive=True)
             assert _terminal(models, client, call, case.control_token_file).status_code == 409
             restarted = _restart(case)
             drain_run.case = restarted
             assert isinstance(future.exception(timeout=profile.timeout_seconds + 5), httpx.HTTPError)
-        timeline, trace, residual = _disconnect_trace(snapshot, profile.endpoint, call_id, since, gap)
+        timeline, trace, residual = _disconnect_trace(
+            snapshot, profile.endpoint, call_id, since, gap, expected_tokens,
+        )
+        record_property("qwen_disconnect_prefill", {
+            "prompt_tokens": expected_tokens, "prompt_delta": trace["prompt_delta"], "prefill_at": trace["prefill_at"],
+            "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
+        })
         record_property("disconnect_at", trace["disconnect"])
         record_property("residual_upper_seconds", residual)
         record_property("recorder_run", timeline.run_id)
         other = LiveModels(restarted, directory)
         with other.connect() as (reopened, _):
             _pool_drained(other, reopened, call, restarted.control_token_file)
-
-        begin, bge_since = _measurement_boundary(
-            snapshot, embedding.endpoint, snapshot().now, "llama-slots", gap, start=True,
-        )
-        timeline, bge_end = _measurement_boundary(snapshot, embedding.endpoint, begin.now, "llama-slots", gap)
+            _, bge_since = _measurement_boundary(
+                snapshot, embedding.endpoint, snapshot().now, "llama-slots", gap, start=True,
+            )
+            items = ["배출 인수 시험 임베딩"]
+            path, payload, _ = embedding.prepare({"items": items})
+            bge_call = other.call(embedding, path, payload, generation=call.binding["generation"])
+            body, proof = other.infer(reopened, bge_call, embedding.timeout_seconds)
+            assert proof["body"]["outcome"] == "completed" and proof["body"]["upstream_status"] == 200
+            embedding.parse(body, len(items))
+            timeline, bge_end = _measurement_boundary(snapshot, embedding.endpoint, snapshot().now, "llama-slots", gap)
+            measured = _measurement_trace(
+                timeline, embedding.endpoint, bge_since, bge_end, {bge_call.binding["call_id"]}, gap,
+            )
+            assert measured["input_count"] == len(items)
+            record_property("bge_decode_timing", _bge_timing(measured))
         record_property("bge_probe", "llama-slots + llama-metrics")
-        _measurement_trace(timeline, embedding.endpoint, bge_since, bge_end, set(), gap)
 
 
 @contextmanager
@@ -828,14 +1346,37 @@ def _submit(case, directory, broker, query):
     return UUID(result.json()["jobId"])
 
 
-def _call_rows(db, job, group):
+def _call_rows(db, job, group=None):
     return db.execute(
         """SELECT c.call_id, c.attempt, c.job_id, c.group_id, c.generation, c.ownership, c.digest, c.deadline,
-                  c.endpoint, c.consumed_at, c.state, c.released_at, c.receipt, c.payload,
+                  c.role, c.endpoint, c.consumed_at, c.state, c.released_at, c.receipt, c.payload, c.error,
                   c.response IS NOT NULL AS published, pg_xact_commit_timestamp(c.xmin) AS committed_at
-           FROM broker.model_call c WHERE c.job_id = %s AND c.group_id = %s AND c.role = 'classification'
-           ORDER BY attempt""", (job, group),
+           FROM broker.model_call c WHERE c.job_id = %s AND (%s::text IS NULL OR c.group_id = %s)
+           ORDER BY c.call_id, c.attempt""", (job, group, group),
     ).fetchall()
+
+
+def _classification_rows(db, job, group):
+    return [row for row in _call_rows(db, job, group) if row["role"] == "classification"]
+
+
+def _following_calls(rows, required_roles, group):
+    endpoints = {endpoint: {} for endpoint in required_roles.values()}
+    present_roles = set()
+    seen_ids = set()
+    for row in rows:
+        if row["consumed_at"] is None:
+            continue
+        endpoint, role, call_id = row["endpoint"], row["role"], str(row["call_id"])
+        if endpoint not in endpoints or row["group_id"] != group:
+            _inconclusive("후속 Job이 사전 측정 경계를 확보하지 않은 엔진 또는 그룹을 사용했습니다")
+        assert required_roles.get(role, endpoint) == endpoint, "후속 Job의 역할과 승인된 엔드포인트가 다릅니다"
+        assert call_id not in seen_ids, "후속 Job이 같은 호출 ID를 중복 집행했습니다"
+        endpoints[endpoint][call_id] = row
+        present_roles.add(role)
+        seen_ids.add(call_id)
+    assert not required_roles.keys() - present_roles, "후속 Job에 실제 Qwen 분류와 BGE 질의 임베딩이 필요합니다"
+    return endpoints
 
 
 def _group(db, group):
@@ -843,7 +1384,7 @@ def _group(db, group):
 
 
 def _pending_call(db, job, group):
-    rows = _call_rows(db, job, group)
+    rows = _classification_rows(db, job, group)
     assert len(rows) <= 1, "집행 시도가 중복 등록되었습니다"
     if rows and rows[0]["consumed_at"] is not None:
         assert rows[0]["state"] == "CONSUMED" and rows[0]["released_at"] is None, "강제 종료 전 브로커 호출이 종결됐습니다"
@@ -900,7 +1441,7 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
     _pvc(case)
     verify_pod(case, case.egress)
     verify_pod(case, case.control)
-    with (_recorder(case) as (snapshot, interval), _read_only_database(case, directory) as db,
+    with (_recorder(case) as (snapshot, interval, tokenize, arm_qwen), _read_only_database(case, directory) as db,
           forward(case, case.broker, case.broker_port) as port, httpx.Client(
               base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10,
           ) as broker):
@@ -912,11 +1453,19 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
         assert baseline["pending"] == 0 and group == {"generation": baseline["generation"], "fencing": False}
         with models.connect() as (client, _):
             _, since = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap, start=True)
-            lost_job = _submit(case, directory, broker, case.interrupted_query)
+            with arm_qwen(profile.endpoint):
+                lost_job = _submit(case, directory, broker, case.interrupted_query)
+                calibrated = _wait(lambda: _preflight_event(snapshot, profile.endpoint, since),
+                                   "단절 Qwen 호출의 송신 전 토큰화를 관측하지 못했습니다", inconclusive=True)
             sent = _wait(lambda: _pending_call(db, lost_job, case.group), "접수 Job의 실제 모델 집행을 확인하지 못했습니다")
             lost = _receiver_call(models, sent)
             call_id, attempt = lost.binding["call_id"], lost.binding["attempt"]
-            _wait(lambda: _launching_busy(snapshot, profile.endpoint, call_id, since), "강제 종료 전 상류 엔진이 비유휴여야 합니다")
+            if calibrated.call_id != call_id:
+                _inconclusive("단절 Qwen 호출 ID와 송신 전 토큰화의 호출 ID가 다릅니다")
+            lost_tokens = calibrated.prompt_tokens
+            _wait(lambda: _disconnect_ready(snapshot, profile.endpoint, call_id, since, lost_tokens, gap),
+                  "단절 전 Qwen 시험 입력 토큰 수와 일치하는 증가 및 비유휴를 확인하지 못했습니다",
+                  seconds=profile.timeout_seconds, inconclusive=True)
             before = _terminal(models, client, lost, case.control_token_file).status_code
             assert before == 409, "강제 종료 전 수신 호출이 미종결이어야 합니다"
             assert _ledger(case, call_id)["calls"][call_id] == [[attempt, None]]
@@ -940,21 +1489,23 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
             _call_trace(snapshot(), profile.endpoint, call_id, since)
 
             def uncertain():
-                row, = _call_rows(db, lost_job, case.group)
+                row, = _classification_rows(db, lost_job, case.group)
                 assert row["released_at"] is None, "배출 증거 전 브로커 반환이 발생했습니다"
                 return row["state"] == "UNCERTAIN"
 
             _wait(uncertain, "관측 상실 호출이 브로커 보류에 도달하지 못했습니다")
             proof = _pool_drained(other, client, lost, restarted.control_token_file)
-            timeline, trace, residual = _disconnect_trace(snapshot, profile.endpoint, call_id, since, gap)
+            timeline, trace, residual = _disconnect_trace(
+                snapshot, profile.endpoint, call_id, since, gap, lost_tokens,
+            )
             _require_drained_window(timeline, trace, proof, interval)
-            held, = _call_rows(db, lost_job, case.group)
+            held, = _classification_rows(db, lost_job, case.group)
             already_released = held["released_at"] is not None
             assert not already_released, "증거 전 정원 반환 또는 승인되지 않은 자동 대사가 발생했습니다"
 
             first_summary = _reconcile(restarted)
             assert first_summary["released"] == 1 and first_summary["held"] == []
-            first, = _call_rows(db, lost_job, case.group)
+            first, = _classification_rows(db, lost_job, case.group)
             assert first["attempt"] == attempt and first["state"] == "COMPLETED" and first["receipt"] == proof
             assert first["released_at"] is not None and first["committed_at"] is not None
             assert first["released_at"] <= first["committed_at"]
@@ -962,7 +1513,7 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
             assert _group(db, case.group) == group
             second_summary = _reconcile(restarted)
             assert second_summary["released"] == 0
-            repeated, = _call_rows(db, lost_job, case.group)
+            repeated, = _classification_rows(db, lost_job, case.group)
             _validate_recovery({
                 "before_stop": before, "after_boot": after, "outcome": proof["body"]["outcome"],
                 "already_released": already_released, "evidence_at": proof_time(proof["body"]["observed_at"]),
@@ -989,55 +1540,63 @@ def test_disconnect_and_receiver_restart_release_once_and_next_question_succeeds
             next_job = _submit(case, directory, broker, case.following_query)
             assert next_job != lost_job
             _wait(lambda: _recorded_job(db, next_job), "실제 후속 Job 결과가 저장되지 않았습니다")
-            following, = _call_rows(db, next_job, case.group)
-            new_call = str(following["call_id"])
-            assert new_call != call_id and following["state"] == "COMPLETED" and following["published"]
-            assert following["generation"] == first["generation"] and following["consumed_at"] >= first["released_at"]
-            verify_proof(models.group.controller_key, following["receipt"], {
-                **_binding(following), "kind": "terminal", "sealed": True, "state": "ended", "outcome": "completed",
-            })
-            following_rows = db.execute(
-                "SELECT call_id, endpoint, consumed_at FROM broker.model_call WHERE job_id = %s", (next_job,),
-            ).fetchall()
-            following_ids = {str(row["call_id"]) for row in following_rows}
-            active_endpoints = {row["endpoint"] for row in following_rows if row["consumed_at"] is not None}
-            if active_endpoints - probes.keys():
-                _inconclusive("후속 Job이 사전 측정 경계를 확보하지 않은 엔진을 사용했습니다")
+            by_endpoint = _following_calls(
+                _call_rows(db, next_job), {"classification": profile.endpoint, "query_embedding": embedding.endpoint},
+                case.group,
+            )
+            following_calls = {key: row for rows in by_endpoint.values() for key, row in rows.items()}
+            assert call_id not in following_calls
+            for following in following_calls.values():
+                assert following["state"] == "COMPLETED" and following["published"] and following["error"] is None
+                assert following["generation"] == first["generation"] and following["consumed_at"] >= first["released_at"]
+                verify_proof(models.group.controller_key, following["receipt"], {
+                    **_binding(following), "kind": "terminal", "sealed": True, "state": "ended", "outcome": "completed",
+                    "upstream_status": 200,
+                })
             after_job = snapshot().now
+            bge_boundary = _measurement_boundary(snapshot, embedding.endpoint, after_job, "llama-slots", gap)
+            qwen_tokens = _following_qwen_tokens(profile.endpoint, by_endpoint[profile.endpoint], tokenize)
+            qwen_boundary = _measurement_boundary(snapshot, profile.endpoint, snapshot().now, "vllm-metrics", gap)
             for endpoint, probe in probes.items():
-                if endpoint in active_endpoints or probe == "llama-slots":
-                    endpoint_ids = {str(row["call_id"]) for row in following_rows
-                                    if row["endpoint"] == endpoint and row["consumed_at"] is not None}
-                    final_timeline, end = _measurement_boundary(snapshot, endpoint, after_job, probe, gap)
-                    if any(event.call_id not in following_ids and event.endpoint != embedding.endpoint
-                           for event in final_timeline.events
-                           if next_since <= event.at <= end):
-                        _inconclusive("별도 Job 확인 구간에 시험 밖 프록시 송신이 있습니다")
-                    measured = _measurement_trace(
-                        final_timeline, endpoint, next_starts[endpoint], end, endpoint_ids, gap, single_endpoint=False,
-                    )
-                    if "first_decode_at" in measured:
-                        record_property("bge_decode_timing", {
-                            "sent": measured["sent"],
-                            "first_decode_at": measured["first_decode_at"],
-                            "decode_upper_seconds": measured["decode_upper_seconds"],
-                        })
+                final_timeline, end = qwen_boundary if probe == "vllm-metrics" else bge_boundary
+                if any(event.call_id not in following_calls and event.endpoint != embedding.endpoint
+                       for event in final_timeline.events if next_since <= event.at <= end):
+                    _inconclusive("별도 Job 확인 구간에 시험 밖 프록시 송신이 있습니다")
+                measured = _measurement_trace(
+                    final_timeline, endpoint, next_starts[endpoint], end, set(by_endpoint[endpoint]), gap,
+                    single_endpoint=False, qwen_prompt_tokens=qwen_tokens if probe == "vllm-metrics" else None,
+                )
+                if endpoint == embedding.endpoint:
+                    inputs = [_embedding_input_count(canonical(row["payload"]["body"]))
+                              for row in by_endpoint[endpoint].values()]
+                    assert all(inputs) and measured["input_count"] == sum(inputs)
+                    record_property("bge_decode_timing", _bge_timing(measured))
+                else:
+                    record_property("qwen_following_prefill", {
+                        "prompt_tokens": measured["prompt_tokens"], "prompt_delta": measured["prompt_delta"],
+                        "engine_series": measured["qwen_series"], "num_gpu_blocks": measured["qwen_gpu_blocks"],
+                        "prompt_tokens_by_call": qwen_tokens,
+                    })
             final_timeline = snapshot()
-            next_trace = _call_trace(final_timeline, following["endpoint"], new_call, next_since, single=False)
-            assert next_trace["header_status"] == 200 and "body_end" in next_trace
             assert [event.kind for event in final_timeline.events if event.call_id == call_id].count("sent") == 1
-            final_ledger = _ledger(restarted, call_id, new_call)
+            final_ledger = _ledger(restarted, call_id, *following_calls)
             assert final_ledger["calls"][call_id] == [[attempt, proof]]
-            assert final_ledger["calls"][new_call] == [[following["attempt"], following["receipt"]]]
+            for new_call, following in following_calls.items():
+                assert final_ledger["calls"][new_call] == [[following["attempt"], following["receipt"]]]
             assert final_ledger["generation"] == group["generation"] and final_ledger["pending"] == 0
             assert _group(db, case.group) == group
         for key, value in {
             "candidate_digest": case.candidate_digest, "recorder_run": timeline.run_id, "lost_job": str(lost_job),
             "lost_call": call_id, "attempt": attempt, "generation": group["generation"],
             "receiver_pod_uid": restarted.receiver.uid, "disconnect_at": trace["disconnect"],
+            "qwen_disconnect_prefill": {
+                "prompt_tokens": lost_tokens, "prompt_delta": trace["prompt_delta"], "prefill_at": trace["prefill_at"],
+                "engine_series": trace["qwen_series"], "num_gpu_blocks": trace["qwen_gpu_blocks"],
+            },
             "residual_upper_seconds": residual, "drain_interval_seconds": interval,
             "reconcile_interval_seconds": case.reconcile_interval_seconds, "reconcile_commit_at": first["committed_at"],
             "first_release_at": first["released_at"], "job_reservation": reservation,
-            "next_job": str(next_job), "next_call": new_call,
+            "next_job": str(next_job),
+            "next_calls": {key: (row["role"], row["endpoint"]) for key, row in following_calls.items()},
         }.items():
             record_property(key, value)

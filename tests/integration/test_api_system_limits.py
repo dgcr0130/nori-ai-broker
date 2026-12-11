@@ -2,17 +2,28 @@ import asyncio
 import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 from psycopg import sql
 
+from nori_ai_broker import api
 from nori_ai_broker.db import BrokerConnection
 from nori_ai_broker.registration import RegistrationRevision
 
-from test_admission_sse import blocked_requests, job_path, record_frames, submit
+from test_admission_sse import (
+    QUESTION,
+    RESPONSE_DEADLINE,
+    blocked_requests,
+    count,
+    job_path,
+    observe_asgi_response,
+    record_frames,
+    request_with_delayed_body,
+    submit,
+)
 
 pytestmark = pytest.mark.postgres
 AUDIT_LOCK = 829407
@@ -166,8 +177,6 @@ def test_stream_storm_from_a_is_capped_per_system(launch, signers, database, mon
 def test_stream_database_budget_covers_open_polls_and_new_cursors(
     launch, signers, database, monitor, eventually, monkeypatch,
 ):
-    from nori_ai_broker import api
-
     a, b = signers
     db = database.admin
     block_events = Event()
@@ -227,14 +236,78 @@ def test_stream_database_budget_covers_open_polls_and_new_cursors(
         assert [request.result() for request in pending] == [":connected"] * waiting
 
 
-def test_pool_exhaustion_fails_fast_then_recovers(launch, signers, database, monitor, eventually):
+def test_expired_authentication_takes_precedence_over_full_stream_slots(launch, signers, database, monkeypatch):
+    a = signers[0]
+    auth_finished = None
+    verify_actor = api.verify_actor
+
+    def verify_across_deadline(*args, **kwargs):
+        nonlocal auth_finished
+        actor = verify_actor(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        # 정상 본문을 받은 뒤 동기 인증에서 입구 기준 기한을 넘깁니다.
+        sleep(max(0, times["entry"] + 3.005 - loop.time()))
+        auth_finished = loop.time()
+        return actor
+
+    with launch(stream_limit=1) as broker:
+        path = job_path(submit(broker, a, "expired-sse-auth").json()) + "/events"
+        with open_events(broker, path, a) as held:
+            assert next(held) == ":connected"
+            with broker.client.stream("GET", path, headers=a.headers()) as excess:
+                assert_queue_full(excess)
+            audits = count(database.admin, "audit_event")
+
+            times = observe_asgi_response(monkeypatch, "GET", path)
+            monkeypatch.setattr(api, "verify_actor", verify_across_deadline)
+            sent, body_finished = broker.run(
+                request_with_delayed_body(broker, "GET", path, a.headers(), b"{}", 2.9)
+            )
+
+            assert body_finished is not None
+            assert 2.85 <= body_finished - times["entry"] < 3
+            assert auth_finished is not None and auth_finished - times["entry"] >= 3
+            assert times["headers"] - times["entry"] <= RESPONSE_DEADLINE
+            assert sent[0]["status"] == 503
+            assert dict(sent[0]["headers"])[b"retry-after"] == b"1"
+            response = json.loads(sent[1]["body"])
+            assert response.keys() == {"message", "requestId"}
+            assert response["message"] == api.UNAVAILABLE_MESSAGE and response["requestId"]
+            assert count(database.admin, "audit_event") == audits
+
+
+def test_slow_body_and_locked_admission_share_ingress_deadline(broker, signers, database, monitor, eventually, monkeypatch):
+    a = signers[0]
+    db = database.admin
+    path = "/v1/query"
+    times = observe_asgi_response(monkeypatch, "POST", path)
+    headers = a.headers(job=True, key="slow-body-locked-admission")
+    payload = json.dumps({"query": QUESTION}).encode()
+    with ThreadPoolExecutor(max_workers=1) as workers, db.transaction():
+        db.execute("SELECT 1 FROM broker.admission_gate FOR UPDATE")
+        pending = workers.submit(
+            broker.run, request_with_delayed_body(broker, "POST", path, headers, payload, 2.5),
+        )
+        eventually(lambda: blocked_requests(monitor, "%broker.admission_gate%") == 1)
+        sent, body_finished = pending.result(timeout=6)
+        assert body_finished is not None
+        assert 2.45 <= body_finished - times["entry"] < 3
+        assert sent[0]["status"] == 503
+        assert dict(sent[0]["headers"])[b"retry-after"] == b"1"
+        response = json.loads(sent[1]["body"])
+        assert response["message"] == api.UNAVAILABLE_MESSAGE and response["requestId"]
+        elapsed = times["headers"] - times["entry"]
+        assert 2.95 <= elapsed <= RESPONSE_DEADLINE
+
+
+def test_pool_exhaustion_fails_fast_then_recovers(launch, signers, database, monitor, eventually, monkeypatch):
     b = signers[1]
     db = database.admin
+    times = observe_asgi_response(monkeypatch, "POST", "/v1/query")
     with launch(admission_concurrency=1) as broker, ThreadPoolExecutor(max_workers=1) as workers:
         with block_audit_for(db, b.system), db.transaction():
             db.execute("SELECT 1 FROM broker.admission_gate FOR UPDATE")
             with advisory_lock(db, AUDIT_LOCK):
-                started = monotonic()
                 pending = workers.submit(submit, broker, b, "pool-b")
                 eventually(lambda: blocked_requests(monitor, AUDIT_INSERT) == 1)
                 # 감사에서 예산 일부를 사용한 뒤 공용 gate에서 남은 예산을 소비합니다.
@@ -244,7 +317,8 @@ def test_pool_exhaustion_fails_fast_then_recovers(launch, signers, database, mon
             assert unavailable.status_code == 503
             assert unavailable.headers["retry-after"] == "1"
             assert unavailable.json()["requestId"]
-            assert monotonic() - started <= 3.25
+            elapsed = times["headers"] - times["entry"]
+            assert elapsed <= RESPONSE_DEADLINE
         eventually(lambda: blocked_requests(monitor, "%broker.admission_gate%") == 0)
         accepted = submit(broker, b, "pool-b")
         assert accepted.status_code == 202
@@ -328,15 +402,31 @@ def test_open_stream_poll_times_out_then_reconnects_from_cursor(
     monkeypatch.setattr(BrokerConnection, "execute", locked_poll)
     with launch(heartbeat=0.1, stream_limit=1) as broker:
         path = job_path(submit(broker, a, "poll-timeout").json()) + "/events"
+        times = observe_asgi_response(monkeypatch, "GET", path)
+        pool = broker.app.state.pool
+        connection = pool.connection
+        poll_started = None
+
+        @asynccontextmanager
+        async def timed_connection(*args, **kwargs):
+            nonlocal poll_started
+            if block_poll.is_set() and poll_started is None:
+                poll_started = asyncio.get_running_loop().time()
+            async with connection(*args, **kwargs) as db_connection:
+                yield db_connection
+
+        monkeypatch.setattr(pool, "connection", timed_connection)
         with open_events(broker, path, a) as lines:
             assert next(lines) == ":connected"
+            assert times["headers"] - times["entry"] <= RESPONSE_DEADLINE
             cursor = next(record_frames(lines))["id"]
             with advisory_lock(db, EVENTS_LOCK):
                 block_poll.set()
                 eventually(lambda: blocked_requests(monitor, "%pg_advisory_xact_lock%") == 1)
-                started = monotonic()
                 assert not list(record_frames(lines))
-                assert monotonic() - started <= 3.25
+                # 이미 열린 스트림의 poll은 마지막 ASGI 프레임을 보낼 때 끝납니다.
+                elapsed = times["end"] - poll_started
+                assert elapsed <= RESPONSE_DEADLINE
                 assert blocked_requests(monitor, "%pg_advisory_xact_lock%") == 0
                 block_poll.clear()
         with open_events(broker, path, a, last_id=cursor) as lines:
@@ -345,6 +435,7 @@ def test_open_stream_poll_times_out_then_reconnects_from_cursor(
 
 def test_admission_deadline_does_not_wait_for_cancelled_db_cleanup(launch, signers, monkeypatch):
     a = signers[0]
+    times = observe_asgi_response(monkeypatch, "POST", "/v1/query")
     with launch(admission_concurrency=1) as broker:
         store = broker.app.state.jobs
         admit = store.admit_job
@@ -366,10 +457,10 @@ def test_admission_deadline_does_not_wait_for_cancelled_db_cleanup(launch, signe
 
         monkeypatch.setattr(store, "admit_job", lagging_commit)
         try:
-            started = monotonic()
             response = submit(broker, a, "cleanup")
             assert (response.status_code, response.headers["retry-after"]) == (503, "1")
-            assert monotonic() - started <= 3.25
+            elapsed = times["headers"] - times["entry"]
+            assert elapsed <= RESPONSE_DEADLINE
             assert cleaning.wait(1) and not returned.is_set()
         finally:
             broker.loop.call_soon_threadsafe(release.set)

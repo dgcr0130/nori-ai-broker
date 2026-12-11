@@ -50,6 +50,10 @@ def _response(problem: ApiProblem) -> Response:
     return JSONResponse(problem.body, problem.status, headers=headers)
 
 
+def _database_unavailable(request_id) -> Response:
+    return _response(ApiProblem(503, {"message": UNAVAILABLE_MESSAGE, "requestId": str(request_id)}, 1))
+
+
 def _cursor_key() -> bytes:
     try:
         key = decode_base64url(Path(os.environ["NORI_BROKER_CURSOR_KEY_FILE"]).read_text("utf-8").strip())
@@ -129,7 +133,8 @@ class IngressAuthentication:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        entered = asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        entered = loop.time()
         root = scope.get("root_path", "")
         path = scope["path"]
         if b";" in scope.get("raw_path", b""):
@@ -156,9 +161,12 @@ class IngressAuthentication:
         )
         service = None
         actor = None
+        # 본문을 받는 데 사용한 시간만큼 감사와 업무 SQL의 남은 기한도 줄어듭니다.
+        body_timeout = asyncio.timeout_at(database.deadline)
         try:
             service = verify_service(request.headers.getlist("authorization"), request.app.state.registration)
-            data = await request.body()
+            async with body_timeout:
+                data = await request.body()
             malformed = False
             try:
                 body = read_json(data) if data else None
@@ -174,6 +182,11 @@ class IngressAuthentication:
             )
             check_body_system(body, actor.system_id)
         except ClientDisconnect:
+            return
+        except TimeoutError:
+            if not body_timeout.expired():
+                raise
+            await _database_unavailable(request_id)(scope, receive, send)
             return
         except AuthRejected as rejected:
             token = api_system.set(service.system_id if service else None)
@@ -195,6 +208,11 @@ class IngressAuthentication:
                 api_system.reset(token)
             reply = JSONResponse({"message": AUTH_MESSAGE, "requestId": str(request_id)}, rejected.status)
             await reply(scope, receive, send)
+            return
+
+        # 동기 인증에 사용한 시간도 시스템 자리 판정과 감사 전에 반영합니다.
+        if database.deadline is not None and loop.time() >= database.deadline:
+            await _database_unavailable(request_id)(scope, receive, send)
             return
 
         system = actor.system_id
@@ -238,10 +256,7 @@ class IngressAuthentication:
     @staticmethod
     async def _audit_unavailable(request_id, scope, receive, send):
         LOGGER.warning("인입 감사 커밋에 실패했습니다", extra={"request_id": str(request_id)})
-        reply = JSONResponse(
-            {"message": UNAVAILABLE_MESSAGE, "requestId": str(request_id)}, 503, {"Retry-After": "1"}
-        )
-        await reply(scope, receive, send)
+        await _database_unavailable(request_id)(scope, receive, send)
 
 
 def create_app(
@@ -338,9 +353,7 @@ def create_app(
         LOGGER.warning("브로커 DB 작업에 실패했습니다", extra={"request_id": str(request_id)})
         if _review_path(request.state.route):
             return _response(review_problem(request_id, 503, "REVIEW_UNAVAILABLE"))
-        return _response(ApiProblem(
-            503, {"message": UNAVAILABLE_MESSAGE, "requestId": str(request_id)}, 1
-        ))
+        return _database_unavailable(request_id)
 
     for error in DATABASE_ERRORS:
         app.add_exception_handler(error, database_problem)
