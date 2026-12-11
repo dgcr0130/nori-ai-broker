@@ -3,9 +3,9 @@ from uuid import uuid4
 
 import pytest
 
-from nori_ai_broker.registration import RegistrationRevision, ToolContract
+from nori_ai_broker.registration import RegistrationRevision
 
-from conftest import CONFIG_ROOT, TC_TOOLS, classification, explicit, need
+from conftest import CONFIG_ROOT, classification, explicit, need
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, submit, typed_host
@@ -38,9 +38,8 @@ def test_current_request_requires_one_grant_per_source_and_every_row_field(
 
         def decide(path, body):
             status, parsed = original(path, body)
-            if path.endswith("/access-decisions"):
-                parsed["verdicts"] = ["DENY" if scope["toolId"] in denied_grants else verdict
-                                      for scope, verdict in zip(body["scopes"], parsed["verdicts"], strict=True)]
+            if path.endswith("/access-decisions") and any(scope["toolId"] in denied_grants for scope in body["scopes"]):
+                parsed["verdict"] = "DENY"
             return status, parsed
 
         host.reply = decide
@@ -48,18 +47,17 @@ def test_current_request_requires_one_grant_per_source_and_every_row_field(
         path, config = registration_files
         rules = json.loads((CONFIG_ROOT / "tc.yaml").read_text(encoding="utf-8"))
         system = config["systems"][signer.system]
-        tools = dict(TC_TOOLS)
         for intent, codes in (("connection", ["A1", "A2"]), ("operational", ["B1", "B2"])):
             grants = {}
             for code in codes:
                 tool = f"access.{code}"
-                tools[tool] = ToolContract("permission.v1", "permission.v1", frozenset({code}))
+                system["host"]["tools"][tool] = {"inputSchema": "permission.v1", "outputSchema": "permission.v1",
+                    "requiredPermissions": [code], "enabled": True}
                 grants[code] = {"tool": tool, "resource": intent}
             rules["intents"][intent].update(sourcePermissions=codes, sourceGrants=grants)
         rule_path = path.parent / "source-grants.yaml"
         rule_path.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
         system["workflowFile"] = str(rule_path)
-        system["host"]["contractDigest"] = host.publish_contract(signer.system, tools)
         path.write_text(json.dumps(config), encoding="utf-8")
         registration = RegistrationRevision.from_file(path)
         with launch(revision=registration, phase_one_admission=False) as api:
@@ -100,9 +98,9 @@ def test_current_request_requires_one_grant_per_source_and_every_row_field(
             assert api.client.get(second_source, headers=current).json() == denial
             assert api.client.get(conversation, headers=current).json()["messages"][-1]["content"] == denial
             host.denied_fields.clear()
-            host.unknown_fields.add((None, None))
+            host.error = {"verdict": "UNKNOWN"}
             assert api.client.get(first_source, headers=current).json() == denial
-            host.unknown_fields.clear()
+            host.error = None
             assert api.client.delete(conversation, headers=current).status_code == 204
             for removed in (path, first_source, f"{path}/blocks/b0/export", f"/v1/audit/jobs/{job}"):
                 response = api.client.get(removed, headers=current)

@@ -272,93 +272,6 @@
         }
       }
     },
-    "demoScenario": {
-      "action": "READ",
-      "description": "설비가 대상에 포함된 데모·시뮬레이터 실행 기록을 읽습니다. 카탈로그 존재를 설비 연결로 단정하지 않으며 모델 Flow와 구분합니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [],
-      "matches": [
-        "데모|시뮬레이터|simulator|demo\\s*run"
-      ],
-      "evidence": [
-        [
-          "설비|장비|EQP[-_]|[A-Z]+_[0-9]+",
-          "데모|시뮬레이터|simulator"
-        ]
-      ],
-      "tool": "tc.demo.scenarios",
-      "document": null,
-      "source": "tc.demo.scenarios",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "runId": {
-          "path": "runId",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 ID",
-          "matches": [
-            "실행\\s*(?:ID|기록|이력)"
-          ]
-        },
-        "scenarioId": {
-          "path": "scenarioId",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "실행한 시나리오 ID",
-          "matches": [
-            "시나리오"
-          ]
-        },
-        "mode": {
-          "path": "mode",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 모드",
-          "matches": [
-            "모드"
-          ]
-        },
-        "runState": {
-          "path": "runState",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 상태",
-          "matches": [
-            "상태|결과|COMPLETED"
-          ]
-        },
-        "createdAt": {
-          "path": "createdAt",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 생성 시각",
-          "matches": [
-            "언제|시각|날짜"
-          ]
-        }
-      }
-    },
     "flows": {
       "action": "READ",
       "description": "설비의 현재 모델에 등록된 Flow 업무 이름과 메시지 이름을 읽습니다.",
@@ -677,26 +590,6 @@
           "intent": "communications",
           "outputs": [
             "communications"
-          ]
-        }
-      ],
-      "demoFlows": [
-        {
-          "text": "선택한 장비의 데모 실행 기록을 보여 주세요.",
-          "action": "READ",
-          "intent": "demoScenario",
-          "outputs": [
-            "runId",
-            "runState"
-          ]
-        },
-        {
-          "text": "선택한 장비 모델의 작업 흐름을 보여 주세요.",
-          "action": "READ",
-          "intent": "flows",
-          "outputs": [
-            "workflowName",
-            "messageName"
           ]
         }
       ],

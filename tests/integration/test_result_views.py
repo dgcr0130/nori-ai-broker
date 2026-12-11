@@ -1,11 +1,10 @@
-from dataclasses import replace
 import json
 
 import pytest
 
 from nori_ai_broker.registration import RegistrationRevision
 
-from conftest import CONFIG_ROOT, TC_TOOLS, classification, explicit, need
+from conftest import CONFIG_ROOT, classification, explicit, need
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, runtime, submit, typed_host
@@ -168,11 +167,8 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
         hosted(registration_files, signer, host, "tc")
         path, raw = registration_files
         system = raw["systems"][signer.system]
-        name = "tc.commLogs.search"
-        tool = TC_TOOLS[name]
-        tools = TC_TOOLS | {name: replace(tool, output_schema=tool.output_schema +
-                                         ",incidentId:string,eqpId:string,observationId:string,causeObservationId:string")}
-        system["host"]["contractDigest"] = host.publish_contract(signer.system, tools)
+        system["host"]["tools"]["tc.commLogs.search"]["outputSchema"] += (
+            ",incidentId:string,eqpId:string,observationId:string,causeObservationId:string")
         rules = json.loads((CONFIG_ROOT / "tc.yaml").read_text(encoding="utf-8"))
         rules["intents"]["investigate"]["relationFields"] = {"incident": "incidentId", "target": "eqpId",
             "observation": "observationId", "time": "occurredAt", "causeObservation": "causeObservationId"}
@@ -223,7 +219,7 @@ def test_writing_failure_is_separate_from_normal_no_data(launch, registration_fi
         def reply(path, body):
             status, result = original(path, body)
             if failure == "denied" and path.endswith("/access-decisions") and body["purpose"] == "MODEL_SEND":
-                result["verdicts"] = ["DENY"] * len(body["scopes"])
+                result["verdict"] = "DENY"
             return status, result
 
         host.reply = reply
@@ -239,8 +235,7 @@ def test_writing_failure_is_separate_from_normal_no_data(launch, registration_fi
             api.run(run_job(api.app.state.jobs, egress), timeout=30)
             job = accepted["jobId"]
             result = api.client.get(f"/v1/analyses/{job}", headers=current_headers(signer, "reader", rights)).json()["result"]
-            status = {"budget": ("FAILED", "INPUT_BUDGET_EXCEEDED"), "length": ("PARTIAL", "LLM_UNAVAILABLE"),
-                      "denied": ("PARTIAL", None)}[failure]
+            status = ("FAILED", "INPUT_BUDGET_EXCEEDED") if failure == "budget" else ("PARTIAL", "LLM_UNAVAILABLE")
             assert (result["status"], result["errorCode"]) == status
             assert result["payload"]["answer"]["kind"] == "NO_EVIDENCE"
             assert not result["payload"]["answer"]["sentences"] and not result["payload"]["answer"]["citations"]

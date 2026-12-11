@@ -50,10 +50,6 @@ spec:
                 - {{ $group | quote }}
                 - --alert-after
                 - {{ $control.alertAfterSeconds | int | toString | quote }}
-                - --fence-unknown-after
-                - {{ $control.fenceUnknownAfterSeconds | int | toString | quote }}
-                - --sender-keys
-                - {{ $.Values.modelEgress.senderKeys | join "," | quote }}
               securityContext:
                 {{- include "broker.containerSecurity" $ | nindent 16 }}
               env:

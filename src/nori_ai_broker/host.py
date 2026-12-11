@@ -9,7 +9,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from .authorization import (
-    AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, decide_groups, permission_error, receive_json, request_headers, utc_text,
+    AccessDecisionClient, ExecutionIdentity, Purpose, Scope, approve_use, receive_json, request_headers, utc_text,
 )
 from .json_codec import canonical_json
 from .runtime import effective_runtime, lock_gate, one
@@ -57,9 +57,9 @@ class Protocol1Client:
     async def query(self, identity: ExecutionIdentity, tool_id: str, arguments: dict,
                     targets: list[dict], boundary: UUID, *, timeout: float = 10,
                     dependency_scopes: tuple[Scope, ...] = (), document_dependencies=()) -> QueryResult:
-        host = self.access.host(identity.system_id)
+        host = self.access.host(identity.system_id, identity.revision)
         contract = host.tools.get(tool_id) if host else None
-        if not contract or not await self._live(identity, host):
+        if not contract or not contract.enabled or not await self._live(identity, host):
             return QueryResult("SOURCE_UNAVAILABLE")
         try:
             resource = _validate_query(contract.input_schema, arguments, targets, identity.subject)
@@ -84,7 +84,7 @@ class Protocol1Client:
                 expires=deadline, input_digest=digest,
             )
             if grant.verdict != "ALLOW":
-                return QueryResult(permission_error(grant.verdict))
+                return QueryResult("DENIED" if grant.verdict == "DENY" else "SOURCE_UNAVAILABLE")
 
             async def trace(event, _):
                 nonlocal started
@@ -157,7 +157,7 @@ class Protocol1Client:
             job = await owned_job(db, identity.job_id, identity.worker_id, identity.ownership, now)
             if (job is None or ExecutionIdentity.from_job(job) != identity or now >= deadline
                     or config is None or identity.system_id not in config.systems
-                    or self.access.revision(identity.system_id) != identity.revision or not await _credential_live(db, host)
+                    or config.registration_revision != identity.revision or not await _credential_live(db, host)
                     or not await references_current(db, identity.system_id, document_dependencies, identity.permissions)):
                 return False
             saved = await db.execute("""
@@ -170,8 +170,7 @@ class Protocol1Client:
             return saved.rowcount == 1
 
     async def _live(self, identity, host):
-        if (datetime.now(UTC) >= identity.deadline
-                or not self.access.execution_allowed(identity.system_id, identity.revision)):
+        if datetime.now(UTC) >= identity.deadline:
             return False
         async with self.pool.connection() as db:
             row = await one(db, """
@@ -180,6 +179,7 @@ class Protocol1Client:
                 JOIN broker.runtime_revision r ON r.revision = g.runtime_revision
                 WHERE j.id = %s AND j.status = 'RUNNING' AND j.lease_until > clock_timestamp()
                   AND j.expires_at > clock_timestamp() AND r.config->'systems' ? j.owner_system
+                  AND r.config->>'registration_revision' = j.revision
                   AND NOT EXISTS (SELECT 1 FROM broker.runtime_revocation q
                       WHERE q.kind = 'system' AND q.value = j.owner_system)
                 """, (identity.job_id,))
@@ -195,22 +195,27 @@ class Protocol1Client:
                 WHERE boundary_id = %s AND state = 'SENDING' RETURNING job_id, tool_id
                 """, (state, Jsonb(result.stored()) if result else None, boundary))
             if row and result:
-                status = "SOURCE_UNAVAILABLE" if result.status == "PERMISSION_UNAVAILABLE" else result.status
-                await append_event(db, row["job_id"], "tool.completed", {"toolId": row["tool_id"], "status": status})
+                await append_event(db, row["job_id"], "tool.completed", {"toolId": row["tool_id"], "status": result.status})
 
     async def _filter_fields(self, identity, deadline, resource, result):
         if result.status not in DATA_STATES | OTHER_STATES:
             return result
-        current, *verdicts = await decide_groups(
-            self.access, identity=identity, purpose=Purpose.QUERY_RESULT,
-            groups=[[resource], *([scope] for scope in result.dependencies)], expires=deadline,
-        )
-        if current != "ALLOW":
-            return QueryResult(permission_error(current))
+        current = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(), [resource], expires=deadline)
+        if current.verdict != "ALLOW":
+            return QueryResult("DENIED" if current.verdict == "DENY" else "SOURCE_UNAVAILABLE")
         if not result.dependencies:
             return QueryResult(result.status, dependencies=(resource,), retention=result.retention,
                                warnings=result.warnings, missing_fields=result.missing_fields, observed_at=result.observed_at)
-        allowed = {scope for scope, verdict in zip(result.dependencies, verdicts, strict=True) if verdict == "ALLOW"}
+        if len(result.dependencies) <= 256:
+            combined = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(),
+                                         list(result.dependencies), expires=deadline)
+            if combined.verdict == "ALLOW":
+                return result
+        allowed = set()
+        for scope in result.dependencies:
+            checked = await approve_use(self.access, identity, Purpose.QUERY_RESULT, uuid4(), [scope], expires=deadline)
+            if checked.verdict == "ALLOW":
+                allowed.add(scope)
         if len(allowed) == len(result.dependencies):
             return result
         items = []
@@ -221,10 +226,9 @@ class Protocol1Client:
                     _put(projection, scope.field_id, _get(item["values"], scope.field_id))
             if projection:
                 items.append({"ref": item["ref"], "values": projection})
-        return QueryResult("PARTIAL" if items else permission_error("DENY" if "DENY" in verdicts else "UNKNOWN"), tuple(items),
+        return QueryResult("PARTIAL" if items else "DENIED", tuple(items),
                            tuple(scope for scope in result.dependencies if scope in allowed), result.retention,
-                           warnings=result.warnings + (("PERMISSION_UNAVAILABLE",) if items and "UNKNOWN" in verdicts else ()),
-                           missing_fields=result.missing_fields, observed_at=result.observed_at)
+                           warnings=result.warnings, missing_fields=result.missing_fields, observed_at=result.observed_at)
 
 
 async def _credential_live(db, host):

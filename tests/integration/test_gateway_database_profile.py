@@ -6,9 +6,7 @@ import secrets
 from dataclasses import dataclass, field
 from hashlib import sha256
 from threading import Event
-from uuid import uuid4
 
-import httpx
 import psycopg
 import pytest
 from alembic import command
@@ -16,18 +14,13 @@ from alembic.config import Config
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
 from conftest import LiveBroker, LiveEgress, classification, need, wait_for
 from nori_ai_broker import db as broker_db
-from nori_ai_broker.authorization import Scope
 from nori_ai_broker.events import EventNotifications
-from nori_ai_broker.jobs import Outcome
-from nori_ai_broker.model_contract import fingerprint
-from nori_ai_broker.registration import ToolContract
 from nori_ai_broker.runtime import activate_runtime, revoke_runtime
 from nori_ai_broker.worker import run as run_worker
-from test_host_protocol1 import PERMISSIONS, TOOL, current_headers, job_headers, register, run_host
+from test_host_protocol1 import current_headers, run_host
 from test_workflow import hosted, runtime as workflow_runtime, submit
 
 pytestmark = pytest.mark.postgres
@@ -112,101 +105,6 @@ def _gateway_fingerprints(connection):
     return tuple(sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() for value in (definition, rows))
 
 
-def test_gateway_upgrade_0006_backfills_legacy_jobs_and_answers(
-    gateway_database, registration_files, signers, receiver,
-):
-    owner = gateway_database.owner
-    gateway_state = _gateway_fingerprints(owner)
-    old_label, old_fingerprint = "legacy-shared", "a" * 64
-    _migrate("0006_answers")
-    owner.execute("INSERT INTO broker.registration_revision VALUES (%s,%s)", (old_label, old_fingerprint))
-    saved = {}
-    scope = Scope.for_resource(TOOL, "EQP", ToolContract("resource:string", "value:string", frozenset(PERMISSIONS)))
-    for signer in signers:
-        subject = f"reader-{signer.system}"
-        ids = []
-        answer = {"text": f"저장 답변 {signer.system}"}
-        dependencies = {"hostScopes": [scope.stored()]}
-        body = {"answer": answer, "dependencies": dependencies}
-        digest = fingerprint(body)
-        for finished in (True, False):
-            job, conversation, message = uuid4(), uuid4(), uuid4()
-            ids.append(job)
-            owner.execute("""
-                INSERT INTO broker.conversation (id, owner_system, owner_subject, created_at, updated_at)
-                VALUES (%s,%s,%s,now(),now())
-                """, (conversation, signer.system, subject))
-            order = owner.execute("""
-                INSERT INTO broker.message (id, conversation_id, role, content) VALUES (%s,%s,'user',%s)
-                RETURNING seq
-                """, (message, conversation, "기존 질문")).fetchone()["seq"]
-            outcome = Outcome("SUCCEEDED", "SUCCESS", payload={"answer": answer}, source_dependencies=dependencies)
-            owner.execute("""
-                INSERT INTO broker.job (id, conversation_id, owner_system, owner_subject, request_message_id,
-                    path, request_fields, revision, permission_digest, delegation, created_at, starts_by, expires_at,
-                    status, terminal_at, result, result_dependencies, attempt, admission_order)
-                VALUES (%s,%s,%s,%s,%s,'/v1/query','{}',%s,%s,'legacy-delegation',now(),
-                    now() + interval '1 minute',now() + interval '2 minutes',%s,
-                    CASE WHEN %s THEN now() END,%s,%s,%s,%s)
-                """, (job, conversation, signer.system, subject, message, old_label, "0" * 64,
-                      "SUCCEEDED" if finished else "QUEUED", finished, Jsonb(outcome.response()) if finished else None,
-                      Jsonb(dependencies if finished else {}), int(finished), order))
-            if finished:
-                owner.execute("""
-                    INSERT INTO broker.answer_snapshot (job_id,owner_system,owner_subject,registration_revision,attempt,body,digest)
-                    VALUES (%s,%s,%s,%s,1,%s,%s)
-                    """, (job, signer.system, subject, old_label, Jsonb(body), digest))
-            else:
-                owner.execute("INSERT INTO broker.reservation (job_id,owner_system,reserved_at) VALUES (%s,%s,now())",
-                              (job, signer.system))
-        saved[signer.system] = (*ids, subject, answer, digest)
-    historical_jobs = owner.execute("SELECT * FROM broker.job ORDER BY id").fetchall()
-    historical_answers = owner.execute("SELECT * FROM broker.answer_snapshot ORDER BY job_id").fetchall()
-
-    _migrate()
-    assert owner.execute("SELECT * FROM broker.job ORDER BY id").fetchall() == historical_jobs
-    assert owner.execute("SELECT * FROM broker.answer_snapshot ORDER BY job_id").fetchall() == historical_answers
-    assert owner.execute("SELECT system_id, revision, fingerprint FROM broker.system_revision ORDER BY system_id").fetchall() == [
-        {"system_id": signer.system, "revision": old_label, "fingerprint": old_fingerprint} for signer in signers
-    ]
-    with run_host() as first, run_host() as second:
-        registration = register(registration_files, {
-            signers[0].system: (first, "value:string", 8), signers[1].system: (second, "value:string", 8),
-        })
-        with LiveBroker(None, registration, secrets.token_bytes(32), 0.1, None, phase_one_admission=False) as api:
-            config = workflow_runtime(receiver, registration)
-
-            async def activate():
-                async with broker_db.open_pool() as pool, httpx.AsyncClient(trust_env=False) as http:
-                    return await activate_runtime(pool, http, config, receiver.evidence(config), registration)
-
-            assert api.run(activate())
-            for signer, other in (signers, signers[::-1]):
-                job, queued, subject, answer, digest = saved[signer.system]
-                path = f"/v1/analyses/{job}"
-                response = api.client.get(path, headers=current_headers(signer, subject))
-                assert response.status_code == 200 and response.json()["result"]["payload"]["answer"] == answer
-                assert api.client.get(path, headers=current_headers(other, subject)).status_code == 404
-                assert api.client.get(path, headers=current_headers(signer, "other-reader")).status_code == 404
-                assert owner.execute("SELECT body, digest FROM broker.answer_snapshot WHERE job_id = %s", (job,)).fetchone() == {
-                    "body": {"answer": answer, "dependencies": {"hostScopes": [scope.stored()]}}, "digest": digest,
-                }
-                revision = registration.systems[signer.system]
-                assert revision.revision != old_label
-                with pytest.raises(psycopg.errors.ForeignKeyViolation, match="job_system_revision_fkey"):
-                    owner.execute("UPDATE broker.job SET revision = %s WHERE id = %s",
-                                  (registration.systems[other.system].revision, queued))
-                new = api.client.post("/v1/query", headers=job_headers(signer, subject), json={"query": "새 질문"})
-                assert new.status_code == 202
-                assert owner.execute("""
-                    SELECT j.revision, r.fingerprint FROM broker.job j JOIN broker.system_revision r
-                      ON (r.system_id, r.revision) = (j.owner_system, j.revision) WHERE j.id = %s
-                    """, (new.json()["jobId"],)).fetchone() == {
-                    "revision": revision.revision, "fingerprint": revision.fingerprint,
-                }
-    assert _gateway_fingerprints(owner) == gateway_state
-
-
 @pytest.fixture
 def gateway_registration(registration_files, signers):
     with run_host() as host:
@@ -229,9 +127,9 @@ def test_gateway_profile_migrates_and_runs_all_services(
     assert owner.execute(broker_db.VERSION_SQL).fetchall() == [{"version_num": broker_db.SCHEMA_VERSION}]
 
     async def configure(config):
-        async with broker_db.open_pool() as pool, httpx.AsyncClient(trust_env=False) as http:
-            assert not await activate_runtime(pool, http, config, {}, registration)
-            assert await activate_runtime(pool, http, config, receiver.evidence(config), registration)
+        async with broker_db.open_pool() as pool:
+            assert not await activate_runtime(pool, config, {}, registration)
+            assert await activate_runtime(pool, config, receiver.evidence(config), registration)
 
     async def revoke():
         async with broker_db.open_pool() as pool:
@@ -350,10 +248,10 @@ def test_gateway_database_checks_block_migration_readiness_and_activation(
         _migrate()
 
     async def check():
-        async with broker_db.open_pool() as pool, httpx.AsyncClient(trust_env=False) as http:
+        async with broker_db.open_pool() as pool:
             assert not await broker_db.database_ready(pool)
             with pytest.raises(PermissionError, match="DB 로그인과 마이그레이션 판본"):
-                await activate_runtime(pool, http, {}, {}, registration)
+                await activate_runtime(pool, {}, {}, registration)
             with pytest.raises(PermissionError, match="DB 로그인과 마이그레이션 판본"):
                 await revoke_runtime(pool, "system", "system-a")
 

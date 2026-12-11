@@ -38,8 +38,7 @@ def test_independent_host_and_document_revocations_close_result_and_history(
             if path.endswith("/access-decisions"):
                 decisions.append(body)
                 if not allowed and any(scope["toolId"] == "document.user" for scope in body["scopes"]):
-                    response["verdicts"] = ["DENY" if scope["toolId"] == "document.user" else verdict
-                                            for scope, verdict in zip(body["scopes"], response["verdicts"], strict=True)]
+                    response["verdict"] = "DENY"
             return status, response
 
         host.reply = reply
@@ -109,7 +108,7 @@ def test_document_policy_wins_after_host_model_approval_before_receiver(
 
     async def held(*args):
         accepted = await original(*args)
-        if accepted == "ALLOW":
+        if accepted:
             approved.set()
             assert await asyncio.to_thread(proceed.wait, 10)
         return accepted

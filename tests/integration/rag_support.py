@@ -22,6 +22,10 @@ def registration_for(registration_files, signer, host):
     hosted(registration_files, signer, host, "tc")
     path, raw = registration_files
     system = raw["systems"][signer.system]
+    system["host"]["tools"]["document.admin"] = {
+        "inputSchema": "document.admin.v1", "outputSchema": "permission.v1",
+        "requiredPermissions": ADMIN_READ, "enabled": True,
+    }
     system["documentSources"] = [
         {"bucket": BUCKET, "prefix": "00.rag/user/", "tool": "document.user", "resource": "user"},
         {"bucket": BUCKET, "prefix": "00.rag/admin/", "tool": "document.admin", "resource": "admin"},

@@ -47,19 +47,9 @@ def has_slot(counts, config, system, slot) -> bool:
     limits = config.systems.get(system)
     if limits is None:
         return False
-    limit_field = "waiting" if slot == "WAITING" else "running"
-    reserved_field = f"reserved_{limit_field}"
-    used = counts[slot]
-    free = getattr(config, limit_field) - sum(used.values())
-    if free <= 0 or used[system] >= getattr(limits, limit_field):
-        return False
-    if used[system] < getattr(limits, reserved_field):
-        return True
-    kept = sum(
-        max(0, getattr(other_limits, reserved_field) - used[other])
-        for other, other_limits in config.systems.items() if other != system
-    )
-    return free > kept
+    if slot == "WAITING":
+        return sum(counts[slot].values()) < config.waiting and counts[slot][system] < limits.waiting
+    return sum(counts[slot].values()) < config.running and counts[slot][system] < limits.running
 
 
 async def conversation_head(db, job) -> bool:
@@ -181,11 +171,6 @@ async def promote_waiting(db, store, config, now) -> None:
         jobs = await (await db.execute(FAIR_JOBS, (now, now))).fetchall()
         progress = False
         for job in jobs:
-            if await store._finish_cutover_job(db, job, now):
-                progress = True
-                continue
-            if store._contract_pending(job):
-                continue
             if config is None or job["owner_system"] not in config.systems:
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
                 progress = True
@@ -215,14 +200,6 @@ async def yield_job(db, store, job, config, now, *, finalize=True) -> bool:
         exchanged = False
         for candidate in await (await db.execute(FAIR_JOBS, (now, now))).fetchall():
             candidate_system = candidate["owner_system"]
-            if await store._finish_cutover_job(db, candidate, now):
-                counts["WAITING"][candidate_system] -= 1
-                if has_slot(counts, config, system, "WAITING"):
-                    exchanged = True
-                    break
-                continue
-            if store._contract_pending(candidate):
-                continue
             counts["WAITING"][candidate_system] -= 1
             if has_slot(counts, config, system, "WAITING"):
                 promoted, _ = await promote_job(db, candidate, config, now, counts)

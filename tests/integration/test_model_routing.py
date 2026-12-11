@@ -1,7 +1,5 @@
 import asyncio
 from copy import deepcopy
-from datetime import timedelta
-from time import monotonic
 from uuid import uuid4
 
 import pytest
@@ -32,84 +30,6 @@ async def system_call(store, egress):
         if selected:
             await _run_system_call(store, EgressClient(egress.url, egress.credential, client), selected)
         return selected
-
-
-def block_group(db, fence_age, group="gpu-a"):
-    db.execute("UPDATE broker.model_group SET fencing = true WHERE id = %s", (group,))
-    if fence_age is not None:
-        db.execute("""
-            WITH observed AS (SELECT clock_timestamp() - %s * interval '1 second' AS effective_at)
-            INSERT INTO broker.model_fence (group_id, generation, last_accept_at, effective_at, proof)
-            SELECT g.id, g.generation, observed.effective_at, observed.effective_at, '{}'::jsonb
-            FROM broker.model_group g CROSS JOIN observed WHERE g.id = %s
-            """, (fence_age, group))
-
-
-@pytest.mark.parametrize("fence_age", [None, 59, 60, 61], ids=["unrecorded", "before", "boundary", "old"])
-def test_fenced_group_fails_user_calls_fast(
-    fence_age, launch, receiver, registration, activate, signers, database, monkeypatch,
-):
-    from nori_ai_broker import worker
-
-    with launch(phase_one_admission=False) as api:
-        store = api.app.state.jobs
-        assert api.run(activate(receiver.config(registration)))
-        block_group(database.admin, None)
-        job = submit(api, signers[0])["jobId"]
-        if fence_age is not None:
-            block_group(database.admin, fence_age)
-            effective_at = database.admin.execute(
-                "SELECT effective_at FROM broker.model_fence WHERE group_id = 'gpu-a'",
-            ).fetchone()["effective_at"]
-
-            async def fixed_clock(_db):
-                return effective_at + timedelta(seconds=fence_age)
-
-            monkeypatch.setattr(worker, "current_time", fixed_clock)
-        batch = api.run(enqueue_system_call(store, "system-a", "ingest_embedding", {"items": ["문서"]}))
-        assert api.run(claim_system_call(store)) is None
-        assert api.run(claim_job(store, uuid4())) is None
-        assert database.admin.execute(
-            "SELECT state FROM broker.model_call WHERE call_id = %s", (batch,),
-        ).fetchone()["state"] == "PENDING"
-        assert database.admin.execute(
-            "SELECT count(*) AS held FROM broker.model_call WHERE state = 'RESERVED'",
-        ).fetchone()["held"] == 0
-        result = api.client.get(f"/v1/analyses/{job}", headers=signers[0].headers()).json()
-        if fence_age is not None and fence_age >= 60:
-            assert result["jobStatus"] == "FAILED"
-            assert result["result"]["errorCode"] == "LLM_UNAVAILABLE"
-        else:
-            assert result["jobStatus"] == "QUEUED"
-            assert database.admin.execute(
-                "SELECT slot FROM broker.reservation WHERE job_id = %s", (job,),
-            ).fetchone()["slot"] == "WAITING"
-
-
-@pytest.mark.parametrize("second_fenced", [False, True], ids=["available-alternate", "unrecorded-alternate"])
-def test_old_fence_only_fails_when_all_candidate_groups_are_old(
-    second_fenced, launch, receiver, registration, activate, signers, database, egress,
-):
-    signer = signers[0]
-    with launch(phase_one_admission=False) as api:
-        store = api.app.state.jobs
-        config = receiver.config(registration)
-        config["systems"][signer.system]["routes"]["classification"].append("b-classification")
-        assert api.run(activate(config))
-        block_group(database.admin, 61)
-        if second_fenced:
-            block_group(database.admin, None, group="gpu-b")
-        job = submit(api, signer)["jobId"]
-        if second_fenced:
-            assert api.run(run_job(store, egress)) is None
-            assert database.admin.execute("SELECT status FROM broker.job WHERE id = %s", (job,)).fetchone() == {
-                "status": "QUEUED",
-            }
-            assert not receiver.accepted
-        else:
-            leased = api.run(run_job(store, egress))
-            assert leased is not None and leased["id"] == job
-            assert [entry["endpoint"] for entry in receiver.accepted] == ["b"]
 
 
 def test_physical_group_combines_preparation_ingest_and_user_calls_with_turn(
@@ -145,55 +65,6 @@ def test_physical_group_combines_preparation_ingest_and_user_calls_with_turn(
         vectors = database.admin.execute("SELECT response FROM broker.model_call WHERE call_id = %s", (batch,)).fetchone()
         assert len(vectors["response"]["space"]) == 64
         assert vectors["response"]["vectors"] == [[1.0, 0.0], [0.0, 1.0]]
-
-
-@pytest.mark.parametrize("shared", [True, False], ids=["shared-group", "independent-group"])
-def test_actual_ingest_batch_yields_to_waiting_user(
-    shared, launch, receiver, registration, activate, signers, database, egress, eventually,
-):
-    a, b = signers
-    with launch(phase_one_admission=False) as api:
-        store = api.app.state.jobs
-        config = receiver.config(registration, shared=shared, batch_turn=1)
-        assert api.run(activate(config))
-        first = api.run(enqueue_system_call(store, a.system, "ingest_embedding", {"items": ["첫째", "둘째"]}))
-        receiver.execute_gate.clear()
-        ingest = asyncio.run_coroutine_threadsafe(system_call(store, egress), api.loop)
-        user = None
-        try:
-            eventually(receiver.running.is_set)
-            assert receiver.accepted[0]["key"][1] == str(first)
-            following = api.run(enqueue_system_call(store, a.system, "ingest_embedding", {"items": ["다음"]}))
-            preparation = api.run(enqueue_system_call(store, a.system, "preparation", {"text": "준비"}))
-            b_job = submit(api, b)["jobId"]
-            user_call = database.admin.execute(
-                "SELECT call_id FROM broker.model_call WHERE job_id = %s", (b_job,),
-            ).fetchone()["call_id"]
-            assert api.run(claim_system_call(store)) is None
-            if shared:
-                assert api.run(claim_job(store, uuid4())) is None
-                assert [item["key"][1] for item in receiver.accepted] == [str(first)]
-            else:
-                user = asyncio.run_coroutine_threadsafe(run_job(store, egress), api.loop)
-                eventually(lambda: len(receiver.accepted) == 2, seconds=3)
-                assert receiver.accepted[1]["key"][1] == str(user_call)
-                assert receiver.active == {"gpu-a": 1, "gpu-b": 1}
-            released = monotonic()
-        finally:
-            receiver.execute_gate.set()
-            assert ingest.result(timeout=8)[0].call_id == first
-            if user is not None:
-                assert user.result(timeout=8)["id"] == b_job
-        if shared:
-            # 실행 루프처럼 시스템 호출을 먼저 시도해 수신기의 실제 송신 순서를 확인합니다.
-            api.run(system_call(store, egress))
-            assert api.run(run_job(store, egress))["id"] == b_job
-            assert monotonic() - released <= 3
-            assert receiver.accepted[1]["key"][1] == str(user_call)
-        assert api.run(system_call(store, egress))[0].call_id == following
-        assert api.run(system_call(store, egress))[0].call_id == preparation
-        assert [item["key"][1] for item in receiver.accepted] == list(map(str, [first, user_call, following, preparation]))
-        assert receiver.high_water == ({"gpu-a": 1} if shared else {"gpu-a": 1, "gpu-b": 1})
 
 
 def test_langchain_roles_match_approval_wire_receipt_and_result(

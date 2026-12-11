@@ -100,8 +100,7 @@ def test_assertion_transport_and_job_route():
     assert not is_job_path("POST", "/v1/analyses/test/cancel")
 
 
-@pytest.mark.parametrize("modification", ["duplicate-jwk", "nested-private", "bad-algorithm", "duplicate-service",
-                                          "duplicate-service-invalid-entry", "unknown-field"])
+@pytest.mark.parametrize("modification", ["duplicate-jwk", "nested-private", "bad-algorithm", "duplicate-service", "unknown-field"])
 def test_registration_fails_closed(registration_files, signers, modification):
     path, config = registration_files
     primary, other = signers
@@ -113,19 +112,12 @@ def test_registration_fails_closed(registration_files, signers, modification):
         jwks["extra"] = [{"d": None}]
     elif modification == "bad-algorithm":
         jwks["keys"][0]["alg"] = "ES384"
-    elif modification.startswith("duplicate-service"):
+    elif modification == "duplicate-service":
         config["systems"][primary.system]["serviceTokenSha256File"] = f"{other.system}.hash"
-        if modification == "duplicate-service-invalid-entry":
-            config["systems"][primary.system].pop("actorJwksFile")
     elif modification == "unknown-field":
         config["systems"][primary.system]["unexpected"] = True
     path.write_text(json.dumps(config), "utf-8")
     jwks_path.write_text(json.dumps(jwks), "utf-8")
-    if modification.startswith("duplicate-service"):
-        with pytest.raises(ValueError, match="자격 파일") as error:
-            RegistrationRevision.from_file(path)
-        assert error.value.__cause__ is None
-    else:
-        registered = RegistrationRevision.from_file(path)
-        assert registered.invalid == {primary.system}
-        assert set(registered.systems) == {other.system}
+    with pytest.raises(ValueError, match="자격 파일") as error:
+        RegistrationRevision.from_file(path)
+    assert error.value.__cause__ is None

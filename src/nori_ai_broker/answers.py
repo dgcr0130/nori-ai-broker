@@ -375,7 +375,6 @@ def restyled_result(job, gathered):
 
 def build_result(gathered, evidence, sentences, *, writing_error=False):
     from .execution import CLARIFICATION_QUESTION, public_outcome
-    from .jobs import DENIED_TEXT, PARTIAL_PERMISSION_TEXT, access_failure
 
     baseline = public_outcome(gathered)
     details = {key: value for key, value in baseline.payload.items() if key == "requirements"}
@@ -383,13 +382,6 @@ def build_result(gathered, evidence, sentences, *, writing_error=False):
         if writing_error == "INPUT_BUDGET_EXCEEDED":
             text = "확인한 자료가 답변 작성 한도를 넘었습니다. 요청 범위를 나누어 주세요."
             return replace(baseline, job_status="FAILED", result_status="FAILED", error_code=writing_error,
-                           assistant_text=text, payload=details | {"answer": _safe_answer("NO_EVIDENCE", text)})
-        if writing_error in {"DENIED", "PERMISSION_UNAVAILABLE"}:
-            outcome = access_failure("DENY" if writing_error == "DENIED" else "UNKNOWN")
-            if not evidence:
-                return replace(outcome, payload=details | outcome.payload)
-            text = DENIED_TEXT if writing_error == "DENIED" else PARTIAL_PERMISSION_TEXT
-            return replace(baseline, job_status="PARTIAL", result_status="PARTIAL", error_code=None,
                            assistant_text=text, payload=details | {"answer": _safe_answer("NO_EVIDENCE", text)})
         if writing_error:
             text = "자료는 확인했지만 답변 작성 또는 검증을 완료할 수 없습니다."
@@ -487,7 +479,7 @@ async def compose_answer(store, job, gathered, state, drive):
     sources = [source for need in current["requirements"] if need["id"] in requirements for source in need.get("sources", [])]
     await drive(state, job, scopes, documents, sources, evidence)
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, store, job) is None:
+        if await _current(db, job) is None:
             return None, [], None
         staging = await _stage(db, job, WRITING_STAGE)
     if staging is None or staging["input"] != writing_input(evidence):

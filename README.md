@@ -38,7 +38,7 @@ foreach ($name in @('postgres', 'app', 'migrator')) {
 [IO.File]::WriteAllText((Join-Path $local 'cursor-key'), (New-BrokerLocalKey), $utf8)
 [IO.File]::WriteAllText((Join-Path $local 'model-egress-password'), (New-BrokerLocalKey), $utf8)
 $rng.Dispose()
-[IO.File]::WriteAllText((Join-Path $registration 'registration.json'), '{"queueLimit":10,"systems":{}}', $utf8)
+[IO.File]::WriteAllText((Join-Path $registration 'registration.json'), '{"revision":"local-empty","queueLimit":10,"systems":{}}', $utf8)
 
 docker compose -p $project config --quiet
 docker compose -p $project up -d --wait --wait-timeout 120 postgres
@@ -76,14 +76,14 @@ API·Worker·Migrator는 내부 Compose 네트워크를 공유합니다. 로컬 
 ## 실행 설정
 
 - DB 연결은 libpq DSN을 지정한 NORI_BROKER_DATABASE_URL_FILE 또는 NORI_BROKER_DATABASE_URL 중 하나를 사용합니다. API와 Worker는 `nori_broker_app`, Alembic과 운영 revision 관리 명령은 `nori_broker_migrator`, 모델 집행기는 `nori_broker_egress`를 사용합니다. 1단계 DB를 올리기 전에 DBA가 [20-model-egress.sh](deploy/postgres/20-model-egress.sh)를 실행해 독립 역할과 CONNECT 권한을 준비합니다. 초기화 스크립트는 모델 암호 파일을 공급할 때만 해당 역할의 로그인을 엽니다. 이미 2단계 스키마를 적용한 전용 DB에도 같은 스크립트로 권한을 부여할 수 있습니다. 기존 Job과 이벤트는 남으므로 롤백 과정에서 스키마를 내리지 않습니다.
-- 업무 그래프를 사용하는 시스템은 등록 JSON의 해당 시스템에 `"workflowFile": "systems/tc.yaml"`처럼 의도 등록 파일을 지정합니다. Compose 또는 Kubernetes의 등록 볼륨에서 이 경로는 등록 JSON 위치를 기준으로 하며, 같은 revision의 API와 Worker에 같은 파일을 제공합니다. [TC 등록](config/systems/tc.yaml)과 [Header 등록](config/systems/header.yaml)을 참조하세요. 업무 도구와 문서 구획의 스키마 및 필수 권한은 호스트의 계약에서 가져옵니다.
-- NORI_BROKER_REGISTRATION_FILE은 JSON 파일 경로입니다. 최상위 키는 `queueLimit`과 `systems`입니다. `systems`의 각 시스템에는 `revision`, `issuer`, `serviceTokenSha256File`, `actorJwksFile`, `queueLimit`, `admissionEnabled`가 필요합니다. 자격 파일 경로는 절대 경로 또는 등록 파일 기준 상대 경로입니다. 서비스 토큰 SHA-256과 공개 JWKS를 사용합니다. 시스템 설정이나 워크플로 파일을 변경할 때는 해당 시스템에 새 `revision`을 지정합니다.
+- 업무 그래프를 사용하는 시스템은 등록 JSON의 해당 시스템에 `"workflowFile": "systems/tc.yaml"`처럼 의도 등록 파일을 지정합니다. Compose 또는 Kubernetes의 등록 볼륨에서 이 경로는 등록 JSON 위치를 기준으로 하며, 같은 revision의 API와 Worker에 같은 파일을 제공합니다. [TC 등록](config/systems/tc.yaml)과 [Header 등록](config/systems/header.yaml)을 참조하세요. `host.tools`의 도구 스키마와 필수 권한은 실제 호스트 등록에 맞추고, TC의 공개 범위에는 별도로 승인된 사용자·자원·행·필드만 등록합니다.
+- NORI_BROKER_REGISTRATION_FILE은 JSON 파일 경로입니다. 최상위 키는 revision, queueLimit, systems입니다. systems의 키는 시스템 ID입니다. 값에는 issuer, serviceTokenSha256File, actorJwksFile, reviewPermission, queueLimit, admissionEnabled가 필요합니다. 자격 파일 경로는 절대 경로 또는 등록 파일 기준 상대 경로입니다. 서비스 토큰 SHA-256과 공개 JWKS를 사용합니다. 설정을 변경하면 새 revision으로 반영합니다.
 - NORI_BROKER_CURSOR_KEY_FILE은 대화 커서 서명에 쓰는 최소 32바이트의 Base64URL 키 파일입니다. 같은 배치의 API 인스턴스는 같은 키를 사용합니다. Worker는 /tmp에 상태 확인용 파일을 두며 NORI_BROKER_WORKER_HEALTH_DIR로 경로를 지정할 수 있습니다.
 
 ## protocol1 호스트 등록
 
-- [격리 TC·헤더 호스트 등록 예제](examples/registrations/phase3-hosts.json)의 `host`는 선택 항목입니다. `queryUrl`과 `accessDecisionUrl`은 호스트의 내부 POST 주소이며, `contractUrl`은 계약을 조회하는 내부 GET 주소입니다. 세 경로는 같은 브로커 전용 Bearer 파일을 사용합니다. `credentialRef`는 운영 철회 식별자입니다.
-- `contractDigest`에는 호스트 계약의 `contractDigest`를 적습니다. API와 Worker는 시작할 때 계약 지문과 워크플로를 검증하고, 검증에 실패한 시스템의 계약을 30초마다 다시 조회합니다. 검증이 끝날 때까지 해당 시스템의 접수와 실행을 닫습니다.
+- [격리 TC·헤더 호스트 등록 예제](examples/registrations/phase3-hosts.json)의 `host`는 선택 항목입니다. `queryUrl`과 `accessDecisionUrl`에 각 호스트의 실제 내부 POST 주소를 적습니다. 양쪽 엔드포인트는 브로커 전용 Bearer 파일을 사용합니다. `credentialRef`는 운영 철회의 식별자이며 비밀값은 별도 파일에 둡니다.
+- `tools`의 입력·출력 필드와 타입 및 필수 권한 전체는 실제 호스트 SPI의 계약과 일치해야 합니다. 해시는 도구 ID, 입력 계약, 출력 계약, 정렬된 필수 권한 목록을 LF로 결합한 UTF-8 문서의 SHA-256입니다. `enabled=false` 또는 판본이 일치하지 않는 도구는 닫힙니다.
 - 헤더, 요청과 응답의 바인딩, 실제 송신 입력 SHA-256, 실행 시도와 기한을 확인합니다. 접수 권한은 위임으로 제한하고 새 결과 열람은 현재 요청에서 검증한 actor를 사용합니다. 브로커는 호스트 위임 HMAC 키를 받지 않습니다.
 - PostgreSQL 격리 시험에서 `python -m pytest tests/integration/test_host_protocol1.py tests/integration/test_access_decisions.py`를 실행합니다. JVM 호스트 왕복은 공통 스타터의 `AiPairedCancellationTest`가 실제 Java를 띄워 같은 브로커 시험을 호출합니다.
 
@@ -179,7 +179,7 @@ helm template broker $chart @values
 
 Kubernetes에서는 승인된 설정과 증거를 `nori-ai-broker-runtime` Secret의 `runtime.json`, `evidence.json` 키에 둡니다. 보호된 배포 잡에 `BROKER_ACTIVATE_RUNTIME=true`를 지정하면 마이그레이션과 세 Deployment의 롤아웃을 확인한 뒤 별도 Job을 실행합니다. Job은 마이그레이션 DB 역할과 API와 동일한 등록 ConfigMap·참조 파일을 사용합니다. 등록 revision은 운영 설정과 일치해야 하며 대상 시스템의 `admissionEnabled`가 켜져 있어야 합니다. 모델 자격은 집행기에만 연결합니다.
 
-활성화 Job이 실패하면 배포 잡도 실패로 종료되며 이미 완료된 Helm 릴리스는 유지됩니다. Helm 롤백 후에도 DB 활성 revision은 유지되므로 복구 시 DB의 활성 판본과 `runtime_change`를 확인해야 합니다. 문서 원천 또는 계약의 문서 구획 권한이 바뀌면 시스템 등록을 갱신한 뒤 기존에 서명된 `runtime.json`과 `evidence.json`으로 활성화 Job을 다시 실행합니다. 임베딩 공간 변경으로 등록이 `RAG_PREPARING`에 들어가면 기존 색인 전환 절차에서 활성 판본을 확인합니다.
+활성화 Job이 실패하면 배포 잡도 실패로 종료되며 이미 완료된 Helm 릴리스는 유지됩니다. Helm 롤백 후에도 DB 활성 revision은 유지되므로 복구 시 DB의 활성 판본과 `runtime_change`를 확인해야 합니다. 임베딩 공간 변경으로 등록이 `RAG_PREPARING`에 들어가면 기존 색인 전환 절차에서 활성 판본을 확인합니다.
 
 로컬이나 운영 관리 환경의 실행 명령은 다음과 같습니다.
 
@@ -193,9 +193,3 @@ Kubernetes에서는 승인된 설정과 증거를 `nori-ai-broker-runtime` Secre
 수신 제어자는 vLLM 호환 요청의 `X-Nori-Group`, `X-Nori-Generation`, `X-Nori-Call`, `X-Nori-Attempt`, `X-Nori-Ownership`, `X-Nori-Digest`, `X-Nori-Deadline`을 검증합니다. 호출 시도마다 최초 한 번만 수락하고, 응답 본문 SHA-256과 실제 종료를 서명한 `X-Nori-Terminal`을 반환합니다. 증거는 키 정렬·공백 제거 UTF-8 JSON 본문과 Base64URL Ed25519 서명을 포함한 `body`, `signature` 객체입니다. HTTP 응답 헤더에는 해당 객체 전체를 Base64URL로 인코딩합니다. 토큰을 회전할 때 기존 세대 토큰은 수신측에서 새 연결, 기존 연결, 수신 대기 중 요청 모두에 차단됩니다.
 
 보류 호출은 `model_call`의 `UNCERTAIN`과 미반환 `released_at`으로 조회합니다. DBA 및 수신 제어자가 다음 세대 자격을 준비한 뒤 해당 집행기 환경에서 `python -m nori_ai_broker.model_egress --fence <group-id>`를 실행합니다. 집행기는 `POST /nori-control/v1/groups/{group}/fence`의 세대 차단 증거와 `POST /nori-control/v1/groups/{group}/calls/{call}/{attempt}`의 호출별 종료 또는 미시작 증거를 검증합니다. 실제 종료가 보류 중이면 명령은 실패로 종료하며 재실행 시 이미 기록한 차단을 재사용합니다. `model_fence`에서 독립 차단 효력과 마지막 수락 가능 시각을, `model_call.receipt`에서 원격 수신 및 종료 증거를 확인합니다. 두 증거가 모두 기록되면 정원을 반환하고 새 세대를 엽니다.
-
-`modelControl.enabled`를 켜고 대사할 `groups`와 수신 제어용 `controlSecret`, `controlKeys`를 지정하면 그룹별 CronJob이 1분마다 보류를 대사합니다. 수신한 호출의 유효한 종료 증거를 확인하면 정원을 반환합니다. 모든 보류를 수신기가 미수신으로 응답했고 가장 오래된 보류가 `fenceUnknownAfterSeconds`(기본 240초) 이상이면 다음 세대를 확인합니다. 현재 세대에서 종료 증거가 기록된 호출이 있고 그룹의 모든 endpoint에 다음 세대 송신 키가 준비되면 세대를 교체합니다. 중단된 차단은 다음 세대 키가 준비된 경우 다음 대사에서 재개합니다.
-
-대사는 그룹, 세대, 남은 보류와 경보를 JSON 한 줄로 기록합니다. `alertAfterSeconds`(기본 360초)를 넘긴 보류, 제어 응답 오류, 종료 증거 거절, 다음 세대 키 누락, 현 세대 종료 증거 부재, 차단 미완료는 종료 코드 1과 CronJob 실패 이력에서 확인합니다.
-
-OPS-3에 따라 수신기 `sender_generations`와 집행기 `modelEgress.senderKeys`에 3~8세대를 미리 준비합니다. 수신기 설정은 백업하고 ConfigMap을 갱신한 뒤 수신기를 재시작합니다. 기존 수신 원장을 계속 사용합니다. 집행기에 장착할 키 이름 목록은 CronJob의 `--sender-keys`에도 전달되며, CronJob은 수신 제어용 키만 장착합니다. 수신기와 집행기에 준비한 세대가 일치하는지 키 이름으로 대조합니다.

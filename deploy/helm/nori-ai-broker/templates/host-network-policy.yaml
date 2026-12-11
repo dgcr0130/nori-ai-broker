@@ -11,7 +11,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [api, worker, runtime-activation]
+        values: [api, worker]
   policyTypes: [Egress]
   egress:
     {{- range $targets }}

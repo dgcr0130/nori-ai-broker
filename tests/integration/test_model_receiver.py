@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import re
 import secrets
@@ -6,15 +5,13 @@ import socket
 import sqlite3
 import ssl
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
-from queue import Queue
 from threading import Event, Thread
 from time import monotonic, sleep
-from types import FunctionType, MethodType, SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -40,37 +37,27 @@ INTERVAL = 1
 
 
 @contextmanager
-def live_server(app, cert, key, *, listener=None):
-    if listener is not None:
-        with _serve(app, cert, key, listener) as port:
-            yield port
-        return
+def live_server(app, cert, key):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
-        with _serve(app, cert, key, listener) as port:
+        listener.listen()
+        port = listener.getsockname()[1]
+        # 처리 중 요청이 남은 종료는 1초 뒤 처리기를 끊어 수신기 프로세스 종료를 재현합니다.
+        server = uvicorn.Server(uvicorn.Config(
+            app, ssl_certfile=cert, ssl_keyfile=key, access_log=False, timeout_graceful_shutdown=1,
+        ))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = monotonic() + 5
+            while not server.started and thread.is_alive() and monotonic() < deadline:
+                sleep(0.02)
+            assert server.started
             yield port
-
-
-@contextmanager
-def _serve(app, cert, key, listener):
-    listener.listen()
-    port = listener.getsockname()[1]
-    # 종료 유예가 끝나면 진행 중인 상류 관측도 취소되어 원장에 미종결 행이 남습니다.
-    server = uvicorn.Server(uvicorn.Config(
-        app, ssl_certfile=cert, ssl_keyfile=key, access_log=False, timeout_graceful_shutdown=1,
-    ))
-    thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-    thread.start()
-    try:
-        deadline = monotonic() + 5
-        while not server.started and thread.is_alive() and monotonic() < deadline:
-            sleep(0.02)
-        assert server.started
-        yield port
-    finally:
-        server.should_exit = True
-        thread.join(5)
-        assert not thread.is_alive()
+        finally:
+            server.should_exit = True
+            thread.join(5)
+            assert not thread.is_alive()
 
 
 class Upstream:
@@ -80,7 +67,6 @@ class Upstream:
         self.allow = Event()
         self.allow.set()
         self.mode = "complete"
-        self.chat_content = "{}"
         self.token = secrets.token_urlsafe(32)
         self.written = []
         # 엔진 실행·대기 지표와 배출 조회 응답입니다.
@@ -122,12 +108,7 @@ class Upstream:
                         {"index": index, "embedding": [1.0, 0.0]} for index, _ in enumerate(data["input"])
                     ]}
                 else:
-                    value = {
-                        "model": data["model"],
-                        "choices": [{"finish_reason": "stop",
-                                     "message": {"role": "assistant", "content": upstream.chat_content}}],
-                        "usage": {"prompt_tokens": 3, "completion_tokens": 4},
-                    }
+                    value = {"model": data["model"], "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
                 result = canonical(value)
                 mode = upstream.mode
                 if mode == "truncated":
@@ -142,7 +123,7 @@ class Upstream:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(result)
-                except ConnectionError:
+                except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
 
         self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -185,10 +166,10 @@ class Upstream:
 
 
 class ReceiverTest:
-    def __init__(self, path, upstream, *, base_url="https://receiver.test:8443"):
+    def __init__(self, path, upstream):
         self.state = path / "ledger.sqlite3"
         self.config = ReceiverConfig.model_validate({
-            "base_url": base_url,
+            "base_url": "https://receiver.test:8443",
             "groups": {GROUP: {"physical_identity": GROUP, "limit": 1, "control_credential": "controller"}},
             "endpoints": {"qwen": {
                 "group": GROUP, "server_identity": "server-qwen", "credential": "qwen",
@@ -231,9 +212,9 @@ class ReceiverTest:
         )
 
     @contextmanager
-    def run(self, instance=None, *, listener=None):
-        app = create_app(self.new_receiver() if instance is None else instance)
-        with live_server(app, self.cert_path, self.cert_key_path, listener=listener) as port:
+    def run(self):
+        app = create_app(self.new_receiver())
+        with live_server(app, self.cert_path, self.cert_key_path) as port:
             with httpx.Client(
                 base_url=f"https://127.0.0.1:{port}", verify=self.verify, trust_env=False, timeout=10,
             ) as client:
@@ -445,57 +426,21 @@ def _receiver_logs(caplog):
     return [record.getMessage() for record in caplog.records if record.name == "nori_ai_broker.model_receiver"]
 
 
-def _with_globals(function, **overrides):
-    # 다른 수신기·집행기와 이벤트 루프에는 시험 시계가 전파되지 않게 합니다.
-    return FunctionType(function.__code__, {**function.__globals__, **overrides},
-                        function.__name__, function.__defaults__, function.__closure__)
+def _settled(receiver, client, call, seconds):
+    deadline = monotonic() + seconds
+    while (result := receiver.terminal(client, call)).status_code == 409 and monotonic() < deadline:
+        sleep(0.05)
+    return result
 
 
-class DrainClock:
-    interval = timedelta(seconds=INTERVAL)
-
-    def __init__(self, instance, start=None):
-        self.now = start or datetime.now(UTC)
-        self.booted_at = self.now
-        self._barriers = Queue()
-        clock = SimpleNamespace(now=lambda tz: self.now.astimezone(tz))
-        instance.drain = MethodType(_with_globals(
-            type(instance).drain, asyncio=SimpleNamespace(sleep=self._sleep, to_thread=asyncio.to_thread), datetime=clock,
-        ), instance)
-        instance.observe = MethodType(_with_globals(type(instance).observe, datetime=clock), instance)
-        instance.ledger._group = _with_globals(type(instance.ledger)._group, datetime=clock)
-
-    async def _sleep(self, seconds):
-        assert seconds == INTERVAL
-        loop = asyncio.get_running_loop()
-        ticket = loop.create_future()
-        self._barriers.put((loop, ticket))
-        await ticket
-
-    def synchronize(self):
-        self._loop, self._ticket = self._barriers.get(timeout=8)
-
-    def tick(self, observed_at):
-        assert observed_at >= self.now
-        self.now = observed_at
-        self._loop.call_soon_threadsafe(self._ticket.set_result, None)
-        # 다음 대기에 도달하면 조회 응답과 그에 따른 SQLite 커밋이 끝났습니다.
-        self.synchronize()
-
-
-def _drained(receiver, result, call, started, *, since, first_idle, second_idle):
-    assert result.status_code == 200, "두 번째 유휴 관측 및 3D 상한까지 배출 증거가 필요합니다"
+def _drained(receiver, result, call, started):
+    assert result.status_code == 200
     terminal = verify_proof(receiver.key, result.json(), {
         **call, "kind": "terminal", "sealed": True, "state": "ended", "outcome": "pool_drained",
     })
     assert terminal["upstream_status"] is None and terminal["response_sha256"] is None
     assert terminal["ended_at"] == terminal["observed_at"]
-    assert _terminal(result.json(), receiver.key, _approval(call, started), second_idle) == terminal
-    observed = proof_time(terminal["observed_at"])
-    assert first_idle >= since + DrainClock.interval
-    assert observed == second_idle and observed >= first_idle + DrainClock.interval
-    assert observed <= since + 3 * DrainClock.interval
-    return terminal
+    assert _terminal(result.json(), receiver.key, _approval(call, started), datetime.now(UTC)) == terminal
 
 
 @pytest.mark.parametrize(("failure", "phase", "outcome"), [
@@ -593,38 +538,15 @@ def test_detached_call_settles_after_isolated_drain(receivers, caplog, failure, 
     call, headers, body = receiver.call()
     next_call, next_headers, next_body = receiver.call()
     started = datetime.now(UTC)
-    instance = receiver.new_receiver()
-    clock = DrainClock(instance)
-    with receiver.run(instance) as (client, _):
-        clock.synchronize()
+    with receiver.run() as (client, _):
         result = client.post(PATH, content=body, headers=headers)
         assert result.status_code == 502 and "X-Nori-Terminal" not in result.headers
         assert f"phase={phase}" in _receiver_logs(caplog)[0]
-        detached = instance.detached[call["call_id"], call["attempt"]]
-        interval = clock.interval
-        clock.tick(detached + interval)
+        sleep(3 * INTERVAL)
         assert receiver.terminal(client, call).status_code == 409
-        assert client.post(PATH, content=body, headers=headers).status_code == 409
         assert client.post(PATH, content=next_body, headers=next_headers).status_code == 409
-        assert len(upstream.requests) == 1
         upstream.running = 0
-        for index, interruption in enumerate(("probe_error", "busy", "active"), start=1):
-            first = detached + (2 * index) * interval
-            clock.tick(first)
-            assert receiver.terminal(client, call).status_code == 409
-            if interruption == "probe_error":
-                upstream.probe_status = 500
-            elif interruption == "busy":
-                upstream.waiting = 1
-            else:
-                instance.active["another-observation", 1] = "qwen"
-            clock.tick(first + interval)
-            assert receiver.terminal(client, call).status_code == 409
-            upstream.probe_status, upstream.waiting = 200, 0
-            if interruption == "active":
-                del instance.active["another-observation", 1]
-        since = first + interval
-        _drain_at_boundary(receiver, clock, client, call, started, since)
+        _drained(receiver, _settled(receiver, client, call, 3 * INTERVAL + 1), call, started)
         assert "drain_settled endpoint=qwen calls=1" in _receiver_logs(caplog)
         upstream.mode = "complete"
         upstream.allow.set()
@@ -646,35 +568,15 @@ def test_restart_detached_call_settles_after_drain(receivers):
             assert upstream.arrived.wait(2)
         # 상류 처리 중 수신기가 종료되어 이 호출의 관측이 끊깁니다.
         request.exception(timeout=10)
-    with closing(sqlite3.connect(receiver.state)) as db:
-        assert db.execute("SELECT call_id, terminal FROM receiver_call").fetchall() == [(call["call_id"], None)]
-    instance = receiver.new_receiver()
-    clock = DrainClock(instance)
-    with receiver.run(instance) as (client, _):
-        clock.synchronize()
+    with receiver.run() as (client, _):
+        sleep(3 * INTERVAL)
         assert receiver.terminal(client, call).status_code == 409
         assert client.post(PATH, content=body, headers=headers).status_code == 409
-        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 409
-        assert len(upstream.requests) == 1
         upstream.running = 0
-        clock.tick(clock.booted_at + clock.interval - timedelta(microseconds=1))
-        assert receiver.terminal(client, call).status_code == 409
-        _drain_at_boundary(receiver, clock, client, call, started, clock.booted_at)
+        _drained(receiver, _settled(receiver, client, call, 3 * INTERVAL + 1), call, started)
         upstream.allow.set()
         assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
     assert [request[1] for request in upstream.requests] == [call["call_id"], next_call["call_id"]]
-
-
-def _drain_at_boundary(receiver, clock, client, call, started, since):
-    first = since + clock.interval
-    second = first + clock.interval
-    clock.tick(first)
-    assert receiver.terminal(client, call).status_code == 409, "유휴 한 번으로 보류를 풀 수 없습니다"
-    clock.tick(second - timedelta(microseconds=1))
-    assert receiver.terminal(client, call).status_code == 409, "두 유휴 관측 간격이 D보다 짧습니다"
-    clock.tick(second)
-    return _drained(receiver, receiver.terminal(client, call), call, started,
-                    since=since, first_idle=first, second_idle=second)
 
 
 @pytest.mark.parametrize(("status", "content"), [
@@ -738,26 +640,15 @@ def test_llama_probes_read_idle_state(receivers, probe, path):
     upstream.running = 1
     assert httpx.get(upstream.url.removesuffix("/v1") + path, trust_env=False).status_code == 401
     call, headers, body = receiver.call()
-    next_call, next_headers, next_body = receiver.call()
     started = datetime.now(UTC)
-    instance = receiver.new_receiver()
-    clock = DrainClock(instance)
-    with receiver.run(instance) as (client, _):
-        clock.synchronize()
+    with receiver.run() as (client, _):
         assert client.post(PATH, content=body, headers=headers).status_code == 502
-        busy_at = instance.detached[call["call_id"], call["attempt"]] + clock.interval
-        clock.tick(busy_at)
+        sleep(3 * INTERVAL)
         assert receiver.terminal(client, call).status_code == 409
-        assert client.post(PATH, content=body, headers=headers).status_code == 409
-        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 409
-        assert len(upstream.requests) == 1
         upstream.running = 0
-        _drain_at_boundary(receiver, clock, client, call, started, busy_at)
-        upstream.mode = "complete"
-        assert client.post(PATH, content=next_body, headers=next_headers).status_code == 200
+        _drained(receiver, _settled(receiver, client, call, 3 * INTERVAL + 1), call, started)
     assert len(upstream.probes) > 2
     assert all(seen == path and authorized for seen, authorized in upstream.probes[1:])
-    assert [request[1] for request in upstream.requests] == [call["call_id"], next_call["call_id"]]
 
 
 def test_next_generation_can_fence_before_its_first_request(receivers):

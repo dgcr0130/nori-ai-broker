@@ -247,7 +247,7 @@ def _same_slots(model, expected):
     return model.start == expected[0] and model.end == expected[1]
 
 
-def _target(question, slots, intent, refs, choices, all_choices, blocked, blocked_unknown, expected_choice, resume):
+def _target(question, slots, intent, refs, choices, all_choices, blocked, expected_choice, resume):
     model = slots.target
     request = _applicable(refs, "REQUEST", "target", intent.target_type)
     history = _applicable(refs, "HISTORY", "target", intent.target_type)
@@ -263,11 +263,8 @@ def _target(question, slots, intent, refs, choices, all_choices, blocked, blocke
         if model.kind != "EXPLICIT" or not any(
                 _same_slots(model.span, choice) and choice[2] == expected_choice[2] for choice in all_choices):
             raise ContractError("원문 대상과 분류가 일치하지 않습니다")
-        marker = fingerprint(expected_choice[2])
-        if marker in blocked:
+        if fingerprint(expected_choice[2]) in blocked:
             return None, "DENIED"
-        if marker in blocked_unknown:
-            return None, "PERMISSION_UNAVAILABLE"
         if request and request["value"] != expected_choice[2]:
             return None, "RESOURCE_NOT_FOUND"
         return expected_choice[2], None
@@ -275,10 +272,10 @@ def _target(question, slots, intent, refs, choices, all_choices, blocked, blocke
         if not any(_same_slots(model.span, choice) for choice in choices):
             raise ContractError("명시 대상의 유형이나 범위가 일치하지 않습니다")
         return None, "RESOURCE_NOT_FOUND"
-    if blocked or blocked_unknown:
+    if blocked:
         if model.kind in {"REQUEST", "HISTORY"}:
             _select_ref(refs, None, model.kind, model.ref, tag="target", target_type=intent.target_type)
-        return None, "DENIED" if blocked else "PERMISSION_UNAVAILABLE"
+        return None, "DENIED"
     expected = request or (history if not _matching_ref(refs, source="REQUEST", tag="target", target_type=intent.target_type)
                            and REFERENTIAL.search(question) else None)
     actual = _select_ref(refs, expected, model.kind, model.ref, tag="target", target_type=intent.target_type)
@@ -426,7 +423,7 @@ def _dependency(question, spec, index, mapped, registration):
     return producer, "LATEST" if LAST.fullmatch(last.group()) else "EARLIEST", outputs[0], offset, explicit, "TO" if reverse else "FROM"
 
 
-def build_requirements(result, question, registration, references, blocked_types, zone, reference, job_id, options, *, blocked_unknown=None):
+def build_requirements(result, question, registration, references, blocked_types, zone, reference, job_id, options):
     expected = expectations(question, registration)
     mode = next(((kind, pattern) for kind, pattern in PRESENTATION if pattern.search(question)), None)
     presentation_kind = mode[0] if mode else None
@@ -529,10 +526,9 @@ def build_requirements(result, question, registration, references, blocked_types
         denied = blocked_types.get(rule.target_type, ()) if isinstance(blocked_types, dict) else (
             ("unknown",) if rule.target_type in blocked_types else ()
         )
-        unknown = (blocked_unknown or {}).get(rule.target_type, ())
         prior_choices = [choice for choice in all_choices if choice[1] <= left]
         linked = dependency or TIME_SLOTS.search(clause) or (
-            REFERENTIAL.search(clause) and not (denied or unknown)
+            REFERENTIAL.search(clause) and not denied
             and not _matching_ref(references, source="REQUEST", tag="target", target_type=rule.target_type)
             and not _matching_ref(references, source="HISTORY", tag="target", target_type=rule.target_type)
         )
@@ -582,7 +578,7 @@ def build_requirements(result, question, registration, references, blocked_types
                     elif spec:
                         nearest = min(time_matches, key=lambda match: abs(match.start() - spec["start"]))
                         expected_span = Span(start=nearest.start(), end=nearest.end())
-            target, target_error = _target(question, slots, rule, references, choices, all_choices, denied, unknown, expected_choice, resume)
+            target, target_error = _target(question, slots, rule, references, choices, all_choices, denied, expected_choice, resume)
             try:
                 period, period_error = _period(question, slots, rule, references, zone, reference, expected_span, dependency, resume)
             except (ValueError, ApiProblem, OverflowError) as error:

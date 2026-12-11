@@ -13,14 +13,11 @@ from uuid import UUID
 import psycopg
 import pytest
 
-from nori_ai_broker.api import IngressAuthentication
-from nori_ai_broker.jobs import CommitResult, Outcome, append_event
+from nori_ai_broker.jobs import Outcome, append_event
 
 pytestmark = pytest.mark.postgres
 QUESTION = "설비 통신 기록을 보여 주세요"
 QUEUED = "job.queued"
-# 같은 이벤트 루프의 타이머 처리에 50ms를 허용하고 3.1초 회귀는 거절합니다.
-RESPONSE_DEADLINE = 3.05
 
 
 def submit(instance, signer, key, body=None, *, path="/v1/query", subject="actor"):
@@ -52,102 +49,6 @@ def blocked_requests(db, command):
 
 def job_path(accepted):
     return f"/v1/analyses/{accepted['jobId']}"
-
-
-def observe_asgi_response(monkeypatch, method, path):
-    times = {}
-    call = IngressAuthentication.__call__
-
-    async def observe(self, scope, receive, send):
-        if scope["type"] != "http" or (scope["method"], scope["path"]) != (method, path):
-            await call(self, scope, receive, send)
-            return
-
-        async def timed_send(message):
-            if message["type"] == "http.response.start":
-                times["headers"] = loop.time()
-            elif message["type"] == "http.response.body" and not message.get("more_body"):
-                times["end"] = loop.time()
-            await send(message)
-
-        loop = asyncio.get_running_loop()
-        times.clear()
-        times["entry"] = loop.time()
-        await call(self, scope, receive, timed_send)
-
-    monkeypatch.setattr(IngressAuthentication, "__call__", observe)
-    return times
-
-
-async def request_with_delayed_body(broker, method, path, headers, payload, delay, *, disconnect=False):
-    sent = []
-    first_chunk = True
-    body_finished = None
-
-    async def receive():
-        nonlocal first_chunk, body_finished
-        if first_chunk:
-            first_chunk = False
-            return {"type": "http.request", "body": payload[:1], "more_body": True}
-        if body_finished is not None:
-            await asyncio.Future()
-        await asyncio.sleep(delay)
-        if disconnect:
-            return {"type": "http.disconnect"}
-        body_finished = asyncio.get_running_loop().time()
-        return {"type": "http.request", "body": payload[1:], "more_body": False}
-
-    async def send(message):
-        sent.append(message)
-
-    await broker.app({
-        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
-        "http_version": "1.1", "method": method, "path": path, "query_string": b"",
-        "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
-    }, receive, send)
-    return sent, body_finished
-
-
-@pytest.mark.parametrize(("method", "success_status"), [("POST", 202), ("GET", 200)], ids=["admission", "sse"])
-def test_request_body_uses_ingress_deadline(broker, signers, database, monkeypatch, method, success_status):
-    signer = signers[0]
-    if method == "POST":
-        path = "/v1/query"
-        payload = json.dumps({"query": QUESTION}).encode()
-        headers = signer.headers(job=True, key="delayed-body")
-    else:
-        job = submit(broker, signer, "delayed-sse-body")
-        assert job.status_code == 202
-        path = job_path(job.json()) + "/events"
-        # 정상 SSE 재생을 끝까지 소진해 별도 disconnect 없이 응답을 수거합니다.
-        assert broker.client.post(path.removesuffix("/events") + "/cancel", headers=signer.headers()).status_code == 204
-        payload = b"{}"
-        headers = signer.headers()
-
-    times = observe_asgi_response(monkeypatch, method, path)
-    db = database.admin
-    audits = count(db, "audit_event")
-
-    def request(delay, *, disconnect=False):
-        return broker.run(request_with_delayed_body(broker, method, path, headers, payload, delay, disconnect=disconnect))
-
-    sent, body_finished = request(3.20)
-    assert sent and sent[0]["type"] == "http.response.start"
-    elapsed = times["headers"] - times["entry"]
-    assert 2.95 <= elapsed <= RESPONSE_DEADLINE
-    assert body_finished is None
-    assert sent[0]["status"] == 503
-    assert dict(sent[0]["headers"])[b"retry-after"] == b"1"
-    assert json.loads(sent[1]["body"])["requestId"]
-
-    sent, _ = request(0.01, disconnect=True)
-    assert not sent
-    assert count(db, "audit_event") == audits
-
-    sent, body_finished = request(0.01)
-    assert body_finished is not None
-    assert sent[0]["status"] == success_status
-    assert times["headers"] - times["entry"] <= RESPONSE_DEADLINE
 
 
 def record_frames(lines):
@@ -330,14 +231,14 @@ def test_termination_is_fenced_by_attempt_and_commit_and_replayed(launch, broker
         }, assistant_text="시험 결과",
     )
     jobs = broker.app.state.jobs
-    assert broker.run(jobs.commit_outcome(job, 2, outcome)) is CommitResult.STALE
+    assert not broker.run(jobs.commit_outcome(job, 2, outcome))
     with fail_audit("JOB_TERMINAL"), pytest.raises(psycopg.Error):
         broker.run(jobs.commit_outcome(job, 1, outcome))
     assert db.execute("SELECT status, result FROM broker.job").fetchone() == {"status": "RUNNING", "result": None}
     assert count(db, "message") == 1 and count(db, "job_event") == 2
     assert db.execute("SELECT released_at FROM broker.reservation").fetchone()["released_at"] is None
-    assert broker.run(jobs.commit_outcome(job, 1, outcome)) is CommitResult.COMMITTED
-    assert broker.run(jobs.commit_outcome(job, 1, outcome)) is CommitResult.STALE
+    assert broker.run(jobs.commit_outcome(job, 1, outcome))
+    assert not broker.run(jobs.commit_outcome(job, 1, outcome))
     assert count(db, "message") == 2 and count(db, "job_event") == 3
     assert db.execute("SELECT released_at FROM broker.reservation").fetchone()["released_at"] is not None
     with launch() as reader:
@@ -459,11 +360,10 @@ def test_simultaneous_cancel_and_outcome_choose_one_terminal_commit(broker, sign
     current = broker.client.get(route, headers=signer.headers()).json()
     assert count(db, "job_event") == 3
     assert db.execute("SELECT released_at FROM broker.reservation").fetchone()["released_at"] is not None
-    if committed is CommitResult.COMMITTED:
+    if committed:
         assert current["jobStatus"] == "SUCCEEDED" and cancelled.status_code == 404
         assert count(db, "message") == 2
     else:
-        assert committed is CommitResult.STALE
         assert current["jobStatus"] == "CANCELLED" and cancelled.status_code == 204
         assert current["result"] is None and count(db, "message") == 1
 

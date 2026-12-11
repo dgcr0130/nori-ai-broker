@@ -1,6 +1,5 @@
 from dataclasses import asdict
 from hashlib import sha256
-from typing import Mapping
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
@@ -9,7 +8,7 @@ from ..model_contract import EmbeddingSpace, ModelInputError, fingerprint
 from ..runtime import effective_runtime, lock_gate, one, runtime
 from .documents import DocumentError, MASK_VERSION, validate_document
 from .search import validate_vector
-from .source import DocumentSource, find_source, validate_key
+from .source import find_source, validate_key
 
 INACTIVE_CANDIDATE = "RAG_CANDIDATE_CHANGED"
 INGEST_FAILED = "RAG_INGEST_UNAVAILABLE"
@@ -29,30 +28,24 @@ def _input(title, section, body):
     return f"{title} > {section}\n{body}"
 
 
-async def configure_sources(db, verified: Mapping[str, tuple[DocumentSource, ...]],
-                            registered: frozenset[str], labels: Mapping[str, str]):
+async def configure_sources(db, registration):
     old = await (await db.execute("SELECT system_id, policy, registration_revision FROM broker.rag_state")).fetchall()
     current = {entry["system_id"]: entry for entry in old}
-    for system_id in sorted(set(current) | set(verified)):
-        if system_id in registered and system_id not in verified:
-            continue
-        policy = [source.stored() for source in verified.get(system_id, ())]
+    for system_id in sorted(set(current) | set(registration.systems)):
+        registered = registration.systems.get(system_id)
+        policy = [source.stored() for source in registered.document_sources] if registered else []
         previous = current.get(system_id)
-        revision = labels[system_id] if system_id in labels else previous["registration_revision"]
         if previous is None:
             if policy:
                 await db.execute("INSERT INTO broker.rag_state (system_id, policy, registration_revision) VALUES (%s,%s,%s)",
-                                 (system_id, Jsonb(policy), revision))
+                                 (system_id, Jsonb(policy), registration.revision))
             continue
-        if previous["policy"] == policy:
-            if previous["registration_revision"] != revision:
-                await db.execute("UPDATE broker.rag_state SET registration_revision = %s WHERE system_id = %s",
-                                 (revision, system_id))
+        if previous["policy"] == policy and previous["registration_revision"] == registration.revision:
             continue
         await db.execute("""
             UPDATE broker.rag_state SET policy = %s, registration_revision = %s, generation = generation + 1
               WHERE system_id = %s
-            """, (Jsonb(policy), revision, system_id))
+            """, (Jsonb(policy), registration.revision, system_id))
         objects = await (await db.execute(
             "SELECT bucket, object_key FROM broker.rag_object WHERE system_id = %s", (system_id,),
         )).fetchall()

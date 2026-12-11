@@ -1,7 +1,6 @@
 from dataclasses import replace
 
 from nori_ai_broker.classification import classify, select_contrast_examples
-from nori_ai_broker.planning import expectations
 
 from conftest import workflow
 
@@ -25,18 +24,3 @@ def test_equal_score_is_sorted_by_id_and_invalid_pairs_fall_back():
     chosen = select_contrast_examples(pair[0]["text"], replace(registration, contrast_pairs=duplicates), lambda _: True)
     assert chosen == [*reversed(pair), *pair]
     assert select_contrast_examples(pair[0]["text"], replace(registration, contrast_pairs={"bad": ()}), lambda _: True) == []
-
-
-def test_demo_scenario_examples():
-    registration = workflow("tc")
-    for question in ("설비 ETC_001 데모 실행 기록을 보여 주세요", "설비 ETC_001 시뮬레이터 상태를 알려 주세요"):
-        predicted = {item["intent"] for item in expectations(question, registration)}
-        assert "demoScenario" in predicted and "flows" not in predicted
-    predicted = {item["intent"] for item in expectations("설비 ETC_001 모델 Flow 목록을 보여 주세요", registration)}
-    assert "flows" in predicted and "demoScenario" not in predicted
-
-
-def test_tc_contrast_pairs_loaded():
-    pairs = workflow("tc").contrast_pairs
-    assert len(pairs) == 4
-    assert [item["intent"] for item in pairs["demoFlows"]] == ["demoScenario", "flows"]

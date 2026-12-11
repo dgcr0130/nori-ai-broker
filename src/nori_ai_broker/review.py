@@ -5,7 +5,7 @@ import re
 
 from psycopg.types.json import Jsonb
 
-from .authorization import ExecutionIdentity, Purpose, Scope, decide_groups, source_permissions_allowed
+from .authorization import ExecutionIdentity, Purpose, Scope, approve_use, source_permissions_allowed
 from .jobs import timestamp
 from .json_codec import canonical_json, decode_base64url, encode_base64url, read_json
 from .knowledge.index import _input, input_hash, references_current
@@ -139,10 +139,8 @@ async def submit_feedback(jobs, actor, job_id, body, request_id):
 
 
 def _authorize(jobs, actor, request_id):
-    permission = jobs.access.review_permission(actor.system_id)
-    if permission is None:
-        raise problem(request_id, 503, "REVIEW_UNAVAILABLE")
-    if permission not in actor.permissions:
+    system = jobs.access.registration.systems.get(actor.system_id)
+    if system is None or system.review_permission not in actor.permissions:
         raise problem(request_id, 403, "REVIEW_FORBIDDEN")
 
 
@@ -243,7 +241,7 @@ async def _locations(jobs, actor, row, locations, cause, request_id):
             if doc is None:
                 raise problem(request_id)
             source = find_source(system["policy"], location["bucket"], location["objectKey"])
-            host = jobs.access.host(actor.system_id)
+            host = jobs.access.host(actor.system_id, row["registration_revision"])
             if not source or host is None or source["tool"] not in host.tools:
                 raise problem(request_id)
             scopes = Scope.for_resource(source["tool"], source["resource"], host.tools[source["tool"]]).stored()
@@ -302,7 +300,7 @@ async def search_hints(store, job, query, tools):
             JOIN broker.answer_snapshot s USING (job_id)
             WHERE a.active AND s.owner_system = %s AND (a.terms IS NOT NULL OR a.verified_answer IS NOT NULL)
             ORDER BY f.updated_at DESC, f.id LIMIT 50""", (identity.system_id,))).fetchall()
-    candidates = []
+    words, locations, refs, scopes = {}, [], [], []
     for entry in entries:
         dependencies = _extend_dependencies({}, entry["documents"], entry["host_scopes"])
         local = [Scope.load(scope) for scope in dependencies["hostScopes"]]
@@ -317,12 +315,8 @@ async def search_hints(store, job, query, tools):
         async with store.pool.connection() as db:
             if not await references_current(db, identity.system_id, entry["documents"], identity.permissions):
                 continue
-        candidates.append((entry, local, case, exact, matched))
-    verdicts = await decide_groups(store.access, identity=identity, purpose=Purpose.QUERY_RESULT,
-                                  groups=[candidate[1] for candidate in candidates], expires=identity.deadline)
-    words, locations, refs, scopes = {}, [], [], []
-    for (entry, _, case, exact, matched), verdict in zip(candidates, verdicts, strict=True):
-        if verdict != "ALLOW":
+        decision = await approve_use(store.access, identity, Purpose.QUERY_RESULT, uuid4(), local, expires=identity.deadline)
+        if decision.verdict != "ALLOW":
             continue
         if exact:
             locations.extend(case["evidenceLocations"])

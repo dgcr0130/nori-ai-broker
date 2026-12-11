@@ -1,4 +1,3 @@
-from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -9,6 +8,10 @@ from .documents import MAX_FILE_BYTES, DocumentError
 
 BUCKET = compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 PREFIX = compile(r"(?:[A-Za-z0-9_.-]+/)+")
+TC_SOURCES = {
+    ("nori-tc", "00.rag/user/"): ("document.user", "user", frozenset({"AI_DOC_READ"})),
+    ("nori-tc", "00.rag/admin/"): ("document.admin", "admin", frozenset({"AI_DOC_READ", "AI_ADMIN_DOC_READ"})),
+}
 
 
 @dataclass(frozen=True)
@@ -29,29 +32,23 @@ def _valid_parts(key):
     return not any(part in {"", ".", ".."} for part in key.split("/")) and "\\" not in key
 
 
-def source_path(entry):
-    if isinstance(entry, Mapping):
-        bucket, prefix = entry.get("bucket"), entry.get("prefix")
-        if (isinstance(bucket, str) and isinstance(prefix, str)
-                and BUCKET.fullmatch(bucket) and PREFIX.fullmatch(prefix) and _valid_parts(prefix[:-1])):
-            return bucket, prefix
-    return None
-
-
 def parse_sources(system, entries, host):
-    if not isinstance(entries, (list, tuple)) or len(entries) > 32:
+    if not isinstance(entries, list) or len(entries) > 32 or entries and host is None:
         raise ValueError("문서 원천 구획과 승인 도구를 등록해 주세요")
     sources = []
     for entry in entries:
-        if not isinstance(entry, Mapping) or set(entry) != {"bucket", "prefix", "tool", "resource"}:
+        if not isinstance(entry, dict) or set(entry) != {"bucket", "prefix", "tool", "resource"}:
             raise ValueError("문서 원천의 버킷·경로·도구·범위를 확인해 주세요")
         bucket, prefix, tool, resource = (entry[name] for name in ("bucket", "prefix", "tool", "resource"))
-        if (source_path(entry) is None or not isinstance(tool, str) or not isinstance(resource, str)
+        if (not all(isinstance(value, str) for value in (bucket, prefix, tool, resource))
+                or not BUCKET.fullmatch(bucket) or not PREFIX.fullmatch(prefix) or not _valid_parts(prefix[:-1])
                 or not 0 < len(resource) <= 256 or any(ord(char) < 32 or ord(char) == 127 for char in resource)):
             raise ValueError("문서 원천의 구획 형식이 잘못되었습니다")
-        contract = host.tools.get(tool) if host else None
-        if not tool.startswith("document.") or not contract or not contract.required_permissions:
+        contract = host.tools.get(tool)
+        if not tool.startswith("document.") or not contract or not contract.enabled or not contract.required_permissions:
             raise ValueError("문서 전용 승인 도구와 권한을 등록해 주세요")
+        if system.upper() == "TC" and TC_SOURCES.get((bucket, prefix)) != (tool, resource, contract.required_permissions):
+            raise ValueError("TC 문서 구획의 기존 권한 계약을 확인해 주세요")
         if any(item.bucket == bucket and (item.prefix.startswith(prefix) or prefix.startswith(item.prefix)) for item in sources):
             raise ValueError("같은 버킷 안에서 문서 경로가 겹칩니다")
         sources.append(DocumentSource(bucket, prefix, tool, resource, contract.required_permissions, contract.digest(tool)))

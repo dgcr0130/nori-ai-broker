@@ -2,23 +2,20 @@ import asyncio
 import json
 import os
 import secrets
-import socket
 from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
 from time import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-import httpx
 import pytest
 
 from nori_ai_broker.authorization import ExecutionIdentity, utc_text
-from nori_ai_broker.contracts import contract_digest
-from nori_ai_broker.json_codec import canonical_json, encode_base64url
-from nori_ai_broker.registration import RegistrationRevision, ToolContract
+from nori_ai_broker.json_codec import encode_base64url
+from nori_ai_broker.registration import RegistrationRevision
 from nori_ai_broker.runtime import activate_runtime
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.worker import claim_job
@@ -40,46 +37,18 @@ class Host:
         self.received = Event()
         self.calls = []
         self.denied_fields = set()
-        self.unknown_fields = set()
-        self.decisions = []
         self.error = None
         self.response_status = 200
-        self.contract = None
-
-    def publish_contract(self, system, tools, review="AI_REVIEW"):
-        self.contract = {
-            "version": "1", "systemId": system, "reviewPermission": review,
-            "contractDigest": contract_digest(system, review, tools),
-            "tools": [
-                {"toolId": name, "inputSchema": tool.input_schema, "outputSchema": tool.output_schema,
-                 "requiredPermissions": sorted(tool.required_permissions)}
-                for name, tool in sorted(tools.items())
-            ],
-        }
-        return self.contract["contractDigest"]
 
     def reply(self, path, body):
         if path.endswith("/access-decisions"):
             if body["purpose"] == "QUERY_SEND":
                 self.approval_seen.set()
                 assert self.allow.wait(5)
-            self.decisions.append(body)
-            current = {} if self.contract is None else {
-                tool["toolId"]: ToolContract(tool["inputSchema"], tool["outputSchema"],
-                                             frozenset(tool["requiredPermissions"])).digest(tool["toolId"])
-                for tool in self.contract["tools"]
-            }
-            verdicts = []
-            for scope in body["scopes"]:
-                field = (scope["rowId"], scope["fieldId"])
-                if self.contract is not None and current.get(scope["toolId"]) != scope["contractDigest"]:
-                    verdicts.append("UNKNOWN")
-                elif field in self.denied_fields:
-                    verdicts.append("DENY")
-                else:
-                    verdicts.append("UNKNOWN" if field in self.unknown_fields else "ALLOW")
+            protected = body["scopes"]
+            allowed = all((scope["rowId"], scope["fieldId"]) not in self.denied_fields for scope in protected)
             echoed = {key: item for key, item in body.items() if key not in ("delegationId", "actorAssertion")}
-            response = echoed | {"policyRevision": 1, "verdicts": verdicts, "decisionId": str(uuid4())}
+            response = echoed | {"policyRevision": 1, "verdict": "ALLOW" if allowed else "DENY", "decisionId": str(uuid4())}
             return 200, response | (self.error or {})
         self.calls.append(body)
         self.received.set()
@@ -104,14 +73,6 @@ def run_host():
         def log_message(self, *_):
             pass
 
-        def do_GET(self):
-            assert self.headers["Authorization"] == "Bearer " + host.token
-            assert self.path == "/internal/ai/v1/contract"
-            if host.contract is None:
-                self.send_error(503)
-                return
-            self.send_json(200, host.contract)
-
         def do_POST(self):
             assert self.headers["Authorization"] == "Bearer " + host.token
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -120,10 +81,7 @@ def run_host():
             if body.get("delegationId") is not None:
                 assert body["delegationId"] == self.headers["X-Delegation-Id"]
             code, data = host.reply(self.path, body)
-            self.send_json(code, data)
-
-        def send_json(self, code, data):
-            content = canonical_json(data)
+            content = json.dumps(data).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(content)))
@@ -147,32 +105,30 @@ def run_host():
         thread.join(timeout=3)
 
 
-def register(registration_files, hosts, *, review="AI_REVIEW"):
+def register(registration_files, hosts):
     path, raw = registration_files
-    for system, (host, output, slots) in hosts.items():
-        url, token = host.url, host.token
-        tools = {TOOL: ToolContract("resource:string", output, frozenset(PERMISSIONS))}
-        digest = host.publish_contract(system, tools, review)
+    for system, (url, token, output, slots) in hosts.items():
         token_path = path.parent / f"{system}-outbound"
         token_path.write_text(token, encoding="utf-8")
         raw["systems"][system]["host"] = {
             "queryUrl": url + "/internal/ai/v1/query",
             "accessDecisionUrl": url + "/internal/ai/v1/access-decisions",
-            "contractUrl": url + "/internal/ai/v1/contract",
             "serviceTokenFile": token_path.name,
             "credentialRef": system + "-host",
             "maxConcurrent": slots,
-            "contractDigest": digest,
+            "tools": {TOOL: {"inputSchema": "resource:string", "outputSchema": output,
+                             "requiredPermissions": PERMISSIONS, "enabled": True}},
         }
+    if revision := os.environ.get("NORI_PAIRED_REGISTRATION_REVISION"):
+        raw["revision"] = revision
     path.write_text(json.dumps(raw), encoding="utf-8")
     return RegistrationRevision.from_file(path)
 
 
 async def activate(hosted, receiver):
     config = receiver.config(hosted)
-    async with (open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool,
-                httpx.AsyncClient(trust_env=False) as http):
-        return await activate_runtime(pool, http, config, receiver.evidence(config), hosted)
+    async with open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool:
+        return await activate_runtime(pool, config, receiver.evidence(config), hosted)
 
 
 def job_headers(signer, subject, delegation=None):
@@ -218,8 +174,8 @@ def test_protocol1_cancellation_releases_only_local_place_and_other_host_stays_r
     a, b = signers
     with run_host() as first, run_host() as second:
         registration = register(registration_files, {
-            a.system: (first, "a:string,b:string", 1),
-            b.system: (second, "a:string,b:string", 1),
+            a.system: (first.url, first.token, "a:string,b:string", 1),
+            b.system: (second.url, second.token, "a:string,b:string", 1),
         })
         with launch(revision=registration, phase_one_admission=False) as api:
             assert api.run(activate(registration, receiver))
@@ -251,173 +207,10 @@ def test_protocol1_cancellation_releases_only_local_place_and_other_host_stays_r
             assert len(first.calls) == 2
 
 
-@pytest.mark.parametrize("mode", ["delayed", "refused"])
-def test_host_delay_and_refusal_keep_other_system_running(
-    mode, launch, registration_files, receiver, signers, database, egress, monkeypatch,
-):
-    from concurrent.futures import wait
-    from time import perf_counter
-
-    from conftest import classification, explicit, need
-    from nori_ai_broker.host import Protocol1Client
-    from nori_ai_broker.model_gateway import EgressClient, http_client
-    from nori_ai_broker.worker import resume_job
-    from nori_ai_broker.workflow import build_graph
-    from test_model_routing import run_job
-    from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, runtime, submit as submit_query, typed_host
-
-    a, b = signers
-    question = "ETC_001 연결 상태를 알려 주세요"
-    receiver.structured = lambda _: classification(
-        need(question, "connection", ["connectionState"], target=explicit(question, "ETC_001"))
-    )
-    exchange = Protocol1Client._exchange
-    connecting = Event()
-    a_prepared = Event()
-    delayed_query_seen = Event()
-    exchanges = {a.system: [], b.system: []}
-    b_query_receipts = []
-    connect_budgets = []
-    a_received_at = a_deadline_at = None
-
-    async def measure_exchange(self, identity, *args):
-        started = perf_counter()
-        if identity.system_id == a.system:
-            connecting.set()
-        status = None
-        try:
-            response = await exchange(self, identity, *args)
-            status = response[0]
-            return response
-        finally:
-            exchanges[identity.system_id].append((started, perf_counter(), status))
-
-    def healthy_response(args):
-        b_query_receipts.append(perf_counter())
-        return "SUCCESS", [result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META
-
-    monkeypatch.setattr(Protocol1Client, "_exchange", measure_exchange)
-    with run_host() as first, run_host() as second, socket.socket() as closed_port:
-        typed_host(second, {"tc.eqp.getConnectionState": healthy_response})
-        hosted(registration_files, a, first, "tc")
-        registration = hosted(registration_files, b, second, "tc")
-        if mode == "refused":
-            # 소켓은 포트만 선점합니다. 연결 시도는 실제 루프백에서 거절됩니다.
-            closed_port.bind(("127.0.0.1", 0))
-            path, raw = registration_files
-            refused_url = f"http://127.0.0.1:{closed_port.getsockname()[1]}/internal/ai/v1/query"
-            raw["systems"][a.system]["host"]["queryUrl"] = refused_url
-            path.write_text(json.dumps(raw), encoding="utf-8")
-            registration = RegistrationRevision.from_file(path)
-            stream = httpx.AsyncClient.stream
-
-            def observe_connect_timeout(self, method, url, **kwargs):
-                if url == refused_url:
-                    connect_budgets.append(kwargs["timeout"].connect)
-                return stream(self, method, url, **kwargs)
-
-            monkeypatch.setattr(httpx.AsyncClient, "stream", observe_connect_timeout)
-        else:
-            first.response_status = 503
-            first.complete.clear()
-            reply = first.reply
-
-            def delay_query_response(path, body):
-                nonlocal a_received_at, a_deadline_at
-                if path == "/internal/ai/v1/query":
-                    a_received_at = perf_counter()
-                    remaining = (datetime.fromisoformat(body["deadline"]) - datetime.now(UTC)).total_seconds()
-                    a_deadline_at = a_received_at + remaining
-                    delayed_query_seen.set()
-                    # 모의 호스트가 제품 조회 기한보다 먼저 연결을 끊지 않도록 정리용 상한을 따로 둡니다.
-                    assert first.complete.wait(15), "A 호스트의 응답 해제 신호가 도착하지 않았습니다"
-                return reply(path, body)
-
-            first.reply = delay_query_response
-
-        with launch(revision=registration, phase_one_admission=False) as api:
-            config = runtime(receiver, registration)
-            config["systems"][b.system]["reserved_running"] = 1
-            assert api.run(activate_workflow(receiver, registration, config=config))
-            store = api.app.state.jobs
-            permissions = ["EQP_READ"]
-            if mode == "delayed":
-                query_host = Protocol1Client.query
-
-                async def observe_a_preparation(self, identity, *args, **kwargs):
-                    if identity.system_id == a.system:
-                        a_prepared.set()
-                    return await query_host(self, identity, *args, **kwargs)
-
-                monkeypatch.setattr(Protocol1Client, "query", observe_a_preparation)
-
-            async def run_b(job_id):
-                async with http_client() as client:
-                    graph = build_graph(store, EgressClient(egress.url, egress.credential, client))
-                    claimed = await claim_job(store, uuid4())
-                    claimed_at = perf_counter()
-                    assert claimed is not None and str(claimed["id"]) == job_id
-                    await resume_job(store, graph, claimed)
-                    return claimed_at, perf_counter()
-
-            a_job = submit_query(api, a, {"query": question}, permissions)["jobId"]
-            processing_a = asyncio.run_coroutine_threadsafe(run_job(store, egress), api.loop)
-            processing_b = None
-            try:
-                if mode == "delayed":
-                    assert a_prepared.wait(4), "A 작업이 조회 준비를 마치지 못했습니다"
-                    assert delayed_query_seen.wait(4), "A 호스트가 실제 조회 요청을 받지 못했습니다"
-                    assert 0 < a_deadline_at - a_received_at <= 10
-                else:
-                    assert connecting.wait(4)
-                b_submit_started_at = perf_counter()
-                b_job = submit_query(api, b, {"query": question}, permissions)["jobId"]
-                b_admitted_at = perf_counter()
-                processing_b = asyncio.run_coroutine_threadsafe(run_b(b_job), api.loop)
-                b_wait = max(0, a_deadline_at - perf_counter()) if mode == "delayed" else 8
-                b_claimed_at, b_completed_at = processing_b.result(timeout=b_wait)
-                if mode == "delayed":
-                    assert not processing_a.done() and not exchanges[a.system]
-            finally:
-                a_released_at = perf_counter()
-                first.complete.set()
-                _, pending = wait([future for future in (processing_a, processing_b) if future is not None], timeout=8)
-                for future in pending:
-                    future.cancel()
-                assert not pending, "조회 해제 후 작업을 회수하지 못했습니다"
-            assert str(processing_a.result()["id"]) == a_job
-            assert database.admin.execute(
-                "SELECT status FROM broker.job WHERE id = %s", (b_job,),
-            ).fetchone() == {"status": "SUCCEEDED"}
-            assert len(second.calls) == 1 and second.calls[0]["jobId"] == b_job
-            a_view = api.client.get(
-                f"/v1/analyses/{a_job}", headers=current_headers(a, "reader", permissions),
-            ).json()
-            assert a_view["result"]["status"] == "SOURCE_UNAVAILABLE"
-            [(a_exchange_started, a_exchange_ended, a_http_status)] = exchanges[a.system]
-            if mode == "refused":
-                assert len(connect_budgets) == 1 and 0 < connect_budgets[0] <= 2
-                assert a_exchange_ended - a_exchange_started <= 2.2
-                assert not first.calls
-                assert [row["purpose"] for row in first.decisions] == ["QUERY_SEND"]
-            else:
-                [b_received_at] = b_query_receipts
-                [(b_exchange_started, b_exchange_ended, b_http_status)] = exchanges[b.system]
-                assert a_exchange_started <= a_received_at < b_submit_started_at <= b_admitted_at <= b_claimed_at
-                assert b_claimed_at <= b_exchange_started <= b_received_at < b_exchange_ended
-                assert b_exchange_ended <= b_completed_at <= a_released_at < a_exchange_ended < a_deadline_at
-                assert (a_http_status, b_http_status) == (503, 200)
-                assert len(first.calls) == 1 and first.calls[0]["jobId"] == a_job
-                a_query = database.admin.execute(
-                    "SELECT state, result->>'status' AS status FROM broker.host_query WHERE job_id = %s", (a_job,),
-                ).fetchone()
-                assert a_query == {"state": "COMPLETED", "status": "SOURCE_UNAVAILABLE"}
-
-
 def test_protocol1_validates_busy_response_and_projects_only_current_siblings(launch, registration_files, receiver, signers):
     a, _ = signers
     with run_host() as host:
-        registration = register(registration_files, {a.system: (host, "a:string,b:string", 8)})
+        registration = register(registration_files, {a.system: (host.url, host.token, "a:string,b:string", 8)})
         with launch(revision=registration, phase_one_admission=False) as api:
             assert api.run(activate(registration, receiver))
             job = submit(api, a, "fixture")
@@ -431,25 +224,8 @@ def test_protocol1_validates_busy_response_and_projects_only_current_siblings(la
             assert tuple(scope.field_id for scope in filtered.dependencies) == ("b",)
             count = len(host.calls)
             host.error = {"attempt": True}
-            assert run_query(api, job).result(5).status == "PERMISSION_UNAVAILABLE"
+            assert run_query(api, job).result(5).status == "SOURCE_UNAVAILABLE"
             assert len(host.calls) == count
-
-
-def test_host_reply_closes_only_stale_tool_scopes():
-    from nori_ai_broker.authorization import Scope
-
-    host = Host()
-    original = ToolContract("resource:string", "value:string", frozenset(PERMISSIONS))
-    independent = "example.independent"
-    host.publish_contract("system-a", {
-        TOOL: ToolContract("resource:string", "value:string,detail:string", frozenset(PERMISSIONS)),
-        independent: original,
-    })
-    scopes = [Scope.for_resource(name, "EQP", original).wire()
-              for name in (TOOL, independent, "example.removed")]
-    status, response = host.reply("/access-decisions", {"purpose": "RESULT_READ", "scopes": scopes})
-    assert status == 200
-    assert response["verdicts"] == ["UNKNOWN", "ALLOW", "UNKNOWN"]
 
 
 @pytest.mark.skipif(not os.environ.get("NORI_PAIRED_HOST_URL"), reason="실제 Java protocol1 호스트를 붙이는 시험입니다")
@@ -457,9 +233,9 @@ def test_java_protocol1_against_broker(launch, registration_files, receiver, sig
     a, _ = signers
     key = Path(os.environ["NORI_PAIRED_CREDENTIAL"]).read_text(encoding="utf-8").strip()
     fixtures = json.loads(Path(os.environ["NORI_PAIRED_DELEGATIONS"]).read_text(encoding="utf-8"))
-    paired = Host()
-    paired.url, paired.token = os.environ["NORI_PAIRED_HOST_URL"], key
-    registration = register(registration_files, {a.system: (paired, "value:string", 8)}, review="EQP_READ")
+    registration = register(registration_files, {
+        a.system: (os.environ["NORI_PAIRED_HOST_URL"], key, "value:string", 8)
+    })
     with launch(revision=registration, phase_one_admission=False) as api:
         assert api.run(activate(registration, receiver))
         first = submit(api, a, "before", fixtures["before"])
@@ -481,109 +257,8 @@ def test_java_protocol1_against_broker(launch, registration_files, receiver, sig
             (markers / "remote-release").touch()
 
 
-@pytest.mark.skipif(not os.environ.get("NORI_PAIRED_CHANGED_HOST_URL"), reason="도구 변경이 있는 실제 Java 호스트가 필요합니다")
-def test_java_protocol1_changed_tool_closes_only_dependent_scope(launch, registration_files, receiver, signers):
-    from urllib.parse import urlsplit
-
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    from conftest import Signer
-    from nori_ai_broker.authorization import Purpose, Scope
-    from nori_ai_broker.json_codec import decode_base64url
-    from nori_ai_broker.jobs import Outcome
-    from nori_ai_broker.runtime import lock_gate
-    from nori_ai_broker.scheduler import current_time
-
-    registered, other = signers
-    signer = Signer(registered.system)
-    signer.service = registered.service
-    # 실제 스타터는 열람 assertion을 짝 fixture의 서명 키와 정수 epoch로 검증합니다.
-    actor_path = Path(os.environ["NORI_PAIRED_MARKERS"]) / "keys" / "actor"
-    actor = json.loads(actor_path.read_text(encoding="utf-8"))
-    signer.private = ec.derive_private_key(int.from_bytes(decode_base64url(actor["d"]), "big"), ec.SECP256R1())
-    signer.kid = actor["kid"]
-    url = os.environ["NORI_PAIRED_CHANGED_HOST_URL"]
-    endpoint = urlsplit(url)
-    assert endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1" and endpoint.port and not endpoint.path
-    paired = Host()
-    paired.url = url
-    paired.token = Path(os.environ["NORI_PAIRED_CREDENTIAL"]).read_text(encoding="utf-8").strip()
-    fixtures = json.loads(Path(os.environ["NORI_PAIRED_DELEGATIONS"]).read_text(encoding="utf-8"))
-    independent = "example.independent"
-    original = ToolContract("resource:string", "value:string", frozenset(PERMISSIONS))
-    changed = ToolContract("resource:string", "value:string,detail:string", frozenset(PERMISSIONS))
-    stale_scope, independent_scope = [Scope.for_resource(tool, "EQP", original, "row:1", "value")
-                                      for tool in (TOOL, independent)]
-    assert stale_scope.contract_digest == "db96809cdd01c150b0d63f6fc41e99ec5111ddac65d39f55971cd3df36fac620"
-    assert independent_scope.contract_digest == "2b3a6b737eee4ee04d7c699ecfbef36c407bcad74c2fa6a8bbd756c9c7e62c92"
-    assert changed.digest(TOOL) == "c14a6750e8542710126c24d28f18705bea0bfc1f4d645f9d0022f77642ea06f4"
-    assert contract_digest(signer.system, "EQP_READ", {TOOL: original, independent: original}) == (
-        "a6d05599794e2150edddc90eadd7570a0fc3b20f552d3fd9dc604de426f71e83"
-    )
-    with run_host() as unrelated:
-        register(registration_files, {
-            signer.system: (paired, changed.output_schema, 8), other.system: (unrelated, "a:string,b:string", 8),
-        }, review="EQP_READ")
-        path, raw = registration_files
-        digest = contract_digest(signer.system, "EQP_READ", {TOOL: changed, independent: original})
-        assert digest == "6688226490f03abae183eeb2719f3a46841485e03be830af2de540b50a3a8173"
-        raw["systems"][signer.system]["host"]["contractDigest"] = digest
-        actor_file = path.parent / raw["systems"][signer.system]["actorJwksFile"]
-        actor_file.write_text(json.dumps({"keys": [{key: value for key, value in actor.items() if key != "d"}]}),
-                              encoding="utf-8")
-        path.write_text(json.dumps(raw), encoding="utf-8")
-        registration = RegistrationRevision.from_file(path)
-        with launch(revision=registration, phase_one_admission=False) as api:
-            assert api.run(activate(registration, receiver))
-            store = api.app.state.jobs
-            assert store.access.host(signer.system).tools == {TOOL: changed, independent: original}
-            job = submit(api, signer, "healthy", fixtures["healthy"])
-            def read_headers():
-                claims = signer.claims("healthy")
-                issued = int(time())
-                claims.update(iat=issued - 1, exp=issued + 59, perm=PERMISSIONS, pdg=PDG)
-                return signer.headers(claims=claims)
-
-            async def decide(*scopes):
-                return await store.access.decide(
-                    system_id=signer.system, subject="healthy", job_id=job["id"], purpose=Purpose.RESULT_READ,
-                    boundary=uuid4(), attempt=job["attempt"], expires=datetime.now(UTC) + timedelta(seconds=8),
-                    pdg=PDG, permissions=frozenset(PERMISSIONS), scopes=scopes,
-                    assertion=read_headers()["X-Actor-Assertion"],
-                )
-
-            assert api.run(decide(stale_scope, independent_scope)).verdicts == ("UNKNOWN", "ALLOW")
-            assert api.run(decide(stale_scope)).verdicts == ("UNKNOWN",)
-            assert api.run(decide(independent_scope)).verdicts == ("ALLOW",)
-
-            async def seed_history(row, scope, text):
-                # 이전 계약으로 이미 저장되어 있던 결과를 현재 열람 판정에 공급합니다.
-                outcome = Outcome("SUCCEEDED", "SUCCESS", payload={"answer": {"text": text}},
-                                  source_dependencies={"hostScopes": [scope.stored()]})
-                async with store.pool.connection() as db, db.transaction():
-                    await lock_gate(db)
-                    await store._finish(db, row, await current_time(db), outcome)
-
-            old_text = "이전 도구의 저장 답변"
-            api.run(seed_history(job, stale_scope, old_text))
-            saved = submit(api, signer, "healthy", fixtures["healthy"])
-            api.run(seed_history(saved, independent_scope, "독립 도구의 저장 답변"))
-            denied = api.client.get(f"/v1/analyses/{job['id']}", headers=read_headers())
-            assert denied.status_code == 200 and old_text not in denied.text
-            assert denied.json().keys() == {"jobId", "jobStatus", "createdAt", "terminalAt", "resultAccess"}
-            assert denied.json()["resultAccess"] == "DENIED"
-            read = api.client.get(f"/v1/analyses/{saved['id']}", headers=read_headers())
-            assert read.status_code == 200 and read.json()["result"]["payload"]["answer"]["text"] == "독립 도구의 저장 답변"
-
-            fresh = submit(api, signer, "healthy", fixtures["healthy"])
-            result = api.run(store.hosts.query(ExecutionIdentity.from_job(fresh), independent, {"resource": "EQP"},
-                                               [{"type": "EQP", "ref": "EQP"}], uuid4()))
-            assert result.items == ({"ref": "row:1", "values": {"value": "actual-java-independent"}},)
-            assert run_query(api, submit(api, other, "unrelated")).result(8).status == "SUCCESS"
-
-
 @pytest.mark.skipif(not os.environ.get("NORI_LEGACY_JAVA_ARGS"), reason="공식 1.0.6 스타터 별도 프로세스 시험입니다")
-def test_legacy_protocol1_is_closed_without_contract_endpoint(launch, registration_files, receiver, signers, tmp_path, eventually):
+def test_legacy_protocol1_and_public_v1_against_broker(launch, registration_files, receiver, signers, tmp_path, eventually):
     import socket
     import subprocess
 
@@ -602,14 +277,13 @@ def test_legacy_protocol1_is_closed_without_contract_endpoint(launch, registrati
     (path.parent / current["actorJwksFile"]).write_text(
         json.dumps({"keys": [{key: value for key, value in actor.items() if key != "d"}]}), encoding="utf-8",
     )
+    raw["revision"] = os.environ["NORI_PAIRED_REGISTRATION_REVISION"]
     current["host"] = {
         "queryUrl": url + "/internal/ai/v1/query",
-        "accessDecisionUrl": url + "/internal/ai/v1/access-decisions",
+        "accessDecisionUrl": os.environ["NORI_PAIRED_HOST_URL"] + "/internal/ai/v1/access-decisions",
         "serviceTokenFile": str(token_path), "credentialRef": "legacy-fixture", "maxConcurrent": 8,
-        "contractUrl": url + "/internal/ai/v1/contract",
-        "contractDigest": contract_digest(signer.system, "EQP_READ", {
-            TOOL: ToolContract("resource:string", "value:string", frozenset(PERMISSIONS)),
-        }),
+        "tools": {TOOL: {"inputSchema": "resource:string", "outputSchema": "value:string",
+                         "requiredPermissions": PERMISSIONS, "enabled": True}},
     }
     path.write_text(json.dumps(raw), encoding="utf-8")
     registration = RegistrationRevision.from_file(path)
@@ -646,8 +320,20 @@ def test_legacy_protocol1_is_closed_without_contract_endpoint(launch, registrati
                 question = url + "/api/ai/v1/query"
                 headers = auth | {"Idempotency-Key": str(uuid4())}
                 accepted = client.post(question, headers=headers, json={"query": "구판 접수 확인"})
-                assert accepted.status_code == 503
-                assert api.app.state.jobs.access.host(signer.system) is None
+                assert accepted.status_code == 202
+                assert client.post(question, headers=headers, json={"query": "구판 접수 확인"}).json() == accepted.json()
+                job = api.run(claim_job(api.app.state.jobs, uuid4()))
+                job_id = str(job["id"])
+                assert job_id == accepted.json()["jobId"]
+                assert run_query(api, job).result(8).items == ({"ref": "row:1", "values": {"value": "actual-1.0.6"}},)
+                visible = url + f"/api/ai/v1/analyses/{job_id}"
+                assert client.get(visible, headers=auth).json()["jobStatus"] == "RUNNING"
+                assert client.post(visible + "/cancel", headers=auth).status_code == 204
+                assert client.get(visible, headers=auth).json()["jobStatus"] == "CANCELLED"
+                terminal_events = client.get(visible + "/events", headers=auth)
+                assert terminal_events.status_code == 200
+                assert "job.cancelled" in [line.partition(":")[2].strip() for line in terminal_events.text.splitlines()
+                                           if line.startswith("event:")]
             finally:
                 if child.poll() is None:
                     child.terminate()
@@ -664,7 +350,7 @@ def test_header_postgres_proxy_browser_and_current_permissions(
     import httpx
     import psycopg
 
-    from nori_ai_broker.jobs import CommitResult, Outcome
+    from nori_ai_broker.jobs import Outcome
     from conftest import CONFIG_ROOT, classification, explicit, need, span
     from test_dependencies_retention import INITIAL_END, LATEST, START, offset_inputs
     from test_model_routing import run_job
@@ -698,14 +384,17 @@ def test_header_postgres_proxy_browser_and_current_permissions(
 
     path, raw = registration_files
     raw["systems"][signer.system]["workflowFile"] = str(CONFIG_ROOT / "header.yaml")
-    from conftest import HEADER_TOOLS
-
+    metadata = {
+        "tool": {"inputSchema": "resource:string,from:instant,to:instant",
+                 "outputSchema": "observedAt:instant,summary:string", "enabled": True},
+        "permissions": {"demo.comm.events": "DEMO_READ", "demo.dlq.entries": "DEMO_INCIDENT_READ"},
+    }
     raw["systems"][signer.system]["host"] = {
         "queryUrl": backend + "/internal/ai/v1/query",
         "accessDecisionUrl": backend + "/internal/ai/v1/access-decisions",
         "serviceTokenFile": str(inbound), "credentialRef": "header-fixture", "maxConcurrent": 8,
-        "contractUrl": backend + "/internal/ai/v1/contract",
-        "contractDigest": contract_digest(signer.system, "DEMO_REVIEW", HEADER_TOOLS),
+        "tools": {tool: metadata["tool"] | {"requiredPermissions": [code]}
+                  for tool, code in metadata["permissions"].items()},
     }
     path.write_text(json.dumps(raw), encoding="utf-8")
     registration = RegistrationRevision.from_file(path)
@@ -739,6 +428,7 @@ def test_header_postgres_proxy_browser_and_current_permissions(
             "EXAMPLE_FRONT_PORT": str(frontend_port), "EXAMPLE_LOGIN_TOKEN": login,
             "EXAMPLE_SERVICE_TOKEN_FILE": str(service), "EXAMPLE_ACTOR_JWK_FILE": str(actor),
             "EXAMPLE_GATEWAY_TOKEN_FILE": str(inbound), "EXAMPLE_DELEGATION_KEY_FILE": str(delegation),
+            "EXAMPLE_HOST_REGISTRATION_REVISION": registration.revision,
             "NORI_HEADER_TEST_URL": frontend, "NORI_BROKER_TEST_URL": broker_url,
         }
         command = ["java", "-jar", str(jar), "--spring.profiles.active=retention", f"--server.port={backend_port}",
@@ -747,7 +437,6 @@ def test_header_postgres_proxy_browser_and_current_permissions(
             [local_node, "examples/header-app/proxy.mjs"], env, integration,
         ), httpx.Client(trust_env=False, timeout=12) as client:
             eventually(lambda: up(client, frontend), seconds=50)
-            eventually(lambda: api.app.state.jobs.access.host(signer.system) is not None, seconds=35)
             browser_events = subprocess.run(
                 [local_node, "node_modules/@playwright/test/cli.js", "test", "tests/e2e/header-broker.spec.ts", "--workers=1"],
                 cwd=integration / "front", env=os.environ | env, capture_output=True, timeout=70, check=False,
@@ -777,7 +466,7 @@ def test_header_postgres_proxy_browser_and_current_permissions(
             outcome = Outcome("SUCCEEDED", "SUCCESS", payload={"items": list(result.items)},
                               source_dependencies={"hostScopes": [scope.stored() for scope in result.dependencies]})
             assert api.run(store.commit_outcome(row["id"], row["attempt"], outcome,
-                                               worker_id=row["worker_id"], ownership=row["ownership"])) is CommitResult.COMMITTED
+                                               worker_id=row["worker_id"], ownership=row["ownership"]))
             value_url = frontend + f"/prefix/api/ai/v1/analyses/{row['id']}"
             assert client.get(value_url, headers=auth).json()["result"]["payload"]["items"]
             header_db.execute("DELETE FROM header_ai_permission WHERE subject='reader_1' AND permission='DEMO_READ'")

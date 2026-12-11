@@ -11,8 +11,6 @@ from psycopg.types.json import Jsonb
 from .model_contract import ModelInputError, USER_ROLES, fingerprint
 from .runtime import one, runtime
 
-FENCE_RECONCILE_INTERVAL = timedelta(seconds=60)
-
 
 @dataclass(frozen=True)
 class Approval:
@@ -131,22 +129,7 @@ def _candidates(call, pinned, current):
     return candidates
 
 
-def _capacity(candidate, current, usage):
-    _, endpoint, pool, group, *_ = candidate
-    endpoints, pools, groups = usage
-    return (
-        (endpoints[endpoint], pools[pool], groups[group]),
-        (current.endpoints[endpoint].limit, current.pools[pool].limit, current.groups[group].limit),
-    )
-
-
-def _has_capacity(used, limits):
-    return all(load < limit for load, limit in zip(used, limits))
-
-
-async def _competitors(db, call, group, roles, current, now, *, usage=None):
-    from .scheduler import has_slot, job_counts
-
+async def _competitors(db, call, group, roles, current, now):
     rows = await (await db.execute(
         """
         SELECT c.*, r.slot
@@ -167,43 +150,29 @@ async def _competitors(db, call, group, roles, current, now, *, usage=None):
         """, (list(roles), now, call["call_id"], now),
     )).fetchall()
     cached = {}
-    counts = None
+    queue_running = None
     for row in rows:
-        system = row["owner_system"]
-        if usage is not None and system == call["owner_system"]:
-            continue
         if row["slot"] == "WAITING":
-            if counts is None:
-                counts = await job_counts(db)
-            if not has_slot(counts, current, system, "RUNNING"):
+            if queue_running is None:
+                reservations = await (await db.execute(
+                    "SELECT owner_system FROM broker.reservation WHERE slot = 'RUNNING' AND released_at IS NULL",
+                )).fetchall()
+                queue_running = Counter(entry["owner_system"] for entry in reservations)
+            limits = current.systems.get(row["owner_system"])
+            if (
+                limits is None or sum(queue_running.values()) >= current.running
+                or queue_running[row["owner_system"]] >= limits.running
+            ):
                 continue
         revision = row["revision"]
         if revision not in cached:
             cached[revision] = current if revision == current.revision else await runtime(db, revision)
         try:
-            candidates = _candidates(row, cached[revision], current)
+            if any(candidate[3] == group for candidate in _candidates(row, cached[revision], current)):
+                return True
         except ModelInputError:
             continue
-        if any(
-            candidate[3] == group and (usage is None or _has_capacity(*_capacity(candidate, current, usage)))
-            for candidate in candidates
-        ):
-            yield system
-
-
-async def _other_system_has_turn(db, call, group, current, now, usage):
-    rivals = {
-        system async for system in _competitors(db, call, group, USER_ROLES, current, now, usage=usage)
-    }
-    if not rivals:
-        return False
-    own = call["owner_system"]
-    rows = await (await db.execute(
-        "SELECT actor, last_turn FROM broker.scheduler_turn WHERE scope = %s AND actor = ANY(%s)",
-        (f"model/{group}", list(rivals | {own})),
-    )).fetchall()
-    turns = {row["actor"]: row["last_turn"] for row in rows}
-    return any((turns.get(system, 0), system) < (turns.get(own, 0), own) for system in rivals)
+    return False
 
 
 async def _route_score(db, candidate, call, policy, now):
@@ -267,40 +236,28 @@ async def reserve_call(db, call, current, now) -> str:
             "SELECT * FROM broker.model_group WHERE id = ANY(%s)", (list(group_refs),),
         )).fetchall()
     }
-    user_call = call["role"] in USER_ROLES
-    if user_call and all(state[group]["fencing"] for group in group_refs):
-        fenced = await one(db, """
-            SELECT count(*) AS held FROM broker.model_group g
-            JOIN broker.model_fence f ON f.group_id = g.id AND f.generation = g.generation
-            WHERE g.id = ANY(%s) AND f.effective_at <= %s
-            """, (list(group_refs), now - FENCE_RECONCILE_INTERVAL))
-        return "LLM_UNAVAILABLE" if fenced["held"] == len(group_refs) else "WAITING"
-
-    usage = (endpoints, pools, groups)
     fairness = {}
     eligible = []
     for candidate in candidates:
         name, endpoint, pool, group, *_ = candidate
         config = current.groups[group]
-        used, limits = _capacity(candidate, current, usage)
-        if state[group]["fencing"] or not _has_capacity(used, limits):
+        limits = (current.endpoints[endpoint].limit, current.pools[pool].limit, config.limit)
+        used = (endpoints[endpoint], pools[pool], groups[group])
+        if state[group]["fencing"] or any(load >= limit for load, limit in zip(used, limits)):
             continue
         if group not in fairness:
-            ingest = await anext(_competitors(db, call, group, ("ingest_embedding",), current, now), None) is not None
-            if user_call:
-                defer = (ingest and state[group]["user_streak"] >= config.batch_turn) or (
-                    await _other_system_has_turn(db, call, group, current, now, usage)
-                )
-            else:
-                user = await anext(_competitors(db, call, group, USER_ROLES, current, now), None) is not None
-                defer = (
-                    call["role"] == "ingest_embedding" and user and (
-                        state[group]["embedding_turn"] or state[group]["user_streak"] < config.batch_turn
-                    )
-                    or call["role"] == "preparation" and (ingest or user)
-                )
-            fairness[group] = ingest, defer
-        if fairness[group][1]:
+            ingest = await _competitors(db, call, group, ("ingest_embedding",), current, now)
+            user = await _competitors(db, call, group, USER_ROLES, current, now)
+            fairness[group] = ingest, user
+        ingest, user = fairness[group]
+        batch_due = ingest and state[group]["user_streak"] >= config.batch_turn
+        if (
+            call["role"] in USER_ROLES and batch_due
+            or call["role"] == "ingest_embedding" and user and (
+                state[group]["embedding_turn"] or state[group]["user_streak"] < config.batch_turn
+            )
+            or call["role"] == "preparation" and (ingest or user)
+        ):
             continue
         load = max(Fraction(count, limit) for count, limit in zip(used, limits))
         scope = f"route/{call['owner_system']}/{call['role']}"
@@ -328,7 +285,7 @@ async def reserve_call(db, call, current, now) -> str:
         "used": used, "limits": limits, "max_utilization": float(load),
         "observations": observations,
     }
-    reserved = await db.execute(
+    await db.execute(
         """
         UPDATE broker.model_call SET state = 'RESERVED', profile = %s, endpoint = %s, pool_id = %s,
             group_id = %s, generation = %s, payload = %s, digest = %s, reserved_at = %s, route_reason = %s
@@ -336,12 +293,9 @@ async def reserve_call(db, call, current, now) -> str:
         """, (name, endpoint, pool, group, state[group]["generation"], Jsonb(payload), fingerprint(payload),
               now, Jsonb(decision), call["call_id"], call["attempt"]),
     )
-    if reserved.rowcount != 1:
-        return "WAITING"
     await mark_turn(db, scope, endpoint)
     ingest, _ = fairness[group]
-    if user_call:
-        await mark_turn(db, f"model/{group}", call["owner_system"])
+    if call["role"] in USER_ROLES:
         await db.execute(
             """UPDATE broker.model_group SET user_streak = CASE WHEN %s THEN LEAST(user_streak + 1, 100000)
                ELSE 0 END, embedding_turn = false WHERE id = %s""", (ingest, group),

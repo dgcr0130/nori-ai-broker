@@ -125,14 +125,3 @@ def test_document_review_stores_validated_case_and_never_serves_revoked_source(
             assert not database.admin.execute("SELECT active FROM broker.answer_review_artifact").fetchone()["active"]
             source = answer["citations"][0]["evidenceId"]
             assert api.client.get(f"/v1/analyses/{job}/evidence/{source}/source", headers=owner).json()["resultAccess"] == "DENIED"
-
-
-def test_review_on_contract_closed_system_is_unavailable(launch, registration_files, signers):
-    signer = signers[0]
-    with run_host() as host:
-        registration = hosted(registration_files, signer, host, "tc")
-        host.contract = None
-        with launch(revision=registration) as api:
-            response = api.client.get("/v1/reviews", headers=current_headers(signer, "reviewer", ["AI_REVIEW"]))
-            assert response.status_code == 503
-            assert response.json()["code"] == "REVIEW_UNAVAILABLE"

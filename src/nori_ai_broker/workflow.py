@@ -11,8 +11,7 @@ from .execution import (
     _stored_scopes, authorize_model_input, finish_workflow, gather_requirements, plan_requirements, prepare_classification,
     workflow_state,
 )
-from .authorization import permission_error
-from .jobs import JobStore, Outcome, access_failure, unavailable_outcome
+from .jobs import JobStore, Outcome
 from .knowledge.workflow import QUERY_PREFIX, authorize_query
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
@@ -181,7 +180,7 @@ async def confirm_dispatch(store, state: Execution) -> bool:
 def build_graph(store: JobStore, egress: EgressClient):
     graph = StateGraph(Execution)
 
-    async def fail(job, stage, code, outcome=None):
+    async def fail(job, stage, code):
         async with store.pool.connection() as db, db.transaction():
             await lock_gate(db)
             now = await current_time(db)
@@ -190,8 +189,7 @@ def build_graph(store: JobStore, egress: EgressClient):
                 await _save(db, job, stage, {"error": code}, failed=True)
                 text = "질문 정보를 확인하는 중 문제가 발생했습니다."
                 payload = {"answer": {"kind": "NO_EVIDENCE", "text": text, "citations": [], "sentences": []}}
-                await store._finish(db, live, now, outcome if outcome is not None else
-                                    Outcome("FAILED", "FAILED", code, payload=payload, assistant_text=text))
+                await store._finish(db, live, now, Outcome("FAILED", "FAILED", code, payload=payload, assistant_text=text))
         return {"approval": None, "continue_execution": False, "next_node": END}
 
     async def classify(state):
@@ -200,7 +198,7 @@ def build_graph(store: JobStore, egress: EgressClient):
             return {"approval": None, "next_node": END}
         if phase is not None:
             if registration is None:
-                return await fail(job, PREPARATION, "SOURCE_UNAVAILABLE", unavailable_outcome())
+                return await fail(job, PREPARATION, "LLM_UNAVAILABLE")
             if phase["state"] == "PENDING":
                 try:
                     if not await prepare_classification(store, job, registration):
@@ -217,9 +215,8 @@ def build_graph(store: JobStore, egress: EgressClient):
         reserved = await next_step(store, state)
         approval = reserved.get("approval")
         if approval and phase is not None:
-            verdict = await authorize_classification(store, job, phase, approval, reserved["timeout"])
-            if verdict != "ALLOW":
-                return await fail(job, CLASSIFICATION, permission_error(verdict), access_failure(verdict))
+            if not await authorize_classification(store, job, phase, approval, reserved["timeout"]):
+                return await fail(job, CLASSIFICATION, "LLM_UNAVAILABLE")
         return {"next_node": "send" if approval else END, **reserved}
 
     async def send(state):
@@ -235,7 +232,7 @@ def build_graph(store: JobStore, egress: EgressClient):
         if not job or not phase:
             return {"next_node": END}
         if registration is None:
-            return await fail(job, PLAN, "SOURCE_UNAVAILABLE", unavailable_outcome())
+            return await fail(job, PLAN, "LLM_UNAVAILABLE")
         async with store.pool.connection() as db:
             existing = await _stage(db, job, PLAN)
             model = await _stage(db, job, CLASSIFICATION)
@@ -245,7 +242,7 @@ def build_graph(store: JobStore, egress: EgressClient):
             except ContractError:
                 return await fail(job, PLAN, "CONTRACT_INVALID")
             async with store.pool.connection() as db, db.transaction():
-                if await _current(db, store, job) is None:
+                if await _current(db, job) is None:
                     return {"next_node": END}
                 await _save(db, job, PLAN, planned)
         return {"next_node": "gather"}
@@ -258,25 +255,24 @@ def build_graph(store: JobStore, egress: EgressClient):
                 if step.get("continue_execution"):
                     continue
                 return
-            verdict = await authorize_query(store, job, step["stage"], approval, step["generation"], step["timeout"])
-            if verdict == "ALLOW":
+            if await authorize_query(store, job, step["stage"], approval, step["generation"], step["timeout"]):
                 await dispatch(egress, approval, step["timeout"])
                 await confirm_dispatch(store, state | {"approval": approval})
             else:
                 async with store.pool.connection() as db, db.transaction():
-                    if await _current(db, store, job) is None:
+                    if await _current(db, job) is None:
                         return
                     call = await reconcile_call(db, approval.call_id, approval.attempt)
                     if call and call["ownership"] == approval.ownership:
                         await retire_call(db, call, await current_time(db))
-                        await _fail_rag(db, job, step["stage"], permission_error(verdict))
+                        await _fail_rag(db, job, step["stage"], "DENIED")
 
     async def gather(state):
         job, phase, registration = await workflow_state(store, state)
         if not job or not phase:
             return {"next_node": END}
         if registration is None:
-            return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
+            return await fail(job, GATHER, "LLM_UNAVAILABLE")
         async with store.pool.connection() as db:
             planned = await _stage(db, job, PLAN)
             existing = await _stage(db, job, GATHER)
@@ -289,7 +285,7 @@ def build_graph(store: JobStore, egress: EgressClient):
             except ContractError:
                 return await fail(job, GATHER, "CONTRACT_INVALID")
             async with store.pool.connection() as db, db.transaction():
-                if await _current(db, store, job) is None:
+                if await _current(db, job) is None:
                     return {"next_node": END}
                 await _save(db, job, GATHER, result)
         return {"next_node": "finish"}
@@ -303,7 +299,7 @@ def build_graph(store: JobStore, egress: EgressClient):
             if current is not None:
                 await finish_workflow(store, job, current, evidence, result)
         elif job:
-            return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
+            return await fail(job, GATHER, "LLM_UNAVAILABLE")
         return {"next_node": END, "continue_execution": False}
 
     async def drive_writing(state, job, scopes, documents, sources, evidence):
@@ -318,22 +314,18 @@ def build_graph(store: JobStore, egress: EgressClient):
                 if step.get("continue_execution"):
                     continue
                 return
-            input_matches = stage["input"] == writing_input(evidence)
-            verdict = await authorize_model_input(
-                store, job, approval, step["timeout"], _stored_scopes(scopes), documents, sources,
-            ) if input_matches else None
-            if verdict == "ALLOW":
+            if stage["input"] == writing_input(evidence) and await authorize_model_input(
+                    store, job, approval, step["timeout"], _stored_scopes(scopes), documents, sources):
                 await dispatch(egress, approval, step["timeout"])
                 if await confirm_dispatch(store, state | {"approval": approval}):
                     continue
             else:
                 async with store.pool.connection() as db, db.transaction():
-                    if await _current(db, store, job) is not None:
+                    if await _current(db, job) is not None:
                         call = await reconcile_call(db, approval.call_id, approval.attempt)
                         if call is not None and call["ownership"] == approval.ownership:
                             await retire_call(db, call, await current_time(db))
-                            error = permission_error(verdict) if input_matches else "LLM_UNAVAILABLE"
-                            await _save(db, job, WRITING_STAGE, {"error": error}, failed=True)
+                            await _save(db, job, WRITING_STAGE, {"error": "DENIED"}, failed=True)
             return
 
     graph.add_node("classify", classify)

@@ -1,8 +1,5 @@
-import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
@@ -15,11 +12,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from .registration import RegistrationRevision
 
 DATABASE_ERRORS = (psycopg.Error, PoolTimeout)
-API_DB_SECONDS = 3
-API_SYSTEM_CONNECTIONS = 6
-api_system = ContextVar[str | None]("api_system", default=None)
-SCHEMA_VERSION = "0007_system_revision"
-LOGGER = logging.getLogger(__name__)
+SCHEMA_VERSION = "0006_answers"
 APP_ROLE = "nori_broker_app"
 MIGRATOR_ROLE = "nori_broker_migrator"
 GATEWAY_DATABASE = "nori_ai_gateway"
@@ -103,7 +96,6 @@ class BrokerConnection(psycopg.AsyncConnection):
 class BrokerPool(AsyncConnectionPool):
     def __init__(self, settings: DatabaseSettings):
         self.settings = settings
-        self._api_connections: dict[str, asyncio.Semaphore] = {}
         super().__init__(
             settings.conninfo,
             connection_class=BrokerConnection,
@@ -119,20 +111,6 @@ class BrokerPool(AsyncConnectionPool):
             timeout=3,
             open=False,
         )
-
-    def limit_api_connections(self, systems: frozenset[str]) -> None:
-        self._api_connections = {system: asyncio.Semaphore(API_SYSTEM_CONNECTIONS) for system in systems}
-
-    @asynccontextmanager
-    async def connection(self, timeout: float | None = None):
-        slots = self._api_connections.get(api_system.get())
-        if slots is None:
-            async with super().connection(timeout) as connection:
-                yield connection
-            return
-        # 롤백과 풀 반환이 끝나기 전에는 같은 시스템에 여유 자리를 내주지 않습니다.
-        async with slots, super().connection(timeout) as connection:
-            yield connection
 
 
 def open_pool(conninfo: str | None = None) -> BrokerPool:
@@ -155,28 +133,21 @@ async def database_ready(pool: BrokerPool, role: str = APP_ROLE) -> bool:
         return False
 
 
-async def ensure_system_revisions(db_or_pool, registration: RegistrationRevision) -> frozenset[str]:
-    if isinstance(db_or_pool, AsyncConnectionPool):
-        async with db_or_pool.connection() as db, db.transaction():
-            return await ensure_system_revisions(db, registration)
-    trusted = set()
-    for system_id, system in sorted(registration.systems.items()):
-        await db_or_pool.execute(
+async def ensure_revision(pool: AsyncConnectionPool, registration: RegistrationRevision) -> None:
+    async with pool.connection() as connection, connection.transaction():
+        await connection.execute(
             """
-            INSERT INTO broker.system_revision (system_id, revision, fingerprint)
-            VALUES (%s, %s, %s) ON CONFLICT (system_id, revision) DO NOTHING
+            INSERT INTO broker.registration_revision (revision, fingerprint)
+            VALUES (%s, %s) ON CONFLICT (revision) DO NOTHING
             """,
-            (system_id, system.revision, system.fingerprint),
+            (registration.revision, registration.fingerprint),
         )
-        row = await (await db_or_pool.execute(
-            "SELECT fingerprint FROM broker.system_revision WHERE system_id = %s AND revision = %s",
-            (system_id, system.revision),
+        row = await (await connection.execute(
+            "SELECT fingerprint FROM broker.registration_revision WHERE revision = %s",
+            (registration.revision,),
         )).fetchone()
-        if row["fingerprint"] == system.fingerprint:
-            trusted.add(system_id)
-        else:
-            LOGGER.error("system=%s reason=FINGERPRINT_MISMATCH", system_id)
-    return frozenset(trusted)
+        if row["fingerprint"] != registration.fingerprint:
+            raise ValueError("같은 등록 revision의 설정이 변경되었습니다")
 
 
 async def write_audit(
