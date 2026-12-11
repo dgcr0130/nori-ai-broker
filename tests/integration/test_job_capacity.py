@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -47,17 +48,26 @@ def test_production_admission_requires_shared_valid_revision(launch, database, r
         ).fetchall() == [{"accepted": False}, {"accepted": True}]
 
 
+# 되돌림 대상 WP-B(4077a93)의 운영 판본 파서 원문입니다. CI 시험 이미지에는 git이 없으므로
+# 고정 사본을 쓰고, git blob ID로 4077a93과 같은 바이트인지 확인합니다.
+ROLLBACK_PARSER = Path(__file__).resolve().parents[1] / "fixtures" / "rollback-4077a93"
+ROLLBACK_BLOBS = {
+    "model_contract.py": "2741992424fcd4eaab5744455985fce0d8368fa0",
+    "json_codec.py": "ab2eabcdb7b2fdc48fa1de1372b7a24b2b159d45",
+}
+
+
 def wp_b_validation(configs, tmp_path):
     root = Path(os.getenv("NORI_BROKER_ROLLBACK_TMP", str(tmp_path)))
     root.mkdir(parents=True, exist_ok=True)
-    project = Path(__file__).resolve().parents[2]
     with TemporaryDirectory(dir=root) as isolated:
         package = Path(isolated) / "nori_ai_broker"
         package.mkdir()
         (package / "__init__.py").touch()
-        for name in ("model_contract.py", "json_codec.py"):
-            content = subprocess.check_output(
-                ["git", "show", f"4077a93:src/nori_ai_broker/{name}"], cwd=project, timeout=10,
+        for name, blob in ROLLBACK_BLOBS.items():
+            content = (ROLLBACK_PARSER / name).read_bytes()
+            assert hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest() == blob, (
+                f"{name} 고정 사본이 4077a93 원문과 다릅니다"
             )
             (package / name).write_bytes(content)
         checked = subprocess.run(
