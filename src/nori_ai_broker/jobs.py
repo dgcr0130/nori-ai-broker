@@ -1,6 +1,7 @@
 import hmac
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import Enum
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
@@ -8,7 +9,8 @@ from psycopg_pool import AsyncConnectionPool
 
 from .auth import Actor
 from .authorization import (
-    AccessDecisionClient, ExecutionIdentity, Purpose, Scope, active_source_scopes, approve_use, check_read_access,
+    AccessDecisionClient, ExecutionIdentity, Purpose, Scope, aggregate, check_read_access, decide_scopes,
+    select_source_scopes, source_candidates,
 )
 from .host import CANONICAL_ROW, Protocol1Client, _credential_live, _instant
 from .model_contract import fingerprint
@@ -27,6 +29,36 @@ TERMINAL_EVENTS = {
     "CANCELLED": "job.cancelled",
     "TIMED_OUT": "job.failed",
 }
+
+
+PERMISSION_UNAVAILABLE_TEXT = "권한 확인을 일시적으로 할 수 없어 답변하지 못했습니다. 잠시 후 다시 질문해 주세요."
+PARTIAL_PERMISSION_TEXT = "권한 확인을 일시적으로 할 수 없는 자료를 제외하고 확인된 자료만 표시합니다."
+DENIED_TEXT = "자료를 읽을 권한을 확인해 주세요."
+
+
+class CommitResult(Enum):
+    COMMITTED = "COMMITTED"
+    DENIED = "DENIED"
+    UNKNOWN = "UNKNOWN"
+    STALE = "STALE"
+
+    def __bool__(self):
+        raise TypeError("결과 확정 상태는 CommitResult 멤버로 비교해야 합니다")
+
+
+def access_failure(verdict):
+    if verdict == "DENY":
+        status, text = "DENIED", DENIED_TEXT
+    else:
+        status, text = "SOURCE_UNAVAILABLE", PERMISSION_UNAVAILABLE_TEXT
+    return Outcome(job_status="FAILED", result_status=status, assistant_text=text,
+                   payload={"answer": {"kind": "NO_EVIDENCE", "text": text, "citations": [], "sentences": []}})
+
+
+def unavailable_outcome():
+    text = "업무 시스템 연결을 확인할 수 없어 답변을 완료하지 못했습니다. 잠시 후 다시 질문해 주세요."
+    return Outcome(job_status="FAILED", result_status="SOURCE_UNAVAILABLE", assistant_text=text,
+                   payload={"answer": {"kind": "NO_EVIDENCE", "text": text, "citations": [], "sentences": []}})
 
 
 def timestamp(value: datetime | None) -> str | None:
@@ -199,16 +231,22 @@ class Outcome:
 class JobStore:
     def __init__(self, pool: AsyncConnectionPool, *, phase_one_admission: bool = False,
                  access: AccessDecisionClient | None = None):
-        self.access = access
-        self.hosts = Protocol1Client(pool, access) if access is not None else None
         self.pool = pool
+        self.attach_access(access)
         self.phase_one_admission = phase_one_admission
+
+    def attach_access(self, access: AccessDecisionClient | None):
+        self.access = access
+        self.hosts = Protocol1Client(self.pool, access) if access is not None else None
 
     async def admit_job(
         self, actor: Actor, request: AdmissionInput, registration: RegistrationRevision, request_id: UUID
     ) -> dict:
         if actor.delegation is None:
             raise ValueError("검증된 질문 위임이 필요합니다")
+        system = registration.systems[actor.system_id]
+        if not system.admission_enabled or not self.access.execution_allowed(actor.system_id, system.revision):
+            raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
 
         async with self.pool.connection() as db, db.transaction():
             # 모든 인스턴스가 유효 운영 revision과 정원을 같은 트랜잭션 순서에서 읽습니다.
@@ -232,9 +270,6 @@ class JobStore:
             config = await effective_runtime(db, active_revision)
             if config is None:
                 if not self.phase_one_admission:
-                    raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
-                system = registration.systems[actor.system_id]
-                if not system.admission_enabled:
                     raise ApiProblem(503, {"error": "INFERENCE_UNAVAILABLE"}, 60)
                 counts = await (await db.execute(
                     """
@@ -288,13 +323,13 @@ class JobStore:
                 RETURNING *
                 """,
                 (job, conversation, actor.system_id, actor.subject, message, request.path, Jsonb(request.fields),
-                 config.registration_revision if config else registration.revision,
+                 system.revision,
                  actor.permission_digest, actor.delegation, now, now + START_LIMIT, expires, active_revision, user_message['seq'],
                  Jsonb(sorted(actor.permissions))),
             )).fetchone()
             if config is not None:
                 position = await reserve_job_slots(db, stored, request.masked_question, config, now,
-                                                   registration.systems[actor.system_id].workflow is not None)
+                                                   self.access.workflow(actor.system_id) is not None)
             else:
                 await db.execute(
                     "INSERT INTO broker.reservation (job_id, owner_system, reserved_at) VALUES (%s, %s, %s)",
@@ -346,15 +381,10 @@ class JobStore:
             return True
         allowed = False
         if self.access is not None and isinstance(row["result_dependencies"], dict) and row["result_dependencies"]:
-            host = self.access.host(actor.system_id, row["revision"])
+            host = self.access.endpoint(actor.system_id)
             if host is not None:
                 async with self.pool.connection() as db:
-                    current_registration = await one(db, """
-                        SELECT r.config->>'registration_revision' AS revision
-                        FROM broker.admission_gate g JOIN broker.runtime_revision r ON r.revision = g.runtime_revision
-                        """)
-                    enabled = (current_registration == {"revision": row["revision"]} and await _credential_live(db, host)
-                               and await one(
+                    enabled = (await _credential_live(db, host) and await one(
                         db, "SELECT 1 FROM broker.runtime_revocation WHERE kind = 'system' AND value = %s",
                         (actor.system_id,),
                     ) is None)
@@ -385,77 +415,108 @@ class JobStore:
     async def commit_outcome(
         self, job_id: UUID, attempt: int, outcome: Outcome, *,
         worker_id: UUID | None = None, ownership: int | None = None,
-    ) -> bool:
+    ) -> CommitResult:
         if attempt <= 0 or outcome.job_status in {"CANCELLED", "TIMED_OUT"}:
             raise ValueError("실행 시도와 결과 상태를 확인해 주세요")
-        if outcome.source_dependencies and not await self._approve_result(
-            job_id, attempt, worker_id, ownership, outcome.source_dependencies,
-        ):
-            return False
+        if outcome.source_dependencies:
+            approved = await self._approve_result(job_id, attempt, worker_id, ownership, outcome.source_dependencies)
+            if approved is not CommitResult.COMMITTED:
+                return approved
         async with self.pool.connection() as db, db.transaction():
             await lock_gate(db)
-            job = await (await db.execute(
-                """
-                SELECT *
-                FROM broker.job WHERE id = %s FOR UPDATE
-                """,
-                (job_id,),
-            )).fetchone()
+            job = await one(db, "SELECT * FROM broker.job WHERE id = %s FOR UPDATE", (job_id,))
             if job is None or job["status"] != "RUNNING" or job["attempt"] != attempt:
-                return False
-            now = (await (await db.execute("SELECT clock_timestamp() AS now")).fetchone())["now"]
+                return CommitResult.STALE
+            now = await current_time(db)
             if job["runtime_revision"] is not None and (
                 worker_id is None or job["worker_id"] != worker_id or job["ownership"] != ownership
                 or job["lease_until"] is None or job["lease_until"] <= now
             ):
-                return False
+                return CommitResult.STALE
             if now >= job["expires_at"]:
                 await self._finish(db, job, now, Outcome("TIMED_OUT", "TIMEOUT"))
-                return False
+                return CommitResult.STALE
             if not await references_current(db, job["owner_system"], outcome.source_dependencies.get("documents", []),
                                             set(job["permission_codes"])):
-                return False
+                return CommitResult.DENIED
             await self._finish(db, job, now, outcome)
-            return True
+            return CommitResult.COMMITTED
 
     async def _approve_result(self, job_id, attempt, worker_id, ownership, dependencies):
-        if self.access is None or set(dependencies) - {"hostScopes", "documents", "sources"}:
-            return False
+        if self.access is None:
+            return CommitResult.UNKNOWN
+        if set(dependencies) - {"hostScopes", "documents", "sources"}:
+            return CommitResult.DENIED
         try:
             if not isinstance(dependencies.get("hostScopes", []), list):
-                return False
+                return CommitResult.DENIED
             scopes = [Scope.load(item) for item in dependencies.get("hostScopes", [])]
         except (ValueError, TypeError):
-            return False
+            return CommitResult.DENIED
         async with self.pool.connection() as db, db.transaction():
             job = await owned_job(db, job_id, worker_id, ownership, await current_time(db))
         if job is None or job["attempt"] != attempt:
-            return False
+            return CommitResult.STALE
         identity = ExecutionIdentity.from_job(job)
-        host = self.access.host(identity.system_id, identity.revision)
+        host = self.access.host(identity.system_id)
         if host is None or not await self.hosts._live(identity, host):
-            return False
-        alternatives = await active_source_scopes(dependencies, identity.permissions, lambda scope: approve_use(
-            self.access, identity, Purpose.RESULT_COMMIT, uuid4(), [scope], expires=identity.deadline,
-        ))
-        if alternatives is None:
-            return False
-        scopes = list(dict.fromkeys(scopes + alternatives))
-        if not scopes:
-            return bool(dependencies.get("sources")) and not dependencies.get("documents")
-        result = await approve_use(
-            self.access, identity, Purpose.RESULT_COMMIT, uuid4(), scopes,
-            expires=identity.deadline,
+            return CommitResult.UNKNOWN
+        grants = source_candidates(dependencies, identity.permissions)
+        if grants is None:
+            return CommitResult.DENIED
+        verdicts = await decide_scopes(
+            self.access, identity=identity, purpose=Purpose.RESULT_COMMIT, expires=identity.deadline,
+            scopes=[*scopes, *(scope for group in grants for scope in group)],
         )
-        return result.verdict == "ALLOW" and await self.hosts._live(identity, host)
+        alternatives, source_verdict = select_source_scopes(grants, verdicts)
+        verdict = aggregate([source_verdict, *(verdicts[scope] for scope in scopes)])
+        if verdict == "DENY":
+            return CommitResult.DENIED
+        if verdict == "UNKNOWN":
+            return CommitResult.UNKNOWN
+        if not scopes and not alternatives and (not dependencies.get("sources") or dependencies.get("documents")):
+            return CommitResult.DENIED
+        return CommitResult.COMMITTED
+
+    def _contract_pending(self, job: dict) -> bool:
+        system = job["owner_system"]
+        return (self.access is not None and self.access.revision(system) == job["revision"]
+                and not self.access.contracts.checked(system))
+
+    async def _finish_cutover_job(self, db, job: dict, now: datetime) -> bool:
+        # 신뢰 라벨은 원격 계약 검증 상태와 독립적으로 전환 기준이 됩니다.
+        label = self.access.revision(job["owner_system"]) if self.access is not None else None
+        if label is None or label == job["revision"]:
+            return False
+        locked = await one(db, """
+            SELECT id, conversation_id, owner_system, owner_subject FROM broker.job
+            WHERE id = %s AND revision <> %s AND status IN ('QUEUED','RUNNING') FOR UPDATE
+            """, (job["id"], label))
+        if locked is not None:
+            await db.execute("""
+                UPDATE broker.host_query SET state = 'REMOTE_UNKNOWN', ended_at = %s
+                WHERE job_id = %s AND state = 'SENDING'
+                """, (now, locked["id"]))
+            await self._finish(db, locked, now, unavailable_outcome())
+        return True
 
     async def expire_jobs(self, limit: int = 20) -> None:
         async with self.pool.connection() as db, db.transaction():
             await lock_gate(db)
             now = await current_time(db)
+            if self.access is not None:
+                labels = {key: system.revision for key, system in self.access.registration.systems.items()}
+                stale = await (await db.execute("""
+                    SELECT j.id, j.owner_system, j.revision FROM broker.job j
+                    JOIN jsonb_each_text(%s) AS trusted(system_id, revision) ON trusted.system_id = j.owner_system
+                    WHERE j.status IN ('QUEUED','RUNNING') AND j.revision <> trusted.revision
+                    ORDER BY j.starts_by, j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED
+                    """, (Jsonb(labels), limit))).fetchall()
+                for job in stale:
+                    await self._finish_cutover_job(db, job, now)
             jobs = await (await db.execute(
                 """
-                SELECT id, conversation_id, owner_system, owner_subject, status
+                SELECT id, conversation_id, owner_system, owner_subject, status, revision
                 FROM broker.job
                 WHERE (status = 'QUEUED' AND starts_by <= %s) OR (status = 'RUNNING' AND expires_at <= %s)
                 ORDER BY starts_by, id LIMIT %s FOR UPDATE SKIP LOCKED
@@ -463,6 +524,8 @@ class JobStore:
                 (now, now, limit),
             )).fetchall()
             for job in jobs:
+                if await self._finish_cutover_job(db, job, now):
+                    continue
                 outcome = (
                     Outcome("TIMED_OUT", "TIMEOUT") if job["status"] == "RUNNING"
                     else Outcome("FAILED", "FAILED", "QUEUE_TIMEOUT")

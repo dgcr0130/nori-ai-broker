@@ -19,7 +19,8 @@ import httpx
 from .authorization import AccessDecisionClient
 from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, verify_actor, verify_service
 from .conversations import Conversations
-from .db import DATABASE_ERRORS, database_ready, ensure_revision, open_pool, write_audit
+from .contracts import ContractRegistry, configure_contract_logging
+from .db import DATABASE_ERRORS, database_ready, ensure_system_revisions, open_pool, write_audit
 from .events import EventNotifications, stream_events, validate_cursor
 from .evidence import export_evidence, read_audit, read_source
 from .jobs import JobStore
@@ -55,9 +56,8 @@ def _cursor_key() -> bytes:
 
 
 class IngressAuthentication:
-    def __init__(self, app, registration: RegistrationRevision, clock: Callable[[], int]):
+    def __init__(self, app, clock: Callable[[], int]):
         self.app = app
-        self.registration = registration
         self.clock = clock
 
     async def __call__(self, scope, receive, send):
@@ -82,7 +82,7 @@ class IngressAuthentication:
         service = None
         actor = None
         try:
-            service = verify_service(request.headers.getlist("authorization"), self.registration)
+            service = verify_service(request.headers.getlist("authorization"), request.app.state.registration)
             data = await request.body()
             malformed = False
             try:
@@ -172,30 +172,40 @@ def create_app(
             if not await database_ready(pool):
                 raise RuntimeError("브로커 DB의 로그인과 마이그레이션 판본을 확인해 주세요")
             try:
-                await ensure_revision(pool, registration)
+                trusted = await ensure_system_revisions(pool, registration)
             except DATABASE_ERRORS:
                 raise RuntimeError("브로커 등록 revision 저장에 실패했습니다") from None
             app.state.pool = pool
-            host_http = httpx.AsyncClient(trust_env=False, follow_redirects=False)
-            app.state.jobs = JobStore(pool, phase_one_admission=phase_one_admission,
-                                      access=AccessDecisionClient(host_http, registration))
-            app.state.conversations = Conversations(app.state.jobs, cursor_key)
-            app.state.notifications = EventNotifications()
-            listener = asyncio.create_task(app.state.notifications.listen(pool.settings))
-            try:
-                yield
-            finally:
-                listener.cancel()
-                with suppress(asyncio.CancelledError):
-                    await listener
-                await host_http.aclose()
+            app.state.registration = registration.restricted(trusted)
+            contracts = ContractRegistry(app.state.registration)
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as host_http:
+                first_started = asyncio.get_running_loop().time()
+                await contracts.refresh(host_http)
+                app.state.jobs = JobStore(pool, phase_one_admission=phase_one_admission,
+                                          access=AccessDecisionClient(host_http, app.state.registration, contracts, pool=pool))
+                app.state.conversations = Conversations(app.state.jobs, cursor_key)
+                app.state.notifications = EventNotifications()
+
+                listener = asyncio.create_task(app.state.notifications.listen(pool.settings))
+                refresh = asyncio.create_task(contracts.refresh_periodically(host_http, first_started=first_started))
+                try:
+                    yield
+                finally:
+                    listener.cancel()
+                    refresh.cancel()
+                    try:
+                        with suppress(asyncio.CancelledError):
+                            await listener
+                    finally:
+                        with suppress(asyncio.CancelledError):
+                            await refresh
         finally:
             await pool.close()
 
     app = FastAPI(
         lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
     )
-    app.add_middleware(IngressAuthentication, registration=registration, clock=clock)
+    app.add_middleware(IngressAuthentication, clock=clock)
 
     @app.exception_handler(ApiProblem)
     async def api_problem(_: Request, problem: ApiProblem) -> Response:
@@ -244,7 +254,7 @@ def create_app(
             request.state.route, request.state.body, actor.system_id,
             request.path_params.get("conversation_id"), keys[0] if keys else None,
         )
-        return await app.state.jobs.admit_job(actor, data, registration, request.state.request_id)
+        return await app.state.jobs.admit_job(actor, data, app.state.registration, request.state.request_id)
 
     @app.get("/v1/analyses/{job_id}")
     async def read_job(request: Request, job_id: str):
@@ -347,6 +357,7 @@ def create_app(
 
 
 def main() -> None:
+    configure_contract_logging()
     config = uvicorn.Config(
         create_app, factory=True, host="0.0.0.0", port=8000,
         access_log=False, proxy_headers=False, timeout_graceful_shutdown=5,

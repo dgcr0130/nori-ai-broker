@@ -2,11 +2,12 @@ import asyncio
 import os
 import subprocess
 import sys
+from time import monotonic
 from uuid import uuid4
 
 import pytest
 
-from nori_ai_broker.jobs import Outcome
+from nori_ai_broker.jobs import CommitResult, Outcome
 from nori_ai_broker.model_gateway import EgressClient, http_client
 from nori_ai_broker.worker import claim_job, resume_job
 from nori_ai_broker.workflow import build_graph, confirm_dispatch, next_step
@@ -19,6 +20,100 @@ pytestmark = pytest.mark.postgres
 
 def expire_lease(db, job):
     db.execute("UPDATE broker.job SET lease_until = clock_timestamp() - interval '1 second' WHERE id = %s", (job,))
+
+
+def test_worker_refresh_does_not_block_open_system_jobs(
+    launch, registration_files, receiver, signers, egress, tmp_path, monkeypatch, database,
+):
+    from nori_ai_broker import contracts, worker
+    from test_host_protocol1 import PERMISSIONS, activate, register, run_host
+    from test_workflow import submit as submit_query
+
+    a, b = signers
+    with run_host() as first, run_host() as second:
+        registration = register(registration_files, {
+            a.system: (first, "value:string", 8), b.system: (second, "value:string", 8),
+        })
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate(registration, receiver))
+            def queue(signer):
+                return submit_query(api, signer, {"query": "상태 조회"}, PERMISSIONS)["jobId"]
+
+            pending = queue(a)
+            token = tmp_path / "worker-egress"
+            token.write_text(egress.credential, encoding="utf-8")
+            monkeypatch.setenv("NORI_BROKER_DATABASE_URL", database.app)
+            monkeypatch.delenv("NORI_BROKER_DATABASE_URL_FILE", raising=False)
+            monkeypatch.setenv("NORI_BROKER_EGRESS_URL", egress.url)
+            monkeypatch.setenv("NORI_BROKER_EGRESS_TOKEN_FILE", str(token))
+            monkeypatch.setenv("NORI_BROKER_REGISTRATION_FILE", str(registration_files[0]))
+            monkeypatch.setattr(api.loop, "add_signal_handler", lambda *_: None)
+            assert contracts.CONTRACT_REFRESH_SECONDS == 30
+            period = 0.6
+            monkeypatch.setattr(contracts, "CONTRACT_REFRESH_SECONDS", period)
+            if hasattr(worker, "CONTRACT_REFRESH_SECONDS"):
+                monkeypatch.setattr(worker, "CONTRACT_REFRESH_SECONDS", period)
+            monkeypatch.setattr(worker, "POLL_SECONDS", 0.02)
+            fetch = contracts.fetch_contract
+
+            async def exercise():
+                first_get = asyncio.Event()
+                retry_get = asyncio.Event()
+                job_started = asyncio.Event()
+                cancelled = asyncio.Event()
+                release = asyncio.Event()
+                starts = {a.system: [], b.system: []}
+                resumed = []
+
+                async def gated_fetch(http, system):
+                    times = starts[system.system_id]
+                    times.append(monotonic())
+                    if system.system_id == b.system:
+                        return await fetch(http, system)
+                    if len(times) == 1:
+                        first_get.set()
+                        await release.wait()
+                        raise ValueError("CONTRACT_UNAVAILABLE")
+                    retry_get.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        cancelled.set()
+
+                async def observe_start(_store, _graph, job):
+                    resumed.append((str(job["id"]), job["owner_system"]))
+                    if job["owner_system"] == b.system:
+                        job_started.set()
+
+                monkeypatch.setattr(contracts, "fetch_contract", gated_fetch)
+                monkeypatch.setattr(worker, "resume_job", observe_start)
+                task = asyncio.create_task(worker.run(tmp_path / "health"))
+                try:
+                    await asyncio.wait_for(first_get.wait(), 4)
+                    await asyncio.sleep(period / 2)
+                    before = database.admin.execute(
+                        "SELECT status, attempt FROM broker.job WHERE id = %s", (pending,),
+                    ).fetchone()
+                    assert before == {"status": "QUEUED", "attempt": 0}
+                    release.set()
+                    await asyncio.wait_for(retry_get.wait(), 4)
+                    accepted = await asyncio.to_thread(queue, b)
+                    try:
+                        await asyncio.wait_for(job_started.wait(), 1.5)
+                    except TimeoutError:
+                        pytest.fail("A 계약을 재조회하는 동안 B Job이 시작되지 않았습니다")
+                    assert resumed == [(accepted, b.system)]
+                    await asyncio.sleep(period + 0.05)
+                    assert len(starts[a.system]) == 2 and len(starts[b.system]) == 1
+                    assert starts[a.system][1] - starts[a.system][0] == pytest.approx(period, abs=0.2)
+                finally:
+                    release.set()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                assert cancelled.is_set()
+
+            api.run(exercise(), timeout=20)
 
 
 def test_late_worker_approval_cannot_send_or_overwrite(
@@ -59,10 +154,10 @@ def test_late_worker_approval_cannot_send_or_overwrite(
             api.run(advance())
             assert len(receiver.accepted) == 1 and receiver.accepted[0]["key"][2] == 2
             assert not api.run(confirm_dispatch(store, {**execution(old), **selected}))
-            assert not api.run(store.commit_outcome(
+            assert api.run(store.commit_outcome(
                 target, old["attempt"], Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"),
                 worker_id=old["worker_id"], ownership=old["ownership"],
-            ))
+            )) is CommitResult.STALE
             rows = database.admin.execute("SELECT attempt, state FROM broker.model_call ORDER BY attempt").fetchall()
             assert rows == [{"attempt": 1, "state": "NOT_SENT"}, {"attempt": 2, "state": "COMPLETED"}]
         finally:

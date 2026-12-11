@@ -4,7 +4,10 @@ from uuid import uuid4, uuid5
 
 from psycopg.types.json import Jsonb
 
-from ..authorization import ExecutionIdentity, Purpose, Scope, approve_use
+from ..authorization import (
+    ExecutionIdentity, Purpose, Scope, aggregate, approve_use, decide_scopes, permission_error, select_source_scopes,
+    source_candidates,
+)
 from ..model_contract import fingerprint
 from ..runtime import lock_gate, one
 from ..scheduler import latest_calls, queue_stage
@@ -20,33 +23,48 @@ def _stored_scopes(values):
     return [Scope.load(scope) for scope in values]
 
 
-async def _permitted_sources(store, job, tools, scopes, references):
+async def _evaluate_sources(store, job, tools, scopes, references, sources=()):
     identity = ExecutionIdentity.from_job(job)
-    host = store.access.host(identity.system_id, identity.revision)
+    host = store.access.host(identity.system_id)
     if host is None or not await store.hosts._live(identity, host):
-        return [], {}
+        return [], {}, "UNAVAILABLE", []
     async with store.pool.connection() as db:
-        state = await one(db, "SELECT policy FROM broker.rag_state WHERE system_id = %s AND registration_revision = %s",
-                          (identity.system_id, identity.revision))
-        if not state or not await references_current(db, identity.system_id, references, identity.permissions):
-            return [], {}
-    sources, grants = [], {}
-    for area in state["policy"]:
-        tool = host.tools.get(area["tool"])
-        if (not tool or not tool.enabled or tool.digest(area["tool"]) != area["contract"]
-                or not tool.required_permissions <= identity.permissions):
-            continue
-        if area["tool"] not in tools:
-            continue
-        scope = Scope.for_resource(area["tool"], area["resource"], tool)
-        checked = await approve_use(
-            store.access, identity, Purpose.QUERY_RESULT, uuid4(),
-            list(dict.fromkeys([scope, *_stored_scopes(scopes)])), expires=identity.deadline,
-        )
-        if checked.verdict == "ALLOW":
-            sources.append(area)
-            grants[(area["bucket"], area["prefix"])] = scope.stored()
-    return sources, grants
+        state = await one(db, "SELECT policy FROM broker.rag_state WHERE system_id = %s", (identity.system_id,))
+        policy = [source.stored() for source in store.access.document_sources(identity.system_id)]
+        if state != {"policy": policy}:
+            return [], {}, "UNAVAILABLE", []
+        if not await references_current(db, identity.system_id, references, identity.permissions):
+            return [], {}, "DENY", []
+    requested = _stored_scopes(scopes)
+    candidates = [
+        (area, Scope.for_resource(area["tool"], area["resource"], host.tools[area["tool"]]))
+        for area in policy if area["tool"] in tools
+    ]
+    grants = source_candidates({"sources": list(sources)}, identity.permissions)
+    if grants is None:
+        return [], {}, "DENY", []
+    verdicts = await decide_scopes(
+        store.access, identity=identity, purpose=Purpose.QUERY_RESULT, expires=identity.deadline,
+        scopes=[*requested, *(scope for _, scope in candidates), *(scope for group in grants for scope in group)],
+    )
+    alternatives, grant_verdict = select_source_scopes(grants, verdicts)
+    accepted = [(area, scope) for area, scope in candidates if verdicts[scope] == "ALLOW"]
+    verdict = aggregate([grant_verdict, *(verdicts[scope] for scope in requested)])
+    if verdict == "ALLOW" and not accepted:
+        verdict = "UNKNOWN" if any(verdicts[scope] == "UNKNOWN" for _, scope in candidates) else "DENY"
+    if verdict != "ALLOW":
+        return [], {}, verdict, []
+    return ([area for area, _ in accepted],
+            {(area["bucket"], area["prefix"]): scope.stored() for area, scope in accepted}, verdict, alternatives)
+
+
+async def _permitted_sources(store, job, tools, scopes, references):
+    areas, grants, verdict, _ = await _evaluate_sources(store, job, tools, scopes, references)
+    return areas, grants, verdict
+
+
+def _source_error(verdict):
+    return "RAG_UNAVAILABLE" if verdict == "UNAVAILABLE" else permission_error(verdict)
 
 
 def _query_stage(number, position):
@@ -60,7 +78,7 @@ async def advance_round(store, job, number, requests):
     if not 1 <= number <= 2 or not 1 <= len(requests) <= MAX_REQUIREMENTS:
         raise ValueError("문서 검색 라운드 한도를 확인해 주세요")
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, job) is None:
+        if await _current(db, store, job) is None:
             return {"needs": {}, "stop": True}
         prior = await _stage(db, job, name)
         if prior and prior["state"] == "CONFIRMED":
@@ -76,15 +94,21 @@ async def advance_round(store, job, number, requests):
             if fixed["requests"] != requests:
                 return {"needs": {}, "stop": True}
 
+    async with store.pool.connection() as db:
+        existing = {row["stage"] for row in await (await db.execute("""
+            SELECT stage FROM broker.job_stage WHERE job_id = %s AND starts_with(stage, %s)
+            """, (job["id"], f"{QUERY_PREFIX}{number}/"))).fetchall()}
     initial = {}
     for offset, request in enumerate(requests):
         stage = _query_stage(number, offset)
         if not fixed["index"]:
             initial[request["id"]] = {"error": "RAG_UNAVAILABLE"}
             continue
-        areas, _ = await _permitted_sources(store, job, request["tools"], request["scopes"], request["dependencies"])
+        if stage in existing:
+            continue
+        areas, _, verdict = await _permitted_sources(store, job, request["tools"], request["scopes"], request["dependencies"])
         if not areas:
-            initial[request["id"]] = {"error": "DENIED"}
+            initial[request["id"]] = {"error": _source_error(verdict)}
             continue
         accepted = await queue_stage(store, job["id"], job["worker_id"], job["ownership"], stage, "query_embedding",
                                      {"items": [request["query"]]})
@@ -107,9 +131,9 @@ async def advance_round(store, job, number, requests):
         if not stage or stage["state"] != "CONFIRMED" or not call or not stage["result"]:
             results[identifier] = {"error": (stage["result"] or {}).get("error", "RAG_UNAVAILABLE") if stage else "RAG_UNAVAILABLE"}
             continue
-        areas, grants = await _permitted_sources(store, job, request["tools"], request["scopes"], request["dependencies"])
+        areas, grants, verdict = await _permitted_sources(store, job, request["tools"], request["scopes"], request["dependencies"])
         if not areas:
-            results[identifier] = {"error": "DENIED"}
+            results[identifier] = {"error": _source_error(verdict)}
             continue
         from ..review import search_hints
 
@@ -140,7 +164,7 @@ async def advance_round(store, job, number, requests):
     # 형태소 분석과 코사인 계산은 다른 시스템의 접수와 철회를 기다리게 하지 않습니다.
     ranked = await asyncio.to_thread(search_round, candidates) if candidates else []
     async with store.pool.connection() as db, db.transaction():
-        live = await _current(db, job)
+        live = await _current(db, store, job)
         if live is None:
             return {"needs": {}, "stop": True}
         if candidates:
@@ -184,33 +208,32 @@ async def advance_round(store, job, number, requests):
 
 
 async def authorize_query(store, job, stage, approval, generation, timeout):
-    from ..execution import _current, _stage, current_source_scopes
+    from ..execution import _current, _stage
 
     try:
         number, position = (int(part) for part in stage.removeprefix(QUERY_PREFIX).split("/"))
     except ValueError:
-        return False
+        return "UNKNOWN"
     async with store.pool.connection() as db:
         planned = await _stage(db, job, f"{ROUND_PREFIX}{number}")
         request = planned["input"]["requests"][position] if planned else None
     if request is None:
-        return False
-    areas, grants = await _permitted_sources(store, job, request["tools"], request["scopes"], request["dependencies"])
+        return "UNKNOWN"
+    areas, grants, verdict, alternatives = await _evaluate_sources(
+        store, job, request["tools"], request["scopes"], request["dependencies"], request.get("sourceGrants", []),
+    )
     if not areas:
-        return False
-    alternatives = await current_source_scopes(store, job, request.get("sourceGrants", []), Purpose.QUERY_RESULT)
-    if alternatives is None:
-        return False
+        return "UNKNOWN" if verdict == "UNAVAILABLE" else verdict
     scopes = list(dict.fromkeys([*_stored_scopes(grants.values()), *_stored_scopes(request["scopes"]), *alternatives]))
     identity = ExecutionIdentity.from_job(job)
     try:
         expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
     except (ValueError, OSError, OverflowError):
-        return False
+        return "UNKNOWN"
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, job) is None or not await references_current(
+        if await _current(db, store, job) is None or not await references_current(
                 db, identity.system_id, request["dependencies"], identity.permissions):
-            return False
+            return "UNKNOWN"
         locked = await one(db, "SELECT generation FROM broker.rag_state WHERE system_id = %s", (identity.system_id,))
         saved = await db.execute("""
             INSERT INTO broker.workflow_model_approval (call_id,attempt,ownership,input_digest,scopes_digest,expires_at)
@@ -218,7 +241,7 @@ async def authorize_query(store, job, stage, approval, generation, timeout):
             """, (approval.call_id, approval.attempt, approval.ownership, approval.digest,
                   fingerprint([scope.stored() for scope in scopes]), expires))
         if saved.rowcount != 1:
-            return False
+            return "UNKNOWN"
         await db.execute("INSERT INTO broker.rag_model_approval VALUES (%s,%s,%s,%s)",
                          (approval.call_id, approval.attempt, generation, Jsonb({
                              "documents": request["dependencies"], "policyGeneration": locked["generation"],
@@ -226,21 +249,21 @@ async def authorize_query(store, job, stage, approval, generation, timeout):
     grant = await approve_use(store.access, identity, Purpose.MODEL_SEND, uuid5(approval.call_id, str(approval.attempt)),
                               scopes, expires=expires, input_digest=approval.digest)
     if grant.verdict != "ALLOW":
-        return False
+        return grant.verdict
     async with store.pool.connection() as db, db.transaction():
-        if (await _current(db, job) is None
+        if (await _current(db, store, job) is None
                 or not await references_current(db, identity.system_id, request["dependencies"], identity.permissions)):
-            return False
+            return "UNKNOWN"
         current = await one(db, "SELECT generation FROM broker.rag_state WHERE system_id = %s", (identity.system_id,))
         if current != locked:
-            return False
+            return "UNKNOWN"
         saved = await db.execute("""
             UPDATE broker.workflow_model_approval SET approved = true, decision_id = %s, policy_revision = %s
             WHERE call_id = %s AND attempt = %s AND ownership = %s AND input_digest = %s
               AND NOT approved AND expires_at > clock_timestamp()
             """, (grant.decision_id, grant.policy_revision, approval.call_id, approval.attempt,
                   approval.ownership, approval.digest))
-        return saved.rowcount == 1
+        return "ALLOW" if saved.rowcount == 1 else "UNKNOWN"
 
 
 def document_request(item, rule, completed, question, supplementary=False):
@@ -376,7 +399,7 @@ def document_result(job, rule, item, result):
 
 
 async def gather_documents(store, job, registration, planned, question, drive, registered_document_tools):
-    from ..execution import _execute_need, current_source_scopes, registered_sources
+    from ..execution import _execute_need, registered_sources
 
     completed = {}
     pending = {idx: item for idx, item in enumerate(planned["requirements"])}
@@ -428,15 +451,28 @@ async def gather_documents(store, job, registration, planned, question, drive, r
         requested = []
         selected = {}
         if number < min(2, planned["searchRounds"]):
+            identity = ExecutionIdentity.from_job(job)
+            grants_by_item = {
+                idx: registered_sources(store, job, registration.intents[item["intent"]])
+                for idx, item in document_items.items()
+            }
+            grant_groups = {idx: source_candidates({"sources": grants}, identity.permissions)
+                            for idx, grants in grants_by_item.items()}
+            checked = await decide_scopes(
+                store.access, identity=identity, purpose=Purpose.QUERY_RESULT, expires=identity.deadline,
+                scopes=(scope for groups in grant_groups.values() if groups is not None for group in groups for scope in group),
+            )
             for idx, item in sorted(document_items.items()):
                 rule = registration.intents[item["intent"]]
-                grants = registered_sources(store, job, rule)
-                if grants and await current_source_scopes(store, job, grants, Purpose.QUERY_RESULT) is None:
+                grants = grants_by_item[idx]
+                _, verdict = select_source_scopes(grant_groups[idx], checked)
+                if verdict != "ALLOW":
+                    error = permission_error(verdict)
                     if idx in optional:
-                        completed[idx]["supplement"] = supplemental_result({"error": "DENIED"})
+                        completed[idx]["supplement"] = supplemental_result({"error": error})
                         del optional[idx]
                     else:
-                        completed[idx] = document_result(job, rule, item, {"error": "DENIED"})
+                        completed[idx] = document_result(job, rule, item, {"error": error})
                         pending.pop(idx, None)
                         insufficient.pop(idx, None)
                     continue

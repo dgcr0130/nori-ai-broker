@@ -1,12 +1,11 @@
 {
-  "revision": "phase3-isolated-hosts",
   "queueLimit": 16,
   "systems": {
     "TC": {
+      "revision": "tc-system-1",
       "issuer": "tc-ai-test",
       "serviceTokenSha256File": "./tc-service.sha256",
       "actorJwksFile": "./tc-public.jwks.json",
-      "reviewPermission": "AI_REVIEW",
       "queueLimit": 8,
       "admissionEnabled": true,
       "host": {
@@ -15,33 +14,15 @@
         "credentialRef": "tc-internal",
         "serviceTokenFile": "./tc-internal-token",
         "maxConcurrent": 8,
-        "tools": {
-          "tc.model.flows": {
-            "inputSchema": "eqp:string",
-            "outputSchema": "identity.messageName:string,identity.workflowName:string",
-            "requiredPermissions": ["EQP_READ", "MODEL_READ"],
-            "enabled": true
-          },
-          "document.user": {
-            "inputSchema": "document.user.v1",
-            "outputSchema": "permission.v1",
-            "requiredPermissions": ["AI_DOC_READ"],
-            "enabled": true
-          },
-          "document.admin": {
-            "inputSchema": "document.admin.v1",
-            "outputSchema": "permission.v1",
-            "requiredPermissions": ["AI_DOC_READ", "AI_ADMIN_DOC_READ"],
-            "enabled": true
-          }
-        }
+        "contractUrl": "http://127.0.0.1:18081/internal/ai/v1/contract",
+        "contractDigest": "419760aaee69a547c48ff9d445e25ba28022509009857dd7a3799552c91b28d5"
       }
     },
     "HeaderExample": {
+      "revision": "header-system-1",
       "issuer": "header-example",
       "serviceTokenSha256File": "./header-service.sha256",
       "actorJwksFile": "./header-public.jwks.json",
-      "reviewPermission": "DEMO_REVIEW",
       "queueLimit": 8,
       "admissionEnabled": true,
       "host": {
@@ -50,20 +31,8 @@
         "credentialRef": "header-internal",
         "serviceTokenFile": "./header-internal-token",
         "maxConcurrent": 8,
-        "tools": {
-          "demo.comm.events": {
-            "inputSchema": "resource:string,from:instant,to:instant",
-            "outputSchema": "observedAt:instant,summary:string",
-            "requiredPermissions": ["DEMO_READ"],
-            "enabled": true
-          },
-          "demo.dlq.entries": {
-            "inputSchema": "resource:string,from:instant,to:instant",
-            "outputSchema": "observedAt:instant,summary:string",
-            "requiredPermissions": ["DEMO_INCIDENT_READ"],
-            "enabled": true
-          }
-        }
+        "contractUrl": "http://127.0.0.1:18082/internal/ai/v1/contract",
+        "contractDigest": "5050a9e29525329227457a15ba0503b9750a456b555bd4eb0842a5726fa03027"
       }
     }
   }

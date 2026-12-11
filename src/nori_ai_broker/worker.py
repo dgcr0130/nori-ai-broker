@@ -3,13 +3,15 @@ import asyncio
 import logging
 import os
 import signal
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from .authorization import AccessDecisionClient
-from .db import DATABASE_ERRORS, database_ready, ensure_revision, open_pool
-from .jobs import JobStore, Outcome, append_event
+from .contracts import ContractRegistry, configure_contract_logging
+from .db import DATABASE_ERRORS, database_ready, ensure_system_revisions, open_pool
+from .jobs import JobStore, Outcome, append_event, unavailable_outcome
 from .knowledge.index import ingest_batch
 from .model_gateway import Approval, EgressClient, dispatch, http_client, requeue_call, reserve_call, retire_call
 from .runtime import effective_runtime, lock_gate, one, runtime
@@ -37,6 +39,11 @@ async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
             """, (now, now, now),
         )).fetchall()
         for job in jobs:
+            if await store._finish_cutover_job(db, job, now) or store._contract_pending(job):
+                continue
+            if store.access is not None and not store.access.execution_allowed(job["owner_system"], job["revision"]):
+                await store._finish(db, job, now, unavailable_outcome())
+                continue
             if config is None or job["owner_system"] not in config.systems:
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
                 continue
@@ -218,8 +225,7 @@ async def run(health: Path) -> None:
     registration_file = os.getenv("NORI_BROKER_REGISTRATION_FILE")
     registration = RegistrationRevision.from_file(Path(registration_file)) if registration_file else None
     async with open_pool() as pool, http_client() as remote, http_client() as hosts:
-        access = AccessDecisionClient(hosts, registration) if registration is not None else None
-        jobs = JobStore(pool, access=access)
+        jobs = JobStore(pool)
         client = EgressClient(*settings, remote) if settings else None
         if client:
             from .workflow import build_graph
@@ -241,13 +247,19 @@ async def run(health: Path) -> None:
             task.add_done_callback(running.discard)
 
         registered = registration is None
+        refresh_task = None
         try:
             while not stop.is_set():
                 (health / "live").touch()
                 try:
                     if await database_ready(pool):
+                        if refresh_task is not None and refresh_task.done():
+                            refresh_task.result()
                         if not registered:
-                            await ensure_revision(pool, registration)
+                            trusted = registration.restricted(await ensure_system_revisions(pool, registration))
+                            contracts = ContractRegistry(trusted)
+                            jobs.attach_access(AccessDecisionClient(hosts, trusted, contracts, pool=pool))
+                            refresh_task = asyncio.create_task(contracts.refresh_periodically(hosts))
                             registered = True
                         await jobs.expire_jobs()
                         if graph:
@@ -273,12 +285,19 @@ async def run(health: Path) -> None:
                 except TimeoutError:
                     continue
         finally:
+            if refresh_task is not None:
+                refresh_task.cancel()
             for task in running:
                 task.cancel()
             if running:
                 await asyncio.gather(*tuple(running), return_exceptions=True)
-            (health / "ready").unlink(missing_ok=True)
-            (health / "live").unlink(missing_ok=True)
+            try:
+                if refresh_task is not None:
+                    with suppress(asyncio.CancelledError):
+                        await refresh_task
+            finally:
+                (health / "ready").unlink(missing_ok=True)
+                (health / "live").unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -288,6 +307,7 @@ def main() -> None:
     health = health_directory()
     if args.probe:
         raise SystemExit(0 if probe_healthy(health, args.probe) else 1)
+    configure_contract_logging()
     asyncio.run(run(health), loop_factory=asyncio.SelectorEventLoop)
 
 

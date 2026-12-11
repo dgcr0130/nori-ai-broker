@@ -5,10 +5,13 @@ from uuid import UUID, uuid4, uuid5
 
 from psycopg.types.json import Jsonb
 
-from .authorization import ExecutionIdentity, Purpose, Scope, active_source_scopes, approve_use, source_permissions_allowed
+from .authorization import (
+    ExecutionIdentity, Purpose, Scope, active_source_scopes, aggregate, approve_use, decide_scopes,
+    permission_error, select_source_scopes, source_candidates,
+)
 from .classification import ContractError, classify, validate_classification
 from .host import QueryResult
-from .jobs import Outcome
+from .jobs import CommitResult, Outcome, PARTIAL_PERMISSION_TEXT, access_failure
 from .json_codec import read_json
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
@@ -43,10 +46,10 @@ async def workflow_state(store, state):
         phase = await _stage(db, job, PREPARATION)
         if phase is None:
             return job, None, None
-        host = store.access.host(job["owner_system"], job["revision"]) if store.access else None
-        if current is None or current.registration_revision != job["revision"] or host is None:
+        if (current is None or job["owner_system"] not in current.systems or store.access is None
+                or not store.access.execution_allowed(job["owner_system"], job["revision"])):
             return job, phase, None
-        return job, phase, store.access.registration.systems[job["owner_system"]].workflow
+        return job, phase, store.access.workflow(job["owner_system"])
 
 
 async def _save(db, job, stage, result, *, input_data=None, failed=False):
@@ -58,24 +61,17 @@ async def _save(db, job, stage, result, *, input_data=None, failed=False):
         """, (job["id"], stage, Jsonb(input_data or {}), Jsonb(result), "FAILED" if failed else "CONFIRMED"))
 
 
-async def _current(db, job):
+async def _current(db, store, job):
     current = await effective_runtime(db, await lock_gate(db))
     live = await owned_job(db, job["id"], job["worker_id"], job["ownership"], await current_time(db))
-    if current is None or current.registration_revision != job["revision"] or job["owner_system"] not in current.systems:
+    if (current is None or job["owner_system"] not in current.systems
+            or store.access is not None and not store.access.execution_allowed(job["owner_system"], job["revision"])):
         return None
     return live
 
 
-async def _scope_decision(store, job, scopes, purpose=Purpose.HISTORY_USE):
-    if not scopes:
-        return True
-    identity = ExecutionIdentity.from_job(job)
-    decision = await approve_use(store.access, identity, purpose, uuid4(), list(dict.fromkeys(scopes)), expires=identity.deadline)
-    return decision.verdict == "ALLOW"
-
-
 def registered_sources(store, job, rule):
-    host = store.access.host(job["owner_system"], job["revision"])
+    host = store.access.host(job["owner_system"])
     return [{"permissions": list(rule.source_permissions), "grants": {
         code: Scope.for_resource(tool, resource, host.tools[tool]).stored()
         for code, (tool, resource) in rule.source_grants.items()
@@ -84,8 +80,8 @@ def registered_sources(store, job, rule):
 
 async def current_source_scopes(store, job, sources, purpose):
     identity = ExecutionIdentity.from_job(job)
-    return await active_source_scopes({"sources": sources}, identity.permissions, lambda scope: approve_use(
-        store.access, identity, purpose, uuid4(), [scope], expires=identity.deadline,
+    return await active_source_scopes({"sources": sources}, identity.permissions, lambda scopes: decide_scopes(
+        store.access, identity=identity, purpose=purpose, scopes=scopes, expires=identity.deadline,
     ))
 
 
@@ -131,10 +127,10 @@ async def _history(store, job):
                   HISTORY_TURNS, PLAN, GATHER, HISTORY_TURNS, job["revision"]))).fetchall()
 
 
-async def _prompt_history(store, job, registration):
+async def _prompt_history(store, job, registration, history, verdicts):
     turns = []
     resolved = set()
-    for row in await _history(store, job):
+    for row in history:
         result = row["result"] or {}
         snapshot = row["snapshot"] or {}
         gathered, plan = snapshot.get("workflow") or row["gathered"], row["plan"]
@@ -148,10 +144,11 @@ async def _prompt_history(store, job, registration):
         requirements = gathered["requirements"]
         planned = {part["id"]: part for part in plan["requirements"]}
         dependencies = row["result_dependencies"]
-        if not source_permissions_allowed(dependencies, set(job["permission_codes"])):
+        if row["revision"] != job["revision"] and dependencies:
             continue
-        alternatives = await current_source_scopes(store, job, dependencies.get("sources", []), Purpose.HISTORY_USE)
-        if alternatives is None:
+        grants = source_candidates(dependencies, set(job["permission_codes"]))
+        alternatives, verdict = select_source_scopes(grants, verdicts)
+        if verdict != "ALLOW":
             continue
         documents = dependencies.get("documents", [])
         if documents and not await _documents_current(store, job, documents):
@@ -171,7 +168,7 @@ async def _prompt_history(store, job, registration):
         if row["revision"] != job["revision"]:
             continue
         whole_allowed = (recent and has_results and set(dependencies) <= {"hostScopes", "documents", "sources"} and bool(whole_scopes)
-                         and await _scope_decision(store, job, whole_scopes))
+                         and aggregate(verdicts[scope] for scope in whole_scopes) == "ALLOW")
         complete = bool(requirements) and not gathered["error"]
         gathered_committed = True
         for record in requirements:
@@ -188,7 +185,7 @@ async def _prompt_history(store, job, registration):
                 continue
             if resume and scopes and has_results and not record["error"] and not record["clarification"]:
                 resolved.add(resume)
-            if position == 1 and scopes and record["facts"] and (whole_allowed or await _scope_decision(store, job, scopes)):
+            if position == 1 and scopes and record["facts"] and (whole_allowed or aggregate(verdicts[scope] for scope in scopes) == "ALLOW"):
                 inputs = [item for item in record.get("inputs", []) if item.get("status") in USABLE]
                 if len(inputs) == 1:
                     item = inputs[0]
@@ -214,7 +211,7 @@ async def _prompt_history(store, job, registration):
                               (target is not None and values["target"] == target
                                or period is not None and values["period"] == period)
                               for scope in _stored_scopes(values.get("refScopes", [])))
-                if not await _scope_decision(store, job, scopes):
+                if aggregate(verdicts[scope] for scope in scopes) != "ALLOW":
                     continue
                 entry["references"].append({
                     "tag": "resume", "kind": "HISTORY", "id": record["id"], "intent": record["intent"],
@@ -247,9 +244,9 @@ async def prepare_classification(store, job, registration):
         message = await one(db, "SELECT content FROM broker.message WHERE id = %s", (job["request_message_id"],))
         pinned = await runtime(db, job["runtime_revision"])
     question = message["content"]
-    host = store.access.host(job["owner_system"], job["revision"])
+    host = store.access.host(job["owner_system"])
     names = {expected["intent"] for expected in expectations(question, registration)}
-    rules = [rule for rule in registration.intents.values() if rule.tool and host.tools[rule.tool].enabled]
+    rules = [rule for rule in registration.intents.values() if rule.tool in host.tools]
     specific = {registration.intents[name].tool for name in names if name in registration.intents}
 
     def candidate_scopes(kind, value):
@@ -259,19 +256,37 @@ async def prepare_classification(store, job, registration):
         return [Scope.for_resource(tool, value, host.tools[tool]) for tool in sorted(tools)]
 
     candidates, window, _, _ = resolve_references(job["request_fields"], registration, job["created_at"], candidate_scopes)
-    references = {}
-    blocked = {}
+    identity = ExecutionIdentity.from_job(job)
+    history_rows = await _history(store, job)
+    scopes = [scope for required in candidates.values() for scope in required or ()]
+    for row in history_rows:
+        dependencies = row["result_dependencies"]
+        if row["revision"] != job["revision"]:
+            continue
+        sources = source_candidates(dependencies, identity.permissions)
+        if sources is None:
+            continue
+        scopes.extend(scope for group in sources for scope in group)
+        scopes.extend(_stored_scopes(dependencies.get("hostScopes", [])))
+        document = (row["snapshot"] or {}).get("workflow") or row["gathered"]
+        scopes.extend(_stored_scopes(scope for part in document["requirements"] for scope in part["scopes"]))
+        scopes.extend(_stored_scopes(scope for part in row["plan"]["requirements"]
+                                    for values in part.get("inputs", []) for scope in values.get("refScopes", [])))
+    checked = await decide_scopes(store.access, identity=identity, purpose=Purpose.HISTORY_USE,
+                                  scopes=scopes, expires=identity.deadline)
+    references, blocked, blocked_unknown = {}, {}, {}
     for (kind, value), required in candidates.items():
-        approved = [scope for scope in dict.fromkeys(required or ()) if await _scope_decision(store, job, [scope])]
-        if not required or not approved:
-            blocked.setdefault(kind, []).append(fingerprint(value))
+        approved = [scope for scope in dict.fromkeys(required or ()) if checked[scope] == "ALLOW"]
+        if not approved:
+            target = blocked_unknown if required and aggregate(checked[scope] for scope in required) == "UNKNOWN" else blocked
+            target.setdefault(kind, []).append(fingerprint(value))
             continue
         key = f"r{len(references) + 1}"
         references[key] = {"id": key, "kind": "REQUEST", "tag": "target", "type": kind, "value": value,
                            "scopes": [scope.stored() for scope in approved]}
     if window is not None:
         references["t1"] = {"id": "t1", "kind": "REQUEST", "tag": "period", "value": list(window), "scopes": []}
-    history = await _prompt_history(store, job, registration)
+    history = await _prompt_history(store, job, registration, history_rows, checked)
     public_history = [{"question": turn["question"], "answer": turn["answer"],
                        "references": [_public_reference(ref) for ref in turn["references"]]} for turn in history]
     profiles = [pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION]]
@@ -302,14 +317,14 @@ async def prepare_classification(store, job, registration):
     model_scopes = list(dict.fromkeys([scope for ref in references.values() for scope in _stored_scopes(ref["scopes"])]
                                     + history_scopes))
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, job) is None:
+        if await _current(db, store, job) is None:
             return False
         stage = await _stage(db, job, PREPARATION)
         if stage["state"] != "PENDING":
             return stage["state"] == "CONFIRMED"
         await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
         await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked,
-                                          "referenceOrder": list(references),
+                                          "blockedUnknown": blocked_unknown, "referenceOrder": list(references),
                                           "modelScopes": [scope.stored() for scope in model_scopes],
                                           **({"modelDocuments": history_documents} if history_documents else {})})
     return True
@@ -328,21 +343,21 @@ async def authorize_classification(store, job, phase, approval, timeout):
 
 
 async def authorize_model_input(store, job, approval, timeout, scopes, documents, sources=()):
-    alternatives = await current_source_scopes(store, job, list(sources), Purpose.QUERY_RESULT)
-    if alternatives is None:
-        return False
+    alternatives, source_verdict = await current_source_scopes(store, job, list(sources), Purpose.QUERY_RESULT)
+    if source_verdict != "ALLOW":
+        return source_verdict
     scopes = list(dict.fromkeys(scopes + alternatives))
     identity = ExecutionIdentity.from_job(job)
     try:
         expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
     except (ValueError, OverflowError, OSError):
         if scopes:
-            return False
+            return "UNKNOWN"
         expires = min(identity.deadline, datetime.now(UTC) + timedelta(seconds=5))
     async with store.pool.connection() as db, db.transaction():
-        if (await _current(db, job) is None
+        if (await _current(db, store, job) is None
                 or not await references_current(db, identity.system_id, documents, identity.permissions)):
-            return False
+            return "DENY"
         inserted = await db.execute("""
             INSERT INTO broker.workflow_model_approval
                 (call_id, attempt, ownership, input_digest, scopes_digest, expires_at)
@@ -350,7 +365,7 @@ async def authorize_model_input(store, job, approval, timeout, scopes, documents
             """, (approval.call_id, approval.attempt, approval.ownership, approval.digest,
                   fingerprint([scope.stored() for scope in scopes]), expires))
         if inserted.rowcount != 1:
-            return False
+            return "DENY"
         if documents:
             row = await one(db, "SELECT generation FROM broker.rag_state WHERE system_id = %s", (identity.system_id,))
             await db.execute("INSERT INTO broker.rag_model_approval VALUES (%s,%s,%s,%s)",
@@ -360,18 +375,18 @@ async def authorize_model_input(store, job, approval, timeout, scopes, documents
     verdict = await approve_use(store.access, identity, Purpose.MODEL_SEND, boundary, scopes,
                                 expires=expires, input_digest=approval.digest) if scopes else None
     if verdict is not None and verdict.verdict != "ALLOW":
-        return False
+        return verdict.verdict
     async with store.pool.connection() as db, db.transaction():
-        if (await _current(db, job) is None
+        if (await _current(db, store, job) is None
                 or not await references_current(db, identity.system_id, documents, identity.permissions)):
-            return False
+            return "DENY"
         saved = await db.execute("""
             UPDATE broker.workflow_model_approval SET approved = true, decision_id = %s, policy_revision = %s
             WHERE call_id = %s AND attempt = %s AND ownership = %s AND input_digest = %s
               AND NOT approved AND expires_at > clock_timestamp()
             """, (verdict.decision_id if verdict else None, verdict.policy_revision if verdict else None,
                   approval.call_id, approval.attempt, approval.ownership, approval.digest))
-        return saved.rowcount == 1
+        return "ALLOW" if saved.rowcount == 1 else "UNKNOWN"
 
 
 async def plan_requirements(store, job, registration, preparation, raw):
@@ -397,16 +412,22 @@ async def plan_requirements(store, job, registration, preparation, raw):
     _, _, zone, reference = resolve_references(job["request_fields"], registration, job["created_at"],
                                                lambda _type, _value: ())
     result = build_requirements(validated, question, registration, refs, preparation["blocked"], zone, reference,
-                                job["id"], job["request_fields"].get("options") or {})
+                                job["id"], job["request_fields"].get("options") or {}, blocked_unknown=preparation.get("blockedUnknown"))
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.
+    identity = ExecutionIdentity.from_job(job)
+    checked = await decide_scopes(
+        store.access, identity=identity, purpose=Purpose.HISTORY_USE, expires=identity.deadline,
+        scopes=_stored_scopes(scope for ref in refs.values() for scope in ref["scopes"]),
+    )
     revoked = {}
     for key, ref in refs.items():
-        scopes = _stored_scopes(ref["scopes"])
-        if (scopes and not await _scope_decision(store, job, scopes)
-                or not await _documents_current(store, job, ref.get("documents", []))):
-            revoked[key] = ref
+        verdict = (_verdict(ref["scopes"], checked)
+                   if await _documents_current(store, job, ref.get("documents", [])) else "DENY")
+        if verdict != "ALLOW":
+            revoked[key] = verdict
     if result.get("answer") and result["answer"]["id"] in revoked:
-        result["answer"], result["error"] = None, "PLAN_INVALID"
+        result["error"] = ("PERMISSION_UNAVAILABLE" if revoked[result["answer"]["id"]] == "UNKNOWN" else "PLAN_INVALID")
+        result["answer"] = None
     for item in result["requirements"]:
         if item["index"] is None:
             continue
@@ -422,7 +443,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
             if need.resumeNeedId:
                 keys.add(need.resumeNeedId)
             if keys & revoked.keys():
-                values["error"] = "DENIED"
+                values["error"] = permission_error(aggregate(revoked[key] for key in keys if key in revoked))
                 values["target"] = values["period"] = None
             values["refScopes"] = list({Scope.load(scope): scope for key in sorted(keys) if key in refs
                                        for scope in refs[key]["scopes"]}.values())
@@ -576,7 +597,7 @@ async def _execute_call(store, job, registration, requirement, position, request
         name += "/supplement"
     boundary = uuid5(job["id"], name)
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, job) is None:
+        if await _current(db, store, job) is None:
             return QueryResult("SOURCE_UNAVAILABLE").stored()
         prior = await _stage(db, job, name)
         if prior and prior["state"] == "CONFIRMED":
@@ -614,7 +635,7 @@ async def _execute_call(store, job, registration, requirement, position, request
                                      dependency_scopes=tuple(_stored_scopes(request["scopes"])),
                                      document_dependencies=request.get("documents", ()))
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, job) is not None:
+        if await _current(db, store, job) is not None:
             await _save(db, job, name, result.stored())
     return result.stored()
 
@@ -649,8 +670,9 @@ async def _execute_need(store, job, registration, item, completed, question):
         return need
     if rule.source_permissions:
         need["sources"] = registered_sources(store, job, rule)
-        if await current_source_scopes(store, job, need["sources"], Purpose.QUERY_RESULT) is None:
-            return need | {"error": "DENIED"}
+        _, verdict = await current_source_scopes(store, job, need["sources"], Purpose.QUERY_RESULT)
+        if verdict != "ALLOW":
+            return need | {"error": permission_error(verdict)}
     if rule.document:
         return document_result(job, rule, item, {"error": "RAG_UNAVAILABLE"})
     if rule.action == "INVESTIGATE":
@@ -709,7 +731,10 @@ async def _execute_need(store, job, registration, item, completed, question):
             if field == "target" and result["period"] is not None:
                 need["confirmedPeriod"] = result["period"]
         if failure not in {"SUCCESS", "EMPTY"}:
-            need["error"] = need["error"] or failure
+            if failure == "PERMISSION_UNAVAILABLE" or "PERMISSION_UNAVAILABLE" in result.get("warnings", []):
+                need["error"] = "PERMISSION_UNAVAILABLE"
+            else:
+                need["error"] = need["error"] or failure
     need["comparison"] = _compare(item, need["inputs"])
     if item["operation"] and need["comparison"] is None and need["error"] is None:
         need["error"] = "DEPENDENCY_UNVERIFIED"
@@ -721,14 +746,14 @@ async def _execute_need(store, job, registration, item, completed, question):
 
 async def gather_requirements(store, job, registration, planned, question, drive=None):
     if planned["error"]:
-        return {"error": planned["error"], "overflow": planned.get("overflow", False), "requirements": [], "hasFacts": False}
+        return {"error": planned["error"], "overflow": planned.get("overflow", False), "requirements": [], "hasFacts": False,
+                "permissionUnavailable": planned["error"] == "PERMISSION_UNAVAILABLE"}
     if planned["answer"]:
         prior = planned["answer"]["verified"]
         return {"error": None, "requirements": prior["requirements"], "hasFacts": prior["hasFacts"],
                 "restyled": planned["presentation"], "restyledScopes": planned["answer"]["scopes"],
                 "restyledSnapshot": prior.get("snapshot")}
-    system = store.access.registration.systems.get(job["owner_system"])
-    document_tools = {source.tool for source in system.document_sources} if system else set()
+    document_tools = {source.tool for source in store.access.document_sources(job["owner_system"])}
     if any((registration.intents.get(item["intent"]) and registration.intents[item["intent"]].document)
            or item.get("optionalDocument") in document_tools for item in planned["requirements"]):
         return await gather_documents(store, job, registration, planned, question, drive, document_tools)
@@ -757,9 +782,15 @@ async def gather_requirements(store, job, registration, planned, question, drive
     return {"error": None, "requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
 
 
+def public_requirement_status(error):
+    return "SOURCE_UNAVAILABLE" if error == "PERMISSION_UNAVAILABLE" else error or "SUCCESS"
+
+
 def public_outcome(gathered):
     from .answers import instant_for_display
 
+    if gathered.get("permissionUnavailable"):
+        return access_failure("UNKNOWN")
     needs = gathered["requirements"]
     supplements = [need["supplement"] for need in needs if "supplement" in need]
     errors = [need["error"] for need in needs + supplements if need["error"]]
@@ -787,21 +818,29 @@ def public_outcome(gathered):
         if evidence:
             result["evidence"] = evidence
         if supplements or any(need.get("investigation") or need.get("documents") or
-                              need["error"] in {"RAG_INSUFFICIENT", "RAG_UNAVAILABLE"} for need in needs):
+                              need["error"] in {"RAG_INSUFFICIENT", "RAG_UNAVAILABLE", "PERMISSION_UNAVAILABLE"} for need in needs):
             result["requirements"] = []
             for need in needs:
-                report = {"id": need["id"], "intent": need["intent"], "status": need["error"] or "SUCCESS"}
+                report = {"id": need["id"], "intent": need["intent"], "status": public_requirement_status(need["error"])}
                 if need.get("investigation"):
                     report["observations"] = {name: [instant_for_display(value["value"]) if fact["kind"] == "instant" else value["value"]
                                                       for value in fact["values"]]
                                               for name, fact in need["facts"].items()}
                     if need.get("supplement"):
-                        report["documentStatus"] = need["supplement"]["error"] or "SUCCESS"
+                        report["documentStatus"] = public_requirement_status(need["supplement"]["error"])
                 result["requirements"].append(report)
         return result
+    if (not gathered["hasFacts"] and "PERMISSION_UNAVAILABLE" in errors
+            and set(errors) <= {"DENIED", "PERMISSION_UNAVAILABLE", "SOURCE_UNAVAILABLE", "RAG_UNAVAILABLE"}):
+        outcome = access_failure("UNKNOWN")
+        details = payload("NO_EVIDENCE", outcome.assistant_text).get("requirements")
+        return replace(outcome, payload=outcome.payload | {"requirements": details}) if details else outcome
     if gathered["error"] or clarification or (not needs and not gathered.get("restyled")):
         code = gathered["error"] or next((error for error in errors if error in {"RESOURCE_NOT_FOUND", "TIME_WINDOW_REQUIRED"}), "PLAN_INVALID")
-        text = OVERFLOW_QUESTION if gathered.get("overflow") else CLARIFICATION_QUESTION
+        if gathered["hasFacts"] and "PERMISSION_UNAVAILABLE" in errors:
+            text = PARTIAL_PERMISSION_TEXT
+        else:
+            text = OVERFLOW_QUESTION if gathered.get("overflow") else CLARIFICATION_QUESTION
         followup = {"reason": code, "fields": list(dict.fromkeys(clarification)) or ["requirement"]}
         answer = payload("PARTIAL" if gathered["hasFacts"] else "NO_EVIDENCE", text)
         if gathered["hasFacts"]:
@@ -833,7 +872,9 @@ def public_outcome(gathered):
                 if "DEPENDENCY_UNVERIFIED" in errors or any("RETENTION_UNVERIFIED" in operand.get("warnings", ())
                                                              for need in needs for operand in need["inputs"])
                 else "일부 자료를 확인할 수 없습니다.")
-        if "RAG_UNAVAILABLE" in errors:
+        if "PERMISSION_UNAVAILABLE" in errors:
+            text = PARTIAL_PERMISSION_TEXT
+        elif "RAG_UNAVAILABLE" in errors:
             text = "문서 검색을 완료할 수 없어 확인된 자료만 표시합니다."
         elif supplements:
             text = "확인된 장애 관측을 표시합니다. 등록 문서로 확인하지 못한 범위가 있습니다."
@@ -853,72 +894,109 @@ def public_outcome(gathered):
                    assistant_text=text, source_dependencies=source)
 
 
+def _verdict(scopes, verdicts):
+    return aggregate(verdicts[Scope.load(scope)] for scope in scopes)
+
+
 async def _current_results(store, job, gathered):
-    if gathered.get("restyled") and not await _scope_decision(
-            store, job, _stored_scopes(gathered["restyledScopes"]), Purpose.RESULT_COMMIT):
-        return {"requirements": [], "hasFacts": False, "error": "PLAN_INVALID"}
+    identity = ExecutionIdentity.from_job(job)
+    records = gathered["requirements"]
+    candidates = [source_candidates(record, identity.permissions) for record in records]
+    stored = list(gathered.get("restyledScopes", []))
+    for record in records:
+        stored.extend(record["scopes"])
+        for operand in record["inputs"]:
+            stored.extend(operand["scopes"])
+            stored.extend(operand.get("inputScopes", []))
+            for fact in operand.get("facts", {}).values():
+                for value in fact["values"]:
+                    stored.extend(value["scopes"])
+            for event in operand.get("eventRecords", []):
+                stored.extend(event["scopes"])
+        if record.get("supplement"):
+            stored.extend(record["supplement"]["scopes"])
+    scopes = [*_stored_scopes(stored),
+              *(scope for source in candidates if source is not None for group in source for scope in group)]
+    verdicts = await decide_scopes(store.access, identity=identity, purpose=Purpose.RESULT_COMMIT,
+                                   scopes=scopes, expires=identity.deadline) if scopes else {}
+    if gathered.get("restyled"):
+        verdict = _verdict(gathered["restyledScopes"], verdicts)
+        if verdict == "UNKNOWN":
+            return gathered | {"requirements": [], "hasFacts": False, "error": None, "permissionUnavailable": True,
+                               "restyled": None, "restyledScopes": []}
+        if verdict == "DENY":
+            return {"requirements": [], "hasFacts": False, "error": "PLAN_INVALID"}
     needs = []
-    for record in gathered["requirements"]:
+    for record, source in zip(records, candidates, strict=True):
         current = dict(record)
-        if record.get("sources") and await current_source_scopes(store, job, record["sources"], Purpose.RESULT_COMMIT) is None:
-            needs.append(current | {"error": "DENIED", "facts": {}, "scopes": [], "inputs": [],
+        _, verdict = select_source_scopes(source, verdicts)
+        documents = record.get("documents", [])
+        if verdict == "ALLOW" and documents:
+            verdict = (_verdict(record["scopes"], verdicts)
+                       if await _documents_current(store, job, documents) else "DENY")
+        if verdict != "ALLOW":
+            error = permission_error(verdict)
+            needs.append(current | {"error": error, "facts": {}, "scopes": [], "inputs": [],
                                     "documents": [], "parents": [], "sources": [],
-                                    **({"supplement": supplemental_result({"error": "DENIED"})}
+                                    **({"supplement": supplemental_result({"error": error})}
                                        if record.get("supplement") else {})})
             continue
-        documents = record.get("documents", [])
-        if documents:
-            async with store.pool.connection() as db:
-                allowed = await references_current(db, job["owner_system"], documents, set(job["permission_codes"]))
-            if not allowed or not await _scope_decision(store, job, _stored_scopes(record["scopes"]), Purpose.RESULT_COMMIT):
-                needs.append(current | {"error": "DENIED", "facts": {}, "scopes": [], "inputs": [],
-                                        "documents": [], "parents": [],
-                                        **({"supplement": supplemental_result({"error": "DENIED"})}
-                                           if record.get("supplement") else {})})
-                continue
-        inputs = []
+        inputs, rejected = [], []
         for operand in record["inputs"]:
             protected_args = operand.get("inputScopes", [])
-            if protected_args and not await _scope_decision(
-                    store, job, _stored_scopes(protected_args), Purpose.RESULT_COMMIT):
-                inputs.append({"status": "DENIED", "facts": {}, "scopes": []})
+            verdict = _verdict(protected_args, verdicts)
+            if verdict != "ALLOW":
+                error = permission_error(verdict)
+                rejected.append(error)
+                inputs.append(operand | {"status": error, "facts": {}, "scopes": [], "eventRecords": []})
                 continue
-            facts = {}
+            facts, events, dropped = {}, [], []
             for name, fact in operand.get("facts", {}).items():
                 values = []
                 for value in fact["values"]:
-                    if await _scope_decision(store, job, _stored_scopes(value["scopes"]), Purpose.RESULT_COMMIT):
+                    verdict = _verdict(value["scopes"], verdicts)
+                    if verdict == "ALLOW":
                         values.append(value)
+                    else:
+                        dropped.append(verdict)
                 if values:
                     facts[name] = fact | {"values": values, "complete": fact["complete"] and len(values) == len(fact["values"])}
             allowed = [scope for fact in facts.values() for value in fact["values"] for scope in value["scopes"]]
-            events = []
             for event in operand.get("eventRecords", []):
-                if await _scope_decision(store, job, _stored_scopes(event["scopes"]), Purpose.RESULT_COMMIT):
+                verdict = _verdict(event["scopes"], verdicts)
+                if verdict == "ALLOW":
                     events.append(event)
                     allowed.extend(event["scopes"])
-            if not operand["facts"] and operand["scopes"]:
-                if await _scope_decision(store, job, _stored_scopes(operand["scopes"]), Purpose.RESULT_COMMIT):
+                else:
+                    dropped.append(verdict)
+            if not operand["facts"] and not operand.get("eventRecords") and operand["scopes"]:
+                verdict = _verdict(operand["scopes"], verdicts)
+                if verdict == "ALLOW":
                     allowed = operand["scopes"]
                 else:
-                    inputs.append({"status": "DENIED", "facts": {}, "scopes": []})
-                    continue
-            removed = any(fact["values"] != facts.get(name, {}).get("values") for name, fact in operand["facts"].items())
-            status = "PARTIAL" if removed and facts else "DENIED" if removed else operand["status"]
+                    dropped.append(verdict)
+            status = operand["status"]
+            if dropped:
+                error = "PERMISSION_UNAVAILABLE" if "UNKNOWN" in dropped else "DENIED"
+                rejected.append(error)
+                status = "PARTIAL" if facts or events else error
             inputs.append(operand | {"status": status, "facts": facts, "scopes": protected_args + allowed,
                                      **({"eventRecords": events} if "eventRecords" in operand else {})})
         current["inputs"] = inputs
-        current["facts"] = {name: fact for item in inputs for name, fact in item["facts"].items()}
-        current["scopes"] = [scope for item in inputs for scope in item["scopes"]]
+        if inputs:
+            current["facts"] = {name: fact for item in inputs for name, fact in item["facts"].items()}
+            current["scopes"] = [scope for item in inputs for scope in item["scopes"]]
         if current.get("operation"):
             current["comparison"] = _compare(current, inputs)
         supplement = record.get("supplement")
         if supplement and supplement["parents"]:
-            allowed = (current["facts"] and await _documents_current(store, job, supplement["documents"])
-                       and await _scope_decision(store, job, _stored_scopes(supplement["scopes"]), Purpose.RESULT_COMMIT))
-            if not allowed:
-                current["supplement"] = supplemental_result({"error": "DENIED"})
-        if any(item["status"] in {"DENIED", "PARTIAL"} for item in inputs):
+            verdict = (_verdict(supplement["scopes"], verdicts)
+                       if current["facts"] and await _documents_current(store, job, supplement["documents"]) else "DENY")
+            if verdict != "ALLOW":
+                current["supplement"] = supplemental_result({"error": permission_error(verdict)})
+        if "PERMISSION_UNAVAILABLE" in rejected:
+            current["error"] = "PERMISSION_UNAVAILABLE"
+        elif rejected or any(item["status"] in {"DENIED", "PARTIAL"} for item in inputs):
             current["error"] = current["error"] or "DENIED"
         needs.append(current)
     return gathered | {"requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
@@ -938,9 +1016,10 @@ async def finish_workflow(store, job, gathered, prepared, result):
     if rejected:
         outcome = replace(outcome, diagnostics=tuple(rejected))
     outcome = replace(outcome, workflow_context={key: value for key, value in gathered.items() if key != "restyledSnapshot"})
-    if await store.commit_outcome(job["id"], job["attempt"], outcome,
-                                  worker_id=job["worker_id"], ownership=job["ownership"]):
-        return True
+    committed = await store.commit_outcome(job["id"], job["attempt"], outcome,
+                                           worker_id=job["worker_id"], ownership=job["ownership"])
+    if committed in (CommitResult.COMMITTED, CommitResult.STALE):
+        return committed is CommitResult.COMMITTED
     current = await _current_results(store, job, gathered)
     # 승인 당시의 인용 번호는 재사용하되 현재 원천과 정확히 같은 인용으로만 확인합니다.
     live = writing_evidence(job, current)
@@ -951,8 +1030,11 @@ async def finish_workflow(store, job, gathered, prepared, result):
     outcome = (restyled_result(job, current) if current.get("restyled") else build_result(
         current, surviving, verified, writing_error=writing_error if not verified and surviving else False))
     outcome = replace(outcome, workflow_context={key: value for key, value in current.items() if key != "restyledSnapshot"})
-    if await store.commit_outcome(job["id"], job["attempt"], outcome,
-                                  worker_id=job["worker_id"], ownership=job["ownership"]):
-        return True
-    return await store.commit_outcome(job["id"], job["attempt"], Outcome("FAILED", "DENIED"),
-                                      worker_id=job["worker_id"], ownership=job["ownership"])
+    committed = await store.commit_outcome(job["id"], job["attempt"], outcome,
+                                           worker_id=job["worker_id"], ownership=job["ownership"])
+    if committed in (CommitResult.COMMITTED, CommitResult.STALE):
+        return committed is CommitResult.COMMITTED
+    fallback = access_failure("UNKNOWN" if committed is CommitResult.UNKNOWN else "DENY")
+    result = await store.commit_outcome(job["id"], job["attempt"], fallback,
+                                        worker_id=job["worker_id"], ownership=job["ownership"])
+    return result is CommitResult.COMMITTED

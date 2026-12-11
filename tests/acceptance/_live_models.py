@@ -1,23 +1,27 @@
 """SPEC 009 실모델 인수에서 사용하는 격리 Pod 연결과 서명 검증."""
 
+import argparse
+import asyncio
+import math
 import os
 import re
+import socket
 import ssl
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic, sleep
-from typing import Annotated
+from time import monotonic, sleep, time
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import pytest
-from pydantic import ConfigDict, StringConstraints, ValidationError, model_validator
+from pydantic import ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from nori_ai_broker.json_codec import decode_base64url, read_json
 from nori_ai_broker.model_contract import Configuration, Name, RuntimeConfig, canonical, fingerprint, proof_time, read_bearer
@@ -167,9 +171,11 @@ class LiveModels:
         self.target = target
         self.directory = directory
         try:
-            self.runtime = RuntimeConfig.model_validate(read_json(read_input(directory / target.runtime_file)))
+            raw = read_json(read_input(directory / target.runtime_file))
+            self.runtime = RuntimeConfig.model_validate(raw)
         except (ValidationError, ValueError):
             pytest.fail("승인된 실모델 runtime 파일이 유효하지 않습니다", pytrace=False)
+        self.runtime_fingerprint = fingerprint(raw)
         self.group = self.runtime.groups[target.group]
         assert self.group.limit == 1 and not urlsplit(self.group.control_url).path, "인수 대상은 공유 물리 C=1입니다"
         url = urlsplit(self.group.control_url)
@@ -238,3 +244,257 @@ class LiveModels:
             f"/nori-control/v1/groups/{self.target.group}/{operation}", json=body,
             headers={"Authorization": f"Bearer {token}"}, timeout=5, extensions=self.tls,
         )
+
+
+Port = Annotated[int, Field(ge=1, le=65535)]
+Stamp = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+Probe = Literal["vllm-metrics", "llama-metrics", "llama-slots"]
+
+
+class DrainSample(AcceptanceConfig):
+    at: Stamp
+    endpoint: Name
+    probe: Probe
+    load: Stamp | None
+
+
+class DrainEvent(AcceptanceConfig):
+    at: Stamp
+    endpoint: Name
+    call_id: Uid
+    kind: Literal["sent", "headers", "body_end", "disconnect", "failed"]
+    status: int | None = None
+
+
+class DrainTimeline(AcceptanceConfig):
+    run_id: Uid
+    now: Stamp
+    wall_offset: float
+    interval: Annotated[float, Field(gt=0, le=1)]
+    proxy_ports: dict[Name, Port]
+    samples: list[DrainSample]
+    events: list[DrainEvent]
+    complete: Literal[True]
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if not math.isfinite(self.wall_offset) or self.wall_offset <= 0:
+            raise ValueError("계측의 단조 시간과 UTC 기준을 연결할 수 없습니다")
+        for stream in (self.samples, self.events):
+            if any(left.at > right.at for left, right in zip(stream, stream[1:])) or (
+                stream and stream[-1].at > self.now
+            ):
+                raise ValueError("계측 기록의 단조 시각이 유효하지 않습니다")
+        return self
+
+
+class RecorderTarget(AcceptanceConfig):
+    pod: Pod
+    observation_port: Port
+    run_id: Uid
+    max_poll_gap_seconds: Annotated[float, Field(gt=0, le=5)]
+
+
+class RecorderEndpoint(AcceptanceConfig):
+    port: Port
+    engine: dict
+    probe_token_file: str
+
+
+class RecorderSettings(AcceptanceConfig):
+    run_id: Uid
+    observation_port: Port
+    sample_interval_seconds: Annotated[float, Field(gt=0, le=1)]
+    endpoints: Annotated[dict[Name, RecorderEndpoint], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def unique_ports(self):
+        ports = [self.observation_port, *(endpoint.port for endpoint in self.endpoints.values())]
+        if len(set(ports)) != len(ports):
+            raise ValueError("계측 포트와 각 프록시 포트는 서로 달라야 합니다")
+        return self
+
+
+class DrainRecorder:
+    # 동일 프로세스의 계측이 잘리면 누락된 기록을 버리는 대신 전체 타임라인을 무효화합니다.
+    record_limit = 50_000
+
+    def __init__(self, settings, directory):
+        from nori_ai_broker.model_receiver import ReceiverEndpoint
+
+        self.settings = settings
+        self.backends = {
+            target.port: (name, ReceiverEndpoint.model_validate(target.engine),
+                          read_bearer(directory / target.probe_token_file))
+            for name, target in settings.endpoints.items()
+        }
+        if any(endpoint.drain_probe is None for _, endpoint, _ in self.backends.values()):
+            raise ValueError("모든 상류 모델에 계측할 배출 조회 방식이 필요합니다")
+        self.samples, self.events = [], []
+        self.complete = True
+        self.wall_offset = time() - monotonic()
+
+    def append(self, stream, **entry):
+        at = monotonic()
+        if (len(self.samples) + len(self.events) >= self.record_limit
+                or abs(time() - at - self.wall_offset) > self.settings.sample_interval_seconds):
+            self.complete = False
+        else:
+            stream.append(dict(at=at, **entry))
+
+    async def sample(self, name, endpoint, token):
+        from nori_ai_broker.model_receiver import drain_load
+
+        async with httpx.AsyncClient(trust_env=False) as client:
+            while True:
+                try:
+                    load = await drain_load(client, endpoint, token)
+                except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError):
+                    load = None
+                self.append(self.samples, endpoint=name, probe=endpoint.drain_probe, load=load)
+                await asyncio.sleep(self.settings.sample_interval_seconds)
+
+    @asynccontextmanager
+    async def lifespan(self, _):
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            self.client = client
+            tasks = [asyncio.create_task(self.sample(*backend)) for backend in self.backends.values()]
+            try:
+                yield
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    def app(self):
+        from starlette.applications import Starlette
+        from starlette.requests import ClientDisconnect, Request
+        from starlette.responses import JSONResponse, Response
+
+        lifecycle = Starlette(lifespan=self.lifespan)
+        hop_headers = {b"connection", b"keep-alive", b"transfer-encoding", b"te", b"trailer", b"upgrade"}
+
+        async def serve(scope, receive, send):
+            if scope["type"] != "http":
+                await lifecycle(scope, receive, send)
+                return
+            _, port = scope["server"]
+            path, method = scope["path"], scope["method"]
+            if (
+                port == self.settings.observation_port and method == "GET"
+                and path == f"/_nori_drain/{self.settings.run_id}"
+            ):
+                reply = JSONResponse({
+                    "run_id": self.settings.run_id, "now": monotonic(), "samples": self.samples,
+                    "events": self.events, "complete": self.complete, "interval": self.settings.sample_interval_seconds,
+                    "wall_offset": self.wall_offset,
+                    "proxy_ports": {name: target.port for name, target in self.settings.endpoints.items()},
+                })
+                await reply(scope, receive, send)
+                return
+            backend = self.backends.get(port)
+            inference = method == "POST" and path in {"/v1/chat/completions", "/v1/embeddings"}
+            if backend is None or scope["query_string"] or not (inference or (
+                method == "GET" and path in {"/metrics", "/slots"}
+            )):
+                await Response(status_code=404)(scope, receive, send)
+                return
+            name, endpoint, _ = backend
+            request = Request(scope, receive=receive)
+            call_id = request.headers.get("X-Request-Id") if inference else None
+            if inference and (call_id is None or not re.fullmatch(
+                r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", call_id,
+            )):
+                await Response(status_code=400)(scope, receive, send)
+                return
+            header_pairs = [(key, value) for key, value in scope["headers"] if key not in hop_headers | {b"host"}]
+
+            def mark(kind, **data):
+                if call_id is not None:
+                    self.append(self.events, endpoint=name, call_id=call_id, kind=kind, **data)
+
+            if inference and "content-length" not in request.headers:
+                await Response(status_code=411)(scope, receive, send)
+                return
+
+            uploaded = asyncio.Event()
+
+            async def contents():
+                # 다음 청크를 요청하는 시점에는 직전 청크를 상류 연결에 기록했습니다.
+                async for chunk in request.stream():
+                    if chunk:
+                        yield chunk
+                mark("sent")
+                uploaded.set()
+
+            async def relay():
+                started = False
+                try:
+                    async with self.client.stream(
+                        method, endpoint.upstream_url.removesuffix("/v1") + path,
+                        headers=header_pairs, content=contents() if inference else None,
+                        timeout=httpx.Timeout(endpoint.timeout_seconds, connect=2),
+                    ) as response:
+                        mark("headers", status=response.status_code)
+                        await send({"type": "http.response.start", "status": response.status_code, "headers": [
+                            (key.lower(), value) for key, value in response.headers.raw if key.lower() not in hop_headers
+                        ]})
+                        started = True
+                        async for chunk in response.aiter_raw():
+                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        mark("body_end")
+                        await send({"type": "http.response.body", "body": b""})
+                except (httpx.HTTPError, OSError, ClientDisconnect, TimeoutError):
+                    mark("failed")
+                    if not started:
+                        await Response(status_code=502)(scope, receive, send)
+                    else:
+                        # 끝나지 않은 상류 본문을 완결된 응답으로 바꾸지 않습니다.
+                        raise RuntimeError("격리 프록시가 상류 응답 끝을 관측하지 못했습니다") from None
+
+            async def disconnected():
+                await uploaded.wait()
+                assert (await receive())["type"] == "http.disconnect"
+                mark("disconnect")
+
+            relay_task = asyncio.create_task(relay())
+            watch = asyncio.create_task(disconnected()) if inference else None
+            try:
+                if watch is None:
+                    await relay_task
+                else:
+                    await asyncio.wait((relay_task, watch), return_when=asyncio.FIRST_COMPLETED)
+                    if relay_task.done():
+                        await relay_task
+            finally:
+                # 수신기의 소켓이 끊기면 대기 중인 상류 요청과 그 연결도 즉시 취소합니다.
+                for task in (relay_task, watch):
+                    if task is not None and not task.done():
+                        task.cancel()
+                await asyncio.gather(*(task for task in (relay_task, watch) if task is not None), return_exceptions=True)
+
+        return serve
+
+
+def _serve_drain_recorder(settings_file):
+    import uvicorn
+
+    try:
+        settings = RecorderSettings.model_validate(read_json(settings_file.read_bytes()))
+        recorder = DrainRecorder(settings, settings_file.resolve().parent)
+    except (OSError, ValueError, RecursionError):
+        raise SystemExit("격리 배출 계측 설정을 확인해 주세요") from None
+    with ExitStack() as stack:
+        listeners = []
+        for port in (settings.observation_port, *recorder.backends):
+            listener = stack.enter_context(socket.socket())
+            listener.bind(("0.0.0.0", port))
+            listener.listen()
+            listeners.append(listener)
+        uvicorn.Server(uvicorn.Config(recorder.app(), lifespan="on", access_log=False)).run(sockets=listeners)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="격리 상류 모델 배출 계측기")
+    parser.add_argument("--drain-recorder", required=True, type=Path)
+    _serve_drain_recorder(parser.parse_args().drain_recorder)

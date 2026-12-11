@@ -72,11 +72,10 @@ def test_rejects_metadata_keys_duplicates_and_overlapping_source_routes():
     ):
         with pytest.raises(DocumentError):
             validate_document(invalid, prefix="00.rag/user/")
-    contract = ToolContract("document.user.v1", "permission.v1", frozenset({"AI_DOC_READ"}), True)
-    host = HostRegistration("", "", "", "", 4, {"document.user": contract})
+    contract = ToolContract("document.user.v1", "permission.v1", frozenset({"AI_DOC_READ"}))
+    host = HostRegistration("", "", "", "", "", 4, "", {"document.user": contract})
     area = {"bucket": "nori-tc", "prefix": "00.rag/", "tool": "document.user", "resource": "user"}
-    with pytest.raises(ValueError):
-        parse_sources("TC", [area], host)
+    assert parse_sources("TC", [area], host)[0].permissions == {"AI_DOC_READ"}
     with pytest.raises(ValueError):
         parse_sources("Example", [area, area | {"prefix": "00.rag/admin/"}], host)
 
@@ -117,8 +116,7 @@ def test_registered_systems_cannot_overlap_source_prefixes_in_the_same_bucket(re
             "queryUrl": "http://127.0.0.1:8001/internal/ai/v1/query",
             "accessDecisionUrl": "http://127.0.0.1:8001/internal/ai/v1/access-decisions",
             "serviceTokenFile": token.name, "credentialRef": system_id + "-document-host", "maxConcurrent": 1,
-            "tools": {"document.user": {"inputSchema": "document.user.v1", "outputSchema": "permission.v1",
-                                       "requiredPermissions": ["AI_DOC_READ"], "enabled": True}},
+            "contractUrl": "http://127.0.0.1:8001/internal/ai/v1/contract", "contractDigest": "0" * 64,
         }
         entry["documentSources"] = [
             {"bucket": "rag-" + system_id, "prefix": "docs/", "tool": "document.user", "resource": "user"},
@@ -126,15 +124,18 @@ def test_registered_systems_cannot_overlap_source_prefixes_in_the_same_bucket(re
     path.write_text(json.dumps(config), encoding="utf-8")
     assert len(RegistrationRevision.from_file(path).systems) == 2
     first, second = config["systems"].values()
+    jwks = second.pop("actorJwksFile")
     second["documentSources"][0]["bucket"] = first["documentSources"][0]["bucket"]
     path.write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(ValueError):
         RegistrationRevision.from_file(path)
+    second["actorJwksFile"] = jwks
     second["documentSources"][0]["prefix"] = "docs/nested/"
     path.write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(ValueError):
         RegistrationRevision.from_file(path)
     second["documentSources"][0]["prefix"] = "separate/"
+    first["documentSources"].append(first["documentSources"][0] | {"prefix": "docs/nested/"})
     path.write_text(json.dumps(config), encoding="utf-8")
     assert len(RegistrationRevision.from_file(path).systems) == 2
 
