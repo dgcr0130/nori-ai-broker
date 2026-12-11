@@ -9,10 +9,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .json_codec import canonical_json
 
+EMAIL_LOCAL = r"[A-Z0-9.!#$%&'*+/=?^_\x60{|}~-]"
 MASK_RULES = tuple(re.compile(pattern, flags=re.ASCII | re.IGNORECASE) for pattern in (
     r"(?:bearer\s+)[A-Za-z0-9._~+/-]+=*",
     r"""(?:api[_-]?key|password|passwd|secret|token)\s*[:=]\s*["']?[^\s"',;}]+""",
-    r"[A-Z0-9.!#$%&'*+/=?^_\x60{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+",
+    # 이메일이 아닌 연속 문자도 한 번에 소비해 같은 구간의 접미사를 다시 검사하지 않습니다.
+    rf"{EMAIL_LOCAL}+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+|(?P<unmasked>{EMAIL_LOCAL}+)",
     r"(?<!\d)(?:\+82[- .]?)?0?1[016789][- .]?\d{3,4}[- .]?\d{4}(?!\d)",
     r"(?:표시\s*이름|이름|성명|display[_ -]?name)\s*[:=]\s*[^\s,;]+",
     r"(?:AIGW[_-])?SENTINEL[_:-][A-Za-z0-9_@.:-]+",
@@ -79,8 +81,8 @@ def _text(value: object) -> str:
 
 def mask_text(value: str) -> str:
     for rule in MASK_RULES:
-        value = rule.sub("[마스킹]", value)
-    if any(rule.search(value) for rule in MASK_RULES):
+        value = rule.sub(lambda match: match[0] if match.lastgroup == "unmasked" else "[마스킹]", value)
+    if any(match.lastgroup != "unmasked" for rule in MASK_RULES for match in rule.finditer(value)):
         raise ValueError("마스킹 적용을 확인할 수 없습니다")
     return value
 

@@ -3,7 +3,9 @@ import logging
 import os
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager, suppress
+from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 from time import time_ns
@@ -25,7 +27,7 @@ from .auth import AuthRejected, assertion_from, check_body_system, is_job_path, 
 from .conversations import Conversations
 from .contracts import ContractRegistry, configure_contract_logging
 from .db import API_DB_SECONDS, DATABASE_ERRORS, api_system, database_ready, ensure_system_revisions, open_pool, write_audit
-from .events import EventNotifications, stream_events, validate_cursor
+from .events import EventNotifications, fetch_event_batch, stream_events, validate_cursor
 from .evidence import export_evidence, read_audit, read_source
 from .jobs import JobStore
 from .json_codec import decode_base64url, read_json
@@ -37,6 +39,8 @@ LOGGER = logging.getLogger(__name__)
 AUTH_MESSAGE = "인증 또는 요청 범위를 확인할 수 없습니다."
 UNAVAILABLE_MESSAGE = "요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요."
 EVENTS_PATH = re.compile(r"/v1/analyses/[^/]+/events")
+INGRESS_VALIDATION_WORKERS = 4
+INGRESS_SYSTEM_VALIDATIONS = 2
 
 
 def _review_path(route):
@@ -119,6 +123,57 @@ class IngressDatabase:
             task.exception()
 
 
+class IngressValidation:
+    def __init__(self, systems):
+        self.executor = ThreadPoolExecutor(max_workers=INGRESS_VALIDATION_WORKERS)
+        self.available = asyncio.Semaphore(INGRESS_VALIDATION_WORKERS)
+        self.unverified = asyncio.Semaphore(1)
+        self.systems = {system: asyncio.Semaphore(INGRESS_SYSTEM_VALIDATIONS) for system in systems}
+
+    async def run(self, deadline, operation, *args, system=None, **kwargs):
+        if deadline is None:
+            return operation(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        timeout = asyncio.timeout_at(deadline)
+        slot = self.unverified if system is None else self.systems[system]
+        try:
+            async with timeout:
+                await slot.acquire()
+                try:
+                    await self.available.acquire()
+                except BaseException:
+                    slot.release()
+                    raise
+                try:
+                    if loop.time() >= deadline:
+                        raise PoolTimeout
+                    work = partial(operation, *args, **kwargs)
+                    future = loop.run_in_executor(self.executor, copy_context().run, work)
+                except BaseException:
+                    self._release(slot)
+                    raise
+                # 응답 기한이 지나도 실행 중인 검증이 끝날 때까지 자리를 보유합니다.
+                future.add_done_callback(partial(self._release, slot))
+                await asyncio.wait((future,))
+                if loop.time() >= deadline:
+                    raise PoolTimeout
+                return future.result()
+        except TimeoutError:
+            if timeout.expired():
+                raise PoolTimeout from None
+            raise
+
+    def _release(self, slot, future=None):
+        self.available.release()
+        slot.release()
+        if future is not None and not future.cancelled():
+            future.exception()
+
+
+class _IngressHeaderExpired(Exception):
+    pass
+
+
 class IngressAuthentication:
     def __init__(self, app, clock: Callable[[], int], admission_concurrency: int, stream_limit: int):
         self.app = app
@@ -153,35 +208,39 @@ class IngressAuthentication:
         method = scope["method"]
         admission = is_job_path(method, route)
         events = method == "GET" and EVENTS_PATH.fullmatch(route) is not None
+        limited = admission or events
         # 접수 응답이 유실되어도 기한 내 커밋된 결과는 같은 key로 재생합니다.
         database = IngressDatabase(
             receive if events else None,
-            entered + API_DB_SECONDS if admission or events else None,
+            entered + API_DB_SECONDS if limited else None,
             request.app.state.ingress_tasks,
         )
+        validation = request.app.state.ingress_validation
         service = None
         actor = None
         # 본문을 받는 데 사용한 시간만큼 감사와 업무 SQL의 남은 기한도 줄어듭니다.
         body_timeout = asyncio.timeout_at(database.deadline)
         try:
-            service = verify_service(request.headers.getlist("authorization"), request.app.state.registration)
-            async with body_timeout:
-                data = await request.body()
-            malformed = False
-            try:
-                body = read_json(data) if data else None
-            except (ValueError, RecursionError):
-                if not _review_path(route):
-                    raise AuthRejected("ACTOR_ASSERTION_MISSING") from None
-                body, malformed = None, True
-            actor = verify_actor(
-                assertion_from(request.headers.getlist("x-actor-assertion"), body),
-                service,
-                job=admission,
-                clock=self.clock,
+            service = await validation.run(
+                database.deadline, verify_service,
+                request.headers.getlist("authorization"), request.app.state.registration,
             )
-            check_body_system(body, actor.system_id)
+            async with body_timeout:
+                if limited:
+                    # 본문의 결합과 JSON 처리는 수신 루프 밖의 같은 검증 경계에서 수행합니다.
+                    chunks = [chunk async for chunk in request.stream() if chunk]
+                else:
+                    chunks = [await request.body()]
+            actor, body, body_size, malformed, mismatch = await validation.run(
+                database.deadline, self._verify_body, chunks, request.headers.getlist("x-actor-assertion"),
+                service, route, admission, system=service.system_id,
+            )
+            if mismatch is not None:
+                raise AuthRejected(mismatch)
         except ClientDisconnect:
+            return
+        except PoolTimeout:
+            await _database_unavailable(request_id)(scope, receive, send)
             return
         except TimeoutError:
             if not body_timeout.expired():
@@ -217,7 +276,6 @@ class IngressAuthentication:
 
         system = actor.system_id
         slots, limit = (self.admissions, self.admission_concurrency) if admission else (self.streams, self.stream_limit)
-        limited = admission or events
         if limited and slots[system] >= limit:
             await _response(ApiProblem(503, {"error": "QUEUE_FULL"}, 1))(scope, receive, send)
             return
@@ -225,6 +283,15 @@ class IngressAuthentication:
         if limited:
             slots[system] += 1
         token = api_system.set(system)
+        header_timeout = asyncio.timeout_at(database.deadline)
+
+        async def send_before_deadline(message):
+            if message["type"] == "http.response.start":
+                if loop.time() >= database.deadline:
+                    raise _IngressHeaderExpired
+                header_timeout.reschedule(None)
+            await send(message)
+
         try:
             try:
                 await database.run(write_audit, pool, "API_REQUEST", request_id, system=system, subject=actor.subject)
@@ -235,17 +302,40 @@ class IngressAuthentication:
             request.state.request_id = request_id
             request.state.actor = actor
             request.state.body = body
-            request.state.body_size = len(data)
+            request.state.body_size = body_size
             request.state.body_malformed = malformed
             request.state.route = route
             request.state.ingress_db = database
-            await self.app(scope, receive, send)
+            async with header_timeout:
+                await self.app(scope, receive, send_before_deadline if limited else send)
+        except TimeoutError:
+            if not header_timeout.expired():
+                raise
+            await _database_unavailable(request_id)(scope, receive, send)
+        except _IngressHeaderExpired:
+            await _database_unavailable(request_id)(scope, receive, send)
         except ClientDisconnect:
             return
         finally:
             api_system.reset(token)
             if limited:
                 slots[system] -= 1
+
+    def _verify_body(self, chunks, assertion_headers, service, route, admission):
+        data = b"".join(chunks)
+        malformed = False
+        try:
+            body = read_json(data) if data else None
+        except (ValueError, RecursionError):
+            if not _review_path(route):
+                raise AuthRejected("ACTOR_ASSERTION_MISSING") from None
+            body, malformed = None, True
+        actor = verify_actor(assertion_from(assertion_headers, body), service, job=admission, clock=self.clock)
+        try:
+            check_body_system(body, actor.system_id)
+        except AuthRejected as mismatch:
+            return actor, body, len(data), malformed, mismatch.reason
+        return actor, body, len(data), malformed, None
 
     async def _audit_unverified(self, *args, **kwargs):
         if self.unverified_audit.locked():
@@ -303,6 +393,7 @@ def create_app(
             app.state.ingress_tasks = set()
             pool.limit_api_connections(trusted)
             app.state.registration = registration.restricted(trusted)
+            app.state.ingress_validation = IngressValidation(trusted)
             contracts = ContractRegistry(app.state.registration)
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as host_http:
                 first_started = asyncio.get_running_loop().time()
@@ -326,10 +417,15 @@ def create_app(
                         with suppress(asyncio.CancelledError):
                             await refresh
         finally:
-            pending = getattr(app.state, "ingress_tasks", ())
-            if pending:
-                await asyncio.gather(*tuple(pending), return_exceptions=True)
-            await pool.close()
+            try:
+                pending = getattr(app.state, "ingress_tasks", ())
+                if pending:
+                    await asyncio.gather(*tuple(pending), return_exceptions=True)
+                await pool.close()
+            finally:
+                validation = getattr(app.state, "ingress_validation", None)
+                if validation is not None:
+                    await asyncio.to_thread(validation.executor.shutdown)
 
     app = FastAPI(
         lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
@@ -379,13 +475,13 @@ def create_app(
         if len(keys) > 1:
             raise invalid_input()
         actor = request.state.actor
-        data = admission_input(
-            request.state.route, request.state.body, actor.system_id,
+        database = request.state.ingress_db
+        data = await app.state.ingress_validation.run(
+            database.deadline, admission_input, request.state.route, request.state.body, actor.system_id,
             request.path_params.get("conversation_id"), keys[0] if keys else None,
+            system=actor.system_id,
         )
-        return await request.state.ingress_db.run(
-            app.state.jobs.admit_job, actor, data, app.state.registration, request.state.request_id,
-        )
+        return await database.run(app.state.jobs.admit_job, actor, data, app.state.registration, request.state.request_id)
 
     @app.get("/v1/analyses/{job_id}")
     async def read_job(request: Request, job_id: str):
@@ -414,11 +510,22 @@ def create_app(
         actor = request.state.actor
         job = identifier(job_id)
         ids = request.headers.getlist("last-event-id")
-        cursor = await request.state.ingress_db.run(validate_cursor, app.state.pool, actor, job, ids)
-        if clock() >= actor.expires_ns:
+        database = request.state.ingress_db
+        cursor = await database.run(validate_cursor, app.state.pool, actor, job, ids)
+        if await app.state.ingress_validation.run(database.deadline, clock, system=actor.system_id) >= actor.expires_ns:
             raise ApiProblem(404)
+
+        async def poll(cursor: int) -> list[dict]:
+            # 연결 종료는 StreamingResponse가 감시하고 DB 정리는 별도 태스크에서 마칩니다.
+            database = IngressDatabase(
+                receive=None,
+                deadline=asyncio.get_running_loop().time() + API_DB_SECONDS,
+                pending=app.state.ingress_tasks,
+            )
+            return await database.run(fetch_event_batch, app.state.pool, actor, job, cursor)
+
         body = stream_events(
-            app.state.pool, app.state.notifications, actor, job, cursor, clock=clock, heartbeat=heartbeat
+            poll, app.state.notifications, actor, job, cursor, clock=clock, heartbeat=heartbeat
         )
         return EventStreamResponse(body)
 

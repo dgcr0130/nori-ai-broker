@@ -189,35 +189,105 @@ def test_model_slot_goes_to_other_system_with_older_turn(
             api.run(give_b_a_previous_turn())
         a1 = submit(api, a)["jobId"]
         approval = first_approval(api)
+        a2 = submit(api, a)["jobId"]
+        b1 = submit(api, b)["jobId"]
+        order = [b1, a2]
+        if systems == 3:
+            c1 = submit(api, c)["jobId"]
+            order.insert(0, c1)
+
+        dispatch_budget = 3
+        model_timeout = config["profiles"]["a-classification"]["timeout_seconds"]
+        first_key = ("gpu-a", str(approval.call_id), approval.attempt)
+        db = database.admin
         receiver.execute_gate.clear()
-        started = monotonic()
+        model_deadline = monotonic() + model_timeout
         pending = threads.submit(egress_request, egress, approval)
         try:
-            eventually(receiver.running.is_set)
-            a2 = submit(api, a)["jobId"]
-            b1 = submit(api, b)["jobId"]
-            order = [b1, a2]
-            if systems == 3:
-                c1 = submit(api, c)["jobId"]
-                order.insert(0, c1)
-            assert len(receiver.accepted) == 1
-            for job in order:
-                assert api.run(reserve_job_call(store, job)) == "WAITING"
-            before_release = monotonic()
-            assert before_release - started < config["profiles"]["a-classification"]["timeout_seconds"]
+            eventually(receiver.running.is_set, seconds=min(4, model_deadline - monotonic()))
+            assert api.run(claim_job(store, uuid4())) is None
+            calls = {row["job_id"]: row for row in db.execute("""
+                SELECT c.job_id, c.call_id, c.state, r.slot,
+                       c.deadline > statement_timestamp() AND j.starts_by > statement_timestamp() AS eligible
+                FROM broker.model_call c
+                JOIN broker.job j ON j.id = c.job_id
+                JOIN broker.reservation r ON r.job_id = j.id AND r.released_at IS NULL
+                WHERE c.job_id = ANY(%s)
+            """, (order,)).fetchall()}
+            assert {job: (row["state"], row["slot"], row["eligible"]) for job, row in calls.items()} == {
+                job: ("PENDING", "WAITING", True) for job in order
+            }
+            with receiver.lock:
+                assert [entry["key"] for entry in receiver.accepted] == [first_key]
+                assert receiver.active == {"gpu-a": 1}
+                received_a1 = receiver.accepted[0]["received_monotonic"]
         finally:
+            released = monotonic()
             receiver.execute_gate.set()
-            assert pending.result(timeout=8).status_code == 204
-        assert call_record(database.admin, approval)["released_at"] is not None
+        assert received_a1 <= released < model_deadline
+        assert pending.result(timeout=8).status_code == 204
+        assert call_record(db, approval)["released_at"] is not None
         assert api.client.post(f"/v1/analyses/{a1}/cancel", headers=a.headers()).status_code == 204
 
+        # 자리가 비어도 순번이 뒤인 호출은 모델을 예약할 수 없어야 합니다.
         assert api.run(reserve_job_call(store, a2)) == "WAITING"
         if systems == 3:
             assert api.run(reserve_job_call(store, b1)) == "WAITING"
-        for index, job in enumerate(order, start=1):
-            assert api.run(run_job(store, egress))["id"] == job
-            assert monotonic() - before_release <= 3 * index
-            assert receiver.accepted[index] == b_sent(receiver, job, database)[0]
+
+        first_send_deadline = released + dispatch_budget
+        dispatched = [asyncio.run_coroutine_threadsafe(run_job(store, egress), api.loop)]
+        try:
+            eventually(lambda: len(receiver.accepted) > 1 or dispatched[0].done(),
+                       seconds=max(0, first_send_deadline - monotonic()))
+            assert len(receiver.accepted) > 1
+            first_receipt = receiver.accepted[1]
+            assert first_receipt["key"][1] == str(calls[order[0]]["call_id"])
+            assert released <= first_receipt["received_monotonic"] <= first_send_deadline
+
+            if systems == 3:
+                c_release = None
+
+                def c_returned_capacity():
+                    nonlocal c_release
+                    sample_started = monotonic()
+                    row = db.execute("""
+                        SELECT state, released_at, clock_timestamp() AS observed_at
+                        FROM broker.model_call WHERE call_id = %s AND attempt = %s
+                    """, first_receipt["key"][1:]).fetchone()
+                    if row["state"] != "COMPLETED" or row["released_at"] is None:
+                        return False
+                    # DB 왕복을 B의 허용 지연에 더하지 않도록 반환 시각의 하한을 사용합니다.
+                    c_release = row["released_at"], sample_started - (
+                        row["observed_at"] - row["released_at"]
+                    ).total_seconds()
+                    return True
+
+                c_timeout = config["profiles"]["b-classification"]["timeout_seconds"]
+                eventually(c_returned_capacity, seconds=c_timeout)
+                c_released_at, c_release_monotonic = c_release
+                b_send_deadline = c_release_monotonic + dispatch_budget
+                dispatched.append(asyncio.run_coroutine_threadsafe(run_job(store, egress), api.loop))
+        finally:
+            dispatched_jobs = [future.result(timeout=8) for future in dispatched]
+        assert [job["id"] for job in dispatched_jobs] == order[:-1]
+
+        if systems == 3:
+            b_receipt = receiver.accepted[2]
+            assert b_receipt["key"][1] == str(calls[b1]["call_id"])
+            b_call = db.execute("""
+                SELECT consumed_at FROM broker.model_call WHERE call_id = %s AND attempt = %s
+            """, b_receipt["key"][1:]).fetchone()
+            assert c_released_at <= b_call["consumed_at"]
+            b_received_at = b_receipt["received_monotonic"]
+            assert b_received_at <= b_send_deadline, (
+                f"C 정원 반환 후 B 최초 수신 {b_received_at - c_release_monotonic:.3f}초, "
+                f"허용 {dispatch_budget}초"
+            )
+
+        assert api.run(run_job(store, egress))["id"] == a2
+        assert [entry["key"][1] for entry in receiver.accepted] == [
+            first_key[1], *(str(calls[job]["call_id"]) for job in order),
+        ]
         assert receiver.high_water == {"gpu-a": 1}
 
 

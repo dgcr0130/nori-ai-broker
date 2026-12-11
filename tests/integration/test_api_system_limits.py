@@ -4,13 +4,16 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from threading import Event
-from time import monotonic, sleep
+from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 from psycopg import sql
+from psycopg_pool import PoolTimeout
+from starlette.responses import StreamingResponse
 
 from nori_ai_broker import api
-from nori_ai_broker.db import BrokerConnection
+from nori_ai_broker.db import API_SYSTEM_CONNECTIONS, BrokerConnection
 from nori_ai_broker.registration import RegistrationRevision
 
 from test_admission_sse import (
@@ -69,6 +72,174 @@ def block_audit_for(db, system, *, event="API_REQUEST"):
     finally:
         db.execute("DROP TRIGGER test_block_api_audit ON broker.audit_event")
         db.execute("DROP FUNCTION broker.test_block_api_audit()")
+
+
+@pytest.fixture
+def ingress_without_postgres(registration, monkeypatch):
+    monkeypatch.setenv("NORI_BROKER_PRE_MODEL", "false")
+    app = api.create_app(admission_concurrency=8, stream_limit=64, registration=registration, cursor_key=b"t" * 32)
+    app.state.pool = object()
+    app.state.registration = registration
+    app.state.ingress_tasks = set()
+    app.state.ingress_validation = api.IngressValidation(registration.systems)
+    app.state.notifications = api.EventNotifications()
+    audits, admissions, cursors = [], [], []
+
+    async def write_audit(_pool, event, _request_id, *, system, **_):
+        audits.append((event, system))
+
+    async def admit_job(actor, data, *_):
+        admissions.append((actor.system_id, data.masked_question))
+        return {"status": "QUEUED"}
+
+    async def validate_cursor(_pool, actor, *_):
+        cursors.append(actor.system_id)
+        return 0
+
+    app.state.jobs = SimpleNamespace(admit_job=admit_job)
+    monkeypatch.setattr(api, "write_audit", write_audit)
+    monkeypatch.setattr(api, "validate_cursor", validate_cursor)
+    try:
+        yield SimpleNamespace(app=app), audits, admissions, cursors
+    finally:
+        app.state.ingress_validation.executor.shutdown()
+
+
+def assert_deadline_response(sent, times):
+    assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
+    assert sent[0]["status"] == 503
+    assert dict(sent[0]["headers"])[b"retry-after"] == b"1"
+    response = json.loads(sent[1]["body"])
+    assert response.keys() == {"message", "requestId"}
+    assert response["message"] == api.UNAVAILABLE_MESSAGE and response["requestId"]
+    # 운영 기한 3초를 유지하고 기존 ASGI 타이머 관측 여유만 사용합니다.
+    assert 2.95 <= times["headers"] - times["entry"] <= RESPONSE_DEADLINE
+
+
+@pytest.mark.parametrize("stage", ["verify_service", "read_json", "verify_actor", "admission_input"])
+def test_sync_validation_reaches_asgi_deadline_before_work_finishes(
+    stage, ingress_without_postgres, signers, monkeypatch,
+):
+    broker, audits, admissions, _ = ingress_without_postgres
+    signer = signers[0]
+    path = "/v1/query"
+    times = observe_asgi_response(monkeypatch, "POST", path)
+    started, release, finished = Event(), Event(), Event()
+    operation = getattr(api, stage)
+    slow_service = stage == "verify_service"
+
+    def slow_operation(*args, **kwargs):
+        started.set()
+        release.wait(4 if slow_service else 1)
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(api, stage, slow_operation)
+    try:
+        sent, body_finished = asyncio.run(request_with_delayed_body(
+            broker, "POST", path, signer.headers(job=True), json.dumps({"query": QUESTION}).encode(), 2.85,
+        ))
+        assert_deadline_response(sent, times)
+        assert started.is_set() and not finished.is_set()
+        if slow_service:
+            assert body_finished is None
+        else:
+            assert 2.8 <= body_finished - times["entry"] < 3
+    finally:
+        release.set()
+    assert finished.wait(1)
+    assert not admissions
+    assert audits == ([("API_REQUEST", signer.system)] if stage == "admission_input" else [])
+
+
+@pytest.mark.parametrize("spec_version", ["2.0", "2.4"])
+def test_sse_handshake_deadline_sends_one_response_before_stream_headers(
+    spec_version, ingress_without_postgres, signers, monkeypatch,
+):
+    broker, audits, _, cursors = ingress_without_postgres
+    signer = signers[0]
+    path = "/v1/analyses/00000000-0000-0000-0000-000000000001/events"
+    times = observe_asgi_response(monkeypatch, "GET", path)
+    stream_response = StreamingResponse.stream_response
+    entered = False
+
+    async def delay_headers(self, send):
+        nonlocal entered
+        entered = True
+        await asyncio.sleep(0.4)
+        await stream_response(self, send)
+
+    async def call(scope, receive, send):
+        scope["asgi"]["spec_version"] = spec_version
+        await broker.app(scope, receive, send)
+
+    monkeypatch.setattr(StreamingResponse, "stream_response", delay_headers)
+    sent, body_finished = asyncio.run(request_with_delayed_body(
+        SimpleNamespace(app=call), "GET", path, signer.headers(), b"{}", 2.85,
+    ))
+    assert_deadline_response(sent, times)
+    assert entered and body_finished is not None
+    assert audits == [("API_REQUEST", signer.system)]
+    assert cursors == [signer.system]
+    assert not broker.app.state.ingress_tasks
+
+
+def test_admission_masks_adjacent_emails_after_long_plain_text(ingress_without_postgres, signers, monkeypatch):
+    broker, audits, admissions, _ = ingress_without_postgres
+    signer = signers[0]
+    path = "/v1/query"
+    times = observe_asgi_response(monkeypatch, "POST", path)
+    plain_text = "a" * 30_000
+    sent, body_finished = asyncio.run(request_with_delayed_body(
+        broker, "POST", path, signer.headers(job=True),
+        json.dumps({"query": f"{plain_text} a@b.c+d@e.f"}).encode(), 2.5,
+    ))
+    assert body_finished is not None
+    assert sent[0]["status"] == 202
+    assert times["headers"] - times["entry"] <= RESPONSE_DEADLINE
+    assert audits == [("API_REQUEST", signer.system)]
+    assert admissions == [(signer.system, plain_text + " [마스킹][마스킹]")]
+
+
+def test_running_validation_keeps_its_system_slots_after_request_timeout():
+    validation = api.IngressValidation(("system-a", "system-b"))
+    started, release = Event(), Event()
+    calls = []
+
+    def wait_for_release(call):
+        calls.append(call)
+        if len(calls) == 2:
+            started.set()
+        release.wait(2)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        running = [asyncio.create_task(validation.run(
+            loop.time() + 0.5, wait_for_release, call, system="system-a",
+        )) for call in range(2)]
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            for request in running:
+                with pytest.raises(PoolTimeout):
+                    await request
+            with pytest.raises(PoolTimeout):
+                await validation.run(loop.time() + 0.05, wait_for_release, "excess", system="system-a")
+            assert sorted(calls) == [0, 1]
+            end = loop.time() + 0.5
+            assert await validation.run(end, str, "service") == "service"
+            assert await validation.run(end, str, "system-b", system="system-b") == "system-b"
+        finally:
+            release.set()
+            await asyncio.gather(*running, return_exceptions=True)
+        assert await validation.run(loop.time() + 0.5, str, "system-a", system="system-a") == "system-a"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        validation.executor.shutdown()
 
 
 @pytest.mark.parametrize("limit", [8, 2])
@@ -185,7 +356,7 @@ def test_stream_database_budget_covers_open_polls_and_new_cursors(
     initial = 6
     waiting = 64 - initial
     execute = BrokerConnection.execute
-    verify = api.verify_actor
+    audit = api.write_audit
 
     async def block_a_events(self, query, params=None, **kwargs):
         if block_events.is_set() and isinstance(query, str) and a.system in (params or ()):
@@ -193,17 +364,16 @@ def test_stream_database_budget_covers_open_polls_and_new_cursors(
                 await execute(self, "SELECT pg_advisory_xact_lock(%s)", (EVENTS_LOCK,))
         return await execute(self, query, params, **kwargs)
 
-    def observe_actor(assertion, service, **kwargs):
+    async def observe_admitted_handshake(pool, event, request_id, *, system, **kwargs):
         nonlocal handshake_count
-        actor = verify(assertion, service, **kwargs)
-        if block_events.is_set() and actor.system_id == a.system:
+        if block_events.is_set() and system == a.system:
             handshake_count += 1
             if handshake_count == waiting:
                 handshakes_entered.set()
-        return actor
+        await audit(pool, event, request_id, system=system, **kwargs)
 
     monkeypatch.setattr(BrokerConnection, "execute", block_a_events)
-    monkeypatch.setattr(api, "verify_actor", observe_actor)
+    monkeypatch.setattr(api, "write_audit", observe_admitted_handshake)
     with launch() as broker, ThreadPoolExecutor(max_workers=waiting + 1) as workers, ExitStack() as streams:
         a_path = job_path(submit(broker, a, "stream-poll-a").json()) + "/events"
         b_path = job_path(submit(broker, b, "stream-poll-b").json()) + "/events"
@@ -238,16 +408,16 @@ def test_stream_database_budget_covers_open_polls_and_new_cursors(
 
 def test_expired_authentication_takes_precedence_over_full_stream_slots(launch, signers, database, monkeypatch):
     a = signers[0]
-    auth_finished = None
+    auth_started = Event()
+    auth_finished = Event()
+    release_auth = Event()
     verify_actor = api.verify_actor
 
     def verify_across_deadline(*args, **kwargs):
-        nonlocal auth_finished
         actor = verify_actor(*args, **kwargs)
-        loop = asyncio.get_running_loop()
-        # 정상 본문을 받은 뒤 동기 인증에서 입구 기준 기한을 넘깁니다.
-        sleep(max(0, times["entry"] + 3.005 - loop.time()))
-        auth_finished = loop.time()
+        auth_started.set()
+        release_auth.wait(1)
+        auth_finished.set()
         return actor
 
     with launch(stream_limit=1) as broker:
@@ -260,14 +430,16 @@ def test_expired_authentication_takes_precedence_over_full_stream_slots(launch, 
 
             times = observe_asgi_response(monkeypatch, "GET", path)
             monkeypatch.setattr(api, "verify_actor", verify_across_deadline)
-            sent, body_finished = broker.run(
-                request_with_delayed_body(broker, "GET", path, a.headers(), b"{}", 2.9)
-            )
-
-            assert body_finished is not None
-            assert 2.85 <= body_finished - times["entry"] < 3
-            assert auth_finished is not None and auth_finished - times["entry"] >= 3
-            assert times["headers"] - times["entry"] <= RESPONSE_DEADLINE
+            try:
+                sent, body_finished = broker.run(
+                    request_with_delayed_body(broker, "GET", path, a.headers(), b"{}", 2.9)
+                )
+                assert body_finished is not None and 2.85 <= body_finished - times["entry"] < 3
+                assert auth_started.is_set() and not auth_finished.is_set()
+                assert 2.95 <= times["headers"] - times["entry"] <= RESPONSE_DEADLINE
+            finally:
+                release_auth.set()
+            assert auth_finished.wait(1)
             assert sent[0]["status"] == 503
             assert dict(sent[0]["headers"])[b"retry-after"] == b"1"
             response = json.loads(sent[1]["body"])
@@ -392,19 +564,26 @@ def test_open_stream_poll_times_out_then_reconnects_from_cursor(
     a = signers[0]
     db = database.admin
     block_poll = Event()
+    cleaning = Event()
+    release_cleanup = asyncio.Event()
     execute = BrokerConnection.execute
+    blocked_connection = None
 
     async def locked_poll(self, query, params=None, **kwargs):
+        nonlocal blocked_connection
         if block_poll.is_set() and isinstance(query, str) and "SELECT j.terminal_at, e.id" in query:
+            blocked_connection = self
             await execute(self, "SELECT pg_advisory_xact_lock(%s)", (EVENTS_LOCK,))
         return await execute(self, query, params, **kwargs)
 
     monkeypatch.setattr(BrokerConnection, "execute", locked_poll)
     with launch(heartbeat=0.1, stream_limit=1) as broker:
-        path = job_path(submit(broker, a, "poll-timeout").json()) + "/events"
+        job = job_path(submit(broker, a, "poll-timeout").json())
+        path = job + "/events"
         times = observe_asgi_response(monkeypatch, "GET", path)
         pool = broker.app.state.pool
         connection = pool.connection
+        putconn = pool.putconn
         poll_started = None
 
         @asynccontextmanager
@@ -415,22 +594,44 @@ def test_open_stream_poll_times_out_then_reconnects_from_cursor(
             async with connection(*args, **kwargs) as db_connection:
                 yield db_connection
 
+        async def delay_poll_return(db_connection):
+            if db_connection is blocked_connection:
+                cleaning.set()
+                await release_cleanup.wait()
+            await putconn(db_connection)
+
+        async def database_usage():
+            stats = pool.get_stats()
+            return (
+                len(broker.app.state.ingress_tasks),
+                stats["pool_size"] - stats["pool_available"],
+                pool._api_connections[a.system]._value,
+            )
+
         monkeypatch.setattr(pool, "connection", timed_connection)
+        monkeypatch.setattr(pool, "putconn", delay_poll_return)
         with open_events(broker, path, a) as lines:
             assert next(lines) == ":connected"
             assert times["headers"] - times["entry"] <= RESPONSE_DEADLINE
             cursor = next(record_frames(lines))["id"]
             with advisory_lock(db, EVENTS_LOCK):
                 block_poll.set()
-                eventually(lambda: blocked_requests(monitor, "%pg_advisory_xact_lock%") == 1)
-                assert not list(record_frames(lines))
-                # 이미 열린 스트림의 poll은 마지막 ASGI 프레임을 보낼 때 끝납니다.
-                elapsed = times["end"] - poll_started
-                assert elapsed <= RESPONSE_DEADLINE
-                assert blocked_requests(monitor, "%pg_advisory_xact_lock%") == 0
-                block_poll.clear()
+                try:
+                    eventually(lambda: blocked_requests(monitor, "%pg_advisory_xact_lock%") == 1)
+                    assert not list(record_frames(lines))
+                    # 실제 풀 반환을 지연시켜도 마지막 ASGI 프레임은 기한 안에 전송되어야 합니다.
+                    assert times["end"] - poll_started <= RESPONSE_DEADLINE
+                    assert cleaning.wait(2)
+                    assert broker.run(database_usage()) == (1, 1, API_SYSTEM_CONNECTIONS - 1)
+                finally:
+                    block_poll.clear()
+                    broker.loop.call_soon_threadsafe(release_cleanup.set)
+                eventually(lambda: blocked_requests(monitor, "%pg_advisory_xact_lock%") == 0)
+                eventually(lambda: broker.run(database_usage()) == (0, 0, API_SYSTEM_CONNECTIONS))
+        assert broker.client.post(job + "/cancel", headers=a.headers()).status_code == 204
         with open_events(broker, path, a, last_id=cursor) as lines:
             assert next(lines) == ":connected"
+            assert [frame["event"] for frame in record_frames(lines)] == ["job.cancelled"]
 
 
 def test_admission_deadline_does_not_wait_for_cancelled_db_cleanup(launch, signers, monkeypatch):

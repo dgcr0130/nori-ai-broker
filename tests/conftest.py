@@ -420,7 +420,8 @@ class ModelReceiver:
                     receiver.last[(group, generation)] = now
                     entry = {
                         "key": key, "endpoint": endpoint, "generation": generation, "connection": conn,
-                        "received_at": now.isoformat(), "data": data, "raw": raw, "path": self.path,
+                        "received_at": now.isoformat(), "received_monotonic": monotonic(),
+                        "data": data, "raw": raw, "path": self.path,
                     }
                     receiver.accepted.append(entry)
                     receiver.active[group] = receiver.active.get(group, 0) + 1

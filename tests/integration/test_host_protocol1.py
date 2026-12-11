@@ -8,7 +8,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic, time
+from time import time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -255,8 +255,14 @@ def test_protocol1_cancellation_releases_only_local_place_and_other_host_stays_r
 def test_host_delay_and_refusal_keep_other_system_running(
     mode, launch, registration_files, receiver, signers, database, egress, monkeypatch,
 ):
+    from concurrent.futures import wait
+    from time import perf_counter
+
     from conftest import classification, explicit, need
     from nori_ai_broker.host import Protocol1Client
+    from nori_ai_broker.model_gateway import EgressClient, http_client
+    from nori_ai_broker.worker import resume_job
+    from nori_ai_broker.workflow import build_graph
     from test_model_routing import run_job
     from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, runtime, submit as submit_query, typed_host
 
@@ -267,25 +273,32 @@ def test_host_delay_and_refusal_keep_other_system_running(
     )
     exchange = Protocol1Client._exchange
     connecting = Event()
-    elapsed = []
+    a_prepared = Event()
+    delayed_query_seen = Event()
+    exchanges = {a.system: [], b.system: []}
+    b_query_receipts = []
     connect_budgets = []
+    a_received_at = a_deadline_at = None
 
-    async def measure_connection(self, identity, *args):
-        if identity.system_id != a.system:
-            return await exchange(self, identity, *args)
-        started = monotonic()
-        connecting.set()
+    async def measure_exchange(self, identity, *args):
+        started = perf_counter()
+        if identity.system_id == a.system:
+            connecting.set()
+        status = None
         try:
-            return await exchange(self, identity, *args)
+            response = await exchange(self, identity, *args)
+            status = response[0]
+            return response
         finally:
-            elapsed.append(monotonic() - started)
+            exchanges[identity.system_id].append((started, perf_counter(), status))
 
-    if mode == "refused":
-        monkeypatch.setattr(Protocol1Client, "_exchange", measure_connection)
+    def healthy_response(args):
+        b_query_receipts.append(perf_counter())
+        return "SUCCESS", [result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META
+
+    monkeypatch.setattr(Protocol1Client, "_exchange", measure_exchange)
     with run_host() as first, run_host() as second, socket.socket() as closed_port:
-        typed_host(second, {"tc.eqp.getConnectionState": lambda args: (
-            "SUCCESS", [result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META,
-        )})
+        typed_host(second, {"tc.eqp.getConnectionState": healthy_response})
         hosted(registration_files, a, first, "tc")
         registration = hosted(registration_files, b, second, "tc")
         if mode == "refused":
@@ -307,6 +320,20 @@ def test_host_delay_and_refusal_keep_other_system_running(
         else:
             first.response_status = 503
             first.complete.clear()
+            reply = first.reply
+
+            def delay_query_response(path, body):
+                nonlocal a_received_at, a_deadline_at
+                if path == "/internal/ai/v1/query":
+                    a_received_at = perf_counter()
+                    remaining = (datetime.fromisoformat(body["deadline"]) - datetime.now(UTC)).total_seconds()
+                    a_deadline_at = a_received_at + remaining
+                    delayed_query_seen.set()
+                    # 모의 호스트가 제품 조회 기한보다 먼저 연결을 끊지 않도록 정리용 상한을 따로 둡니다.
+                    assert first.complete.wait(15), "A 호스트의 응답 해제 신호가 도착하지 않았습니다"
+                return reply(path, body)
+
+            first.reply = delay_query_response
 
         with launch(revision=registration, phase_one_admission=False) as api:
             config = runtime(receiver, registration)
@@ -314,38 +341,77 @@ def test_host_delay_and_refusal_keep_other_system_running(
             assert api.run(activate_workflow(receiver, registration, config=config))
             store = api.app.state.jobs
             permissions = ["EQP_READ"]
+            if mode == "delayed":
+                query_host = Protocol1Client.query
+
+                async def observe_a_preparation(self, identity, *args, **kwargs):
+                    if identity.system_id == a.system:
+                        a_prepared.set()
+                    return await query_host(self, identity, *args, **kwargs)
+
+                monkeypatch.setattr(Protocol1Client, "query", observe_a_preparation)
+
+            async def run_b(job_id):
+                async with http_client() as client:
+                    graph = build_graph(store, EgressClient(egress.url, egress.credential, client))
+                    claimed = await claim_job(store, uuid4())
+                    claimed_at = perf_counter()
+                    assert claimed is not None and str(claimed["id"]) == job_id
+                    await resume_job(store, graph, claimed)
+                    return claimed_at, perf_counter()
+
             a_job = submit_query(api, a, {"query": question}, permissions)["jobId"]
             processing_a = asyncio.run_coroutine_threadsafe(run_job(store, egress), api.loop)
+            processing_b = None
             try:
                 if mode == "delayed":
-                    assert first.received.wait(4)
+                    assert a_prepared.wait(4), "A 작업이 조회 준비를 마치지 못했습니다"
+                    assert delayed_query_seen.wait(4), "A 호스트가 실제 조회 요청을 받지 못했습니다"
+                    assert 0 < a_deadline_at - a_received_at <= 10
                 else:
                     assert connecting.wait(4)
+                b_submit_started_at = perf_counter()
                 b_job = submit_query(api, b, {"query": question}, permissions)["jobId"]
-                assert str(api.run(run_job(store, egress))["id"]) == b_job
-                assert database.admin.execute(
-                    "SELECT status FROM broker.job WHERE id = %s", (b_job,),
-                ).fetchone() == {"status": "SUCCEEDED"}
-                assert len(second.calls) == 1 and second.calls[0]["jobId"] == b_job
+                b_admitted_at = perf_counter()
+                processing_b = asyncio.run_coroutine_threadsafe(run_b(b_job), api.loop)
+                b_wait = max(0, a_deadline_at - perf_counter()) if mode == "delayed" else 8
+                b_claimed_at, b_completed_at = processing_b.result(timeout=b_wait)
                 if mode == "delayed":
-                    assert not processing_a.done()
-                    assert database.admin.execute(
-                        "SELECT status FROM broker.job WHERE id = %s", (a_job,),
-                    ).fetchone() == {"status": "RUNNING"}
+                    assert not processing_a.done() and not exchanges[a.system]
             finally:
+                a_released_at = perf_counter()
                 first.complete.set()
-                assert str(processing_a.result(timeout=8)["id"]) == a_job
+                _, pending = wait([future for future in (processing_a, processing_b) if future is not None], timeout=8)
+                for future in pending:
+                    future.cancel()
+                assert not pending, "조회 해제 후 작업을 회수하지 못했습니다"
+            assert str(processing_a.result()["id"]) == a_job
+            assert database.admin.execute(
+                "SELECT status FROM broker.job WHERE id = %s", (b_job,),
+            ).fetchone() == {"status": "SUCCEEDED"}
+            assert len(second.calls) == 1 and second.calls[0]["jobId"] == b_job
             a_view = api.client.get(
                 f"/v1/analyses/{a_job}", headers=current_headers(a, "reader", permissions),
             ).json()
             assert a_view["result"]["status"] == "SOURCE_UNAVAILABLE"
+            [(a_exchange_started, a_exchange_ended, a_http_status)] = exchanges[a.system]
             if mode == "refused":
                 assert len(connect_budgets) == 1 and 0 < connect_budgets[0] <= 2
-                assert len(elapsed) == 1 and elapsed[0] <= 2.2
+                assert a_exchange_ended - a_exchange_started <= 2.2
                 assert not first.calls
                 assert [row["purpose"] for row in first.decisions] == ["QUERY_SEND"]
             else:
+                [b_received_at] = b_query_receipts
+                [(b_exchange_started, b_exchange_ended, b_http_status)] = exchanges[b.system]
+                assert a_exchange_started <= a_received_at < b_submit_started_at <= b_admitted_at <= b_claimed_at
+                assert b_claimed_at <= b_exchange_started <= b_received_at < b_exchange_ended
+                assert b_exchange_ended <= b_completed_at <= a_released_at < a_exchange_ended < a_deadline_at
+                assert (a_http_status, b_http_status) == (503, 200)
                 assert len(first.calls) == 1 and first.calls[0]["jobId"] == a_job
+                a_query = database.admin.execute(
+                    "SELECT state, result->>'status' AS status FROM broker.host_query WHERE job_id = %s", (a_job,),
+                ).fetchone()
+                assert a_query == {"state": "COMPLETED", "status": "SOURCE_UNAVAILABLE"}
 
 
 def test_protocol1_validates_busy_response_and_projects_only_current_siblings(launch, registration_files, receiver, signers):
