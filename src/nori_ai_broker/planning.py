@@ -487,7 +487,12 @@ def build_requirements(result, question, registration, references, blocked_types
         if extra:
             raise ContractError("원문에 없는 산출물입니다")
         omitted = [name for name in required if name not in need.outputs]
-        item = {"id": stable, "index": index, "intent": need.intent, "span": need.span.model_dump(), "outputs": need.outputs,
+        requested = need.span.model_dump()
+        if spec is not None and id(spec) in used and sum(entry["clause"] == spec["clause"] for entry in expected) == 1:
+            # 요구 구간은 행위와 산출물이 든 원문 구절 전체입니다. 구절의 원문 요구가 하나뿐이면 그 구절까지 넓혀
+            # 모델이 행위 단어만 돌려줘도 문서 검색어에서 주제가 빠지지 않게 합니다.
+            requested = _span(min(need.span.start, spec["clause"][0]), max(need.span.end, spec["clause"][1]))
+        item = {"id": stable, "index": index, "intent": need.intent, "span": requested, "outputs": need.outputs,
                 "dependsOn": need.dependsOn, "resumeNeedId": need.resumeNeedId, "missingOutputs": omitted,
                 "operation": need.operation.kind if need.operation else None, "inputs": []}
         requirements.append(item)

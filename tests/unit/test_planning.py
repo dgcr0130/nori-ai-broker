@@ -211,3 +211,16 @@ def test_registered_status_condition_binds_only_the_requested_producer():
     assert planned["requirements"][1]["conditions"] == [
         {"producerNeed": 0, "output": "connectionState", "selector": "ONLY", "offsetSpan": None, "equals": "ONLINE"},
     ]
+
+
+def test_single_need_clause_widens_the_requested_span_to_the_whole_clause():
+    question = "알람 이력 화면 사용법을 알려 주세요."
+    raw = classification(need(question, "howTo", ["guidance"], text="사용법을", action="HOW_TO"))
+    item = build(question, raw)["requirements"][0]
+    assert question[item["span"]["start"]:item["span"]["end"]] == "알람 이력 화면 사용법을 알려 주세요"
+
+    compound = "알람 이력 화면 사용법과 레시피 화면 사용법을 알려 주세요."
+    parts = ["알람 이력 화면 사용법", "레시피 화면 사용법을"]
+    raw = classification(*(need(compound, "howTo", ["guidance"], text=part, action="HOW_TO") for part in parts))
+    planned = build(compound, raw)["requirements"]
+    assert [compound[item["span"]["start"]:item["span"]["end"]] for item in planned] == parts
