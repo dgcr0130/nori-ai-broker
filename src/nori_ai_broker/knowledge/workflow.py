@@ -227,7 +227,7 @@ async def authorize_query(store, job, stage, approval, generation, timeout):
     scopes = list(dict.fromkeys([*_stored_scopes(grants.values()), *_stored_scopes(request["scopes"]), *alternatives]))
     identity = ExecutionIdentity.from_job(job)
     try:
-        expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
+        expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=timeout + 2))
     except (ValueError, OSError, OverflowError):
         return "UNKNOWN"
     async with store.pool.connection() as db, db.transaction():

@@ -349,7 +349,7 @@ async def authorize_model_input(store, job, approval, timeout, scopes, documents
     scopes = list(dict.fromkeys(scopes + alternatives))
     identity = ExecutionIdentity.from_job(job)
     try:
-        expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=min(timeout + 2, 30)))
+        expires = identity.deadline_bound(datetime.now(UTC) + timedelta(seconds=timeout + 2))
     except (ValueError, OverflowError, OSError):
         if scopes:
             return "UNKNOWN"

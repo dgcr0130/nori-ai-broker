@@ -350,3 +350,41 @@ def test_permitted_sources_precheck_runs_once_per_query_stage(
             assert before > 0
             assert api.run(rag.advance_round(store, job, 1, requests)) is None
             assert len(host.decisions) == before
+
+
+def test_model_send_approval_covers_profile_timeout_beyond_host_decision_wait(
+    database, launch, registration_files, signers, receiver, egress, tmp_path,
+):
+    from datetime import UTC, datetime, timedelta
+
+    signer = signers[0]
+    question = "설비 사용법과 작동 방법을 알려 주세요"
+    receiver.structured = lambda _: classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
+    with run_host() as host:
+        registration = registration_for(registration_files, signer, host)
+        with launch(revision=registration, phase_one_admission=False) as api:
+            config = approved_runtime(receiver, registration)
+            for profile in config["profiles"].values():
+                if profile["role"] in ("classification", "query_embedding", "writing"):
+                    profile["timeout_seconds"] = 45
+            assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
+            api.run(stage_file(tmp_path, signer.system, KEY, markdown()), timeout=25)
+            api.run(process_ingest(api, egress), timeout=30)
+            accepted = submit(api, signer, {"query": question}, DOC_READ)
+            api.run(process_job(api, egress), timeout=30)
+            finished = datetime.now(UTC)
+            response = api.client.get("/v1/analyses/" + accepted["jobId"],
+                                      headers=current_headers(signer, "reader", DOC_READ)).json()
+            assert response["result"]["status"] == "SUCCESS", response
+            approvals = database.admin.execute("""
+                SELECT c.role, a.expires_at FROM broker.workflow_model_approval a
+                JOIN broker.model_call c USING (call_id, attempt) WHERE c.job_id = %s AND a.approved
+                """, (accepted["jobId"],)).fetchall()
+            assert {"classification", "query_embedding"} <= {row["role"] for row in approvals}
+            # 모델 송신 승인은 호출 시간 제한(45초+여유) 동안 유지되어야 30초 뒤 도착한 정상 응답을 버리지 않습니다.
+            assert all(finished + timedelta(seconds=30) < row["expires_at"] <= finished + timedelta(seconds=49)
+                       for row in approvals), approvals
+            sends = [row for row in host.decisions if row["purpose"] == "MODEL_SEND"]
+            assert sends
+            # 호스트 결정 요청의 만료는 결정 대기 상한 30초를 그대로 지킵니다.
+            assert all(datetime.fromisoformat(row["expiresAt"]) <= finished + timedelta(seconds=30) for row in sends)
