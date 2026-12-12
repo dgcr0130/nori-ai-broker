@@ -10,6 +10,8 @@ from .wire import ApiProblem, EPOCH, TIME, _time, _timezone
 
 CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런데)\s+"
                     r"|(?:(?<=알려)|(?<=보여)|(?<=설명해)|(?<=확인해)|(?<=조회해)|(?<=조사해))\s*주(?:시)?고\s+")
+# 업무 용어 뒤에서 그 용어를 따로 요청하는 표현입니다.
+REQUEST = re.compile(r"알려|보여|조회|보고|확인|[,.!?]|[고와과]\s")
 WRITE = re.compile(r"(?:변경|수정|등록|삭제|실행|재시작|초기화|시작|중지|정지|저장|설정)\s*(?:좀\s*)?"
                    r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|\b(?:delete|restart|update|execute|write|change)\b", re.I)
 HELP = re.compile(r"^\s*(?:안녕(?:하세요|하십니까)?|도움말|감사합니다|고마워|hello|hi|help)[!?.\s]*$", re.I)
@@ -181,8 +183,11 @@ def expectations(question, registration):
         for position, (left, right, intent_id, intent) in enumerate(selected):
             before = selected[position - 1][1] if position else 0
             after = selected[position + 1][0] if position + 1 < len(selected) else len(clause)
-            if any(right <= match.start() < after and not re.search(r"알려|보여|조회|보고|확인|[,.!?]|[고와과]\s",
-                                                                   clause[right:match.start()]) for match in write):
+            if any(right <= match.start() < after and not REQUEST.search(clause[right:match.start()]) for match in write):
+                continue
+            # 사용법 구절이 요청 표현 없이 바로 뒤따르는 업무 용어는 사용법의 대상이므로 업무 조회를 기대하지 않습니다.
+            if (intent.action == "READ" and position + 1 < len(selected) and selected[position + 1][3].action == "HOW_TO"
+                    and not REQUEST.search(clause[right:after])):
                 continue
             local = clause[before:after]
             outputs = {name for name, output in intent.outputs.items() if _match(output.matches, local)}

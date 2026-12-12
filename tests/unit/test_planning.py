@@ -45,6 +45,22 @@ def test_grounds_intent_in_the_requested_action_and_result(question, intent, out
     assert all(not entry["error"] for entry in result["requirements"][0]["inputs"])
 
 
+def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_read():
+    from nori_ai_broker.planning import classification_limits
+
+    # 사용법만 묻는 구절의 업무 용어는 사용법의 대상이며 업무 조회 요구를 만들지 않습니다.
+    question = "통신 로그는 어디에서 조회하나요?"
+    registration = workflow("tc")
+    assert [item["intent"] for item in expectations(question, registration)] == ["howTo"]
+    assert classification_limits(question, registration, [], []) == {
+        "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}}
+    planned = build(question, classification(need(question, "howTo", ["guidance"], text=question[:-1], action="HOW_TO")))
+    assert planned["error"] is None and [item["intent"] for item in planned["requirements"]] == ["howTo"]
+    # 업무 용어를 따로 요청하는 표현이 사이에 있으면 업무 조회도 기대합니다.
+    both = "통신 로그와 어디에서 조회하는지 알려 주세요."
+    assert [item["intent"] for item in expectations(both, registration)] == ["communications", "howTo"]
+
+
 def test_compound_clause_does_not_attach_communications_period_to_connection():
     first = "어제 EQP-01이 주고받은 메시지 건수를 알려"
     second = "EQP-01이 마지막 관측에서 접속 중이었는지도 알려 주세요"
