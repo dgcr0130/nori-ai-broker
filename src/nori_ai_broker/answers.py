@@ -42,6 +42,18 @@ WRITING_SCHEMA = _object({"sentences": _array(_object({
 _WRITING_OUTPUT = Draft202012Validator(WRITING_SCHEMA)
 
 
+def writing_schema(facts):
+    """입력 사실을 그대로 고른 문장만 허용하는 작성 응답 스키마입니다.
+
+    검증(`verify_sentence`)은 입력 사실의 문장·요구·주장·인용과 정렬 JSON으로 같은 문장만 받으므로,
+    선택지를 그 사실로 제한해도 받을 응답은 줄지 않고 복사 중 글자가 바뀐 응답만 생기지 않습니다.
+    """
+    choices = [{"const": {"requirement": fact["requirement"], "text": fact["text"], "claims": [fact["claim"]],
+                          "citations": fact.get("citations", [fact["number"]])}} for fact in facts]
+    sentences = WRITING_SCHEMA["properties"]["sentences"] | {"items": {"anyOf": choices}}
+    return WRITING_SCHEMA | {"properties": {"sentences": sentences}}
+
+
 def _single_line(value):
     return " ".join(value.split())
 

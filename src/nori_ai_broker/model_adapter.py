@@ -73,6 +73,18 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
         return {"structured": parsed}
 
 
+def _writing_facts(text):
+    try:
+        document = read_json(text.encode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ModelInputError("작성 입력을 확인해 주세요") from None
+    facts = document.get("facts") if isinstance(document, dict) else None
+    if not isinstance(facts, list) or not facts or any(
+            not isinstance(fact, dict) or not {"requirement", "text", "claim", "number"} <= fact.keys() for fact in facts):
+        raise ModelInputError("작성 입력을 확인해 주세요")
+    return facts
+
+
 class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
     def __init__(self, profile: ModelProfile):
         self.profile = profile
@@ -83,7 +95,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         writing = data.get("writing") is True
         prompt = profile.prompt
         if writing:
-            from .answers import WRITING_PROMPT
+            from .answers import WRITING_PROMPT, writing_schema
 
             if profile.role != "writing" or classification:
                 raise ModelInputError("등록한 작성 역할이 필요합니다")
@@ -105,8 +117,12 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             prompt += f"\n\n{COMMON_POLICY}"
             if document.get("classificationSchemaVersion") == 2:
                 prompt += f" {CLASSIFICATION_OUTPUT_POLICY}"
-        schema = (classification_schema(document, limits) if document is not None
-                  else profile._schema(classification, writing))
+        if document is not None:
+            schema = classification_schema(document, limits)
+        elif writing:
+            schema = writing_schema(_writing_facts(text))
+        else:
+            schema = profile._schema(classification, writing)
         if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
         content = text if not evidence else f"{text}\n\n{evidence}"

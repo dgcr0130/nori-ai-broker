@@ -113,3 +113,26 @@ def test_latest_instant_uses_complete_time_window_and_retains_nanos_without_misr
     fact["complete"] = False
     incomplete = writing_evidence({"id": uuid4()}, outcome)
     assert len(incomplete) == 2 and all("마지막" not in item["text"] for item in incomplete)
+
+
+def test_writing_schema_allows_only_exact_copies_of_the_proposed_facts():
+    from jsonschema import Draft202012Validator
+
+    from nori_ai_broker.answers import writing_input, writing_schema
+    from nori_ai_broker.model_adapter import _writing_facts
+    from nori_ai_broker.model_contract import ModelInputError
+
+    evidence = [_field(11, "실패 횟수", 1), _field(19, "성공 횟수", 2), _event(3, "관측 A", "00"), _event(4, "관측 B", "10", "관측 A")]
+    facts = _proposals(evidence)
+    validator = Draft202012Validator(writing_schema(_writing_facts(writing_input(evidence)["text"])))
+    exact = [_wire(fact) for fact in facts]
+    assert validator.is_valid({"sentences": exact}) and verify_answer({"sentences": exact}, evidence)[1] == []
+    # 복사 중 띄어쓰기 하나만 달라도 검증이 거절하므로 문법에서도 고를 수 없습니다.
+    spaced = _wire(facts[0]) | {"text": facts[0]["text"].replace("A의", "A 의")}
+    assert verify_answer({"sentences": [spaced]}, evidence)[1][0]["reason"] == "SENTENCE_MISMATCH"
+    for changed in (spaced, _wire(facts[0]) | {"citations": [2]}, _wire(facts[0]) | {"requirement": "r2"}):
+        assert not validator.is_valid({"sentences": [changed]})
+    assert not validator.is_valid({"sentences": []})
+    for malformed in ("", "[]", '{"facts": []}', '{"facts": [{"text": "a"}]}'):
+        with pytest.raises(ModelInputError):
+            _writing_facts(malformed)
