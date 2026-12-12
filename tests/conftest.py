@@ -446,11 +446,9 @@ class ModelReceiver:
                         "markdown_json": '```json\n{"decision":"confirmed"}\n```',
                     }.get(mode, '{"decision":"confirmed"}')
                     schema = data["response_format"]["json_schema"]
-                    if mode == "valid" and schema["name"] == "writing" and "sentences" in schema["schema"]["properties"]:
+                    if mode == "valid" and schema["name"] == "writing" and "choices" in schema["schema"]["properties"]:
                         facts = json.loads(data["messages"][-1]["content"])["facts"]
-                        content = canonical({"sentences": [{"text": fact["text"], "requirement": fact["requirement"],
-                            "claims": [fact["claim"]], "citations": fact.get("citations", [fact["number"]])}
-                            for fact in facts]}).decode("utf-8")
+                        content = canonical({"choices": [fact["choice"] for fact in facts]}).decode("utf-8")
                     elif receiver.structured is not None and mode == "valid":
                         content = canonical(receiver.structured(data)).decode("utf-8")
                     value = {

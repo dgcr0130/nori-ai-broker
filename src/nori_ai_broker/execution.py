@@ -1008,10 +1008,12 @@ async def _current_results(store, job, gathered):
 
 
 async def finish_workflow(store, job, gathered, prepared, result):
-    from .answers import build_result, restyled_result, verify_answer, writing_evidence
+    from .answers import build_result, chosen_sentences, restyled_result, verify_answer, writing_evidence
 
-    raw = result.get("structured") if result else None
-    verified, rejected = verify_answer(raw, prepared) if raw is not None else ([], [])
+    # 응답의 순번은 보낸 사실(`prepared`) 기준이므로 현재 근거로 다시 검증할 때도 먼저 보낸 사실로 펼칩니다.
+    structured = result.get("structured") if result else None
+    raw = chosen_sentences(structured, prepared) if structured is not None else None
+    verified, rejected = verify_answer(raw, prepared) if structured is not None else ([], [])
     if result and result.get("error"):
         diagnostic = (result.get("model") or {}).get("diagnostic")
         rejected.append(diagnostic or {"reason": result["error"]})

@@ -55,9 +55,6 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
                             and path[2] == "resumeNeedId" and is_requirement_id(value)):
                         # 현재 Job에 결속된 참조인지 여부는 다음 계획 단계가 확인합니다.
                         return value
-                    if (valid and len(path) == 3 and path[0] == "sentences" and type(path[1]) is int
-                            and path[2] == "requirement" and is_requirement_id(value)):
-                        return value
                     return mask_text(value)
                 if isinstance(value, list):
                     return [masked(item, (*path, index)) for index, item in enumerate(value)]
@@ -80,7 +77,8 @@ def _writing_facts(text):
         raise ModelInputError("작성 입력을 확인해 주세요") from None
     facts = document.get("facts") if isinstance(document, dict) else None
     if not isinstance(facts, list) or not facts or any(
-            not isinstance(fact, dict) or not {"requirement", "text", "claim", "number"} <= fact.keys() for fact in facts):
+            not isinstance(fact, dict) or not {"choice", "requirement", "text", "claim", "number"} <= fact.keys()
+            or fact["choice"] != choice for choice, fact in enumerate(facts, 1)):
         raise ModelInputError("작성 입력을 확인해 주세요")
     return facts
 

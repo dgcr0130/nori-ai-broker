@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 from uuid import uuid4
 
@@ -115,24 +116,29 @@ def test_latest_instant_uses_complete_time_window_and_retains_nanos_without_misr
     assert len(incomplete) == 2 and all("마지막" not in item["text"] for item in incomplete)
 
 
-def test_writing_schema_allows_only_exact_copies_of_the_proposed_facts():
+def test_writing_choices_expand_to_exact_copies_of_the_sent_facts():
     from jsonschema import Draft202012Validator
 
-    from nori_ai_broker.answers import writing_input, writing_schema
+    from nori_ai_broker.answers import chosen_sentences, writing_input, writing_schema
     from nori_ai_broker.model_adapter import _writing_facts
     from nori_ai_broker.model_contract import ModelInputError
 
     evidence = [_field(11, "실패 횟수", 1), _field(19, "성공 횟수", 2), _event(3, "관측 A", "00"), _event(4, "관측 B", "10", "관측 A")]
     facts = _proposals(evidence)
-    validator = Draft202012Validator(writing_schema(_writing_facts(writing_input(evidence)["text"])))
-    exact = [_wire(fact) for fact in facts]
-    assert validator.is_valid({"sentences": exact}) and verify_answer({"sentences": exact}, evidence)[1] == []
-    # 복사 중 띄어쓰기 하나만 달라도 검증이 거절하므로 문법에서도 고를 수 없습니다.
-    spaced = _wire(facts[0]) | {"text": facts[0]["text"].replace("A의", "A 의")}
-    assert verify_answer({"sentences": [spaced]}, evidence)[1][0]["reason"] == "SENTENCE_MISMATCH"
-    for changed in (spaced, _wire(facts[0]) | {"citations": [2]}, _wire(facts[0]) | {"requirement": "r2"}):
-        assert not validator.is_valid({"sentences": [changed]})
-    assert not validator.is_valid({"sentences": []})
-    for malformed in ("", "[]", '{"facts": []}', '{"facts": [{"text": "a"}]}'):
+    sent = _writing_facts(writing_input(evidence)["text"])
+    assert [fact["choice"] for fact in sent] == [1, 2, 3] and len(facts) == 3
+    validator = Draft202012Validator(writing_schema(sent))
+    # 모델은 순번만 고르고 문장은 보낸 사실 그대로 펼쳐 기존 검증을 모두 통과합니다.
+    assert validator.is_valid({"choices": [3, 1]})
+    expanded = chosen_sentences({"choices": [3, 1]}, evidence)
+    assert expanded == {"sentences": [_wire(facts[2]), _wire(facts[0])]}
+    assert verify_answer(expanded, evidence)[1] == [] and len(verify_answer(expanded, evidence)[0]) == 2
+    for invalid in ({"choices": []}, {"choices": [4]}, {"choices": [1], "sentences": []}, {"choices": ["1"]}):
+        assert not validator.is_valid(invalid)
+    for invalid in ({"choices": []}, {"choices": [4]}, {"choices": [0]}, {"choices": [1], "extra": 1}, None):
+        assert chosen_sentences(invalid, evidence) is None
+    assert verify_answer(None, evidence)[1] == [{"reason": "OUTPUT_SCHEMA"}]
+    for malformed in ("", "[]", '{"facts": []}', '{"facts": [{"text": "a"}]}',
+                      json.dumps({"facts": [dict(fact, choice=2) for fact in sent]})):
         with pytest.raises(ModelInputError):
             _writing_facts(malformed)
