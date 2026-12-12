@@ -16,7 +16,9 @@ from .json_codec import read_json
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
 from .model_contract import ModelInputError, fingerprint
-from .planning import _canonical_time, _valid_window, build_requirements, expectations, resolve_references
+from .planning import (
+    _canonical_time, _valid_window, build_requirements, classification_limits, expectations, resolve_references,
+)
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import _add_stage, current_time, owned_job
 from .wire import _time
@@ -302,6 +304,9 @@ async def prepare_classification(store, job, registration):
 
     data, included = classify(question, registration, [_public_reference(ref) for ref in references.values()],
                               public_history, fits)
+    limits = classification_limits(question, registration, list(references.values()), public_history)
+    if limits is not None:
+        data = data | {"limits": limits}
     # 질문 원문은 전체 턴으로 선택한 경우에만 해당 턴의 보호 범위를 사용합니다.
     pair_scopes = {id(public): turn for public, turn in zip(public_history, history, strict=True)}
     history_refs = {ref["id"]: ref for turn in history for ref in turn["references"]}

@@ -132,3 +132,74 @@ def test_classification_masks_unknown_strings_and_preserves_only_typed_resume_uu
     with pytest.raises(StructuredResponseError) as failure:
         parser.parse(json.dumps(request))
     assert failure.value.structured["needs"][0]["resumeNeedId"] == "[마스킹]"
+
+
+def test_limits_leave_only_choices_the_original_rules_accept():
+    from nori_ai_broker.planning import classification_limits
+
+    registration = workflow("tc")
+    meaning = "화면에 적힌 권한 코드의 뜻을 알려 주세요."
+    data, _ = classify(meaning, registration, [], [], lambda _: True)
+    limits = classification_limits(meaning, registration, [], [])
+    assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}}
+    validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
+    assert validator.is_valid(classification(need(meaning, "explain", ["guidance"], action="EXPLAIN")))
+    assert validator.is_valid(classification(need(meaning, "CLARIFY", [], action="CLARIFY")))
+    assert not validator.is_valid(classification(need(meaning, "permissions", ["permissionCodes"])))
+
+    state = "ETC_016 설비의 연결 상태를 알려 주세요."
+    request = {"id": "r1", "tag": "target", "kind": "REQUEST", "type": "EQP", "value": "ETC_016"}
+    data, _ = classify(state, registration, [request], [], lambda _: True)
+    limits = classification_limits(state, registration, [request], [])
+    assert limits == {"intents": ["connection"], "targets": {"connection": [[0, 7]]}, "spans": {"connection": [[12, 17]]}}
+    validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
+    assert validator.is_valid(classification(need(state, "connection", ["connectionState"], target=explicit(state, "ETC_016"))))
+    # 요구 구간이 원문 규칙 구간 "연결 상태"(12~17)를 덮지 않으면 계획 단계가 거절하므로 문법에서도 뺍니다.
+    assert not validator.is_valid(classification(need(state, "connection", ["connectionState"], text="연결",
+                                                      target=explicit(state, "ETC_016"))))
+    for target in ({"kind": "NONE", "span": None, "ref": None}, {"kind": "REQUEST", "span": None, "ref": "r1"},
+                   {"kind": "EXPLICIT", "span": {"start": 0, "end": 6}, "ref": None}):
+        assert not validator.is_valid(classification(need(state, "connection", ["connectionState"], target=target)))
+    assert not validator.is_valid(classification(need(state, "operational", ["operationalState"],
+                                                      target=explicit(state, "ETC_016"))))
+
+    # 비교 연산 구절, 보충·정정 참조, 확인 답변 형태는 계획 단계가 다른 선택을 받을 수 있어 제한하지 않거나 대상을 두지 않습니다.
+    compare = "ETC_016과 ETC_017의 연결 상태를 비교해 주세요."
+    assert classification_limits(compare, registration, [], [])["targets"] == {}
+    resume = {"tag": "resume", "kind": "HISTORY", "id": "n1", "intent": "connection"}
+    assert classification_limits(state, registration, [], [{"question": None, "references": [resume]}]) is None
+    assert classification_limits("ETC_016이요", registration, [], []) is None
+
+
+def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_limits():
+    from nori_ai_broker.model_contract import ModelInputError, ModelProfile
+    from nori_ai_broker.planning import classification_limits
+
+    registration = workflow("tc")
+    profile = ModelProfile(
+        transport="vllm-openai", role="classification", model="chat-model", endpoint="a", quality="validated",
+        timeout_seconds=5, tokenizer="test-tokenizer", input_tokens=20_000, output_tokens=128, evidence_tokens=128,
+        context_tokens=24_000, template="test-template", template_token_overhead=32, prompt="요청 내용에 맞는 JSON 객체를 작성합니다.",
+        output_schema={"type": "object", "properties": {"decision": {"type": "string"}}, "required": ["decision"],
+                       "additionalProperties": False},
+    )
+    question = "ETC_016 설비의 연결 상태를 알려 주세요."
+    data, _ = classify(question, registration, [], [], lambda _: True)
+    limits = classification_limits(question, registration, [], [])
+    _, plain, _ = profile.prepare(data)
+    _, limited, _ = profile.prepare(data | {"limits": limits})
+    assert limited["messages"] == plain["messages"]
+    schema = limited["response_format"]["json_schema"]["schema"]
+    assert schema == classification_schema(json.loads(data["text"]), limits)
+    assert {option["properties"]["intent"]["const"] for option in schema["properties"]["needs"]["items"]["anyOf"]} == {
+        "connection", "CLARIFY", "GENERAL_HELP", "UNSUPPORTED"}
+    spans = {"connection": [[12, 17]]}
+    for malformed in ({"intents": ["unknown"], "targets": {}, "spans": {"unknown": [[12, 17]]}},
+                      {"intents": ["connection"], "targets": {"connection": [[0, 99]]}, "spans": spans},
+                      {"intents": ["connection"], "targets": {"explain": [[0, 7]]}, "spans": spans},
+                      {"intents": ["connection"], "targets": {}},
+                      {"intents": ["connection"], "targets": {"connection": []}, "spans": spans},
+                      {"intents": ["connection"], "targets": {}, "spans": {}},
+                      {"intents": ["connection"], "targets": {}, "spans": {"connection": [[17, 12]]}}):
+        with pytest.raises(ModelInputError):
+            profile.prepare(data | {"limits": malformed})

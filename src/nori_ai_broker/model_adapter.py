@@ -11,7 +11,9 @@ from langchain_core.output_parsers import BaseOutputParser
 from langchain_core.outputs import ChatGeneration
 from langchain_core.runnables import Runnable, RunnableConfig
 
-from .classification import CLASSIFICATION_OUTPUT_POLICY, COMMON_POLICY, classification_request, classification_schema
+from .classification import (
+    CLASSIFICATION_OUTPUT_POLICY, COMMON_POLICY, classification_limits_valid, classification_request, classification_schema,
+)
 from .json_codec import canonical_json, read_json
 from .model_contract import TEXT_LIMIT, ModelInputError, ModelProfile, ModelResponseError, StructuredResponseError
 
@@ -90,15 +92,21 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - {
-            "text", "evidence", *({"classification"} if classification else set()), *({"writing"} if writing else set()),
+            "text", "evidence", *({"classification", "limits"} if classification else set()),
+            *({"writing"} if writing else set()),
         }:
             raise ModelInputError("모델 입력을 확인해 주세요")
         document = classification_request(text) if classification else None
+        limits = data.get("limits")
+        if "limits" in data and (document is None or document.get("classificationSchemaVersion") != 2
+                                 or not classification_limits_valid(limits, document)):
+            raise ModelInputError("분류 제한을 확인해 주세요")
         if document is not None:
             prompt += f"\n\n{COMMON_POLICY}"
             if document.get("classificationSchemaVersion") == 2:
                 prompt += f" {CLASSIFICATION_OUTPUT_POLICY}"
-        schema = classification_schema(document) if document is not None else profile._schema(classification, writing)
+        schema = (classification_schema(document, limits) if document is not None
+                  else profile._schema(classification, writing))
         if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
         content = text if not evidence else f"{text}\n\n{evidence}"

@@ -215,7 +215,7 @@ def classification_request(text):
     return document if isinstance(document, dict) and "questionLength" in document else None
 
 
-def classification_schema(document):
+def classification_schema(document, limits=None):
     schema = deepcopy(CLASSIFICATION_SCHEMA)
     needs = schema["properties"]["needs"]
     needs["maxItems"] = document["maxNeeds"]
@@ -273,8 +273,48 @@ def classification_schema(document):
                 properties["target"] = deepcopy(_NONE_TARGET_SCHEMA)
                 alternative["required"] = [key for key in current["required"] if key != "target"]
             alternatives.append(alternative)
+        if limits is not None:
+            # 계획 단계가 거절할 의도와 대상만 빼므로, 남은 문법 안의 응답은 제한 전과 같습니다.
+            alternatives = [option for option in alternatives
+                            if option["properties"]["intent"]["const"] in {*_SPECIAL, *limits["intents"]}]
+            for option in alternatives:
+                intent = option["properties"]["intent"]["const"]
+                if intent in limits["spans"]:
+                    option["properties"]["span"] = _covering_span_schema(limits["spans"][intent], document["questionLength"])
+                if intent in limits["targets"]:
+                    option["properties"]["target"] = _explicit_target_schema(limits["targets"][intent])
         needs["items"] = {"anyOf": alternatives}
     return schema
+
+
+def _covering_span_schema(ranges, length):
+    return {"anyOf": [{"type": "object", "required": ["start", "end"], "additionalProperties": False,
+                       "properties": {"start": {"type": "integer", "minimum": 0, "maximum": start},
+                                      "end": {"type": "integer", "minimum": end, "maximum": length}}}
+                      for start, end in ranges]}
+
+
+def _explicit_target_schema(spans):
+    span = {"anyOf": [{"type": "object", "required": ["start", "end"], "additionalProperties": False,
+                       "properties": {"start": {"const": start}, "end": {"const": end}}} for start, end in spans]}
+    return {"type": "object", "required": ["kind", "span", "ref"], "additionalProperties": False,
+            "properties": {"kind": {"const": "EXPLICIT"}, "span": span, "ref": {"type": "null"}}}
+
+
+def classification_limits_valid(limits, document):
+    """저장된 분류 제한이 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다."""
+    if not isinstance(limits, dict) or limits.keys() != {"intents", "targets", "spans"}:
+        return False
+    intents, targets, spans = limits["intents"], limits["targets"], limits["spans"]
+    known = {item["id"] for item in document["intents"]}
+    if (not isinstance(intents, list) or any(not isinstance(name, str) or name not in known for name in intents)
+            or len(set(intents)) != len(intents) or not isinstance(targets, dict) or not set(targets) <= set(intents)
+            or not isinstance(spans, dict) or set(spans) != set(intents)):
+        return False
+    length = document["questionLength"]
+    return all(isinstance(ranges, list) and ranges and all(
+        isinstance(span, list) and len(span) == 2 and all(type(index) is int for index in span)
+        and 0 <= span[0] < span[1] <= length for span in ranges) for ranges in [*targets.values(), *spans.values()])
 
 
 def bindings(slots):

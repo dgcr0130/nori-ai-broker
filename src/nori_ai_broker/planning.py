@@ -206,6 +206,48 @@ def expectations(question, registration):
     return sorted(expected, key=lambda value: (value["start"], value["end"]))
 
 
+def classification_limits(question, registration, references, history):
+    """계획 단계가 거절할 의도와 대상 선택지를 분류 문법에서 뺄 제한을 돌려줍니다.
+
+    보충·정정 참조, 확인 답변 형태, 원문 요구 없음·초과처럼 계획 단계가 원문 규칙 밖 의도를 받을 수 있는 경우는
+    제한하지 않습니다(None). 대상은 의도의 모든 원문 구절에 같은 유형 명시값이 하나씩 있어 계획 단계가
+    그 명시 범위만 받는 경우에만 고정합니다.
+    """
+    shown = [*references, *(ref for turn in history for ref in turn.get("references", []))]
+    if any(ref.get("tag") == "resume" for ref in shown):
+        return None
+    expected = expectations(question, registration)
+    if not expected or len(expected) > registration.max_needs:
+        return None
+    times = list(TIME_TOKEN.finditer(question))
+    if len(times) == 1 and CLARIFICATION_REPLY.fullmatch(question[:times[0].start()] + question[times[0].end():]):
+        return None
+    whole = (0, len(question))
+    for rule in registration.intents.values():
+        choices = _explicit_options(question, rule, registration, whole)
+        if len(choices) == 1 and CLARIFICATION_REPLY.fullmatch(question[:choices[0][0]] + question[choices[0][1]:]):
+            return None
+    intents = sorted({entry["intent"] for entry in expected if entry["intent"] in registration.intents})
+    special = {"DIFFERENCE": DIFFERENCE, "COMPARE": COMPARE, "SUM": SUM}
+    targets = {}
+    for name in intents:
+        rule = registration.intents[name]
+        entries = [entry for entry in expected if entry["intent"] == name]
+        if rule.target_type is None or any(operation in rule.operations and pattern.search(question[slice(*entry["clause"])])
+                                           for entry in entries for operation, pattern in special.items()):
+            continue
+        found = [_explicit_options(question, rule, registration, entry["clause"]) for entry in entries]
+        if all(len(choices) == 1 for choices in found):
+            texts = {choices[0][2] for choices in found}
+            targets[name] = [[start, end] for start, end, text in _explicit_options(question, rule, registration, whole)
+                             if text in texts]
+    # 요구 구간은 같은 의도의 원문 규칙 구간 하나를 덮어야 계획 단계가 받습니다.
+    spans = {name: sorted({(entry["start"], entry["end"]) for entry in expected if entry["intent"] == name})
+             for name in intents}
+    return {"intents": intents, "targets": targets,
+            "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}}
+
+
 def _matching_ref(refs, *, source, tag, target_type=None):
     return [item for item in refs.values() if item["tag"] == tag and item["kind"] == source
             and (target_type is None or item.get("type") == target_type)]
