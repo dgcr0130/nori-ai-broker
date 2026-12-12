@@ -194,6 +194,10 @@ COMMON_POLICY = (
 )
 
 _SPECIAL = {"UNSUPPORTED": "WRITE", "GENERAL_HELP": "HELP", "CLARIFY": "CLARIFY"}
+# 대상 없는 의도의 target은 생략하거나 NONE만 씁니다. 생략은 검사에서 NONE으로 채웁니다.
+_NONE_TARGET = {"kind": "NONE", "span": None, "ref": None}
+_NONE_TARGET_SCHEMA = {"type": "object", "required": ["kind", "span", "ref"], "additionalProperties": False,
+                       "properties": {"kind": {"const": "NONE"}, "span": {"type": "null"}, "ref": {"type": "null"}}}
 CLASSIFICATION_OUTPUT_POLICY = (
     "등록된 의도는 반드시 같은 항목의 action과 id를 함께 반환하고 요구한 등록 산출물을 넣으세요. "
     "등록 산출물이 하나뿐인 문서 설명·안내는 그 산출물 ID를 반환하세요. "
@@ -246,7 +250,7 @@ def classification_schema(document):
         definitions = {key: value for key, value in fields.items() if key not in fixed}
         schema["$defs"] = definitions
         alternatives = []
-        for intent in [*intents, *({"id": key, "action": action, "outputs": {},
+        for intent in [*intents, *({"id": key, "action": action, "outputs": {}, "target": None,
                                     "fields": [], "operations": []} for key, action in _SPECIAL.items())]:
             properties = {key: {"$ref": f"#/$defs/{key}"} for key in definitions}
             properties["action"] = {"const": intent["action"]}
@@ -263,7 +267,12 @@ def classification_schema(document):
                 properties["operation"] = operation
             else:
                 properties["operation"] = {"type": "null"}
-            alternatives.append(current | {"properties": properties})
+            alternative = current | {"properties": properties}
+            if intent["target"] is None:
+                # 정렬 송신에서 target은 마지막 키라, 필수이면 span 뒤 공백 폭주를 끝낼 수 없습니다(vLLM 0.19 xgrammar).
+                properties["target"] = deepcopy(_NONE_TARGET_SCHEMA)
+                alternative["required"] = [key for key in current["required"] if key != "target"]
+            alternatives.append(alternative)
         needs["items"] = {"anyOf": alternatives}
     return schema
 
@@ -277,9 +286,24 @@ def bindings(slots):
                 yield name, edge.binding
 
 
+def _omitted_targets(raw, registration):
+    """대상 없는 의도와 특수 의도에서 생략한 target을 NONE으로 채운 사본을 돌려줍니다."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("needs"), list):
+        return raw
+    needs = []
+    for need in raw["needs"]:
+        intent = need.get("intent") if isinstance(need, dict) else None
+        if isinstance(intent, str) and "target" not in need:
+            rule = registration.intents.get(intent)
+            if (rule.target_type is None) if rule else (intent in _SPECIAL):
+                need = need | {"target": dict(_NONE_TARGET)}
+        needs.append(need)
+    return raw | {"needs": needs}
+
+
 def validate_classification(raw, question, registration):
     try:
-        result = ClassificationResult.model_validate(raw)
+        result = ClassificationResult.model_validate(_omitted_targets(raw, registration))
         previous = -1
         seen = set()
         for index, need in enumerate(result.needs):

@@ -42,6 +42,31 @@ def test_generation_schema_uses_current_intent_catalog_and_question_offsets():
     assert validator.is_valid(classification(need(question, "UNSUPPORTED", [], action="WRITE")))
 
 
+def test_targetless_intents_may_omit_target_only_as_none():
+    registration = workflow("tc")
+    question = "내 권한 목록"
+    data, _ = classify(question, registration, [], [], lambda _: True)
+    validator = Draft202012Validator(classification_schema(json.loads(data["text"])))
+    raw = classification(need(question, "permissions", ["permissionCodes"]))
+    omitted = deepcopy(raw)
+    del omitted["needs"][0]["target"]
+    special = classification(need(question, "UNSUPPORTED", [], action="WRITE"))
+    del special["needs"][0]["target"]
+    assert validator.is_valid(raw) and validator.is_valid(omitted) and validator.is_valid(special)
+    assert not validator.is_valid(classification(need(question, "permissions", ["permissionCodes"],
+                                                      target=explicit(question, "권한"))))
+    targeted = classification(need(question, "connection", ["connectionState"], target=explicit(question, "권한")))
+    assert validator.is_valid(targeted)
+    del targeted["needs"][0]["target"]
+    assert not validator.is_valid(targeted)
+
+    assert validate_classification(omitted, question, registration).needs[0].target.kind == "NONE"
+    assert validate_classification(special, question, registration).needs[0].target.kind == "NONE"
+    assert "target" not in omitted["needs"][0]
+    with pytest.raises(ContractError):
+        validate_classification(targeted, question, registration)
+
+
 @pytest.mark.parametrize("mutate", [
     lambda result: result.pop("overflowSpan"),
     lambda result: result["needs"][0].pop("resumeNeedId"),
