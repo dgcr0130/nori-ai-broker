@@ -7,7 +7,7 @@
     "supplements": 1,
     "searchRounds": 2
   },
-  "comparison": "parallel",
+  "comparison": "serial",
   "identifiers": {
     "EQP": {
       "explicit": "(?<![a-zA-Z0-9_-])(?:[A-Z][A-Z0-9]*[_-][A-Z0-9][A-Z0-9_-]{0,62}|(?<=[\"\\u201c])[^\\n\"\\u201d]{1,64}(?=[\"\\u201d])|[\\uac00-\\ud7a3]{2,64}(?=\\s+(?:\\uc124\\ube44|\\uc7a5\\ube44)))",
