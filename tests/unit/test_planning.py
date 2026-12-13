@@ -229,6 +229,42 @@ def test_registered_status_condition_binds_only_the_requested_producer():
     ]
 
 
+def test_need_repeated_over_the_same_clause_with_another_span_is_planned_once():
+    # 모델이 같은 원문 요구를 구간만 달리해 두 번 내면 앞 요구 하나로 계획합니다(운영 a848b3e8).
+    question = "ETC_016 설비의 연결 상태를 알려 주세요."
+    target = explicit(question, "ETC_016")
+    first = need(question, "connection", ["connectionState"], text="연결 상태를", target=target)
+    again = need(question, "connection", ["connectionState"], text="연결 상태를 알려 주세요.", target=target)
+    planned = build(question, classification(first, again))
+    assert planned["error"] is None
+    assert [(item["intent"], item["index"]) for item in planned["requirements"]] == [("connection", 0)]
+    # 구간 외 값이 다르면 같은 요구가 아니므로 원문에 없는 요구로 거절합니다.
+    with pytest.raises(ContractError, match="원문에 없는 행위나 의도"):
+        build(question, classification(first, again | {"target": {"kind": "NONE", "span": None, "ref": None}}))
+
+    # 뒤 요구가 앞 요구를 선행으로 참조해도 원래 순번과 실행 위치가 같습니다.
+    registration = workflow("tc")
+    condition = ConditionRule("connection", (r"온라인이면",), "connectionState", "ONLINE")
+    modified = replace(registration.intents["registration"], conditions=(condition,))
+    registration = replace(registration, intents=dict(registration.intents) | {"registration": modified})
+    question = "ETC_001 연결 상태가 온라인이면 등록 IP를 보여 줘"
+    target = explicit(question, "ETC_001")
+    needs = [need(question, "connection", ["connectionState"], text="연결 상태", target=target),
+             need(question, "connection", ["connectionState"], text="연결 상태가 온라인이면", target=target),
+             need(question, "registration", ["ip"], text="등록 IP를 보여 줘", target=target, dependencies=[0])]
+    _, _, zone, reference = resolve_references({}, registration, REFERENCE, lambda *_: ())
+    planned = build_requirements(validate_classification(classification(*needs), question, registration), question,
+                                 registration, {}, {}, zone, reference, uuid4(), {})
+    assert [(item["intent"], item["index"], item["dependsOn"]) for item in planned["requirements"]] == [
+        ("connection", 0, []), ("registration", 2, [0])]
+    assert planned["requirements"][1]["conditions"][0]["producerNeed"] == 0
+    # 뺄 요구 이후 순번을 참조하는 요구가 있으면 합치지 않고 그대로 거절합니다.
+    needs[2] = needs[2] | {"dependsOn": [1]}
+    with pytest.raises(ContractError, match="원문에 없는 행위나 의도"):
+        build_requirements(validate_classification(classification(*needs), question, registration), question,
+                           registration, {}, {}, zone, reference, uuid4(), {})
+
+
 def test_single_need_clause_widens_the_requested_span_to_the_whole_clause():
     question = "알람 이력 화면 사용법을 알려 주세요."
     raw = classification(need(question, "howTo", ["guidance"], text="사용법을", action="HOW_TO"))

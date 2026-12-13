@@ -506,13 +506,26 @@ def build_requirements(result, question, registration, references, blocked_types
         for entry in expected if (rule := registration.intents.get(entry["intent"])) is not None
     )
     times = list(TIME_TOKEN.finditer(question))
-    for need in result.needs:
+    repeated = set()
+    for index, need in enumerate(result.needs):
         spec = next((entry for entry in expected if id(entry) not in used and entry["intent"] == need.intent
                      and need.span.covers(entry["start"], entry["end"])), None)
+        # 앞 요구가 대응한 원문 구절을 구간만 달리해 다시 낸 요구는 새 원문 요구가 아니므로 앞 요구 하나로 계획합니다.
+        if spec is None and any(entry is not None and need.span.covers(entry["start"], entry["end"])
+                                and other.model_dump(exclude={"span"}) == need.model_dump(exclude={"span"})
+                                for other, entry in zip(result.needs, mapped)):
+            repeated.add(index)
         mapped.append(spec)
         if spec:
             used.add(id(spec))
+    # 실행은 계획 요구의 목록 위치로 선행 요구를 찾으므로, 뺀 요구 이후 순번을 참조하는 요구가 있으면 합치지 않습니다.
+    if repeated and any(position >= min(repeated) for index, need in enumerate(result.needs) if index not in repeated
+                        for position in [*need.dependsOn, *(binding.producerNeed for slots in (
+                            need.operation.operands if need.operation else [need]) for _, binding in bindings(slots))]):
+        repeated = set()
     for index, need in enumerate(result.needs):
+        if index in repeated:
+            continue
         spec = mapped[index]
         rule = registration.intents.get(need.intent)
         choices = _explicit_options(question, rule, registration, spec["clause"] if spec else (0, len(question))) if rule else []
