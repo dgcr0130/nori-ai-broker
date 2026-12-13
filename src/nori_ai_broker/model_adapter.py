@@ -139,7 +139,9 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         }
         if profile.thinking:
             body["thinking_token_budget"] = profile.reasoning_tokens
-        if document is not None and document.get("classificationSchemaVersion") == 2:
+        # 분류 v2와 작성은 같은 입력에 같은 선택을 내도록 탐욕 생성합니다. 작성은 보낸 사실을 모두 인용해야 완전한
+        # 답이므로 표본 추출로 사실을 빠뜨리면 같은 질문이 실행마다 부분 답이 됩니다.
+        if writing or document is not None and document.get("classificationSchemaVersion") == 2:
             body["temperature"] = 0
         return "/chat/completions", body, bound
 

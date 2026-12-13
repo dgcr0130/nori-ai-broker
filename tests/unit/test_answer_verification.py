@@ -116,6 +116,24 @@ def test_latest_instant_uses_complete_time_window_and_retains_nanos_without_misr
     assert len(incomplete) == 2 and all("마지막" not in item["text"] for item in incomplete)
 
 
+def test_writing_request_is_greedy_so_the_same_facts_get_the_same_choices():
+    from nori_ai_broker.answers import writing_input
+    from nori_ai_broker.model_contract import ModelProfile
+
+    # 운영 df848eef: 같은 근거 11개에서 표본 추출한 작성이 8개만 골라 부분 답이 됐습니다.
+    profile = ModelProfile.model_validate({
+        "transport": "vllm-openai", "role": "writing", "endpoint": "qwen", "quality": "validated", "model": "chat-model",
+        "tokenizer": "test-tokenizer", "template": "test-template", "timeout_seconds": 5, "input_tokens": 8192,
+        "output_tokens": 128, "context_tokens": 8320, "evidence_tokens": 7000, "template_token_overhead": 32,
+        "prompt": "요청 내용에 맞는 JSON 객체를 작성합니다.",
+        "output_schema": {"type": "object", "properties": {"decision": {"type": "string"}},
+                          "required": ["decision"], "additionalProperties": False}})
+    evidence = [_field(11, "실패 횟수", 1), _field(19, "성공 횟수", 2)]
+    _, body, _ = profile.prepare(writing_input(evidence))
+    assert body["temperature"] == 0
+    assert body["response_format"]["json_schema"]["schema"]["properties"]["choices"]["items"]["enum"] == [1, 2]
+
+
 def test_writing_choices_expand_to_exact_copies_of_the_sent_facts():
     from jsonschema import Draft202012Validator
 
