@@ -33,6 +33,9 @@ def build(question, raw, name="tc", refs=None, fields=None, blocked=()):
     ("결과 창에서 확인·닫기를 누르는 것과 작업 취소를 실행하는 것의 차이를 출처와 함께 설명해 주세요.",
      "explain", ["guidance"], "EXPLAIN", None, None),
     ("어느 메뉴에서 작업을 취소하나요?", "howTo", ["guidance"], "HOW_TO", None, None),
+    # 일반 절차 명사(방법·절차)도 사용법 요청입니다(운영 8aaf5364).
+    ("TC에서 모델을 새로 등록하는 방법을 알려 주세요.", "howTo", ["guidance"], "HOW_TO", None, None),
+    ("TC 백업과 복구 절차를 알려 주세요.", "howTo", ["guidance"], "HOW_TO", None, None),
     ("작업 취소를 실행해 주세요.", "UNSUPPORTED", [], "WRITE", None, None),
 ])
 def test_grounds_intent_in_the_requested_action_and_result(question, intent, outputs, action, target, period):
@@ -60,6 +63,24 @@ def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_r
     # 업무 용어를 따로 요청하는 표현이 사이에 있으면 업무 조회도 기대합니다.
     both = "통신 로그와 어디에서 조회하는지 알려 주세요."
     assert [item["intent"] for item in expectations(both, registration)] == ["communications", "howTo"]
+
+
+def test_one_how_to_need_answers_every_how_to_term_its_span_covers_in_the_clause():
+    registration = workflow("tc")
+    # 업무 조사 용어 바로 뒤의 절차는 조사의 사용법이며 실제 장애 조사를 기대하지 않습니다.
+    assert [item["intent"] for item in expectations("통신 장애 조사 절차를 알려 주세요.", registration)] == ["howTo"]
+    question = "설비 사용법과 작동 방법을 알려 주세요"
+    assert [item["intent"] for item in expectations(question, registration)] == ["howTo", "howTo"]
+    # 대상이 없는 의도는 구절 전체를 덮는 요구 하나가 두 용어 모두에 답하고, 누락 요구를 남기지 않습니다.
+    whole = build(question, classification(need(question, "howTo", ["guidance"], action="HOW_TO")))
+    assert whole["error"] is None
+    assert [(item["intent"], item.get("error"), item["missingOutputs"]) for item in whole["requirements"]] == [
+        ("howTo", None, [])]
+    # 주제별로 나눈 요구는 각자의 구간만 덮어 그대로 두 요구입니다.
+    parts = ["설비 사용법", "작동 방법을"]
+    split = build(question, classification(*(need(question, "howTo", ["guidance"], text=part, action="HOW_TO")
+                                             for part in parts)))
+    assert [question[item["span"]["start"]:item["span"]["end"]] for item in split["requirements"]] == parts
 
 
 def test_compound_clause_does_not_attach_communications_period_to_connection():

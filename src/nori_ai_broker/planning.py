@@ -198,7 +198,7 @@ def expectations(question, registration):
             if any(right <= match.start() < after and not REQUEST.search(clause[right:match.start()]) for match in write):
                 continue
             # 사용법 구절이 요청 표현 없이 바로 뒤따르는 업무 용어는 사용법의 대상이므로 업무 조회를 기대하지 않습니다.
-            if (intent.action == "READ" and position + 1 < len(selected) and selected[position + 1][3].action == "HOW_TO"
+            if (intent.tool is not None and position + 1 < len(selected) and selected[position + 1][3].action == "HOW_TO"
                     and not REQUEST.search(clause[right:after])):
                 continue
             local = clause[before:after]
@@ -541,6 +541,7 @@ def build_requirements(result, question, registration, references, blocked_types
 
     mapped = []
     used = set()
+    outputs = {}
     requirements = []
     blocked_option = any(
         (rule.tool and options.get("allowTools") is False) or (rule.document and options.get("allowKnowledge") is False)
@@ -559,6 +560,14 @@ def build_requirements(result, question, registration, references, blocked_types
         mapped.append(spec)
         if spec:
             used.add(id(spec))
+            # 대상 유형이 없는 의도는 대상으로 요구를 나눌 수 없으므로, 요구 구간이 덮는 같은 구절의 같은 의도 용어도
+            # 이 요구가 함께 답합니다(주제별로 나눈 요구는 각자의 구간만 덮어 그대로 나뉩니다).
+            rule = registration.intents.get(need.intent)
+            joined = [entry for entry in expected if rule is not None and rule.target_type is None and id(entry) not in used
+                      and entry["intent"] == need.intent and entry["clause"] == spec["clause"]
+                      and need.span.covers(entry["start"], entry["end"])]
+            used.update(id(entry) for entry in joined)
+            outputs[index] = sorted({output for entry in [spec, *joined] for output in entry["outputs"]})
     # 실행은 계획 요구의 목록 위치로 선행 요구를 찾으므로, 뺀 요구 이후 순번을 참조하는 요구가 있으면 합치지 않습니다.
     if repeated and any(position >= min(repeated) for index, need in enumerate(result.needs) if index not in repeated
                         for position in [*need.dependsOn, *(binding.producerNeed for slots in (
@@ -585,7 +594,7 @@ def build_requirements(result, question, registration, references, blocked_types
             else:
                 raise ContractError("원문에 없는 행위나 의도입니다")
         stable = str(uuid5(NAMESPACE_URL, f"{job_id}/need/{index}"))
-        required = spec["outputs"] if spec else resume["outputs"] if resume else []
+        required = outputs[index] if index in outputs else spec["outputs"] if spec else resume["outputs"] if resume else []
         extra = set(need.outputs) - set(required)
         if extra:
             raise ContractError("원문에 없는 산출물입니다")
