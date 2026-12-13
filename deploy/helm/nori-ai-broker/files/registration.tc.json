@@ -2,7 +2,7 @@
   "queueLimit": 10,
   "systems": {
     "TC": {
-      "revision": "tc-system-1",
+      "revision": "tc-system-2",
       "issuer": "tc-ui-backend",
       "serviceTokenSha256File": "/etc/nori-broker/host/tc-service-token-sha256",
       "actorJwksFile": "/etc/nori-broker/host/tc-actor-jwks.json",
