@@ -37,7 +37,7 @@ def test_generation_schema_uses_current_intent_catalog_and_question_offsets():
     assert validator.is_valid(raw)
     for changes in ({"intent": question}, {"outputs": ["guidance", "화면 이용 방법"]},
                     {"intent": "UNSUPPORTED"}, {"intent": "explain"}, {"outputs": ["connectionState"]},
-                    {"span": {"start": 0, "end": 108}}, {"missingFields": ["unknown"]}):
+                    {"span": {"start": 0, "end": 108}}, {"missingFields": ["unknown"]}, {"outputs": ["guidance", "guidance"]}):
         assert not validator.is_valid({"needs": [raw["needs"][0] | changes], "overflowSpan": None, "presentation": None})
     assert validator.is_valid(classification(need(question, "UNSUPPORTED", [], action="WRITE")))
 
@@ -75,7 +75,6 @@ def test_targetless_intents_may_omit_target_only_as_none():
     lambda result: result["needs"][0].update(action="WRITE"),
     lambda result: result["needs"][0].update(extra=None),
     lambda result: result["needs"][0].update(dependsOn=[0]),
-    lambda result: result["needs"].append(result["needs"][0]),
     lambda result: result["needs"][0]["target"].update(ref="r1"),
 ])
 def test_closed_structure_and_explicit_null(mutate):
@@ -141,7 +140,8 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     meaning = "화면에 적힌 권한 코드의 뜻을 알려 주세요."
     data, _ = classify(meaning, registration, [], [], lambda _: True)
     limits = classification_limits(meaning, registration, [], [])
-    assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}, "outputs": {"explain": ["guidance"]}}
+    assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}, "outputs": {"explain": ["guidance"]},
+                      "explicit": {}}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(meaning, "explain", ["guidance"], action="EXPLAIN")))
     assert validator.is_valid(classification(need(meaning, "CLARIFY", [], action="CLARIFY")))
@@ -152,7 +152,7 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     data, _ = classify(state, registration, [request], [], lambda _: True)
     limits = classification_limits(state, registration, [request], [])
     assert limits == {"intents": ["connection"], "targets": {"connection": [[0, 7]]}, "spans": {"connection": [[12, 17]]},
-                      "outputs": {"connection": ["connectionState"]}}
+                      "outputs": {"connection": ["connectionState"]}, "explicit": {}}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(state, "connection", ["connectionState"], target=explicit(state, "ETC_016"))))
     # 요구 구간이 원문 규칙 구간 "연결 상태"(12~17)를 덮지 않으면 계획 단계가 거절하므로 문법에서도 뺍니다.
@@ -173,6 +173,31 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     target = explicit(flows, "AI_TEST_EQP")
     assert validator.is_valid(classification(need(flows, "flows", ["workflowName"], target=target)))
     assert not validator.is_valid(classification(need(flows, "flows", ["messageName", "workflowName"], target=target)))
+    # 계약이 거절하는 중복 산출물도 문법에서 뺍니다(운영 4775f31d).
+    assert not validator.is_valid(classification(need(flows, "flows", ["workflowName", "workflowName"], target=target)))
+
+    # 한 구절의 `A의 X와 B의 Y`는 각 용어를 꾸미는 유일한 명시값으로 대상을 고정합니다(운영 4775f31d).
+    mixed = "AI_TEST_EQP 설비의 모델 Flow별 메시지 이름과 ETC_016 설비의 연결 상태를 알려 주세요."
+    data, _ = classify(mixed, registration, [], [], lambda _: True)
+    limits = classification_limits(mixed, registration, [], [])
+    assert limits["targets"] == {"connection": [[33, 40]], "flows": [[0, 11]]}
+    validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
+    flows_need = need(mixed, "flows", ["messageName"], text="모델 Flow별 메시지", target=explicit(mixed, "AI_TEST_EQP"))
+    state_need = need(mixed, "connection", ["connectionState"], text="연결 상태를", target=explicit(mixed, "ETC_016"))
+    assert validator.is_valid(classification(flows_need, state_need))
+    assert not validator.is_valid(classification(flows_need | {"outputs": ["messageName", "messageName"]}, state_need))
+    assert not validator.is_valid(classification(flows_need | {"target": explicit(mixed, "모델 Flow별 메시지")}, state_need))
+
+    # 대상을 고정하지 못한 의도도 명시 대상 범위는 원문 명시값으로만 받습니다.
+    both = "EQP-01과 EQP-02의 연결 상태를 알려 주세요"
+    data, _ = classify(both, registration, [], [], lambda _: True)
+    limits = classification_limits(both, registration, [], [])
+    assert (limits["targets"], limits["explicit"]) == ({}, {"connection": [[0, 6], [8, 14]]})
+    validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
+    for target in (explicit(both, "EQP-01"), explicit(both, "EQP-02"), {"kind": "AMBIGUOUS", "span": None, "ref": None}):
+        assert validator.is_valid(classification(need(both, "connection", ["connectionState"], target=target)))
+    for target in (explicit(both, "연결 상태"), {"kind": "AMBIGUOUS", "span": {"start": 0, "end": 6}, "ref": None}):
+        assert not validator.is_valid(classification(need(both, "connection", ["connectionState"], target=target)))
 
     # 비교 연산 구절, 보충·정정 참조, 확인 답변 형태는 계획 단계가 다른 선택을 받을 수 있어 제한하지 않거나 대상을 두지 않습니다.
     compare = "ETC_016과 ETC_017의 연결 상태를 비교해 주세요."
@@ -215,10 +240,16 @@ def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_l
                       {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {}},
                       {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": []}},
                       {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": ["ip"]}},
-                      {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": [{}]}}):
+                      {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": [{}]}},
+                      {"intents": ["connection"], "targets": {}, "spans": spans, "explicit": {}},
+                      *({"intents": ["connection"], "targets": targets, "spans": spans,
+                         "outputs": {"connection": ["connectionState"]}, "explicit": explicit}
+                        for targets, explicit in (({}, []), ({}, {"explain": []}), ({"connection": [[0, 7]]}, {"connection": []}),
+                                                  ({}, {"connection": [[0, 99]]}), ({}, {"connection": [[0]]})))):
         with pytest.raises(ModelInputError):
             profile.prepare(data | {"limits": malformed})
-    # 산출물 제한 도입 전에 준비를 끝낸 호출의 제한도 그대로 받습니다.
-    stored = {key: value for key, value in limits.items() if key != "outputs"}
-    _, before, _ = profile.prepare(data | {"limits": stored})
-    assert before["response_format"]["json_schema"]["schema"] == classification_schema(json.loads(data["text"]), stored)
+    # 산출물 제한·명시 대상 범위 제한 도입 전에 준비를 끝낸 호출의 제한도 그대로 받습니다.
+    for omitted in ({"outputs", "explicit"}, {"explicit"}):
+        stored = {key: value for key, value in limits.items() if key not in omitted}
+        _, before, _ = profile.prepare(data | {"limits": stored})
+        assert before["response_format"]["json_schema"]["schema"] == classification_schema(json.loads(data["text"]), stored)

@@ -205,8 +205,9 @@ def expectations(question, registration):
             outputs = _requested_outputs(intent, local)
             if not outputs:
                 outputs = {next(iter(intent.outputs))}
+            # lead는 앞 요구 용어가 끝난 위치로, lead부터 이 용어 앞까지가 이 요구를 꾸미는 구간입니다.
             expected.append({"intent": intent_id, "start": start + left, "end": start + right,
-                             "clause": (start, end), "outputs": sorted(outputs)})
+                             "clause": (start, end), "outputs": sorted(outputs), "lead": start + before})
             if intent.period_required and LAST.search(local) and NEXT.search(local) and re.search(r"\d+\s*분(?:간|동안)", local):
                 trigger = re.search(r"다시|재조회|조회", local[LAST.search(local).end():])
                 if trigger:
@@ -227,8 +228,9 @@ def classification_limits(question, registration, references, history):
     """계획 단계가 거절할 의도와 대상 선택지를 분류 문법에서 뺄 제한을 돌려줍니다.
 
     보충·정정 참조, 확인 답변 형태, 원문 요구 없음·초과처럼 계획 단계가 원문 규칙 밖 의도를 받을 수 있는 경우는
-    제한하지 않습니다(None). 대상은 의도의 모든 원문 구절에 같은 유형 명시값이 하나씩 있어 계획 단계가
-    그 명시 범위만 받는 경우에만 고정합니다.
+    제한하지 않습니다(None). 대상은 의도의 모든 원문 구절에 같은 유형 명시값이 하나씩 있거나 용어를 꾸미는
+    명시값이 하나씩 있어 계획 단계가 그 명시 범위만 받는 경우에만 고정합니다. 고정하지 못한 대상의 명시 범위는
+    원문 명시값 범위로만 제한합니다(`explicit`).
     """
     shown = [*references, *(ref for turn in history for ref in turn.get("references", []))]
     if any(ref.get("tag") == "resume" for ref in shown):
@@ -253,11 +255,24 @@ def classification_limits(question, registration, references, history):
         if rule.target_type is None or any(operation in rule.operations and pattern.search(question[slice(*entry["clause"])])
                                            for entry in entries for operation, pattern in special.items()):
             continue
-        found = [_explicit_options(question, rule, registration, entry["clause"]) for entry in entries]
+        found = []
+        for entry in entries:
+            choices = _explicit_options(question, rule, registration, entry["clause"])
+            own = _modifier_options(choices, entry) if len(choices) > 1 else []
+            found.append(own if len(own) == 1 else choices)
         if all(len(choices) == 1 for choices in found):
             texts = {choices[0][2] for choices in found}
             targets[name] = [[start, end] for start, end, text in _explicit_options(question, rule, registration, whole)
                              if text in texts]
+    # 고정하지 못한 대상도 명시(EXPLICIT) 범위는 계획 단계가 받는 원문 명시값의 범위만 남깁니다.
+    explicit = {}
+    for name in intents:
+        rule = registration.intents[name]
+        if rule.target_type is None or name in targets:
+            continue
+        options = {(start, end) for clause in [whole, *(entry["clause"] for entry in expected if entry["intent"] == name)]
+                   for start, end, _ in _explicit_options(question, rule, registration, clause)}
+        explicit[name] = [list(span) for span in sorted(options)]
     # 요구 구간은 같은 의도의 원문 규칙 구간 하나를 덮어야 계획 단계가 받습니다.
     spans = {name: sorted({(entry["start"], entry["end"]) for entry in expected if entry["intent"] == name})
              for name in intents}
@@ -265,7 +280,18 @@ def classification_limits(question, registration, references, history):
     outputs = {name: sorted({output for entry in expected if entry["intent"] == name for output in entry["outputs"]})
                for name in intents}
     return {"intents": intents, "targets": targets,
-            "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}, "outputs": outputs}
+            "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}, "outputs": outputs,
+            "explicit": explicit}
+
+
+def _modifier_options(choices, entry):
+    """구절의 명시 대상 선택지 중 앞 요구 용어 뒤부터 이 요구 용어 앞까지, 즉 이 요구를 꾸미는 구간에 든 것입니다.
+
+    `A의 X와 B의 Y`처럼 한 구절에 같은 유형 명시값이 여럿이면 각 요구의 대상은 그 용어를 꾸미는 값입니다.
+    꾸밈 구간이 없는 기대 요구(파생 요구)는 빈 목록입니다.
+    """
+    lead = entry.get("lead")
+    return [] if lead is None else [choice for choice in choices if lead <= choice[0] and choice[1] <= entry["start"]]
 
 
 def _matching_ref(refs, *, source, tag, target_type=None):
@@ -541,6 +567,8 @@ def build_requirements(result, question, registration, references, blocked_types
     for index, need in enumerate(result.needs):
         if index in repeated:
             continue
+        if need in result.needs[:index]:
+            raise ContractError("중복 요구입니다")
         spec = mapped[index]
         rule = registration.intents.get(need.intent)
         choices = _explicit_options(question, rule, registration, spec["clause"] if spec else (0, len(question))) if rule else []
@@ -643,7 +671,9 @@ def build_requirements(result, question, registration, references, blocked_types
                 raise ContractError("비교량과 기준량이 원문과 다릅니다")
             expected_choice = choices[position] if operation and len(choices) > 1 else choices[0] if len(choices) == 1 else None
             if not operation and len(choices) > 1 and spec:
-                relevant = [item_ for item_ in choices if need.span.covers(item_[0], item_[1])]
+                relevant = _modifier_options(choices, spec)
+                if len(relevant) != 1:
+                    relevant = [item_ for item_ in choices if need.span.covers(item_[0], item_[1])]
                 expected_choice = relevant[0] if len(relevant) == 1 else None
             expected_span = None
             if time_matches:

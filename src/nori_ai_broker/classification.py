@@ -256,9 +256,7 @@ def classification_schema(document, limits=None):
             properties["action"] = {"const": intent["action"]}
             properties["intent"] = {"const": intent["id"]}
             for key, allowed in (("outputs", intent["outputs"]), ("missingFields", intent["fields"])):
-                properties[key] = fields[key] | (
-                    {"items": fields[key]["items"] | {"enum": sorted(allowed)}} if allowed else {"maxItems": 0}
-                )
+                properties[key] = _allowed_array_schema(fields[key], sorted(allowed))
             if intent["operations"]:
                 operation = deepcopy(fields["operation"])
                 variants = next(option for option in operation["anyOf"] if option["type"] == "object")["properties"]
@@ -283,11 +281,28 @@ def classification_schema(document, limits=None):
                     option["properties"]["span"] = _covering_span_schema(limits["spans"][intent], document["questionLength"])
                 if intent in limits["targets"]:
                     option["properties"]["target"] = _explicit_target_schema(limits["targets"][intent])
+                elif intent in limits.get("explicit", {}):
+                    others = deepcopy(fields["target"])
+                    others["properties"]["kind"]["enum"] = [kind for kind in others["properties"]["kind"]["enum"]
+                                                            if kind != "EXPLICIT"]
+                    others["properties"]["span"] = {"type": "null"}
+                    spans = limits["explicit"][intent]
+                    option["properties"]["target"] = {"anyOf": [*([_explicit_target_schema(spans)] if spans else []), others]}
                 if limits.get("outputs", {}).get(intent):
-                    option["properties"]["outputs"] = fields["outputs"] | {
-                        "items": fields["outputs"]["items"] | {"enum": limits["outputs"][intent]}}
+                    option["properties"]["outputs"] = _allowed_array_schema(fields["outputs"], limits["outputs"][intent])
         needs["items"] = {"anyOf": alternatives}
     return schema
+
+
+def _allowed_array_schema(field, allowed):
+    """허용 값만 담고 길이가 허용 값 수 이하인 배열의 문법입니다. 값이 없으면 빈 배열만 받습니다.
+
+    계약은 중복 값을 거절하지만 xgrammar는 `uniqueItems`를 강제하지 않습니다. 허용 값 수보다 긴 배열은 반드시
+    중복이므로 빼고, 받는 배열의 공백·순서 생성 경로는 그대로 둡니다(값이 하나면 중복이 생기지 않습니다).
+    """
+    if not allowed:
+        return field | {"maxItems": 0}
+    return field | {"items": field["items"] | {"enum": list(allowed)}, "maxItems": len(allowed)}
 
 
 def _covering_span_schema(ranges, length):
@@ -307,10 +322,12 @@ def _explicit_target_schema(spans):
 def classification_limits_valid(limits, document):
     """저장된 분류 제한이 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다.
 
-    산출물 제한(`outputs`)이 없는 제한은 산출물 제한 도입 전에 준비를 끝낸 호출의 형식입니다.
+    산출물 제한(`outputs`)이 없는 제한은 산출물 제한 도입 전에, 명시 대상 범위 제한(`explicit`)이 없는 제한은
+    그 도입 전에 준비를 끝낸 호출의 형식입니다.
     """
     if not isinstance(limits, dict) or limits.keys() not in ({"intents", "targets", "spans"},
-                                                             {"intents", "targets", "spans", "outputs"}):
+                                                             {"intents", "targets", "spans", "outputs"},
+                                                             {"intents", "targets", "spans", "outputs", "explicit"}):
         return False
     intents, targets, spans = limits["intents"], limits["targets"], limits["spans"]
     known = {item["id"]: set(item["outputs"]) for item in document["intents"]}
@@ -324,10 +341,20 @@ def classification_limits_valid(limits, document):
             or len(set(allowed)) != len(allowed) or not set(allowed) <= known[name]
             or bool(allowed) != bool(known[name]) for name, allowed in outputs.items()):
         return False
+    explicit = limits.get("explicit", {})
+    targeted = {item["id"] for item in document["intents"] if item["target"] is not None}
+    if not isinstance(explicit, dict) or not set(explicit) <= set(intents) & targeted - set(targets) or any(
+            not isinstance(ranges, list) for ranges in explicit.values()):
+        return False
     length = document["questionLength"]
-    return all(isinstance(ranges, list) and ranges and all(
-        isinstance(span, list) and len(span) == 2 and all(type(index) is int for index in span)
-        and 0 <= span[0] < span[1] <= length for span in ranges) for ranges in [*targets.values(), *spans.values()])
+
+    def valid(span):
+        return (isinstance(span, list) and len(span) == 2 and all(type(index) is int for index in span)
+                and 0 <= span[0] < span[1] <= length)
+
+    return all(isinstance(ranges, list) and ranges and all(valid(span) for span in ranges)
+               for ranges in [*targets.values(), *spans.values()]) and all(
+        valid(span) for ranges in explicit.values() for span in ranges)
 
 
 def bindings(slots):
@@ -358,20 +385,16 @@ def validate_classification(raw, question, registration):
     try:
         result = ClassificationResult.model_validate(_omitted_targets(raw, registration))
         previous = -1
-        seen = set()
         for index, need in enumerate(result.needs):
             need.span.text(question)
-            # 앞 요구를 구간만 넓혀 반복한 요구는 새 원문 요구가 아니므로 등장 순서를 가르지 않고, 계획 단계가 앞 요구 하나로 합칩니다.
+            # 앞 요구를 같은 구간 또는 넓힌 구간으로 반복한 요구는 새 원문 요구가 아니므로 등장 순서를 가르지 않고,
+            # 계획 단계가 앞 요구 하나로 합치거나 합칠 수 없는 같은 요구를 중복으로 거절합니다.
             repeated = any(other.model_dump(exclude={"span"}) == need.model_dump(exclude={"span"})
                            and need.span.covers(other.span.start, other.span.end) for other in result.needs[:index])
             if need.span.start < previous and not repeated:
                 raise ContractError("요구가 등장 순서와 일치하지 않습니다")
             if not repeated:
                 previous = need.span.start
-            identity = canonical_json(need.model_dump(by_alias=True))
-            if identity in seen:
-                raise ContractError("중복 요구입니다")
-            seen.add(identity)
             intent = registration.intents.get(need.intent)
             action = intent.action if intent else _SPECIAL.get(need.intent)
             if action != need.action:

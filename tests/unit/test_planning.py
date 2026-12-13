@@ -53,7 +53,8 @@ def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_r
     registration = workflow("tc")
     assert [item["intent"] for item in expectations(question, registration)] == ["howTo"]
     assert classification_limits(question, registration, [], []) == {
-        "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}, "outputs": {"howTo": ["guidance"]}}
+        "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}, "outputs": {"howTo": ["guidance"]},
+        "explicit": {}}
     planned = build(question, classification(need(question, "howTo", ["guidance"], text=question[:-1], action="HOW_TO")))
     assert planned["error"] is None and [item["intent"] for item in planned["requirements"]] == ["howTo"]
     # 업무 용어를 따로 요청하는 표현이 사이에 있으면 업무 조회도 기대합니다.
@@ -279,6 +280,40 @@ def test_need_repeated_with_a_wider_earlier_span_is_not_out_of_order():
     narrow = need(question, "flows", ["messageName", "workflowName"], text=question[3:20], target=target)
     with pytest.raises(ContractError, match="등장 순서"):
         build(question, classification(first, narrow))
+
+
+def test_identical_repeated_need_is_planned_once_and_unmerged_identical_need_is_rejected():
+    # 모델이 요구를 구간까지 똑같이 반복해도 새 원문 요구가 아니므로 앞 요구 하나로 계획합니다(운영 4775f31d .77 재현).
+    question = "AI_TEST_EQP 설비의 모델 Flow별 메시지 이름과 ETC_016 설비의 연결 상태를 알려 주세요."
+    flows = need(question, "flows", ["messageName"], text="모델 Flow별 메시지", target=explicit(question, "AI_TEST_EQP"))
+    connection = need(question, "connection", ["connectionState"], text="연결 상태를",
+                      target=explicit(question, "ETC_016"))
+    planned = build(question, classification(flows, connection, flows, connection))
+    assert planned["error"] is None
+    assert [(item["intent"], item["index"], item["inputs"][0]["target"]) for item in planned["requirements"]] == [
+        ("flows", 0, "AI_TEST_EQP"), ("connection", 1, "ETC_016")]
+    # 원문 요구에 대응하지 않아 합칠 수 없는 같은 요구는 중복으로 거절합니다.
+    clarify = need(question, "CLARIFY", [], text="알려 주세요", action="CLARIFY")
+    with pytest.raises(ContractError, match="중복 요구"):
+        build(question, classification(flows, connection, clarify, clarify))
+
+
+def test_each_need_takes_the_only_explicit_target_that_modifies_its_term():
+    # 한 구절의 `A의 X와 B의 Y`는 요구 구간이 대상을 덮지 않아도 각 용어 앞 꾸밈 구간의 대상으로 계획합니다(운영 4775f31d).
+    question = "AI_TEST_EQP 설비의 모델 Flow별 메시지 이름과 ETC_016 설비의 연결 상태를 알려 주세요."
+    flows = need(question, "flows", ["messageName"], text="모델 Flow별 메시지", target=explicit(question, "AI_TEST_EQP"))
+    connection = need(question, "connection", ["connectionState"], text="연결 상태를",
+                      target=explicit(question, "ETC_016"))
+    planned = build(question, classification(flows, connection))
+    assert [(item["inputs"][0]["target"], item["inputs"][0]["error"]) for item in planned["requirements"]] == [
+        ("AI_TEST_EQP", None), ("ETC_016", None)]
+    swapped = need(question, "flows", ["messageName"], text="모델 Flow별 메시지", target=explicit(question, "ETC_016"))
+    with pytest.raises(ContractError, match="원문 대상"):
+        build(question, classification(swapped, connection))
+    # 꾸밈 구간에 같은 유형 명시값이 둘이면 대상을 추측하지 않습니다.
+    both = "EQP-01과 EQP-02의 연결 상태를 알려 주세요"
+    ambiguous = need(both, "connection", ["connectionState"], text="연결 상태를", target=explicit(both, "EQP-01"))
+    assert build(both, classification(ambiguous))["requirements"][0]["inputs"][0]["error"] == "RESOURCE_NOT_FOUND"
 
 
 @pytest.mark.parametrize(("question", "intent", "outputs"), [
