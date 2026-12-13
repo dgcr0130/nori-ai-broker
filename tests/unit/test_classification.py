@@ -7,7 +7,7 @@ from jsonschema import Draft202012Validator
 from nori_ai_broker.classification import CLASSIFICATION_SCHEMA, ContractError, classification_schema, classify, validate_classification
 from nori_ai_broker.wire import mask_text
 
-from conftest import classification, explicit, need, workflow
+from conftest import classification, explicit, need, span, workflow
 
 
 
@@ -141,7 +141,10 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     data, _ = classify(meaning, registration, [], [], lambda _: True)
     limits = classification_limits(meaning, registration, [], [])
     assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}, "outputs": {"explain": ["guidance"]},
-                      "explicit": {}, "special": ["CLARIFY"], "refs": []}
+                      "explicit": {}, "special": ["CLARIFY"], "refs": [], "presentation": None,
+                      "sequence": [{"intent": "explain", "start": [0, 7], "end": 12, "outputs": ["guidance"], "missing": [],
+                                    "target": None, "period": None, "dependsOn": [],
+                                    "operation": {"kind": None, "count": 0, "roles": None}}]}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(meaning, "explain", ["guidance"], action="EXPLAIN")))
     assert validator.is_valid(classification(need(meaning, "CLARIFY", [], action="CLARIFY")))
@@ -152,7 +155,11 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     data, _ = classify(state, registration, [request], [], lambda _: True)
     limits = classification_limits(state, registration, [request], [])
     assert limits == {"intents": ["connection"], "targets": {"connection": [[0, 7]]}, "spans": {"connection": [[12, 17]]},
-                      "outputs": {"connection": ["connectionState"]}, "explicit": {}, "special": ["CLARIFY"], "refs": ["r1"]}
+                      "outputs": {"connection": ["connectionState"]}, "explicit": {}, "special": ["CLARIFY"], "refs": ["r1"],
+                      "presentation": None,
+                      "sequence": [{"intent": "connection", "start": [0, 12], "end": 17, "outputs": ["connectionState"],
+                                    "missing": ["target"], "target": {"explicit": [[0, 7]], "others": False, "dependency": False},
+                                    "period": None, "dependsOn": [], "operation": {"kind": None, "count": 0, "roles": None}}]}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(state, "connection", ["connectionState"], target=explicit(state, "ETC_016"))))
     # 요구 구간이 원문 규칙 구간 "연결 상태"(12~17)를 덮지 않으면 계획 단계가 거절하므로 문법에서도 뺍니다.
@@ -252,6 +259,151 @@ def test_limits_close_special_intents_and_target_references_the_contract_and_pla
                                                   target={"kind": "REQUEST", "span": None, "ref": "r2"})))
 
 
+def test_limits_keep_each_need_position_to_what_the_planner_accepts():
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from nori_ai_broker.classification import classification_limits_valid
+    from nori_ai_broker.planning import build_requirements, classification_limits, resolve_references
+
+    registration = workflow("tc")
+    _, _, zone, reference = resolve_references({}, registration, datetime(2026, 12, 2, tzinfo=UTC), lambda *_: ())
+
+    def validator(question):
+        data, _ = classify(question, registration, [], [], lambda _: True)
+        return Draft202012Validator(classification_schema(
+            json.loads(data["text"]), classification_limits(question, registration, [], [])))
+
+    def planned(question, raw):
+        result = build_requirements(validate_classification(raw, question, registration), question, registration, {}, {},
+                                    zone, reference, uuid4(), {})
+        return [(item["intent"], [value["error"] for value in item["inputs"]]) for item in result["requirements"]]
+
+    # 설비 두 대의 같은 의도는 앞자리부터 원문 순서대로, 각 용어를 꾸미는 설비만 대상으로 받습니다(운영 9aa0c18e).
+    two = "ETC_016 설비의 연결 상태와 ETC_015 설비의 연결 상태를 알려 주세요."
+    check = validator(two)
+    first = need(two, "connection", ["connectionState"], text="연결 상태와", target=explicit(two, "ETC_016"))
+    second = need(two, "connection", ["connectionState"], text="ETC_015 설비의 연결 상태", target=explicit(two, "ETC_015"))
+    assert check.is_valid(classification(first, second))
+    assert planned(two, classification(first, second)) == [("connection", [None]), ("connection", [None])]
+    # 같은 요구의 반복은 기대 요구 뒤 자리에서 그대로 받습니다(계획 단계가 앞 요구 하나로 합침).
+    assert check.is_valid(classification(first, second, second | {"span": span(two, "ETC_015 설비의 연결 상태를")}))
+    # 둘째 요구가 첫 요구의 구절에서 시작하거나, 대상이 다른 설비이거나, 순서가 뒤바뀌면 순서 검증·계획이 거절하므로 뺍니다.
+    assert not check.is_valid(classification(first, second | {"span": {"start": 3, "end": 36}}))
+    assert not check.is_valid(classification(first, second | {"target": explicit(two, "ETC_016")}))
+    assert not check.is_valid(classification(second, first))
+    # 제한이 있는 질문은 초과가 없고 형식 구절이 없으면 답변 형식이 없습니다(운영 463992d3의 초과 범위).
+    assert not check.is_valid(classification(first, second, overflow=span(two, "알려 주세요.")))
+    assert not check.is_valid(classification(first, second, presentation={"kind": "BRIEF", "answerRef": None}))
+    listed = "ETC_016 설비의 연결 상태를 목록으로 알려 주세요."
+    state = need(listed, "connection", ["connectionState"], text="연결 상태", target=explicit(listed, "ETC_016"))
+    assert validator(listed).is_valid(classification(state, presentation={"kind": "LIST", "answerRef": None}))
+    assert not validator(listed).is_valid(classification(state))
+
+    # 다른 의도의 요구도 원문 순서대로만 받습니다(운영 66bf1bbb). 쉼표 뒤 구절에 명시 대상과 연결 표현이 없으면
+    # 계획 단계는 그 요구의 명시 대상을 받지 않으므로(대상 미확인) 앞 구절의 설비를 대상으로 쓸 수 없습니다.
+    mixed = "ETC_016 설비의 등록 IP와 포트, 연결 상태를 알려 주세요."
+    check = validator(mixed)
+    registered = need(mixed, "registration", ["ip", "port"], text="등록 IP와 포트", target=explicit(mixed, "ETC_016"))
+    state = need(mixed, "connection", ["connectionState"], text="연결 상태를")
+    assert check.is_valid(classification(registered, state))
+    assert planned(mixed, classification(registered, state)) == [("registration", [None]),
+                                                                 ("connection", ["RESOURCE_NOT_FOUND"])]
+    assert not check.is_valid(classification(state, registered))
+    assert not check.is_valid(classification(registered, state | {"target": explicit(mixed, "ETC_016")}))
+    assert not check.is_valid(classification(registered | {"missingFields": ["target"]}, state))
+
+    # 선행값 요구는 계획 단계가 정한 생산 요구만 dependsOn으로 받고, 생산 요구는 결속할 산출물을 내야 합니다(운영 463992d3).
+    # 선행값 기간은 계약형으로만 닫습니다(결속 값을 고정하면 .77 vLLM에서 첫 결속 키에서 공백 폭주로 잘림).
+    chained = "ETC_016 설비의 어제 마지막 통신 시각 이후 DLQ 항목을 알려 주세요."
+    check = validator(chained)
+    last = need(chained, "communications", ["occurredAt"], text="마지막 통신", target=explicit(chained, "ETC_016"),
+                period="어제")
+    bound = {"kind": "DEPENDENCY", "binding": {"producerNeed": 0, "output": "occurredAt", "selector": "LATEST", "offsetSpan": None}}
+    after = need(chained, "dlq", ["entries"], text="DLQ", target=explicit(chained, "ETC_016"), dependencies=[0],
+                 ref={"kind": "DEPENDENCY", "from": bound, "to": bound})
+    assert check.is_valid(classification(last, after))
+    assert planned(chained, classification(last, after)) == [("communications", [None]), ("dlq", [None])]
+    unbound = {"kind": "DEPENDENCY", "from": {"kind": "EXPLICIT", "span": span(chained, "어제")},
+               "to": {"kind": "EXPLICIT", "span": span(chained, "이후")}}
+    for broken in (after | {"periodRef": unbound}, after | {"dependsOn": []}, after | {"periodSpan": span(chained, "어제")},
+                   after | {"missingFields": ["period"]}):
+        assert not check.is_valid(classification(last, broken))
+    assert check.is_valid(classification(last, after | {"periodRef": None}))
+    for broken in (last | {"outputs": []}, last | {"periodSpan": None}, last | {"periodSpan": span(chained, "마지막")},
+                   need(chained, "CLARIFY", [], action="CLARIFY")):
+        assert not check.is_valid(classification(broken, after))
+    # 뒤 요구를 내지 않으면 계획 단계가 그 요구를 누락으로 보존하므로 받고, 뒤 요구를 앞자리에 낼 수는 없습니다.
+    assert check.is_valid(classification(last))
+    assert not check.is_valid(classification(after, after))
+
+    # 연산 구절의 요구는 원문이 정한 연산·피연산자 수·차이의 기준량/비교량 순서만 받고 대상·기간은 피연산자에 둡니다.
+    lower = "ETC_016 설비의 그제보다 어제 통신 건수가 늘었나요?"
+    check = validator(lower)
+
+    def operand(role, period):
+        return {"role": role, "output": "count", "target": explicit(lower, "ETC_016"), "periodSpan": span(lower, period),
+                "periodRef": None}
+
+    counted = need(lower, "communications", ["count"], text="통신 건수", operation={
+        "kind": "DIFFERENCE", "operands": [operand("BASELINE", "그제"), operand("COMPARAND", "어제")]})
+    assert check.is_valid(classification(counted))
+    assert planned(lower, classification(counted)) == [("communications", [None, None])]
+    swapped = counted["operation"] | {"operands": [operand("COMPARAND", "그제"), operand("BASELINE", "어제")]}
+    for broken in (counted | {"operation": swapped}, counted | {"operation": None},
+                   counted | {"operation": counted["operation"] | {"kind": "SUM"}},
+                   counted | {"operation": counted["operation"] | {"operands": [*counted["operation"]["operands"],
+                                                                                 operand("COMPARAND", "어제")]}},
+                   counted | {"target": explicit(lower, "ETC_016")}):
+        assert not check.is_valid(classification(broken))
+    # 대상 없는 의도가 같은 구절에서 다른 요구를 사이에 두고 반복되면 앞 요구가 함께 답할 수 있어, 그 반복 요구부터는
+    # 자리를 고정하지 않고 나눈 요구와 합친 요구를 모두 받습니다.
+    usage = "알람 이력 화면 사용법과 ETC_016 설비의 연결 상태와 레시피 화면 사용법을 알려 주세요."
+    check = validator(usage)
+    assert [entry["intent"] for entry in classification_limits(usage, registration, [], [])["sequence"]] == [
+        "howTo", "connection"]
+    alarm = need(usage, "howTo", ["guidance"], text="알람 이력 화면 사용법", action="HOW_TO")
+    state = need(usage, "connection", ["connectionState"], text="연결 상태", target=explicit(usage, "ETC_016"))
+    recipe = need(usage, "howTo", ["guidance"], text="레시피 화면 사용법", action="HOW_TO")
+    both = need(usage, "howTo", ["guidance"], action="HOW_TO")
+    for raw in (classification(alarm, state, recipe), classification(both, state)):
+        assert check.is_valid(raw)
+        assert [intent for intent, _ in planned(usage, raw)] == [intent for intent in ("howTo", "connection", "howTo")][
+            :len(raw["needs"])]
+
+    data, _ = classify(chained, registration, [], [], lambda _: True)
+    document = json.loads(data["text"])
+    limits = classification_limits(chained, registration, [], [])
+    operation = {"kind": None, "count": 0, "roles": None}
+    assert limits["presentation"] is None and limits["sequence"] == [
+        {"intent": "communications", "start": [0, 15], "end": 21, "outputs": ["occurredAt"], "missing": ["period"],
+         "target": {"explicit": [[0, 7]], "others": False, "dependency": False}, "period": {"dependency": None, "span": [12, 14]},
+         "dependsOn": [], "operation": operation},
+        {"intent": "dlq", "start": [15, 28], "end": 31, "outputs": ["entries"], "missing": [],
+         "target": {"explicit": [[0, 7]], "others": False, "dependency": False},
+         "period": {"dependency": {"producer": 0, "selector": "LATEST", "output": "occurredAt", "offset": None, "explicit": None,
+                                   "position": "FROM"}, "span": None}, "dependsOn": [0], "operation": operation}]
+    assert classification_limits_valid(limits, document)
+    entry, chain = limits["sequence"]
+    dependency = chain["period"]["dependency"]
+    for broken in (entry | {"intent": "explain"}, entry | {"start": [12, 0]}, entry | {"end": 999}, entry | {"start": [0]},
+                   entry | {"outputs": ["entries"]}, entry | {"missing": ["unknown"]}, entry | {"target": {"explicit": []}},
+                   entry | {"target": {"explicit": [], "others": False, "dependency": False}},
+                   entry | {"target": {"explicit": [[0, 999]], "others": False, "dependency": False}},
+                   entry | {"period": {"dependency": None}}, entry | {"period": {"dependency": None, "span": [14, 12]}},
+                   chain | {"period": {"dependency": dependency, "span": [12, 14]}},
+                   chain | {"period": {"dependency": dependency | {"producer": 1}, "span": None}},
+                   chain | {"period": {"dependency": dependency | {"selector": "FIRST"}, "span": None}},
+                   chain | {"period": {"dependency": dependency | {"position": "TO"}, "span": None}},
+                   entry | {"dependsOn": [0]}, chain | {"dependsOn": [0, 0]}, entry | {"operation": {"kind": "SUM"}},
+                   entry | {"operation": {"kind": "SUM", "count": 5, "roles": None}},
+                   entry | {"operation": {"kind": "COMPARE", "count": 2, "roles": ["VALUE"]}}, entry | {"extra": None},
+                   "communications"):
+        assert not classification_limits_valid(limits | {"sequence": [broken, chain]}, document)
+    assert not classification_limits_valid(limits | {"sequence": limits["sequence"] * 3}, document)
+    assert not classification_limits_valid(limits | {"presentation": "TABLE"}, document)
+
+
 def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_limits():
     from nori_ai_broker.model_contract import ModelInputError, ModelProfile
     from nori_ai_broker.planning import classification_limits
@@ -298,8 +450,14 @@ def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_l
                                               (["CLARIFY"], [""]), (["CLARIFY"], ["r1", "r1"]), (["CLARIFY"], [1])))):
         with pytest.raises(ModelInputError):
             profile.prepare(data | {"limits": malformed})
-    # 산출물 제한·명시 대상 범위 제한·특수 의도와 참조 제한 도입 전에 준비를 끝낸 호출의 제한도 그대로 받습니다.
-    for omitted in ({"outputs", "explicit", "special", "refs"}, {"explicit", "special", "refs"}, {"special", "refs"}):
+    # 산출물 제한·명시 대상 범위 제한·특수 의도와 참조 제한·요구 자리와 답변 형식 제한 도입 전에 준비를 끝낸 호출의
+    # 제한도 그대로 받습니다. 요구 자리와 답변 형식 제한은 함께 도입했으므로 하나만 있는 제한은 받지 않습니다.
+    late = {"sequence", "presentation"}
+    for omitted in ({"outputs", "explicit", "special", "refs", *late}, {"explicit", "special", "refs", *late},
+                    {"special", "refs", *late}, late):
         stored = {key: value for key, value in limits.items() if key not in omitted}
         _, before, _ = profile.prepare(data | {"limits": stored})
         assert before["response_format"]["json_schema"]["schema"] == classification_schema(json.loads(data["text"]), stored)
+    for half in late:
+        with pytest.raises(ModelInputError):
+            profile.prepare(data | {"limits": {key: value for key, value in limits.items() if key != half}})

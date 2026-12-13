@@ -293,8 +293,181 @@ def classification_schema(document, limits=None):
                     option["properties"]["target"] = {"anyOf": [*([_explicit_target_schema(spans)] if spans else []), others]}
                 if limits.get("outputs", {}).get(intent):
                     option["properties"]["outputs"] = _allowed_array_schema(fields["outputs"], limits["outputs"][intent])
+        if limits is not None and "sequence" in limits:
+            # 제한이 있는 질문은 원문 요구가 상한 이내이므로 초과 범위가 없고, 답변 형식은 원문 형식 구절로 정해집니다.
+            schema["properties"]["overflowSpan"] = {"type": "null"}
+            schema["properties"]["presentation"] = _presentation_schema(schema["properties"]["presentation"],
+                                                                        limits["presentation"])
+            # 계약(InputSlots·DependentPeriod)이 거절하는 기간 조합을 빼고, 앞자리는 기대 요구 순서대로만 받습니다.
+            # 확인·지원 밖·일반 도움말 요구는 수행 항목 없이 계획 단계가 어느 자리에서든 받으므로, 선행값을 내야 하는 자리
+            # 밖의 각 자리에서 그대로 받습니다.
+            period = _closed_period_schema(fields["periodRef"], limits["refs"])
+            for option in alternatives:
+                if option["properties"]["intent"]["const"] in _SPECIAL:
+                    option["properties"]["dependsOn"] = fields["dependsOn"] | {"maxItems": 0}
+            by_intent = {option["properties"]["intent"]["const"]: option for option in alternatives}
+            specials = [variant for option in alternatives if option["properties"]["intent"]["const"] in _SPECIAL
+                        for variant in _single_period_options(option, period)]
+            sequence = limits["sequence"]
+            sources = [{*(entry["dependsOn"] or []), *([entry["period"]["dependency"]["producer"]]
+                                                       if entry["period"] and entry["period"]["dependency"] else [])}
+                       for entry in sequence]
+            producers = set().union(*sources)
+            needs["prefixItems"] = [
+                {"anyOf": [*_position_options(by_intent[entry["intent"]], entry, index in producers, fields, period,
+                                              limits["refs"], document["questionLength"]),
+                           *(specials if index not in producers else [])]}
+                for index, entry in enumerate(sequence)]
+            # 앞 자리의 요구가 뒤 자리의 선행값을 쓰면 그 자리까지 요구를 냅니다.
+            later = [producer + 1 for index, found in enumerate(sources) for producer in found if producer > index]
+            if later:
+                needs["minItems"] = max(later)
+            alternatives = [variant for option in alternatives for variant in _single_period_options(option, period)]
         needs["items"] = {"anyOf": alternatives}
     return schema
+
+
+def _presentation_schema(presentation, kind):
+    """원문 형식 구절이 정한 답변 형식입니다. 새 조회는 이전 답변을 참조하지 않습니다."""
+    if kind is None:
+        return {"type": "null"}
+    shape = deepcopy(next(option for option in presentation["anyOf"] if option.get("type") == "object"))
+    shape["properties"]["kind"] = {"const": kind}
+    shape["properties"]["answerRef"] = {"type": "null"}
+    return shape
+
+
+def _exact_array_schema(field, values):
+    """정해진 값을 그 순서대로 모두 담은 배열의 문법입니다."""
+    if not values:
+        return field | {"maxItems": 0}
+    return field | {"prefixItems": [{"const": value} for value in values], "minItems": len(values), "maxItems": len(values)}
+
+
+def _position_options(option, entry, producer, fields, period, refs, length):
+    """요구 자리 하나에서 계획 단계가 받는 요구 문법입니다(planning._positions의 자리 기대)."""
+    option = deepcopy(option)
+    properties = option["properties"]
+    low, high = entry["start"]
+    properties["span"] = {"type": "object", "required": ["start", "end"], "additionalProperties": False,
+                          "properties": {"start": {"type": "integer", "minimum": low, "maximum": high},
+                                         "end": {"type": "integer", "minimum": entry["end"], "maximum": length}}}
+    if entry["outputs"] is not None:
+        # 선행값을 내는 자리는 결속할 산출물을 빠뜨리면 계약이 거절하므로 원문이 요청한 산출물을 모두 냅니다.
+        properties["outputs"] = (_exact_array_schema if producer else _allowed_array_schema)(fields["outputs"], entry["outputs"])
+    if entry["missing"] is not None:
+        properties["missingFields"] = _allowed_array_schema(fields["missingFields"], entry["missing"])
+    if entry["dependsOn"] is not None:
+        properties["dependsOn"] = _exact_array_schema(fields["dependsOn"], entry["dependsOn"])
+    operation = entry["operation"]
+    if operation is not None and operation["kind"] is None:
+        properties["operation"] = {"type": "null"}
+    elif operation is not None:
+        variant = deepcopy(next(choice for choice in properties["operation"]["anyOf"] if choice.get("type") == "object"))
+        variant["properties"]["kind"] = {"const": operation["kind"]}
+        operands = variant["properties"]["operands"]
+        operands |= {"minItems": operation["count"], "maxItems": operation["count"]}
+        operands["items"]["properties"]["output"] = {"enum": entry["outputs"]}
+        properties["operation"] = {"anyOf": [variant]}
+        option = _single_period_options(option, period)[0]
+        if operation["roles"] is not None:
+            operands = option["properties"]["operation"]["anyOf"][0]["properties"]["operands"]
+            prefix = []
+            for role in operation["roles"]:
+                slots = deepcopy(operands["items"])
+                for choice in slots["anyOf"]:
+                    choice["properties"]["role"] = {"const": role}
+                prefix.append(slots)
+            operands["prefixItems"] = prefix
+        # 연산 요구의 대상·기간은 피연산자마다 지정합니다(Need.validate_shape).
+        option["properties"] |= {"target": deepcopy(_NONE_TARGET_SCHEMA), "periodSpan": {"type": "null"},
+                                 "periodRef": {"type": "null"}}
+        return [option]
+    if entry["target"] is not None:
+        properties["target"] = _position_target_schema(fields["target"], entry["target"], refs)
+    slots = entry["period"]
+    if slots is None:
+        options = _single_period_options(option, period)
+        if entry["dependsOn"] is not None:
+            # 선행 요구가 정해진 자리의 선행값 기간은 그 결속을 dependsOn에 더하므로 계획 단계가 거절합니다.
+            options = [choice for choice in options
+                       if choice["properties"]["periodRef"].get("type") == "null"] + [
+                _context_only(choice) for choice in options if choice["properties"]["periodRef"].get("type") != "null"]
+            options = [choice for choice in options if choice is not None]
+        return options
+    if slots["dependency"] is not None:
+        # 선행값 기간은 계약형으로만 닫고 결속 값은 고정하지 않습니다. 결속 값을 고정하면 정렬 송신의 첫 결속 키
+        # (offsetSpan)에서 모델이 고정값 대신 공백만 내어 출력 상한까지 잘렸습니다(.77 vLLM, 지원 형태 포함 3/3).
+        return _single_period_options(option, period)
+    option = _single_period_options(option, period)[0]
+    if slots["span"] is not None:
+        start, end = slots["span"]
+        option["properties"]["periodSpan"] = {
+            "type": "object", "required": ["start", "end"], "additionalProperties": False,
+            "properties": {"start": {"type": "integer", "minimum": 0, "maximum": start},
+                           "end": {"type": "integer", "minimum": end, "maximum": length}}}
+    else:
+        option["properties"]["periodSpan"] = {"type": "null"}
+        context = [choice for choice in period["anyOf"] if "ref" in choice.get("properties", {})]
+        option["properties"]["periodRef"] = {"anyOf": [*context, {"type": "null"}]}
+    return [option]
+
+
+def _context_only(option):
+    """기간 참조 선택지에서 선행값 기간을 뺀 것입니다. 남는 참조가 없으면 None입니다."""
+    choices = [choice for choice in option["properties"]["periodRef"]["anyOf"] if "ref" in choice.get("properties", {})]
+    if not choices:
+        return None
+    option = deepcopy(option)
+    option["properties"]["periodRef"] = {"anyOf": choices}
+    return option
+
+
+def _position_target_schema(target, spec, refs):
+    """자리 대상 문법입니다. 명시값만 받거나, 명시값·참조·대상 없음과 허용된 경우의 선행 대상 결속을 받습니다."""
+    if not spec["others"]:
+        return _explicit_target_schema(spec["explicit"])
+    shapes = _closed_target_schema(target, spec["explicit"], refs)["anyOf"]
+    return {"anyOf": [shape for shape in shapes
+                      if spec["dependency"] or shape["properties"]["kind"].get("enum") != ["DEPENDENCY"]]}
+
+
+def _closed_period_schema(period_ref, refs):
+    """null이 아닌 기간 참조 중 계약과 계획 단계가 받는 것입니다.
+
+    선행값 기간은 시작·끝 중 하나 이상이 선행 결속이고, 이전 기간 참조는 보인 참조의 ID만 받습니다.
+    """
+    context, dependent = (deepcopy(option) for option in period_ref["anyOf"] if option.get("type") == "object")
+    context["properties"]["ref"] = {"enum": list(refs)}
+    edges = dependent["properties"]["from"]["anyOf"]
+    bound = [edge for edge in edges if "binding" in edge["properties"]]
+    unbound = [edge for edge in edges if "binding" not in edge["properties"]]
+    starts_bound = deepcopy(dependent)
+    starts_bound["properties"]["from"] = {"anyOf": bound}
+    ends_bound = deepcopy(dependent)
+    ends_bound["properties"]["from"] = {"anyOf": unbound}
+    ends_bound["properties"]["to"] = {"anyOf": bound}
+    return {"anyOf": [*([context] if refs else []), starts_bound, ends_bound]}
+
+
+def _single_period_options(option, period):
+    """기간 출처가 하나뿐인(구간 또는 참조) 두 갈래 선택지입니다. 피연산자도 같은 계약을 따릅니다."""
+    option = deepcopy(option)
+    operation = option["properties"]["operation"]
+    for variant in operation.get("anyOf", []):
+        operands = variant.get("properties", {}).get("operands")
+        if operands is not None:
+            operands["items"] = {"anyOf": _single_period_slots(operands["items"], period)}
+    return _single_period_slots(option, period)
+
+
+def _single_period_slots(slots, period):
+    by_span = deepcopy(slots)
+    by_span["properties"]["periodRef"] = {"type": "null"}
+    by_ref = deepcopy(slots)
+    by_ref["properties"]["periodRef"] = deepcopy(period)
+    by_ref["properties"]["periodSpan"] = {"type": "null"}
+    return [by_span, by_ref]
 
 
 def _allowed_array_schema(field, allowed):
@@ -347,13 +520,18 @@ def classification_limits_valid(limits, document):
     """저장된 분류 제한이 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다.
 
     산출물 제한(`outputs`)이 없는 제한은 산출물 제한 도입 전에, 명시 대상 범위 제한(`explicit`)이 없는 제한은
-    그 도입 전에, 특수 의도·참조 제한(`special`·`refs`)이 없는 제한은 그 도입 전에 준비를 끝낸 호출의 형식입니다.
+    그 도입 전에, 특수 의도·참조 제한(`special`·`refs`)이 없는 제한은 그 도입 전에, 요구 자리·답변 형식 제한
+    (`sequence`·`presentation`)이 없는 제한은 그 도입 전에 준비를 끝낸 호출의 형식입니다.
     """
     if not isinstance(limits, dict) or limits.keys() not in ({"intents", "targets", "spans"},
                                                              {"intents", "targets", "spans", "outputs"},
                                                              {"intents", "targets", "spans", "outputs", "explicit"},
                                                              {"intents", "targets", "spans", "outputs", "explicit",
-                                                              "special", "refs"}):
+                                                              "special", "refs"},
+                                                             {"intents", "targets", "spans", "outputs", "explicit",
+                                                              "special", "refs", "sequence", "presentation"}):
+        return False
+    if limits.get("presentation") not in (None, "BRIEF", "LIST", "RESTYLE"):
         return False
     special, refs = limits.get("special", sorted(_SPECIAL)), limits.get("refs", [])
     if (not isinstance(special, list) or len(set(special)) != len(special) or not set(special) <= _SPECIAL.keys()
@@ -383,9 +561,63 @@ def classification_limits_valid(limits, document):
         return (isinstance(span, list) and len(span) == 2 and all(type(index) is int for index in span)
                 and 0 <= span[0] < span[1] <= length)
 
+    sequence = limits.get("sequence", [])
+    registered = {item["id"]: item for item in document["intents"]}
+    if not isinstance(sequence, list) or len(sequence) > document["maxNeeds"] or any(
+            not _position_valid(entry, index, {*intents, *special}, registered, document["maxNeeds"], valid)
+            for index, entry in enumerate(sequence)):
+        return False
     return all(isinstance(ranges, list) and ranges and all(valid(span) for span in ranges)
                for ranges in [*targets.values(), *spans.values()]) and all(
         valid(span) for ranges in explicit.values() for span in ranges)
+
+
+def _position_valid(entry, index, allowed, registered, max_needs, valid):
+    """요구 자리 제한 하나(planning._positions의 항목)가 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다."""
+    keys = {"intent", "start", "end", "outputs", "missing", "target", "period", "dependsOn", "operation"}
+    if (not isinstance(entry, dict) or entry.keys() != keys or entry["intent"] not in allowed
+            or not isinstance(entry["start"], list) or len(entry["start"]) != 2
+            or any(type(value) is not int for value in [*entry["start"], entry["end"]])
+            or not valid([entry["start"][1], entry["end"]]) or not 0 <= entry["start"][0] <= entry["start"][1]):
+        return False
+    intent = registered.get(entry["intent"])
+    if intent is None:
+        return all(entry[key] is None for key in keys - {"intent", "start", "end"})
+
+    def names(values, known):
+        return (isinstance(values, list) and all(isinstance(value, str) for value in values)
+                and len(set(values)) == len(values) and set(values) <= set(known))
+
+    def position(value):
+        return type(value) is int and 0 <= value < max_needs and value != index
+
+    target, period, depends, operation = entry["target"], entry["period"], entry["dependsOn"], entry["operation"]
+    outputs = {output for item in registered.values() for output in item["outputs"]}
+    dependency = period.get("dependency") if isinstance(period, dict) else None
+    return (
+        (entry["outputs"] is None or names(entry["outputs"], intent["outputs"]))
+        and (entry["missing"] is None or names(entry["missing"], intent["fields"]))
+        and (target is None or intent["target"] is not None and isinstance(target, dict)
+             and target.keys() == {"explicit", "others", "dependency"} and isinstance(target["explicit"], list)
+             and all(valid(span) for span in target["explicit"]) and type(target["others"]) is bool
+             and type(target["dependency"]) is bool and (target["others"] or bool(target["explicit"])))
+        and (period is None or isinstance(period, dict) and period.keys() == {"dependency", "span"}
+             and (period["span"] is None or valid(period["span"])) and (dependency is None or period["span"] is None)
+             and (dependency is None or isinstance(dependency, dict)
+                  and dependency.keys() == {"producer", "selector", "output", "offset", "explicit", "position"}
+                  and position(dependency["producer"]) and dependency["selector"] in ("ONLY", "EARLIEST", "LATEST")
+                  and dependency["output"] in outputs and dependency["position"] in ("FROM", "TO")
+                  and all(dependency[key] is None or valid(dependency[key]) for key in ("offset", "explicit"))
+                  and (dependency["position"] == "FROM" or dependency["explicit"] is not None)))
+        and (depends is None or isinstance(depends, list) and all(position(value) for value in depends)
+             and depends == sorted(set(depends)))
+        and (operation is None or isinstance(operation, dict) and operation.keys() == {"kind", "count", "roles"} and (
+            operation["kind"] is None and operation["count"] == 0 and operation["roles"] is None
+            or operation["kind"] in intent["operations"] and type(operation["count"]) is int and 2 <= operation["count"] <= 4
+            and (operation["roles"] is None or isinstance(operation["roles"], list)
+                 and len(operation["roles"]) == operation["count"]
+                 and all(role in ("VALUE", "BASELINE", "COMPARAND") for role in operation["roles"]))))
+    )
 
 
 def bindings(slots):

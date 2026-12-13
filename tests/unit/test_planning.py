@@ -58,7 +58,9 @@ def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_r
     assert [item["intent"] for item in expectations(question, registration)] == ["howTo"]
     assert classification_limits(question, registration, [], []) == {
         "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}, "outputs": {"howTo": ["guidance"]},
-        "explicit": {}, "special": ["CLARIFY"], "refs": []}
+        "explicit": {}, "special": ["CLARIFY"], "refs": [], "presentation": None,
+        "sequence": [{"intent": "howTo", "start": [0, 7], "end": 14, "outputs": ["guidance"], "missing": [], "target": None,
+                      "period": None, "dependsOn": [], "operation": {"kind": None, "count": 0, "roles": None}}]}
     planned = build(question, classification(need(question, "howTo", ["guidance"], text=question[:-1], action="HOW_TO")))
     assert planned["error"] is None and [item["intent"] for item in planned["requirements"]] == ["howTo"]
     # 업무 용어를 따로 요청하는 표현이 사이에 있으면 업무 조회도 기대합니다.

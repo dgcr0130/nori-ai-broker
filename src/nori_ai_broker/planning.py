@@ -283,9 +283,138 @@ def classification_limits(question, registration, references, history):
     reserved = sorted({"CLARIFY", *(entry["intent"] for entry in expected if entry["intent"] not in registration.intents)})
     # 요청·이전 대화 참조 대상은 보인 참조의 ID만 계약을 통과합니다.
     refs = sorted({ref["id"] for ref in shown})
+    mode = next((kind for kind, pattern in PRESENTATION if pattern.search(question)), None)
     return {"intents": intents, "targets": targets,
             "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}, "outputs": outputs,
-            "explicit": explicit, "special": reserved, "refs": refs}
+            "explicit": explicit, "special": reserved, "refs": refs,
+            "sequence": _positions(question, registration, expected, bool(refs)), "presentation": mode}
+
+
+def _positions(question, registration, expected, referenced):
+    """요구 자리마다 계획 단계(`build_requirements`)가 그 자리 요구에 기대하는 값을 같은 함수로 계산합니다.
+
+    요구는 원문 등장 순서이므로(4.3.2) i번째 자리는 i번째 기대 요구(또는 확인 등 특수 의도)로 계획됩니다. 구간 시작은
+    앞 기대 요구의 규칙 시작 이상이고 같은 의도의 앞 기대 요구 시작보다 뒤여서, 계획 단계가 이 자리를 다른 기대 요구에
+    대응시키지 않습니다. 각 항목의 `None`은 그 값을 계획 단계가 이 자리만으로 정하지 못해 문법을 좁히지 않는다는
+    뜻입니다. 대상 없는 의도가 같은 구절의 앞 기대 요구와 같은 의도이면 앞 요구가 그 구절을 함께 답할 수 있어(joined)
+    이후 자리의 대응이 달라지므로, 그 요구 앞에서 자리 고정을 멈춥니다.
+    """
+    lows = [max([expected[index - 1]["start"] if index else 0,
+                 *(other["start"] + 1 for other in expected[:index] if other["intent"] == entry["intent"])])
+            for index, entry in enumerate(expected)]
+    # 같은 시작의 같은 의도 기대 요구는 자리로 가를 수 없어 그 요구부터 자리를 고정하지 않습니다.
+    fixed = next((index for index, entry in enumerate(expected)
+                  if lows[index] > entry["start"] or (rule := registration.intents.get(entry["intent"])) is not None
+                  and rule.target_type is None
+                  and any(other["intent"] == entry["intent"] and other["clause"] == entry["clause"] for other in expected[:index])),
+                 len(expected))
+    times = list(TIME_TOKEN.finditer(question))
+    special = {"DIFFERENCE": DIFFERENCE, "COMPARE": COMPARE, "SUM": SUM}
+    positions = []
+    for index, entry in enumerate(expected[:fixed]):
+        item = {"intent": entry["intent"], "start": [lows[index], entry["start"]], "end": entry["end"], "outputs": None,
+                "missing": None, "target": None, "period": None, "dependsOn": None, "operation": None}
+        positions.append(item)
+        rule = registration.intents.get(entry["intent"])
+        if rule is None:
+            continue
+        left, right = entry["clause"]
+        clause = question[left:right]
+        # 대상 없는 의도는 같은 구절의 뒤 같은 의도 기대 요구도 함께 답할 수 있어 그 산출물까지 받습니다.
+        item["outputs"] = sorted({output for other in expected[index:] if other is entry or rule.target_type is None
+                                  and other["intent"] == entry["intent"] and other["clause"] == entry["clause"]
+                                  for output in other["outputs"]})
+        choices = _explicit_options(question, rule, registration, entry["clause"])
+        time_matches = [match for match in times if left <= match.start() and match.end() <= right]
+        operation = next((name for name, pattern in special.items() if name in rule.operations and pattern.search(clause)), None)
+        if operation:
+            count = max(len(choices), len(time_matches), 2)
+            if count <= 4:
+                item["operation"] = {"kind": operation, "count": count, "roles": _operation_roles(
+                    operation, clause, left, choices, time_matches, count)}
+            continue
+        item["operation"] = {"kind": None, "count": 0, "roles": None}
+        # 기대 요구가 모두 계획된다고 보고 계획 단계와 같은 선행값 의존을 구합니다. 자리 고정 밖 생산 요구는 정하지 않습니다.
+        dependency = _dependency(question, entry, index, expected, registration) if rule.period_required else None
+        settled = dependency is None or dependency[0] < fixed
+        all_choices = _explicit_options(question, rule, registration, (0, len(question)))
+        prior = [choice for choice in all_choices if choice[1] <= left]
+        uncertain = False
+        if not choices and len({choice[2] for choice in prior}) == 1:
+            if dependency or TIME_SLOTS.search(clause):
+                choices = [prior[0]]
+            elif REFERENTIAL.search(clause):
+                # 그 설비 등 지시어 구절은 권한 차단·이전 대화 참조 포함 여부에 따라 앞 명시값을 대상으로 삼거나 삼지 않습니다.
+                uncertain = True
+        if rule.target_type is not None:
+            chosen = None
+            if len(choices) == 1:
+                chosen = choices[0]
+            elif choices:
+                relevant = _modifier_options(choices, entry)
+                chosen = relevant[0] if len(relevant) == 1 else None
+            texts = {chosen[2]} if chosen else {choice[2] for choice in (prior if uncertain else choices)}
+            spans = [[start, end] for start, end, text in all_choices if text in texts]
+            if chosen and settled:
+                item["target"] = {"explicit": spans, "others": False, "dependency": False}
+            elif settled:
+                # 명시값이 없는 구절의 요구만 선행 대상 결속을 받고(planning._target), 여러 명시값 중 요구 구간에 따라
+                # 대상이 정해지는 요구는 그 명시값들과 대상 없음만 받습니다.
+                item["target"] = {"explicit": spans, "others": True,
+                                  "dependency": not choices and NEXT.search(question) is not None}
+        if rule.period_required and settled:
+            item["period"] = {"dependency": None, "span": None}
+            if dependency:
+                producer, selector, output, offset, explicit, position = dependency
+                item["period"]["dependency"] = {"producer": producer, "selector": selector, "output": output,
+                                                "offset": list(offset) if offset else None,
+                                                "explicit": list(explicit) if explicit else None, "position": position}
+            elif time_matches:
+                item["period"]["span"] = _expected_period(question, entry, time_matches)
+        producers = {dependency[0]} if dependency else set()
+        for condition in rule.conditions:
+            if _match(condition.matches, clause):
+                found = [position for position, other in enumerate(expected) if position != index
+                         and other["intent"] == condition.intent and condition.output in other["outputs"]]
+                producers.update(found if len(found) == 1 else [])
+        target = item["target"]
+        if settled and all(producer < fixed for producer in producers) and (
+                rule.target_type is None or target is not None and not target["dependency"]):
+            item["dependsOn"] = sorted(producers)
+        if rule.target_type is not None and target is None:
+            continue
+        # 대상이 원문 명시값으로 정해진 자리는 대상 누락이 없고(요청 참조와 다른 값은 참조가 있을 때만), 선행 기간은 기간 누락이 없습니다.
+        item["missing"] = sorted(rule.fields - ({"target"} if target and not target["others"] and not referenced else set())
+                                 - ({"period"} if item["period"] and item["period"]["dependency"] else set()))
+    return positions
+
+
+def _expected_period(question, spec, time_matches):
+    """선행값 의존이 없는 요구의 원문 기간 구절입니다(계획 단계 `build_requirements`의 기대 기간 범위와 같습니다)."""
+    first, last = time_matches[0], time_matches[-1]
+    ranges = [(begin, finish) for begin, finish in zip(time_matches, time_matches[1:])
+              if question[begin.end():finish.start()].strip() in ("~", "부터", "-", "to")]
+    if len(time_matches) == 1:
+        return [first.start(), last.end()]
+    if ranges:
+        begin, end = min(ranges, key=lambda bounds: abs(bounds[1].end() - spec["start"]))
+        return [begin.start(), end.end()]
+    nearest = min(time_matches, key=lambda match: abs(match.start() - spec["start"]))
+    return [nearest.start(), nearest.end()]
+
+
+def _operation_roles(operation, clause, left, choices, time_matches, count):
+    """연산 피연산자의 역할을 자리 순서대로 돌려줍니다. 계획 단계가 역할을 원문으로 정하지 않으면 None입니다."""
+    if operation != "DIFFERENCE":
+        return ["VALUE"] * count
+    marker = DIFFERENCE.search(clause)
+    points = choices if len(choices) > 1 else [match.span() for match in time_matches]
+    if marker is None or marker.group() != "보다" or len(points) != 2 or count != 2:
+        return None
+    boundary = left + marker.start()
+    if not points[0][0] < boundary < points[1][0]:
+        return None
+    return ["BASELINE", "COMPARAND"]
 
 
 def _modifier_options(choices, entry):
