@@ -250,7 +250,7 @@
       "evidence": [
         [
           "제\\s*계정|내\\s*계정|로그인한\\s*사용자|내가|제가",
-          "허용된\\s*권한|부여된\\s*권한|접근\\s*권한|어떤\\s*권한"
+          "허용된\\s*권한|부여된\\s*권한|접근\\s*권한|어떤\\s*권한|가진\\s*권한"
         ]
       ],
       "tool": "tc.auth.myPermissions",
@@ -374,7 +374,7 @@
       "evidence": [
         [
           "모델|설비|장비",
-          "업무\\s*(?:흐름|플로우)|플로우\\s*(?:이름|목록)"
+          "업무\\s*(?:흐름|플로우)|플로우\\s*(?:이름|목록)|작업\\s*흐름"
         ],
         [
           "\\bFlow",
@@ -397,7 +397,7 @@
           "evidence": "row",
           "description": "등록 Flow 작업명",
           "matches": [
-            "작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)|Flow"
+            "작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)|Flow|작업\\s*흐름"
           ]
         },
         "messageName": {
@@ -409,7 +409,7 @@
           "evidence": "row",
           "description": "등록 Flow 메시지명",
           "matches": [
-            "메시지\\s*(?:명|이름)|Flow"
+            "메시지\\s*(?:명|이름)|Flow|작업\\s*흐름"
           ]
         }
       }
@@ -602,6 +602,41 @@
         }
       }
     },
+    "adminHowTo": {
+      "action": "HOW_TO",
+      "description": "TC 운영자의 설치·백업·복원·업그레이드·설정(Secret·Helm)·보안·일상 점검·메트릭·DB·HTTP API·Kafka 계약을 관리자 문서로 안내합니다.",
+      "targetType": null,
+      "periodRequired": false,
+      "fields": [],
+      "operations": [],
+      "matches": [
+        "(?:백업|복원|업그레이드|롤백|release|설치|Secret|Helm|ConfigMap|인증서|Kafka|토픽|메트릭|Grafana|(?<![A-Za-z])DB(?![A-Za-z])|테이블|스키마|HTTP|조정\\s*작업|소유권|epoch|운영\\s*로그|일상\\s*점검|자격\\s*교체|보안\\s*운영|인계|장애\\s*문의|Redis|migration)[^.?!,\\n]{0,15}?(?:사용법|이용\\s*방법|설정\\s*방법|방법|절차|순서|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐)"
+      ],
+      "evidence": [
+        [
+          "백업|복원|업그레이드|롤백|release|설치|Secret|Helm|ConfigMap|인증서|Kafka|토픽|메트릭|Grafana|(?<![A-Za-z])DB(?![A-Za-z])|테이블|스키마|HTTP|조정\\s*작업|소유권|epoch|운영\\s*로그|일상\\s*점검|자격\\s*교체|보안\\s*운영|인계|장애\\s*문의|Redis|migration",
+          "알려|설명|어떻게|무엇|뭐|어디|어느|확인|보여|정리"
+        ]
+      ],
+      "tool": null,
+      "document": "document.admin",
+      "source": "document.admin",
+      "resourceArgument": null,
+      "maxMinutes": 44640,
+      "maxOffset": 1440,
+      "outputs": {
+        "guidance": {
+          "path": null,
+          "kind": "string",
+          "unit": "string",
+          "cardinality": "multiple",
+          "selectors": [],
+          "evidence": "document",
+          "description": "등록 문서의 관련 절",
+          "matches": []
+        }
+      }
+    },
     "investigate": {
       "action": "INVESTIGATE",
       "description": "실제로 발생한 통신 장애의 사실과 원인을 조사합니다. 문서의 용어 설명과 구분합니다.",
@@ -690,8 +725,7 @@
           "action": "READ",
           "intent": "demoScenario",
           "outputs": [
-            "runId",
-            "runState"
+            "runId"
           ]
         },
         {
@@ -717,6 +751,24 @@
           "text": "화면에 적힌 권한 코드의 뜻을 알려 주세요.",
           "action": "EXPLAIN",
           "intent": "explain",
+          "outputs": [
+            "guidance"
+          ]
+        }
+      ],
+      "howToAdminHowTo": [
+        {
+          "text": "선택한 장비의 모델을 새로 등록하는 방법을 알려 주세요.",
+          "action": "HOW_TO",
+          "intent": "howTo",
+          "outputs": [
+            "guidance"
+          ]
+        },
+        {
+          "text": "운영 DB를 백업하는 절차를 알려 주세요.",
+          "action": "HOW_TO",
+          "intent": "adminHowTo",
           "outputs": [
             "guidance"
           ]

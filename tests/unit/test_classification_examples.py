@@ -38,5 +38,6 @@ def test_demo_scenario_examples():
 
 def test_tc_contrast_pairs_loaded():
     pairs = workflow("tc").contrast_pairs
-    assert len(pairs) == 4
+    assert len(pairs) == 5
     assert [item["intent"] for item in pairs["demoFlows"]] == ["demoScenario", "flows"]
+    assert [item["intent"] for item in pairs["howToAdminHowTo"]] == ["howTo", "adminHowTo"]

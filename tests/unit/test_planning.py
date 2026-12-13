@@ -35,7 +35,8 @@ def build(question, raw, name="tc", refs=None, fields=None, blocked=()):
     ("어느 메뉴에서 작업을 취소하나요?", "howTo", ["guidance"], "HOW_TO", None, None),
     # 일반 절차 명사(방법·절차)도 사용법 요청입니다(운영 8aaf5364).
     ("TC에서 모델을 새로 등록하는 방법을 알려 주세요.", "howTo", ["guidance"], "HOW_TO", None, None),
-    ("TC 백업과 복구 절차를 알려 주세요.", "howTo", ["guidance"], "HOW_TO", None, None),
+    # 관리자 구획 주제의 절차는 관리자 문서 요청입니다(운영 f715c8c4).
+    ("TC 백업과 복구 절차를 알려 주세요.", "adminHowTo", ["guidance"], "HOW_TO", None, None),
     ("작업 취소를 실행해 주세요.", "UNSUPPORTED", [], "WRITE", None, None),
 ])
 def test_grounds_intent_in_the_requested_action_and_result(question, intent, outputs, action, target, period):
@@ -57,13 +58,36 @@ def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_r
     assert [item["intent"] for item in expectations(question, registration)] == ["howTo"]
     assert classification_limits(question, registration, [], []) == {
         "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}, "outputs": {"howTo": ["guidance"]},
-        "explicit": {}}
+        "explicit": {}, "special": ["CLARIFY"], "refs": []}
     planned = build(question, classification(need(question, "howTo", ["guidance"], text=question[:-1], action="HOW_TO")))
     assert planned["error"] is None and [item["intent"] for item in planned["requirements"]] == ["howTo"]
     # 업무 용어를 따로 요청하는 표현이 사이에 있으면 업무 조회도 기대합니다.
     both = "통신 로그와 어디에서 조회하는지 알려 주세요."
     assert [item["intent"] for item in expectations(both, registration)] == ["communications", "howTo"]
 
+
+def test_every_registered_contrast_example_is_grounded_as_its_labeled_intent_and_outputs():
+    import json
+    from pathlib import Path
+
+    # 대조 예는 모델에게 보이는 승인 대표 예이므로, 계획 단계가 그 원문을 표시와 다른 요구로 대조하면 안 됩니다.
+    registration = workflow("tc")
+    rules = json.loads((Path(__file__).parents[2] / "config/systems/tc.yaml").read_text(encoding="utf-8"))
+    for name, pair in rules["contrasts"]["pairs"].items():
+        for example in pair:
+            expected = [(entry["intent"], entry["outputs"]) for entry in expectations(example["text"], registration)]
+            assert expected == [(example["intent"], sorted(example["outputs"]))], (name, example["text"])
+
+
+def test_admin_topic_needs_a_request_and_keeps_business_reads():
+    registration = workflow("tc")
+    # 관리자 구획 주제와 뒤따르는 방법·절차·뜻은 관리자 문서 요구 하나이며 사용법 요구를 따로 만들지 않습니다.
+    for question in ["Secret 설정 방법을 알려 주세요.", "Kafka 토픽이 무슨 뜻인가요?", "업그레이드 후 롤백 순서를 알려 주세요."]:
+        assert [entry["intent"] for entry in expectations(question, registration)] == ["adminHowTo"], question
+    # 요청 표현 없이 주제어만 있는 문장은 관리자 문서 요구가 아니며 업무 조회 기대를 지우지 않습니다.
+    assert [entry["intent"] for entry in expectations("등록 URL은 명시 포트가 있는 HTTPS 주소여야 합니다", registration)] == [
+        "registration"]
+    assert [entry["intent"] for entry in expectations("알람 이력 화면 사용법을 알려 주세요.", registration)] == ["howTo"]
 
 def test_one_how_to_need_answers_every_how_to_term_its_span_covers_in_the_clause():
     registration = workflow("tc")

@@ -273,14 +273,17 @@ def classification_schema(document, limits=None):
             alternatives.append(alternative)
         if limits is not None:
             # 계획 단계가 거절할 의도와 대상만 빼므로, 남은 문법 안의 응답은 제한 전과 같습니다.
-            alternatives = [option for option in alternatives
-                            if option["properties"]["intent"]["const"] in {*_SPECIAL, *limits["intents"]}]
+            allowed = {*limits.get("special", _SPECIAL), *limits["intents"]}
+            alternatives = [option for option in alternatives if option["properties"]["intent"]["const"] in allowed]
             for option in alternatives:
                 intent = option["properties"]["intent"]["const"]
                 if intent in limits["spans"]:
                     option["properties"]["span"] = _covering_span_schema(limits["spans"][intent], document["questionLength"])
                 if intent in limits["targets"]:
                     option["properties"]["target"] = _explicit_target_schema(limits["targets"][intent])
+                elif "refs" in limits and intent in limits["explicit"]:
+                    option["properties"]["target"] = _closed_target_schema(
+                        fields["target"], limits["explicit"][intent], limits["refs"])
                 elif intent in limits.get("explicit", {}):
                     others = deepcopy(fields["target"])
                     others["properties"]["kind"]["enum"] = [kind for kind in others["properties"]["kind"]["enum"]
@@ -319,15 +322,43 @@ def _explicit_target_schema(spans):
             "properties": {"kind": {"const": "EXPLICIT"}, "span": span, "ref": {"type": "null"}}}
 
 
+def _closed_target_schema(target, spans, refs):
+    """계약(`Target`)이 받는 종류·구간·참조 조합만 남긴 대상 문법입니다.
+
+    명시값은 원문 명시 범위만, REQUEST·HISTORY는 보인 참조 ID만, DEPENDENCY는 시점 구간 없는 선행 결합만,
+    NONE·AMBIGUOUS는 구간과 참조 없이 받습니다. 계약이 거절하는 조합만 빠지므로 받는 응답의 생성 경로는 같습니다.
+    """
+    binding = deepcopy(next(option for option in target["properties"]["ref"]["anyOf"] if option.get("type") == "object"))
+    binding["properties"]["offsetSpan"] = {"type": "null"}
+
+    def shape(kinds, span, ref):
+        return {"type": "object", "required": ["kind", "span", "ref"], "additionalProperties": False,
+                "properties": {"kind": {"enum": kinds}, "span": span, "ref": ref}}
+
+    shapes = [_explicit_target_schema(spans)] if spans else []
+    if refs:
+        shapes.append(shape(["REQUEST", "HISTORY"], {"type": "null"}, {"enum": list(refs)}))
+    shapes.append(shape(["DEPENDENCY"], {"type": "null"}, binding))
+    shapes.append(shape(["NONE", "AMBIGUOUS"], {"type": "null"}, {"type": "null"}))
+    return {"anyOf": shapes}
+
+
 def classification_limits_valid(limits, document):
     """저장된 분류 제한이 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다.
 
     산출물 제한(`outputs`)이 없는 제한은 산출물 제한 도입 전에, 명시 대상 범위 제한(`explicit`)이 없는 제한은
-    그 도입 전에 준비를 끝낸 호출의 형식입니다.
+    그 도입 전에, 특수 의도·참조 제한(`special`·`refs`)이 없는 제한은 그 도입 전에 준비를 끝낸 호출의 형식입니다.
     """
     if not isinstance(limits, dict) or limits.keys() not in ({"intents", "targets", "spans"},
                                                              {"intents", "targets", "spans", "outputs"},
-                                                             {"intents", "targets", "spans", "outputs", "explicit"}):
+                                                             {"intents", "targets", "spans", "outputs", "explicit"},
+                                                             {"intents", "targets", "spans", "outputs", "explicit",
+                                                              "special", "refs"}):
+        return False
+    special, refs = limits.get("special", sorted(_SPECIAL)), limits.get("refs", [])
+    if (not isinstance(special, list) or len(set(special)) != len(special) or not set(special) <= _SPECIAL.keys()
+            or not isinstance(refs, list) or len(set(refs)) != len(refs)
+            or any(not isinstance(ref, str) or not 0 < len(ref) <= 128 for ref in refs)):
         return False
     intents, targets, spans = limits["intents"], limits["targets"], limits["spans"]
     known = {item["id"]: set(item["outputs"]) for item in document["intents"]}

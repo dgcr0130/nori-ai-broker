@@ -141,7 +141,7 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     data, _ = classify(meaning, registration, [], [], lambda _: True)
     limits = classification_limits(meaning, registration, [], [])
     assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}, "outputs": {"explain": ["guidance"]},
-                      "explicit": {}}
+                      "explicit": {}, "special": ["CLARIFY"], "refs": []}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(meaning, "explain", ["guidance"], action="EXPLAIN")))
     assert validator.is_valid(classification(need(meaning, "CLARIFY", [], action="CLARIFY")))
@@ -152,7 +152,7 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     data, _ = classify(state, registration, [request], [], lambda _: True)
     limits = classification_limits(state, registration, [request], [])
     assert limits == {"intents": ["connection"], "targets": {"connection": [[0, 7]]}, "spans": {"connection": [[12, 17]]},
-                      "outputs": {"connection": ["connectionState"]}, "explicit": {}}
+                      "outputs": {"connection": ["connectionState"]}, "explicit": {}, "special": ["CLARIFY"], "refs": ["r1"]}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(state, "connection", ["connectionState"], target=explicit(state, "ETC_016"))))
     # 요구 구간이 원문 규칙 구간 "연결 상태"(12~17)를 덮지 않으면 계획 단계가 거절하므로 문법에서도 뺍니다.
@@ -207,6 +207,51 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     assert classification_limits("ETC_016이요", registration, [], []) is None
 
 
+
+def test_limits_close_special_intents_and_target_references_the_contract_and_plan_reject():
+    from nori_ai_broker.planning import classification_limits
+
+    registration = workflow("tc")
+
+    def validator(question, references=()):
+        data, _ = classify(question, registration, list(references), [], lambda _: True)
+        return Draft202012Validator(classification_schema(
+            json.loads(data["text"]), classification_limits(question, registration, list(references), [])))
+
+    # 쓰기 표현이 없는 절차 질문의 지원 밖 요구와 일반 도움말은 계획 단계가 거절하므로 문법에서 뺍니다(운영 b7bcb865).
+    how = "TC에서 모델을 새로 등록하는 방법을 알려 주세요."
+    check = validator(how)
+    assert check.is_valid(classification(need(how, "howTo", ["guidance"], action="HOW_TO")))
+    assert check.is_valid(classification(need(how, "CLARIFY", [], action="CLARIFY")))
+    for intent, action in (("UNSUPPORTED", "WRITE"), ("GENERAL_HELP", "HELP")):
+        assert not check.is_valid(classification(need(how, intent, [], action=action)))
+    # 쓰기 표현이 있으면 지원 밖 요구를, 인사만 있으면 일반 도움말을 그대로 받습니다.
+    write = "작업 취소를 실행해 주세요."
+    assert validator(write).is_valid(classification(need(write, "UNSUPPORTED", [], action="WRITE")))
+    greeting = "안녕하세요"
+    assert classification_limits(greeting, registration, [], [])["special"] == ["CLARIFY", "GENERAL_HELP"]
+    assert validator(greeting).is_valid(classification(need(greeting, "GENERAL_HELP", [], action="HELP")))
+
+    # 참조가 없는 질문의 요청·이전 대화 대상과 참조 없는 REQUEST는 계약이 거절하므로 문법에서 뺍니다(운영 7f0c9787).
+    follow = "앞서 확인한 Flow들의 메시지 이름과 워크플로 이름을 다시 정리해 주세요."
+    check = validator(follow)
+    outputs = ["messageName", "workflowName"]
+    assert check.is_valid(classification(need(follow, "flows", outputs)))
+    for target in ({"kind": "REQUEST", "span": None, "ref": None}, {"kind": "REQUEST", "span": None, "ref": "r1"},
+                   {"kind": "HISTORY", "span": None, "ref": "r1"}, {"kind": "NONE", "span": None, "ref": "r1"},
+                   {"kind": "DEPENDENCY", "span": None, "ref": {"producerNeed": 0, "output": "messageName", "selector": "ONLY",
+                                                               "offsetSpan": {"start": 0, "end": 2}}}):
+        assert not check.is_valid(classification(need(follow, "flows", outputs, target=target)))
+    # 보인 참조는 그 ID로만 받습니다.
+    state = "그 설비의 연결 상태를 알려 주세요."
+    request = {"id": "r1", "tag": "target", "kind": "REQUEST", "type": "EQP", "value": "ETC_016"}
+    check = validator(state, [request])
+    assert check.is_valid(classification(need(state, "connection", ["connectionState"],
+                                              target={"kind": "REQUEST", "span": None, "ref": "r1"})))
+    assert not check.is_valid(classification(need(state, "connection", ["connectionState"],
+                                                  target={"kind": "REQUEST", "span": None, "ref": "r2"})))
+
+
 def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_limits():
     from nori_ai_broker.model_contract import ModelInputError, ModelProfile
     from nori_ai_broker.planning import classification_limits
@@ -227,8 +272,9 @@ def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_l
     assert limited["messages"] == plain["messages"]
     schema = limited["response_format"]["json_schema"]["schema"]
     assert schema == classification_schema(json.loads(data["text"]), limits)
+    # 원문 요구가 있으면 계획 단계가 거절하는 일반 도움말과 쓰기 표현 없는 지원 밖 요구는 문법에서 뺍니다.
     assert {option["properties"]["intent"]["const"] for option in schema["properties"]["needs"]["items"]["anyOf"]} == {
-        "connection", "CLARIFY", "GENERAL_HELP", "UNSUPPORTED"}
+        "connection", "CLARIFY"}
     spans = {"connection": [[12, 17]]}
     for malformed in ({"intents": ["unknown"], "targets": {}, "spans": {"unknown": [[12, 17]]}},
                       {"intents": ["connection"], "targets": {"connection": [[0, 99]]}, "spans": spans},
@@ -245,11 +291,15 @@ def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_l
                       *({"intents": ["connection"], "targets": targets, "spans": spans,
                          "outputs": {"connection": ["connectionState"]}, "explicit": explicit}
                         for targets, explicit in (({}, []), ({}, {"explain": []}), ({"connection": [[0, 7]]}, {"connection": []}),
-                                                  ({}, {"connection": [[0, 99]]}), ({}, {"connection": [[0]]})))):
+                                                  ({}, {"connection": [[0, 99]]}), ({}, {"connection": [[0]]}))),
+                      *({"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": ["connectionState"]},
+                         "explicit": {"connection": []}, "special": special, "refs": refs}
+                        for special, refs in ((["HELP"], []), (["CLARIFY", "CLARIFY"], []), ("CLARIFY", []),
+                                              (["CLARIFY"], [""]), (["CLARIFY"], ["r1", "r1"]), (["CLARIFY"], [1])))):
         with pytest.raises(ModelInputError):
             profile.prepare(data | {"limits": malformed})
-    # 산출물 제한·명시 대상 범위 제한 도입 전에 준비를 끝낸 호출의 제한도 그대로 받습니다.
-    for omitted in ({"outputs", "explicit"}, {"explicit"}):
+    # 산출물 제한·명시 대상 범위 제한·특수 의도와 참조 제한 도입 전에 준비를 끝낸 호출의 제한도 그대로 받습니다.
+    for omitted in ({"outputs", "explicit", "special", "refs"}, {"explicit", "special", "refs"}, {"special", "refs"}):
         stored = {key: value for key, value in limits.items() if key not in omitted}
         _, before, _ = profile.prepare(data | {"limits": stored})
         assert before["response_format"]["json_schema"]["schema"] == classification_schema(json.loads(data["text"]), stored)

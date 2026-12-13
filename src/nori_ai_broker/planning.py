@@ -279,9 +279,13 @@ def classification_limits(question, registration, references, history):
     # 원문 구절이 요청하지 않은 산출물은 계획 단계가 거절하므로 의도별로 원문이 요청한 산출물만 남깁니다.
     outputs = {name: sorted({output for entry in expected if entry["intent"] == name for output in entry["outputs"]})
                for name in intents}
+    # 계획 단계는 확인 질문 밖의 특수 의도(일반 도움말·지원 밖 요구)를 원문 기대에 같은 의도가 있을 때만 받습니다.
+    reserved = sorted({"CLARIFY", *(entry["intent"] for entry in expected if entry["intent"] not in registration.intents)})
+    # 요청·이전 대화 참조 대상은 보인 참조의 ID만 계약을 통과합니다.
+    refs = sorted({ref["id"] for ref in shown})
     return {"intents": intents, "targets": targets,
             "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}, "outputs": outputs,
-            "explicit": explicit}
+            "explicit": explicit, "special": reserved, "refs": refs}
 
 
 def _modifier_options(choices, entry):
