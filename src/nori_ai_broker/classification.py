@@ -283,6 +283,9 @@ def classification_schema(document, limits=None):
                     option["properties"]["span"] = _covering_span_schema(limits["spans"][intent], document["questionLength"])
                 if intent in limits["targets"]:
                     option["properties"]["target"] = _explicit_target_schema(limits["targets"][intent])
+                if limits.get("outputs", {}).get(intent):
+                    option["properties"]["outputs"] = fields["outputs"] | {
+                        "items": fields["outputs"]["items"] | {"enum": limits["outputs"][intent]}}
         needs["items"] = {"anyOf": alternatives}
     return schema
 
@@ -302,14 +305,24 @@ def _explicit_target_schema(spans):
 
 
 def classification_limits_valid(limits, document):
-    """저장된 분류 제한이 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다."""
-    if not isinstance(limits, dict) or limits.keys() != {"intents", "targets", "spans"}:
+    """저장된 분류 제한이 이 입력의 의도·질문 범위에 맞는 형식인지 확인합니다.
+
+    산출물 제한(`outputs`)이 없는 제한은 산출물 제한 도입 전에 준비를 끝낸 호출의 형식입니다.
+    """
+    if not isinstance(limits, dict) or limits.keys() not in ({"intents", "targets", "spans"},
+                                                             {"intents", "targets", "spans", "outputs"}):
         return False
     intents, targets, spans = limits["intents"], limits["targets"], limits["spans"]
-    known = {item["id"] for item in document["intents"]}
+    known = {item["id"]: set(item["outputs"]) for item in document["intents"]}
     if (not isinstance(intents, list) or any(not isinstance(name, str) or name not in known for name in intents)
             or len(set(intents)) != len(intents) or not isinstance(targets, dict) or not set(targets) <= set(intents)
             or not isinstance(spans, dict) or set(spans) != set(intents)):
+        return False
+    outputs = limits.get("outputs", {name: sorted(known[name]) for name in intents})
+    if not isinstance(outputs, dict) or set(outputs) != set(intents) or any(
+            not isinstance(allowed, list) or any(not isinstance(output, str) for output in allowed)
+            or len(set(allowed)) != len(allowed) or not set(allowed) <= known[name]
+            or bool(allowed) != bool(known[name]) for name, allowed in outputs.items()):
         return False
     length = document["questionLength"]
     return all(isinstance(ranges, list) and ranges and all(
@@ -348,9 +361,13 @@ def validate_classification(raw, question, registration):
         seen = set()
         for index, need in enumerate(result.needs):
             need.span.text(question)
-            if need.span.start < previous:
+            # 앞 요구를 구간만 넓혀 반복한 요구는 새 원문 요구가 아니므로 등장 순서를 가르지 않고, 계획 단계가 앞 요구 하나로 합칩니다.
+            repeated = any(other.model_dump(exclude={"span"}) == need.model_dump(exclude={"span"})
+                           and need.span.covers(other.span.start, other.span.end) for other in result.needs[:index])
+            if need.span.start < previous and not repeated:
                 raise ContractError("요구가 등장 순서와 일치하지 않습니다")
-            previous = need.span.start
+            if not repeated:
+                previous = need.span.start
             identity = canonical_json(need.model_dump(by_alias=True))
             if identity in seen:
                 raise ContractError("중복 요구입니다")

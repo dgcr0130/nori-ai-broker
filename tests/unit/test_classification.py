@@ -141,7 +141,7 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     meaning = "화면에 적힌 권한 코드의 뜻을 알려 주세요."
     data, _ = classify(meaning, registration, [], [], lambda _: True)
     limits = classification_limits(meaning, registration, [], [])
-    assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}}
+    assert limits == {"intents": ["explain"], "targets": {}, "spans": {"explain": [[7, 12]]}, "outputs": {"explain": ["guidance"]}}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(meaning, "explain", ["guidance"], action="EXPLAIN")))
     assert validator.is_valid(classification(need(meaning, "CLARIFY", [], action="CLARIFY")))
@@ -151,7 +151,8 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     request = {"id": "r1", "tag": "target", "kind": "REQUEST", "type": "EQP", "value": "ETC_016"}
     data, _ = classify(state, registration, [request], [], lambda _: True)
     limits = classification_limits(state, registration, [request], [])
-    assert limits == {"intents": ["connection"], "targets": {"connection": [[0, 7]]}, "spans": {"connection": [[12, 17]]}}
+    assert limits == {"intents": ["connection"], "targets": {"connection": [[0, 7]]}, "spans": {"connection": [[12, 17]]},
+                      "outputs": {"connection": ["connectionState"]}}
     validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
     assert validator.is_valid(classification(need(state, "connection", ["connectionState"], target=explicit(state, "ETC_016"))))
     # 요구 구간이 원문 규칙 구간 "연결 상태"(12~17)를 덮지 않으면 계획 단계가 거절하므로 문법에서도 뺍니다.
@@ -162,6 +163,16 @@ def test_limits_leave_only_choices_the_original_rules_accept():
         assert not validator.is_valid(classification(need(state, "connection", ["connectionState"], target=target)))
     assert not validator.is_valid(classification(need(state, "operational", ["operationalState"],
                                                       target=explicit(state, "ETC_016"))))
+
+    # 원문이 요청하지 않은 산출물은 계획 단계가 거절하므로 문법에서도 뺍니다(운영 bca275c9).
+    flows = "AI_TEST_EQP 설비의 모델 Flow별 워크플로 이름을 모두 알려 주세요."
+    data, _ = classify(flows, registration, [], [], lambda _: True)
+    limits = classification_limits(flows, registration, [], [])
+    assert limits["outputs"] == {"flows": ["workflowName"]}
+    validator = Draft202012Validator(classification_schema(json.loads(data["text"]), limits))
+    target = explicit(flows, "AI_TEST_EQP")
+    assert validator.is_valid(classification(need(flows, "flows", ["workflowName"], target=target)))
+    assert not validator.is_valid(classification(need(flows, "flows", ["messageName", "workflowName"], target=target)))
 
     # 비교 연산 구절, 보충·정정 참조, 확인 답변 형태는 계획 단계가 다른 선택을 받을 수 있어 제한하지 않거나 대상을 두지 않습니다.
     compare = "ETC_016과 ETC_017의 연결 상태를 비교해 주세요."
@@ -200,6 +211,14 @@ def test_prepared_classification_body_uses_stored_limits_and_rejects_malformed_l
                       {"intents": ["connection"], "targets": {}},
                       {"intents": ["connection"], "targets": {"connection": []}, "spans": spans},
                       {"intents": ["connection"], "targets": {}, "spans": {}},
-                      {"intents": ["connection"], "targets": {}, "spans": {"connection": [[17, 12]]}}):
+                      {"intents": ["connection"], "targets": {}, "spans": {"connection": [[17, 12]]}},
+                      {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {}},
+                      {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": []}},
+                      {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": ["ip"]}},
+                      {"intents": ["connection"], "targets": {}, "spans": spans, "outputs": {"connection": [{}]}}):
         with pytest.raises(ModelInputError):
             profile.prepare(data | {"limits": malformed})
+    # 산출물 제한 도입 전에 준비를 끝낸 호출의 제한도 그대로 받습니다.
+    stored = {key: value for key, value in limits.items() if key != "outputs"}
+    _, before, _ = profile.prepare(data | {"limits": stored})
+    assert before["response_format"]["json_schema"]["schema"] == classification_schema(json.loads(data["text"]), stored)

@@ -393,7 +393,7 @@
           "evidence": "row",
           "description": "등록 Flow 작업명",
           "matches": [
-            "작업명|Flow"
+            "작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)|Flow"
           ]
         },
         "messageName": {
@@ -405,7 +405,7 @@
           "evidence": "row",
           "description": "등록 Flow 메시지명",
           "matches": [
-            "메시지명|Flow"
+            "메시지\\s*(?:명|이름)|Flow"
           ]
         }
       }

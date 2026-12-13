@@ -53,7 +53,7 @@ def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_r
     registration = workflow("tc")
     assert [item["intent"] for item in expectations(question, registration)] == ["howTo"]
     assert classification_limits(question, registration, [], []) == {
-        "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}}
+        "intents": ["howTo"], "targets": {}, "spans": {"howTo": [[7, 14]]}, "outputs": {"howTo": ["guidance"]}}
     planned = build(question, classification(need(question, "howTo", ["guidance"], text=question[:-1], action="HOW_TO")))
     assert planned["error"] is None and [item["intent"] for item in planned["requirements"]] == ["howTo"]
     # 업무 용어를 따로 요청하는 표현이 사이에 있으면 업무 조회도 기대합니다.
@@ -263,6 +263,37 @@ def test_need_repeated_over_the_same_clause_with_another_span_is_planned_once():
     with pytest.raises(ContractError, match="원문에 없는 행위나 의도"):
         build_requirements(validate_classification(classification(*needs), question, registration), question,
                            registration, {}, {}, zone, reference, uuid4(), {})
+
+
+def test_need_repeated_with_a_wider_earlier_span_is_not_out_of_order():
+    # 같은 요구를 앞 요구 구간을 덮는 더 앞선 구간으로 다시 내도 등장 순서 위반이 아니며 앞 요구 하나로 계획합니다(운영 025c8c35).
+    question = "AI_TEST_EQP 설비의 모델 Flow별 메시지 이름과 워크플로 이름을 모두 알려 주세요."
+    target = explicit(question, "AI_TEST_EQP")
+    first = need(question, "flows", ["messageName", "workflowName"], text=question[16:44], target=target)
+    again = need(question, "flows", ["messageName", "workflowName"], text=question[3:44], target=target)
+    planned = build(question, classification(first, again))
+    assert planned["error"] is None
+    assert [(item["intent"], item["index"], item["missingOutputs"]) for item in planned["requirements"]] == [
+        ("flows", 0, [])]
+    # 앞 요구 구간을 덮지 않는 더 앞선 요구는 여전히 순서 위반입니다.
+    narrow = need(question, "flows", ["messageName", "workflowName"], text=question[3:20], target=target)
+    with pytest.raises(ContractError, match="등장 순서"):
+        build(question, classification(first, narrow))
+
+
+@pytest.mark.parametrize(("question", "intent", "outputs"), [
+    ("AI_TEST_EQP 설비의 모델 Flow별 메시지 이름을 모두 알려 주세요.", "flows", ["messageName"]),
+    ("AI_TEST_EQP 설비의 모델 Flow별 워크플로 이름을 모두 알려 주세요.", "flows", ["workflowName"]),
+    ("AI_TEST_EQP 설비의 모델 Flow별 메시지 이름과 워크플로 이름을 모두 알려 주세요.", "flows", ["messageName", "workflowName"]),
+    ("설비 ETC_001 모델 Flow 목록을 보여 주세요", "flows", ["messageName", "workflowName"]),
+    ("ETC_001 설비의 SECS 메시지 정의를 알려 주세요.", "modelDefinition", ["secsMessage"]),
+    ("EQP-01 등록 정보 알려줘", "registration", ["ip", "port"]),
+    ("EQP-01 등록 IP 알려줘", "registration", ["ip"]),
+])
+def test_terms_shared_by_every_output_do_not_select_an_output(question, intent, outputs):
+    # 모든 산출물에 공통인 용어는 의도의 주제어이므로, 특정 산출물 용어가 있으면 그 산출물만 기대합니다(운영 3edb7f2b·bca275c9).
+    entries = [entry for entry in expectations(question, workflow("tc")) if entry["intent"] == intent]
+    assert [entry["outputs"] for entry in entries] == [outputs]
 
 
 def test_single_need_clause_widens_the_requested_span_to_the_whole_clause():

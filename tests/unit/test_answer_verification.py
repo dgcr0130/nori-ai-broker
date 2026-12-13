@@ -131,7 +131,8 @@ def test_writing_request_is_greedy_so_the_same_facts_get_the_same_choices():
     evidence = [_field(11, "실패 횟수", 1), _field(19, "성공 횟수", 2)]
     _, body, _ = profile.prepare(writing_input(evidence))
     assert body["temperature"] == 0
-    assert body["response_format"]["json_schema"]["schema"]["properties"]["choices"]["items"]["enum"] == [1, 2]
+    choices = body["response_format"]["json_schema"]["schema"]["properties"]["choices"]
+    assert choices["items"]["enum"] == [1, 2] and choices["minItems"] == 2
 
 
 def test_writing_choices_expand_to_exact_copies_of_the_sent_facts():
@@ -146,8 +147,10 @@ def test_writing_choices_expand_to_exact_copies_of_the_sent_facts():
     sent = _writing_facts(writing_input(evidence)["text"])
     assert [fact["choice"] for fact in sent] == [1, 2, 3] and len(facts) == 3
     validator = Draft202012Validator(writing_schema(sent))
-    # 모델은 순번만 고르고 문장은 보낸 사실 그대로 펼쳐 기존 검증을 모두 통과합니다.
-    assert validator.is_valid({"choices": [3, 1]})
+    # 모델은 보낸 사실 모두의 제시 순서만 정하고 문장은 보낸 사실 그대로 펼쳐 기존 검증을 모두 통과합니다.
+    assert validator.is_valid({"choices": [3, 1, 2]})
+    # 보낸 사실을 빼면 부분 답이 되므로 스키마는 보낸 사실 수보다 적은 순번을 받지 않습니다(운영 3edb7f2b).
+    assert not validator.is_valid({"choices": [3, 1]})
     expanded = chosen_sentences({"choices": [3, 1]}, evidence)
     assert expanded == {"sentences": [_wire(facts[2]), _wire(facts[0])]}
     assert verify_answer(expanded, evidence)[1] == [] and len(verify_answer(expanded, evidence)[0]) == 2

@@ -49,6 +49,18 @@ def _match(patterns, text):
     return [match for pattern in patterns for match in re.finditer(pattern, text, flags=re.I)]
 
 
+def _requested_outputs(intent, text):
+    """구절이 요청한 산출물을 돌려줍니다.
+
+    모든 산출물의 용어에 공통으로 맞은 구절(예: `Flow`, `메시지 정의`)은 산출물을 가르지 않는 의도의 주제어입니다.
+    어느 산출물에만 맞은 구절이 있으면 그 산출물만 요청한 것이고, 주제어만 있으면 주제어가 맞은 산출물을 모두 요청한 것입니다.
+    """
+    found = {name: {match.span() for match in _match(output.matches, text)} for name, output in intent.outputs.items()}
+    common = set.intersection(*found.values()) if found else set()
+    specific = {name for name, spans in found.items() if spans - common}
+    return specific or {name for name, spans in found.items() if spans}
+
+
 def _span(start, end):
     return {"start": start, "end": end}
 
@@ -190,7 +202,7 @@ def expectations(question, registration):
                     and not REQUEST.search(clause[right:after])):
                 continue
             local = clause[before:after]
-            outputs = {name for name, output in intent.outputs.items() if _match(output.matches, local)}
+            outputs = _requested_outputs(intent, local)
             if not outputs:
                 outputs = {next(iter(intent.outputs))}
             expected.append({"intent": intent_id, "start": start + left, "end": start + right,
@@ -249,8 +261,11 @@ def classification_limits(question, registration, references, history):
     # 요구 구간은 같은 의도의 원문 규칙 구간 하나를 덮어야 계획 단계가 받습니다.
     spans = {name: sorted({(entry["start"], entry["end"]) for entry in expected if entry["intent"] == name})
              for name in intents}
+    # 원문 구절이 요청하지 않은 산출물은 계획 단계가 거절하므로 의도별로 원문이 요청한 산출물만 남깁니다.
+    outputs = {name: sorted({output for entry in expected if entry["intent"] == name for output in entry["outputs"]})
+               for name in intents}
     return {"intents": intents, "targets": targets,
-            "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}}
+            "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}, "outputs": outputs}
 
 
 def _matching_ref(refs, *, source, tag, target_type=None):
