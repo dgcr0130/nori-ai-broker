@@ -745,7 +745,8 @@ async def _execute_need(store, job, registration, item, completed, question):
         need["error"] = "DEPENDENCY_UNVERIFIED"
     if not item["operation"] and item["outputs"] and not set(item["outputs"]) <= need["facts"].keys():
         if any(result["status"] != "EMPTY" for result in need["inputs"]):
-            need["error"] = need["error"] or "DEPENDENCY_UNVERIFIED"
+            # 읽은 자료에 요청 산출물이 없으면(값 없음·필드 차단) 확인 불가인 일부 결과이며 선행값·보존 범위 실패가 아닙니다.
+            need["error"] = need["error"] or "PARTIAL"
     return need
 
 
@@ -861,8 +862,8 @@ def public_outcome(gathered):
         if set(errors) == {"RAG_INSUFFICIENT"}:
             text = "질문에 답할 등록 문서 근거가 부족합니다."
             return Outcome("SUCCEEDED", "EMPTY", payload=payload("NO_EVIDENCE", text), assistant_text=text)
-        if set(errors) <= {"PARTIAL", "DEPENDENCY_UNVERIFIED", "OUT_OF_RETENTION"} and any(
-                operand["status"] in {"PARTIAL", "OUT_OF_RETENTION"} for need in needs for operand in need["inputs"]):
+        if set(errors) <= {"PARTIAL", "DEPENDENCY_UNVERIFIED", "OUT_OF_RETENTION"} and ("PARTIAL" in errors or any(
+                operand["status"] in {"PARTIAL", "OUT_OF_RETENTION"} for need in needs for operand in need["inputs"])):
             retention = any("RETENTION_UNVERIFIED" in operand.get("warnings", []) for need in needs for operand in need["inputs"])
             text = ("보존 범위가 확인되지 않아 요청하신 자료를 확정할 수 없습니다." if retention
                     else "현재 확인된 관측만으로 요청하신 내용을 알 수 없습니다.")

@@ -163,3 +163,18 @@ def test_writing_choices_expand_to_exact_copies_of_the_sent_facts():
                       json.dumps({"facts": [dict(fact, choice=2) for fact in sent]})):
         with pytest.raises(ModelInputError):
             _writing_facts(malformed)
+
+
+@pytest.mark.parametrize(("facts", "status", "text"), [
+    (True, "PARTIAL", "일부 자료를 확인할 수 없습니다."),
+    (False, "PARTIAL", "현재 확인된 관측만으로 요청하신 내용을 알 수 없습니다."),
+])
+def test_requested_output_missing_from_read_is_partial_not_retention(facts, status, text):
+    # 읽은 자료에 요청 산출물이 없으면(값 없음·필드 차단) 확인 불가로 안내하고 보존 범위·자료 장애로 말하지 않습니다(운영 9dd17841).
+    from nori_ai_broker.execution import public_outcome
+
+    values = {"workflowName": {"kind": "string", "values": [{"value": "ALARM", "scopes": []}], "complete": True}} if facts else {}
+    need = {"id": "00000000-0000-5000-8000-000000000001", "intent": "flows", "error": "PARTIAL", "clarification": [],
+            "scopes": [], "facts": values, "inputs": [{"status": "SUCCESS", "facts": values, "scopes": [], "warnings": []}]}
+    outcome = public_outcome({"error": None, "requirements": [need], "hasFacts": facts})
+    assert (outcome.job_status, outcome.result_status, outcome.assistant_text) == (status, "PARTIAL", text)

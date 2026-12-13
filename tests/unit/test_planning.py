@@ -324,6 +324,8 @@ def test_each_need_takes_the_only_explicit_target_that_modifies_its_term():
     ("ETC_001 설비의 SECS 메시지 정의를 알려 주세요.", "modelDefinition", ["secsMessage"]),
     ("EQP-01 등록 정보 알려줘", "registration", ["ip", "port"]),
     ("EQP-01 등록 IP 알려줘", "registration", ["ip"]),
+    # `Flow`와 산출물 용어가 함께 있으면 의도 용어가 없어도 flows 요구입니다(운영 f5ccbab2).
+    ("앞서 확인한 Flow들의 메시지 이름과 워크플로 이름을 다시 정리해 주세요.", "flows", ["messageName", "workflowName"]),
 ])
 def test_terms_shared_by_every_output_do_not_select_an_output(question, intent, outputs):
     # 모든 산출물에 공통인 용어는 의도의 주제어이므로, 특정 산출물 용어가 있으면 그 산출물만 기대합니다(운영 3edb7f2b·bca275c9).
