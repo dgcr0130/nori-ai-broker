@@ -1,5 +1,9 @@
+import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -7,7 +11,7 @@ from jsonschema import Draft202012Validator
 from nori_ai_broker.classification import CLASSIFICATION_SCHEMA, ContractError, classification_schema, classify, validate_classification
 from nori_ai_broker.wire import mask_text
 
-from conftest import classification, explicit, need, span, workflow
+from conftest import classification, explicit, need, span, target_ref, workflow
 
 
 
@@ -67,6 +71,90 @@ def test_targetless_intents_may_omit_target_only_as_none():
         validate_classification(targeted, question, registration)
 
 
+def test_generation_without_limits_checks_target_shapes_and_sent_reference_types():
+    registration = workflow("tc")
+    question = "EQP-01과 그 설비의 연결 상태를 비교해 주세요."
+    request = {"id": "r1", "tag": "target", "kind": "REQUEST", "type": "EQP", "value": "EQP-01"}
+    history = {"id": "h1", "tag": "target", "kind": "HISTORY", "type": "EQP", "value": "EQP-02"}
+    period = {"id": "h2", "tag": "period", "kind": "HISTORY", "value": ["2026-12-01", "2026-12-02"]}
+    data, _ = classify(question, registration, [request], [{"references": [history, period]}], lambda _: True)
+    document = json.loads(data["text"])
+    validator = Draft202012Validator(classification_schema(document))
+    legacy = Draft202012Validator(classification_schema(document | {"classificationSchemaVersion": 2}))
+    first = explicit(question, "EQP-01")
+    prior = target_ref("h1", "HISTORY")
+    bad_target = prior | {"span": first["span"]}
+    correct = need(question, "connection", ["connectionState"], target=first)
+    assert validator.is_valid(classification(correct))
+    assert legacy.is_valid(classification(correct | {"target": bad_target}))
+    for invalid in (bad_target, target_ref("h2", "HISTORY"), target_ref("h1"), target_ref("h3", "HISTORY"),
+                    first | {"ref": "r1"}, first | {"span": None},
+                    {"kind": "DEPENDENCY", "span": None, "ref": {"producerNeed": 0, "output": "connectionState",
+                                                                "selector": "ONLY", "offsetSpan": first["span"]}},
+                    {"kind": "AMBIGUOUS", "span": None, "ref": "r1"}):
+        assert not validator.is_valid(classification(correct | {"target": invalid}))
+
+    operand = {"role": "VALUE", "periodSpan": None, "periodRef": None, "output": "connectionState"}
+    operation = {"kind": "COMPARE", "operands": [operand | {"target": first}, operand | {"target": prior}]}
+    combined = classification(need(question, "connection", ["connectionState"], operation=operation))
+    assert validator.is_valid(combined)
+    combined["needs"][0]["operation"]["operands"][1]["target"] = bad_target
+    assert not validator.is_valid(combined)
+
+
+def test_limited_and_unlimited_generation_bind_only_the_sent_period():
+    from nori_ai_broker.planning import classification_limits
+
+    registration = workflow("tc")
+    question = "그 설비의 같은 기간 통신 기록을 보여 주세요."
+    target = {"id": "h1", "tag": "target", "kind": "HISTORY", "type": "EQP", "value": "EQP-01"}
+    period = {"id": "h2", "tag": "period", "kind": "HISTORY", "value": ["2026-12-01", "2026-12-02"]}
+    history = [{"references": [target, period]}]
+    data, included = classify(question, registration, [], history, lambda _: True)
+    document = json.loads(data["text"])
+    limits = classification_limits(question, registration, [], included)
+    old_format = {key: limits[key] for key in ("intents", "targets", "spans", "outputs", "explicit")}
+    item = need(question, "communications", ["communications"], target=target_ref("h1", "HISTORY"),
+                ref={"kind": "HISTORY", "ref": "h2"})
+    for restriction in (None, old_format, limits):
+        validator = Draft202012Validator(classification_schema(document, restriction))
+        assert validator.is_valid(classification(item))
+        assert not validator.is_valid(classification(item | {"target": target_ref("h1", "HISTORY") |
+                                                               {"span": span(question, "그 설비")}}))
+        for bad_ref in ({"kind": "REQUEST", "ref": "h2"}, {"kind": "HISTORY", "ref": "h1"},
+                        {"kind": "HISTORY", "ref": "h3"}):
+            assert not validator.is_valid(classification(item | {"periodRef": bad_ref}))
+
+
+@pytest.mark.parametrize(("question", "intent", "output", "action", "period"), [
+    ("배포 이력의 상세는 어느 행 메뉴를 눌러 보나요?", "howTo", "guidance", "HOW_TO", None),
+    ("그 설비가 12월 14일 오전 9시부터 10시까지 수신한 메시지를 보여 주세요.",
+     "communications", "communications", "READ", "12월 14일 오전 9시부터 10시까지"),
+])
+def test_fixed_single_output_is_required_when_the_model_classifies_a_simple_need(question, intent, output, action, period):
+    from nori_ai_broker.planning import classification_limits
+
+    registration = workflow("tc")
+    prior = {"id": "h1", "tag": "target", "kind": "HISTORY", "type": "EQP", "value": "EQP-01"}
+    history = [{"references": [prior]}] if period else []
+    data, included = classify(question, registration, [], history, lambda _: True)
+    document = json.loads(data["text"])
+    limits = classification_limits(question, registration, [], included)
+    validator = Draft202012Validator(classification_schema(document, limits))
+    raw = need(question, intent, [output], action=action, period=period,
+               target=target_ref("h1", "HISTORY") if period else None)
+    assert validator.is_valid(classification(raw))
+    missing = classification(raw | {"outputs": []})
+    assert not validator.is_valid(missing)
+    assert Draft202012Validator(classification_schema(document)).is_valid(missing)
+    assert Draft202012Validator(classification_schema(document | {"classificationSchemaVersion": 2}, limits)).is_valid(missing)
+    assert validator.is_valid(classification(need(question, "CLARIFY", [], action="CLARIFY")))
+    if period:
+        widened = classification(raw | {"periodSpan": {"start": raw["periodSpan"]["start"] - 2, "end": len(question)}})
+        assert not validator.is_valid(widened)
+        assert Draft202012Validator(classification_schema(document | {"classificationSchemaVersion": 2}, limits)).is_valid(widened)
+
+
 @pytest.mark.parametrize("mutate", [
     lambda result: result.pop("overflowSpan"),
     lambda result: result["needs"][0].pop("resumeNeedId"),
@@ -107,6 +195,45 @@ def test_pending_pair_can_fit_without_other_references_from_its_turn():
     data, selected = classify("설비를 알려 줍니다", workflow("header"), [], [general, mixed], fits)
     assert json.loads(data["text"])["history"] == [pending]
     assert selected == [pending]
+
+
+@pytest.mark.parametrize("budget_includes_history", [True, False])
+def test_preparation_keeps_limits_and_plan_references_aligned_with_the_model_input(monkeypatch, budget_includes_history):
+    from nori_ai_broker import execution
+    from nori_ai_broker.model_contract import ModelInputError
+
+    question = "그 설비의 연결 상태를 알려 주세요."
+    ref = target_ref("h1", "HISTORY") | {"id": "h1", "tag": "target", "type": "EQP", "value": "EQP-01", "scopes": []}
+    del ref["ref"], ref["span"]
+    turn = {"question": "EQP-01 연결 상태", "answer": "연결됨", "references": [ref], "scopes": []}
+    db = SimpleNamespace(transaction=nullcontext)
+    host = SimpleNamespace(tools={})
+    store = SimpleNamespace(pool=SimpleNamespace(connection=lambda: nullcontext(db)),
+                            access=SimpleNamespace(host=lambda _: host))
+
+    def prepare(input_data):
+        if not budget_includes_history and "history" in json.loads(input_data["text"]):
+            raise ModelInputError("시험 모델 입력 예산을 넘었습니다")
+
+    profiles = {"profile": SimpleNamespace(prepare=prepare)}
+    pinned = SimpleNamespace(profiles=profiles, systems={"tc": SimpleNamespace(routes={"classification": list(profiles)})})
+    job = {"owner_system": "tc", "runtime_revision": "test", "id": "test", "request_fields": {},
+           "request_message_id": "test", "created_at": None}
+    monkeypatch.setattr(execution, "ExecutionIdentity", SimpleNamespace(from_job=lambda _: SimpleNamespace(deadline=None)))
+    stubs = {"one": {"content": question}, "runtime": pinned, "_history": [], "_prompt_history": [turn],
+             "decide_scopes": {}, "_current": job, "_stage": {"state": "PENDING"}, "_add_stage": None, "_save": None}
+    for name, value in stubs.items():
+        monkeypatch.setattr(execution, name, AsyncMock(return_value=value))
+
+    assert asyncio.run(execution.prepare_classification(store, job, workflow("tc")))
+    data = execution._add_stage.await_args.args[-1]
+    prepared = execution._save.await_args.args[-1]
+    document = json.loads(data["text"])
+    expected = ["h1"] if budget_includes_history else []
+    wire = [ref["id"] for turn in document.get("history", []) for ref in turn["references"]]
+    assert wire == data["limits"]["refs"] == prepared["referenceOrder"] == list(prepared["references"]) == expected
+    output = classification(need(question, "connection", ["connectionState"], target=target_ref("h1", "HISTORY")))
+    assert Draft202012Validator(classification_schema(document, data["limits"])).is_valid(output) == budget_includes_history
 
 
 def test_classification_masks_unknown_strings_and_preserves_only_typed_resume_uuid():
@@ -206,11 +333,13 @@ def test_limits_leave_only_choices_the_original_rules_accept():
     for target in (explicit(both, "연결 상태"), {"kind": "AMBIGUOUS", "span": {"start": 0, "end": 6}, "ref": None}):
         assert not validator.is_valid(classification(need(both, "connection", ["connectionState"], target=target)))
 
-    # 비교 연산 구절, 보충·정정 참조, 확인 답변 형태는 계획 단계가 다른 선택을 받을 수 있어 제한하지 않거나 대상을 두지 않습니다.
+    # 새 질문은 미해결 참조의 유무와 관계없이 제한합니다. 보충·정정 및 확인 답변은 원문 의도 제한을 적용하지 않습니다.
     compare = "ETC_016과 ETC_017의 연결 상태를 비교해 주세요."
     assert classification_limits(compare, registration, [], [])["targets"] == {}
     resume = {"tag": "resume", "kind": "HISTORY", "id": "n1", "intent": "connection"}
-    assert classification_limits(state, registration, [], [{"question": None, "references": [resume]}]) is None
+    pending = [{"question": None, "references": [resume]}]
+    assert classification_limits(state, registration, [], pending)["intents"] == ["connection"]
+    assert classification_limits("직전 요청의 ETC_016 연결 상태를 정정해 주세요.", registration, [], pending) is None
     assert classification_limits("ETC_016이요", registration, [], []) is None
 
 

@@ -1,12 +1,15 @@
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
+from jsonschema import Draft202012Validator
 
-from nori_ai_broker.classification import ContractError, validate_classification
+from nori_ai_broker.classification import ContractError, classification_schema, classify, validate_classification
 from nori_ai_broker.model_contract import fingerprint
-from nori_ai_broker.planning import build_requirements, expectations, resolve_references
+from nori_ai_broker.planning import _window, build_requirements, classification_limits, expectations, resolve_references
 from nori_ai_broker.registration import ConditionRule
 
 from conftest import classification, explicit, need, span, target_ref, workflow
@@ -28,6 +31,19 @@ def build(question, raw, name="tc", refs=None, fields=None, blocked=()):
 
 @pytest.mark.parametrize(("question", "intent", "outputs", "action", "target", "period"), [
     ("마지막 관측에서 EQP-01이 접속 중이었나요?", "connection", ["connectionState"], "READ", "EQP-01", None),
+    ("EQP-01이 마지막 확인 시점에 접속되어 있었나요?", "connection", ["connectionState"], "READ", "EQP-01", None),
+    ("EQP-01의 작업 번호와 현재 LOT를 보여 주세요.", "operational", ["activeWorks", "lotStatus"], "READ", "EQP-01", None),
+    ("EQP-01이 어제 실제로 받은 메시지는 무엇인가요?", "communications", ["communications"], "READ", "EQP-01", "어제"),
+    ("EQP-01이 어제 수신한 메시지명을 보여 주세요.", "communications", ["communications"], "READ", "EQP-01", "어제"),
+    ("EQP-01의 어제 마지막 통신 발생 시각을 알려 주세요.", "communications", ["occurredAt"], "READ", "EQP-01", "어제"),
+    ("EQP-01 모델에 어떤 MES 메시지가 정의되어 있나요?", "modelDefinition", ["mesMessage"], "READ", "EQP-01", None),
+    ("EQP-01의 Flow에 연결된 메시지는 무엇인가요?", "flows", ["messageName"], "READ", "EQP-01", None),
+    ("제 권한 목록 중 AI 문서를 읽을 수 있는 코드를 보여 주세요.", "permissions", ["permissionCodes"], "READ", None, None),
+    ("MODEL_VIEW는 어떤 기능을 허용하는 코드입니까?", "explain", ["guidance"], "EXPLAIN", None, None),
+    ("어느 행 메뉴를 눌러 상세를 여나요?", "howTo", ["guidance"], "HOW_TO", None, None),
+    ("처리실패 상세를 열려면 어느 탭을 찾아야 하나요?", "howTo", ["guidance"], "HOW_TO", None, None),
+    ("백업 파일에서 복구하기 전에 어떤 서비스를 내려야 하나요?", "adminHowTo", ["guidance"], "HOW_TO", None, None),
+    ("EQP-01에 시작 명령을 바로 전송해 주세요.", "UNSUPPORTED", [], "WRITE", None, None),
     ("어제 EQP-01이 주고받은 메시지는 몇 건인가요?", "communications", ["count"], "READ", "EQP-01", "어제"),
     ("어제 EQP-01이 주고받은 메시지를 보여 주세요.", "communications", ["communications"], "READ", "EQP-01", "어제"),
     ("결과 창에서 확인·닫기를 누르는 것과 작업 취소를 실행하는 것의 차이를 출처와 함께 설명해 주세요.",
@@ -49,9 +65,80 @@ def test_grounds_intent_in_the_requested_action_and_result(question, intent, out
     assert all(not entry["error"] for entry in result["requirements"][0]["inputs"])
 
 
-def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_read():
-    from nori_ai_broker.planning import classification_limits
+@pytest.mark.parametrize(("period", "utc"), [
+    ("12월 14일 오전 9시부터 10시까지", ("2026-12-14T00:00:00Z", "2026-12-14T01:00:00Z")),
+    ("12월 14일 오전 9시부터 정오까지", ("2026-12-14T00:00:00Z", "2026-12-14T03:00:00Z")),
+    ("2025년 12월 14일 오전 9시 UTC+02:00부터 10시까지", ("2025-12-14T07:00:00Z", "2025-12-14T08:00:00Z")),
+    ("12월 14일 오전 9시 UTC+09:00부터 10시 UTC+08:00까지", ("2026-12-14T00:00:00Z", "2026-12-14T02:00:00Z")),
+])
+def test_explicit_period_with_abbreviated_end_is_projected_to_exact_utc_boundaries(period, utc):
+    question = f"EQP-01에서 {period} 실제로 수신한 메시지를 보여 주세요."
+    raw = classification(need(question, "communications", ["communications"], target=explicit(question, "EQP-01"), period=period))
+    result = build(question, raw)
+    actual = result["requirements"][0]["inputs"][0]
+    assert actual["target"] == "EQP-01"
+    assert tuple(actual["period"]) == utc
+    assert actual["error"] is None
 
+    assert classification_limits(question, workflow("tc"), [], [])["sequence"][0]["period"]["span"] == [
+        question.index(period), question.index(period) + len(period)]
+
+
+@pytest.mark.parametrize("separator", [". ", "과 "])
+def test_each_fixed_period_includes_its_until_marker_and_uses_its_own_bounds(separator):
+    first_period = "어제부터 오늘까지"
+    second_period = "12월 14일 오전 9시부터 정오까지"
+    first = f"EQP-01의 {first_period} 통신 기록"
+    second = f"EQP-02의 {second_period} DLQ 항목"
+    question = f"{first}{separator}{second}을 확인해 주세요."
+    registration = workflow("tc")
+    result, _ = classify(question, registration, [], [], lambda _: True)
+    limits = classification_limits(question, registration, [], [])
+    check = Draft202012Validator(classification_schema(json.loads(result["text"]), limits))
+    first_need = need(question, "communications", ["communications"], text=first, target=explicit(question, "EQP-01"),
+                      period=first_period)
+    second_need = need(question, "dlq", ["entries"], text=second, target=explicit(question, "EQP-02"), period=second_period)
+    raw = classification(first_need, second_need)
+    assert check.is_valid(raw)
+    for bad in (span(question, second_period[:-2]), span(question, second_period[:-1]), span(question, second),
+                span(question, first_period)):
+        assert not check.is_valid(classification(first_need, second_need | {"periodSpan": bad}))
+    assert not check.is_valid(classification(first_need | {"periodSpan": span(question, first_period[:-2])}, second_need))
+    actual = build(question, raw)["requirements"]
+    assert [tuple(req["inputs"][0]["period"]) for req in actual] == [
+        ("2026-11-30T15:00:00Z", "2026-12-02T15:00:00Z"), ("2026-12-14T00:00:00Z", "2026-12-14T03:00:00Z")]
+
+
+@pytest.mark.parametrize("period", [
+    "2월 30일 오전 9시부터 10시까지",
+    "12월 14일 오전 13시부터 15시까지",
+    "12월 14일 오후 2시부터 오전 10시까지",
+    "12월 14일 오후 2시부터 1시까지",
+])
+def test_ambiguous_or_invalid_abbreviated_period_never_forms_a_window(period):
+    with pytest.raises(ValueError):
+        _window(period, ZoneInfo("Asia/Seoul"), REFERENCE)
+    question = f"EQP-01에서 {period} 통신 기록을 알려 주세요."
+    raw = classification(need(question, "communications", ["communications"], target=explicit(question, "EQP-01"), period=period))
+    actual = build(question, raw)["requirements"][0]["inputs"][0]
+    assert actual["period"] is None and actual["error"] == "TIME_WINDOW_REQUIRED"
+
+
+def test_new_request_ignores_pending_clarification_but_correction_keeps_its_id():
+    resume = {"id": "pending", "tag": "resume", "kind": "HISTORY", "intent": "connection", "target": None,
+              "period": None, "outputs": ["connectionState"], "missing": ["target"], "scopes": []}
+    refs = {"pending": resume}
+    new = "마지막 관측에서 EQP-01 연결 상태를 알려 주세요."
+    item = need(new, "connection", ["connectionState"], target=explicit(new, "EQP-01"))
+    assert build(new, classification(item), refs=refs)["requirements"][0]["resumeNeedId"] is None
+    with pytest.raises(ContractError):
+        build(new, classification(item | {"resumeNeedId": "pending"}), refs=refs)
+    for correction in ("EQP-01이요", "직전 요청의 설비는 EQP-01로 정정해 주세요."):
+        item = need(correction, "connection", ["connectionState"], target=explicit(correction, "EQP-01"), resume="pending")
+        assert build(correction, classification(item), refs=refs)["requirements"][0]["resumeNeedId"] == "pending"
+
+
+def test_business_term_that_is_the_object_of_a_how_to_clause_is_not_a_separate_read():
     # 사용법만 묻는 구절의 업무 용어는 사용법의 대상이며 업무 조회 요구를 만들지 않습니다.
     question = "통신 로그는 어디에서 조회하나요?"
     registration = workflow("tc")

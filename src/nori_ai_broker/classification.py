@@ -178,6 +178,7 @@ def _expanded_schema():
 
 
 CLASSIFICATION_SCHEMA = _expanded_schema()
+STRICT_TARGET_SCHEMA_VERSION = 3
 COMMON_POLICY = (
     "현재 질문에서 사용자가 원하는 행위와 결과를 요구별로 구분하세요. 같은 뜻의 표현과 오타는 등록된 의미로 판단하세요. "
     "intent에는 intents의 id 또는 GENERAL_HELP, UNSUPPORTED, CLARIFY만 쓰세요. action은 그 의도의 행위입니다. "
@@ -243,12 +244,21 @@ def classification_schema(document, limits=None):
                 set_span_limit(child)
 
     set_span_limit(schema)
-    if document.get("classificationSchemaVersion") == 2:
+    version = document.get("classificationSchemaVersion")
+    if version in (2, STRICT_TARGET_SCHEMA_VERSION):
         # 공통 필드를 한 번만 정의하고 의도별 선택지에서 행위·산출물의 결합을 제한합니다.
         current = needs["items"]
         fixed = {"action", "intent", "outputs", "missingFields", "operation"}
         definitions = {key: value for key, value in fields.items() if key not in fixed}
         schema["$defs"] = definitions
+        strict = version == STRICT_TARGET_SCHEMA_VERSION
+        shown = [*document.get("references", []), *(ref for turn in document.get("history", [])
+                                                     for ref in turn.get("references", []))] if strict else []
+        period_refs = _ids_by_source(shown, "period") if strict else None
+        if strict:
+            period = _closed_period_schema(fields["periodRef"], (), period_refs)
+            definitions["periodRef"] = {"anyOf": [*period["anyOf"], {"type": "null"}]}
+        target_refs = {}
         alternatives = []
         for intent in [*intents, *({"id": key, "action": action, "outputs": {}, "target": None,
                                     "fields": [], "operations": []} for key, action in _SPECIAL.items())]:
@@ -257,11 +267,21 @@ def classification_schema(document, limits=None):
             properties["intent"] = {"const": intent["id"]}
             for key, allowed in (("outputs", intent["outputs"]), ("missingFields", intent["fields"])):
                 properties[key] = _allowed_array_schema(fields[key], sorted(allowed))
+            if strict:
+                target_refs[intent["id"]] = _ids_by_source(shown, "target", intent["target"])
+                properties["target"] = _closed_target_schema(fields["target"], None, (), target_refs[intent["id"]])
+                resume = sorted({ref["id"] for ref in shown if ref["tag"] == "resume" and ref.get("intent") == intent["id"]})
+                properties["resumeNeedId"] = {"enum": [*resume, None]} if resume and limits is None else {"type": "null"}
             if intent["operations"]:
                 operation = deepcopy(fields["operation"])
                 variants = next(option for option in operation["anyOf"] if option["type"] == "object")["properties"]
                 variants["kind"]["enum"] = sorted(intent["operations"])
-                variants["operands"]["items"]["properties"]["output"]["enum"] = sorted(intent["outputs"])
+                operand_fields = variants["operands"]["items"]["properties"]
+                operand_fields["output"]["enum"] = sorted(intent["outputs"])
+                if strict:
+                    operand_fields["target"] = (properties["target"] if intent["target"] is not None
+                                                else deepcopy(_NONE_TARGET_SCHEMA))
+                    operand_fields["periodRef"] = {"$ref": "#/$defs/periodRef"}
                 properties["operation"] = operation
             else:
                 properties["operation"] = {"type": "null"}
@@ -281,9 +301,9 @@ def classification_schema(document, limits=None):
                     option["properties"]["span"] = _covering_span_schema(limits["spans"][intent], document["questionLength"])
                 if intent in limits["targets"]:
                     option["properties"]["target"] = _explicit_target_schema(limits["targets"][intent])
-                elif "refs" in limits and intent in limits["explicit"]:
+                elif ("refs" in limits or strict) and intent in limits.get("explicit", {}):
                     option["properties"]["target"] = _closed_target_schema(
-                        fields["target"], limits["explicit"][intent], limits["refs"])
+                        fields["target"], limits["explicit"][intent], limits.get("refs", ()), target_refs.get(intent))
                 elif intent in limits.get("explicit", {}):
                     others = deepcopy(fields["target"])
                     others["properties"]["kind"]["enum"] = [kind for kind in others["properties"]["kind"]["enum"]
@@ -301,7 +321,7 @@ def classification_schema(document, limits=None):
             # 계약(InputSlots·DependentPeriod)이 거절하는 기간 조합을 빼고, 앞자리는 기대 요구 순서대로만 받습니다.
             # 확인·지원 밖·일반 도움말 요구는 수행 항목 없이 계획 단계가 어느 자리에서든 받으므로, 선행값을 내야 하는 자리
             # 밖의 각 자리에서 그대로 받습니다.
-            period = _closed_period_schema(fields["periodRef"], limits["refs"])
+            period = _closed_period_schema(fields["periodRef"], limits["refs"], period_refs)
             for option in alternatives:
                 if option["properties"]["intent"]["const"] in _SPECIAL:
                     option["properties"]["dependsOn"] = fields["dependsOn"] | {"maxItems": 0}
@@ -315,7 +335,8 @@ def classification_schema(document, limits=None):
             producers = set().union(*sources)
             needs["prefixItems"] = [
                 {"anyOf": [*_position_options(by_intent[entry["intent"]], entry, index in producers, fields, period,
-                                              limits["refs"], document["questionLength"]),
+                                              limits["refs"], document["questionLength"], target_refs.get(entry["intent"]),
+                                              strict=strict),
                            *(specials if index not in producers else [])]}
                 for index, entry in enumerate(sequence)]
             # 앞 자리의 요구가 뒤 자리의 선행값을 쓰면 그 자리까지 요구를 냅니다.
@@ -344,7 +365,7 @@ def _exact_array_schema(field, values):
     return field | {"prefixItems": [{"const": value} for value in values], "minItems": len(values), "maxItems": len(values)}
 
 
-def _position_options(option, entry, producer, fields, period, refs, length):
+def _position_options(option, entry, producer, fields, period, refs, length, target_refs, *, strict):
     """요구 자리 하나에서 계획 단계가 받는 요구 문법입니다(planning._positions의 자리 기대)."""
     option = deepcopy(option)
     properties = option["properties"]
@@ -352,14 +373,19 @@ def _position_options(option, entry, producer, fields, period, refs, length):
     properties["span"] = {"type": "object", "required": ["start", "end"], "additionalProperties": False,
                           "properties": {"start": {"type": "integer", "minimum": low, "maximum": high},
                                          "end": {"type": "integer", "minimum": entry["end"], "maximum": length}}}
+    operation = entry["operation"]
+    slots = entry["period"]
     if entry["outputs"] is not None:
         # 선행값을 내는 자리는 결속할 산출물을 빠뜨리면 계약이 거절하므로 원문이 요청한 산출물을 모두 냅니다.
         properties["outputs"] = (_exact_array_schema if producer else _allowed_array_schema)(fields["outputs"], entry["outputs"])
+        if (strict and not producer and len(entry["outputs"]) == 1 and operation is not None and operation["kind"] is None
+                and (slots is None or slots["dependency"] is None)):
+            # 요구와 산출물이 하나로 확정된 자리에서 빈 배열을 내면 계획이 확인으로 끝납니다.
+            properties["outputs"]["minItems"] = 1
     if entry["missing"] is not None:
         properties["missingFields"] = _allowed_array_schema(fields["missingFields"], entry["missing"])
     if entry["dependsOn"] is not None:
         properties["dependsOn"] = _exact_array_schema(fields["dependsOn"], entry["dependsOn"])
-    operation = entry["operation"]
     if operation is not None and operation["kind"] is None:
         properties["operation"] = {"type": "null"}
     elif operation is not None:
@@ -384,8 +410,7 @@ def _position_options(option, entry, producer, fields, period, refs, length):
                                  "periodRef": {"type": "null"}}
         return [option]
     if entry["target"] is not None:
-        properties["target"] = _position_target_schema(fields["target"], entry["target"], refs)
-    slots = entry["period"]
+        properties["target"] = _position_target_schema(fields["target"], entry["target"], refs, target_refs)
     if slots is None:
         options = _single_period_options(option, period)
         if entry["dependsOn"] is not None:
@@ -402,10 +427,12 @@ def _position_options(option, entry, producer, fields, period, refs, length):
     option = _single_period_options(option, period)[0]
     if slots["span"] is not None:
         start, end = slots["span"]
+        # 명시 기간 앞뒤의 문구가 들어가면 같은 범위를 덮어도 시각으로 해석되지 않습니다.
         option["properties"]["periodSpan"] = {
             "type": "object", "required": ["start", "end"], "additionalProperties": False,
-            "properties": {"start": {"type": "integer", "minimum": 0, "maximum": start},
-                           "end": {"type": "integer", "minimum": end, "maximum": length}}}
+            "properties": ({"start": {"const": start}, "end": {"const": end}} if strict else {
+                "start": {"type": "integer", "minimum": 0, "maximum": start},
+                "end": {"type": "integer", "minimum": end, "maximum": length}})}
     else:
         option["properties"]["periodSpan"] = {"type": "null"}
         context = [choice for choice in period["anyOf"] if "ref" in choice.get("properties", {})]
@@ -423,31 +450,51 @@ def _context_only(option):
     return option
 
 
-def _position_target_schema(target, spec, refs):
+def _position_target_schema(target, spec, refs, target_refs):
     """자리 대상 문법입니다. 명시값만 받거나, 명시값·참조·대상 없음과 허용된 경우의 선행 대상 결속을 받습니다."""
     if not spec["others"]:
         return _explicit_target_schema(spec["explicit"])
-    shapes = _closed_target_schema(target, spec["explicit"], refs)["anyOf"]
+    shapes = _closed_target_schema(target, spec["explicit"], refs, target_refs)["anyOf"]
     return {"anyOf": [shape for shape in shapes
                       if spec["dependency"] or shape["properties"]["kind"].get("enum") != ["DEPENDENCY"]]}
 
 
-def _closed_period_schema(period_ref, refs):
+def _ids_by_source(shown, tag, target_type=None):
+    return {kind: sorted({ref["id"] for ref in shown if ref.get("tag") == tag and ref.get("kind") == kind
+                          and (tag != "target" or ref.get("type") == target_type)})
+            for kind in ("REQUEST", "HISTORY")}
+
+
+def _closed_period_schema(period_ref, refs, period_refs=None):
     """null이 아닌 기간 참조 중 계약과 계획 단계가 받는 것입니다.
 
     선행값 기간은 시작·끝 중 하나 이상이 선행 결속이고, 이전 기간 참조는 보인 참조의 ID만 받습니다.
     """
     context, dependent = (deepcopy(option) for option in period_ref["anyOf"] if option.get("type") == "object")
-    context["properties"]["ref"] = {"enum": list(refs)}
     edges = dependent["properties"]["from"]["anyOf"]
     bound = [edge for edge in edges if "binding" in edge["properties"]]
-    unbound = [edge for edge in edges if "binding" not in edge["properties"]]
+    if period_refs is None:
+        context["properties"]["ref"] = {"enum": list(refs)}
+        contexts = [context] if refs else []
+        unbound = [edge for edge in edges if "binding" not in edge["properties"]]
+    else:
+        explicit = [edge for edge in edges if "span" in edge["properties"]]
+        context_edge = next(edge for edge in edges if "ref" in edge["properties"])
+        contexts, context_edges = [], []
+        for kind, ids in period_refs.items():
+            if ids:
+                values = {"kind": {"const": kind}, "ref": {"enum": ids}}
+                contexts.append(context | {"properties": context["properties"] | values})
+                context_edges.append(context_edge | {"properties": context_edge["properties"] | values})
+        unbound = [*explicit, *context_edges]
     starts_bound = deepcopy(dependent)
     starts_bound["properties"]["from"] = {"anyOf": bound}
+    if period_refs is not None:
+        starts_bound["properties"]["to"] = {"anyOf": [*bound, *unbound]}
     ends_bound = deepcopy(dependent)
     ends_bound["properties"]["from"] = {"anyOf": unbound}
     ends_bound["properties"]["to"] = {"anyOf": bound}
-    return {"anyOf": [*([context] if refs else []), starts_bound, ends_bound]}
+    return {"anyOf": [*contexts, starts_bound, ends_bound]}
 
 
 def _single_period_options(option, period):
@@ -495,7 +542,7 @@ def _explicit_target_schema(spans):
             "properties": {"kind": {"const": "EXPLICIT"}, "span": span, "ref": {"type": "null"}}}
 
 
-def _closed_target_schema(target, spans, refs):
+def _closed_target_schema(target, spans, refs, target_refs=None):
     """계약(`Target`)이 받는 종류·구간·참조 조합만 남긴 대상 문법입니다.
 
     명시값은 원문 명시 범위만, REQUEST·HISTORY는 보인 참조 ID만, DEPENDENCY는 시점 구간 없는 선행 결합만,
@@ -508,8 +555,16 @@ def _closed_target_schema(target, spans, refs):
         return {"type": "object", "required": ["kind", "span", "ref"], "additionalProperties": False,
                 "properties": {"kind": {"enum": kinds}, "span": span, "ref": ref}}
 
-    shapes = [_explicit_target_schema(spans)] if spans else []
-    if refs:
+    if spans is None:
+        span = next(option for option in target["properties"]["span"]["anyOf"] if option.get("type") == "object")
+        shapes = [shape(["EXPLICIT"], span, {"type": "null"})]
+    else:
+        shapes = [_explicit_target_schema(spans)] if spans else []
+    if target_refs is not None:
+        for kind, ids in target_refs.items():
+            if ids:
+                shapes.append(shape([kind], {"type": "null"}, {"enum": ids}))
+    elif refs:
         shapes.append(shape(["REQUEST", "HISTORY"], {"type": "null"}, {"enum": list(refs)}))
     shapes.append(shape(["DEPENDENCY"], {"type": "null"}, binding))
     shapes.append(shape(["NONE", "AMBIGUOUS"], {"type": "null"}, {"type": "null"}))
@@ -762,8 +817,10 @@ def classify(question, registration, references, history, fits):
          "fields": sorted(rule.fields), "operations": sorted(rule.operations)}
         for name, rule in registration.intents.items()
     ]
+    # 구판 입력은 집행 시 승인된 본문을 그대로 재구성해야 하므로 새 입력에만 새 문법을 표시합니다.
     document = {"intents": descriptions, "question": question, "questionLength": len(question),
-                "references": references, "maxNeeds": registration.max_needs, "classificationSchemaVersion": 2}
+                "references": references, "maxNeeds": registration.max_needs,
+                "classificationSchemaVersion": STRICT_TARGET_SCHEMA_VERSION}
 
     def data(value):
         return {"text": canonical_json(value).decode("utf-8"), "classification": True}

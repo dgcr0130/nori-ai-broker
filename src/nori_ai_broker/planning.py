@@ -1,5 +1,5 @@
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 from .classification import (
@@ -13,7 +13,9 @@ CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런�
 # 업무 용어 뒤에서 그 용어를 따로 요청하는 표현입니다.
 REQUEST = re.compile(r"알려|보여|조회|보고|확인|[,.!?]|[고와과]\s")
 WRITE = re.compile(r"(?:변경|수정|등록|삭제|실행|재시작|초기화|시작|중지|정지|저장|설정)\s*(?:좀\s*)?"
-                   r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|\b(?:delete|restart|update|execute|write|change)\b", re.I)
+                   r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|\b(?:delete|restart|update|execute|write|change)\b"
+                   r"|명령(?:을|를)?\s*(?:(?:지금|즉시|바로|좀)\s*)*(?:(?:보내|(?:전송|송신|발송)\s*해)"
+                   r"\s*(?:줘|주(?:시)?세(?:요)?|주십시오)|(?:전송|송신|발송)\s*(?:하라|하세요))", re.I)
 HELP = re.compile(r"^\s*(?:안녕(?:하세요|하십니까)?|도움말|감사합니다|고마워|hello|hi|help)[!?.\s]*$", re.I)
 REFERENTIAL = re.compile(r"그\s*(?:설비|장비|대상)|같은\s*(?:설비|장비|대상)|해당\s*(?:설비|장비)|\b(?:same|that|it)\b", re.I)
 HISTORY_PERIOD = re.compile(r"(?:같은|그|이전|아까|직전)\s*(?:기간|시간|구간)|\b(?:same|previous)\s+(?:range|period|time)\b", re.I)
@@ -34,15 +36,19 @@ FORMAT_ONLY = re.compile(r"(?:(?:이전|직전|아까|마지막|그|앞의|두|�
                          r"|답변|답|내용|중|다시|바꿔|정리|보여|해|써|줘|주세(?:요)?|로|을|를|만|\s|[.?!])*", re.I)
 CLARIFICATION_REPLY = re.compile(r"\s*(?:이요|요|로|으로|입니다|이에요|예요|맞아요|(?:으)?로\s*"
                                  r"(?:변경|수정|정정)해\s*(?:줘|주세요))?[.?!\s]*$")
+RESUME_REFERENCE = re.compile(r"(?:[1-9]\d*|첫)\s*번째|첫\s*요구|(?:이전|앞의|앞서|직전|마지막|바로\s*전|그|해당)"
+                              r"\s*(?:요구|요청|질문|확인)|보충|정정|말고|대신|바꿔|고쳐")
 ISO = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?"
-ZONE = r"(?:[ ]*(?:Z|UTC(?:[+-]\d{1,2}(?::\d{2})?)?|[+-]\d{2}:\d{2}|[A-Za-z_]+/[A-Za-z_/]+))?"
-LOCAL = r"(?:오늘|어제|그제|\d{4}-\d{2}-\d{2})(?:\s*(?:오전|오후)?\s*\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?)?" + ZONE
+ZONE = r"Z|UTC(?:[+-]\d{1,2}(?::\d{2})?)?|[+-]\d{2}:\d{2}|[A-Za-z_]+/[A-Za-z_/]+"
+DAY = r"오늘|어제|그제|\d{4}-\d{2}-\d{2}|(?:\d{4}\s*년\s*)?\d{1,2}\s*월\s*\d{1,2}\s*일"
+CLOCK = r"(?P<noon>정오)|(?:(?P<period>오전|오후)\s*)?(?P<hour>\d{1,2})\s*시(?:\s*(?P<minute>\d{1,2})\s*분)?"
+LOCAL = rf"(?P<day>{DAY})(?:\s*(?:{CLOCK}))?(?:[ ]*(?P<zone>{ZONE}))?"
 TIME_TOKEN = re.compile(rf"(?<![\dT])(?:{ISO}|{LOCAL})(?![\dT])")
-LITERAL_TIME = re.compile(
-    r"(?P<day>오늘|어제|그제|\d{4}-\d{2}-\d{2})(?:\s*(?P<period>오전|오후)?\s*(?P<hour>\d{1,2})"
-    r"\s*시(?:\s*(?P<minute>\d{1,2})\s*분)?)?(?:\s*(?P<zone>Z|UTC(?:[+-]\d{1,2}(?::\d{2})?)?|"
-    r"[+-]\d{2}:\d{2}|[A-Za-z_]+/[A-Za-z_/]+))?"
-)
+LITERAL_TIME = re.compile(LOCAL)
+MONTH_DAY = re.compile(r"(?:(\d{4})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일")
+RANGE_FROM = re.compile(r"\s*부터\s*")
+RANGE_TO = re.compile(r"\s*(까지|$)")
+END_CLOCK = re.compile(rf"(?:{CLOCK})(?:\s*(?P<zone>{ZONE}))?")
 
 
 def _match(patterns, text):
@@ -72,6 +78,17 @@ def _canonical_time(value):
     return day.isoformat(timespec="seconds")[:-6] + fraction + "Z"
 
 
+def _time_matches(text, start=0, end=None):
+    end = len(text) if end is None else end
+    for match in TIME_TOKEN.finditer(text, start, end):
+        yield match
+        following = RANGE_FROM.match(text, match.end(), end)
+        if following and (match["hour"] is not None or match["noon"] is not None):
+            abbreviated = END_CLOCK.match(text, following.end(), end)
+            if abbreviated and RANGE_TO.match(text, abbreviated.end(), end):
+                yield abbreviated
+
+
 def _parse_time(text, zone, reference):
     text = text.strip()
     if TIME.fullmatch(text):
@@ -83,22 +100,28 @@ def _parse_time(text, zone, reference):
     local_zone = _timezone(offset) if offset else zone
     if day in {"오늘", "어제", "그제"}:
         distance = {"오늘": 0, "어제": 1, "그제": 2}[day]
-        date = (reference.astimezone(local_zone).date() - timedelta(days=distance)).isoformat()
+        date_text = (reference.astimezone(local_zone).date() - timedelta(days=distance)).isoformat()
+    elif month_day := MONTH_DAY.fullmatch(day):
+        year, month, day_of_month = month_day.groups()
+        date_text = date(int(year) if year else reference.astimezone(local_zone).year,
+                         int(month), int(day_of_month)).isoformat()
     else:
-        date = day
+        date_text = day
+    if match["noon"] is not None:
+        return _time(date_text + "T12:00:00", local_zone), None
     if hour is None:
-        following = (datetime.fromisoformat(date) + timedelta(days=1)).date().isoformat()
-        return _time(date + "T00:00:00", local_zone), _time(following + "T00:00:00", local_zone)
+        following = (datetime.fromisoformat(date_text) + timedelta(days=1)).date().isoformat()
+        return _time(date_text + "T00:00:00", local_zone), _time(following + "T00:00:00", local_zone)
     value = int(hour)
     if period:
         if not 1 <= value <= 12:
             raise ValueError("오전과 오후 시각을 확인해 주세요")
         value = value % 12 + (12 if period == "오후" else 0)
-    return _time(f"{date}T{value:02d}:{int(minute or '0'):02d}:00", local_zone), None
+    return _time(f"{date_text}T{value:02d}:{int(minute or '0'):02d}:00", local_zone), None
 
 
 def _window(text, zone, reference):
-    matches = list(TIME_TOKEN.finditer(text))
+    matches = list(_time_matches(text))
     if len(matches) == 1 and matches[0].group().strip() == text.strip():
         start, end = _parse_time(matches[0].group(), zone, reference)
         if end is not None:
@@ -107,8 +130,15 @@ def _window(text, zone, reference):
         between = text[matches[0].end():matches[1].start()].strip()
         after = text[matches[1].end():].strip()
         if not text[:matches[0].start()].strip() and between in {"~", "부터", "-", "to"} and after in {"", "까지"}:
-            start, _ = _parse_time(matches[0].group(), zone, reference)
-            end, end_day = _parse_time(matches[1].group(), zone, reference)
+            first, last = matches
+            start, _ = _parse_time(first.group(), zone, reference)
+            end_text = last.group()
+            if last.re is END_CLOCK:
+                # 생략된 날짜·오전/오후·시간대는 같은 구간의 시작 표현을 따릅니다.
+                period = first["period"] if last["hour"] is not None and last["period"] is None else None
+                offset = first["zone"] if last["zone"] is None else None
+                end_text = " ".join(part for part in (first["day"], period, end_text, offset) if part)
+            end, end_day = _parse_time(end_text, zone, reference)
             if end_day is not None and after == "까지":
                 end = end_day
             if start < end:
@@ -233,12 +263,10 @@ def classification_limits(question, registration, references, history):
     원문 명시값 범위로만 제한합니다(`explicit`).
     """
     shown = [*references, *(ref for turn in history for ref in turn.get("references", []))]
-    if any(ref.get("tag") == "resume" for ref in shown):
-        return None
     expected = expectations(question, registration)
-    if not expected or len(expected) > registration.max_needs:
+    if not expected or len(expected) > registration.max_needs or _mentions_resume(question, shown):
         return None
-    times = list(TIME_TOKEN.finditer(question))
+    times = list(_time_matches(question))
     if len(times) == 1 and CLARIFICATION_REPLY.fullmatch(question[:times[0].start()] + question[times[0].end():]):
         return None
     whole = (0, len(question))
@@ -308,7 +336,7 @@ def _positions(question, registration, expected, referenced):
                   and rule.target_type is None
                   and any(other["intent"] == entry["intent"] and other["clause"] == entry["clause"] for other in expected[:index])),
                  len(expected))
-    times = list(TIME_TOKEN.finditer(question))
+    times = list(_time_matches(question))
     special = {"DIFFERENCE": DIFFERENCE, "COMPARE": COMPARE, "SUM": SUM}
     positions = []
     for index, entry in enumerate(expected[:fixed]):
@@ -370,7 +398,7 @@ def _positions(question, registration, expected, referenced):
                                                 "offset": list(offset) if offset else None,
                                                 "explicit": list(explicit) if explicit else None, "position": position}
             elif time_matches:
-                item["period"]["span"] = _expected_period(question, entry, time_matches)
+                item["period"]["span"] = _expected_period(question, entry, time_matches, include_end_marker=True)
         producers = {dependency[0]} if dependency else set()
         for condition in rule.conditions:
             if _match(condition.matches, clause):
@@ -389,7 +417,7 @@ def _positions(question, registration, expected, referenced):
     return positions
 
 
-def _expected_period(question, spec, time_matches):
+def _expected_period(question, spec, time_matches, *, include_end_marker=False):
     """선행값 의존이 없는 요구의 원문 기간 구절입니다(계획 단계 `build_requirements`의 기대 기간 범위와 같습니다)."""
     first, last = time_matches[0], time_matches[-1]
     ranges = [(begin, finish) for begin, finish in zip(time_matches, time_matches[1:])
@@ -398,7 +426,9 @@ def _expected_period(question, spec, time_matches):
         return [first.start(), last.end()]
     if ranges:
         begin, end = min(ranges, key=lambda bounds: abs(bounds[1].end() - spec["start"]))
-        return [begin.start(), end.end()]
+        # 생성 문법의 범위는 종료 표현 전체를 포함합니다. 날짜만 쓴 종료점의 '까지'는 그날을 포함합니다.
+        marker = RANGE_TO.match(question, end.end(), spec["clause"][1]) if include_end_marker else None
+        return [begin.start(), marker.end() if marker and marker[1] == "까지" else end.end()]
     nearest = min(time_matches, key=lambda match: abs(match.start() - spec["start"]))
     return [nearest.start(), nearest.end()]
 
@@ -574,9 +604,18 @@ def _period(question, slots, intent, refs, zone, reference, expected_span, depen
     return (period, None) if period and _valid_window(period, intent.max_minutes) else (None, "TIME_WINDOW_REQUIRED")
 
 
+def _has_ref_id(question, ref):
+    return re.search(r"(?<![\w-])" + re.escape(ref["id"]) + r"(?![\w-])", question) is not None
+
+
+def _mentions_resume(question, references):
+    candidates = [ref for ref in references if ref["tag"] == "resume"]
+    return bool(candidates and (RESUME_REFERENCE.search(question) or any(_has_ref_id(question, ref) for ref in candidates)))
+
+
 def _named_ref(question, references, tag, *, automatic=False):
     candidates = [item for item in references.values() if item["tag"] == tag]
-    explicit = [item for item in candidates if re.search(r"(?<![\w-])" + re.escape(item["id"]) + r"(?![\w-])", question)]
+    explicit = [item for item in candidates if _has_ref_id(question, item)]
     if explicit:
         return explicit[0] if len(explicit) == 1 else None
     ordinal = re.search(r"([1-9]\d*)\s*번째", question)
@@ -680,7 +719,8 @@ def build_requirements(result, question, registration, references, blocked_types
         (rule.tool and options.get("allowTools") is False) or (rule.document and options.get("allowKnowledge") is False)
         for entry in expected if (rule := registration.intents.get(entry["intent"])) is not None
     )
-    times = list(TIME_TOKEN.finditer(question))
+    times = list(_time_matches(question))
+    resumes_current_need = _mentions_resume(question, references.values())
     repeated = set()
     for index, need in enumerate(result.needs):
         spec = next((entry for entry in expected if id(entry) not in used and entry["intent"] == need.intent
@@ -717,7 +757,8 @@ def build_requirements(result, question, registration, references, blocked_types
         reply = spec is None and rule is not None and (len(choices) == 1 and CLARIFICATION_REPLY.fullmatch(
             question[:choices[0][0]] + question[choices[0][1]:]) is not None
             or len(times) == 1 and CLARIFICATION_REPLY.fullmatch(question[:times[0].start()] + question[times[0].end():]) is not None)
-        resume = _selected_id(question, references, "resume", need.resumeNeedId, automatic=reply)
+        allowed_resumes = references if spec is None or resumes_current_need else {}
+        resume = _selected_id(question, allowed_resumes, "resume", need.resumeNeedId, automatic=reply)
         if resume is not None and resume["intent"] != need.intent:
             raise ContractError("보충·정정의 의도가 다릅니다")
         if spec is None and not resume and need.intent != "CLARIFY":
@@ -822,18 +863,9 @@ def build_requirements(result, question, registration, references, blocked_types
                 if operation and len(time_matches) > 1:
                     match = time_matches[position]
                     expected_span = Span(start=match.start(), end=match.end())
-                elif not dependency:
-                    first, last = time_matches[0], time_matches[-1]
-                    ranges = [(begin, finish) for begin, finish in zip(time_matches, time_matches[1:])
-                              if question[begin.end():finish.start()].strip() in ("~", "부터", "-", "to")]
-                    if len(time_matches) == 1:
-                        expected_span = Span(start=first.start(), end=last.end())
-                    elif ranges:
-                        begin, end = min(ranges, key=lambda bounds: abs(bounds[1].end() - spec["start"]))
-                        expected_span = Span(start=begin.start(), end=end.end())
-                    elif spec:
-                        nearest = min(time_matches, key=lambda match: abs(match.start() - spec["start"]))
-                        expected_span = Span(start=nearest.start(), end=nearest.end())
+                elif not dependency and (spec is not None or len(time_matches) == 1):
+                    begin, end = _expected_period(question, spec, time_matches)
+                    expected_span = Span(start=begin, end=end)
             target, target_error = _target(question, slots, rule, references, choices, all_choices, denied, unknown, expected_choice, resume)
             try:
                 period, period_error = _period(question, slots, rule, references, zone, reference, expected_span, dependency, resume)

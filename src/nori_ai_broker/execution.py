@@ -304,7 +304,7 @@ async def prepare_classification(store, job, registration):
 
     data, included = classify(question, registration, [_public_reference(ref) for ref in references.values()],
                               public_history, fits)
-    limits = classification_limits(question, registration, list(references.values()), public_history)
+    limits = classification_limits(question, registration, list(references.values()), included)
     if limits is not None:
         data = data | {"limits": limits}
     # 질문 원문은 전체 턴으로 선택한 경우에만 해당 턴의 보호 범위를 사용합니다.
