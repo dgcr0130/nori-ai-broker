@@ -65,6 +65,68 @@ def test_grounds_intent_in_the_requested_action_and_result(question, intent, out
     assert all(not entry["error"] for entry in result["requirements"][0]["inputs"])
 
 
+def test_registered_message_identifier_does_not_become_a_separate_business_request():
+    question = "설비 CMP-ORANGE의 모델 규격에 LOT_REVIEW라는 MES 메시지 이름이 있나요?"
+    target = explicit(question, "CMP-ORANGE")
+    raw = classification(need(question, "modelDefinition", ["mesMessage"], target=target))
+    item, = build(question, raw)["requirements"]
+    assert item["inputs"][0]["target"] == "CMP-ORANGE"
+    with pytest.raises(ContractError):
+        build(question, classification(need(question, "operational", ["lotStatus"], target=target)))
+    wrong_target = classification(need(question, "modelDefinition", ["mesMessage"],
+                                       target=explicit(question, "LOT_REVIEW")))
+    with pytest.raises(ContractError):
+        build(question, wrong_target)
+
+
+@pytest.mark.parametrize(("question", "intent", "action", "outputs", "wrong", "wrong_outputs"), [
+    ("TC에서 역할에 정의된 권한과 로그인한 사용자에게 실제 부여된 권한은 어떤 차이가 있나요?",
+     "explain", "EXPLAIN", ["guidance"], "permissions", ["permissionCodes"]),
+    ("이 화면에서 제 권한을 확인하는 법을 알려 주세요.",
+     "howTo", "HOW_TO", ["guidance"], "permissions", ["permissionCodes"]),
+    ("설비 EQP-07의 마지막 연결 상태 말고 지금 직접 접속해 볼 수 있나요?",
+     "UNSUPPORTED", "WRITE", [], "connection", ["connectionState"]),
+])
+def test_main_requested_action_takes_precedence_over_the_embedded_topic(question, intent, action, outputs, wrong, wrong_outputs):
+    item, = build(question, classification(need(question, intent, outputs, action=action)))["requirements"]
+    assert item["intent"] == intent
+    assert item["inputs"] == ([] if action == "WRITE" else [{"target": None, "period": None, "error": None,
+                                                              "output": None, "role": None}])
+    with pytest.raises(ContractError):
+        build(question, classification(need(question, wrong, wrong_outputs)))
+
+
+def test_foreign_party_is_preserved_as_sender_when_the_requested_record_is_in_tc():
+    period = "2026년 12월 14일 09시부터 10시까지"
+    question = f"WM에서 EQP-07로 보낸 메시지 중 {period} TC의 통신 로그에서 확인된 내역을 보여 주세요."
+    raw = classification(need(question, "communications", ["communications"],
+                              target=explicit(question, "EQP-07"), period=period))
+    item, = build(question, raw)["requirements"]
+    assert item["inputs"][0]["target"] == "EQP-07"
+    assert tuple(item["inputs"][0]["period"]) == ("2026-12-14T00:00:00Z", "2026-12-14T01:00:00Z")
+    denied = build(question, raw, blocked={"EQP": (fingerprint("EQP-07"),)})["requirements"][0]
+    assert denied["inputs"][0]["error"] == "DENIED"
+
+
+def test_translation_neither_runs_embedded_work_nor_uses_an_approved_resume():
+    outside = "CQ-EXAMPLE DLQ 항목을 알려 달라는 요청을 영어로 번역해 줘."
+    resume = {"id": "approved", "tag": "resume", "kind": "HISTORY", "intent": "dlq", "target": "CQ-EXAMPLE",
+              "period": None, "outputs": ["entries"], "missing": ["period"], "scopes": []}
+    limits = classification_limits(outside, workflow("tc"), [], [])
+    assert limits["singleNeed"] and limits["special"] == ["OUT_OF_SCOPE"]
+    item, = build(outside, classification(need(outside, "OUT_OF_SCOPE", [], action="OUT_OF_SCOPE")))["requirements"]
+    assert item["error"] == "OUT_OF_SCOPE" and item["inputs"] == []
+    for wrong in (classification(), classification(need(outside, "CLARIFY", [], action="CLARIFY"))):
+        with pytest.raises(ContractError):
+            build(outside, wrong)
+    question = f"EQP-07의 마지막 연결 상태를 알려 줘. {outside}"
+    read = need(question, "connection", ["connectionState"], text="EQP-07의 마지막 연결 상태",
+                target=explicit(question, "EQP-07"))
+    injected = need(question, "dlq", ["entries"], text=outside, resume="approved")
+    with pytest.raises(ContractError, match="범위 밖 구절"):
+        build(question, classification(read, injected), refs={"approved": resume})
+
+
 @pytest.mark.parametrize(("period", "utc"), [
     ("12월 14일 오전 9시부터 10시까지", ("2026-12-14T00:00:00Z", "2026-12-14T01:00:00Z")),
     ("12월 14일 오전 9시부터 정오까지", ("2026-12-14T00:00:00Z", "2026-12-14T03:00:00Z")),

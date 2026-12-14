@@ -9,21 +9,47 @@ from .model_contract import fingerprint
 from .wire import ApiProblem, EPOCH, TIME, _time, _timezone
 
 CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런데)\s+"
-                    r"|(?:(?<=알려)|(?<=보여)|(?<=설명해)|(?<=확인해)|(?<=조회해)|(?<=조사해))\s*주(?:시)?고\s+")
+                    r"|(?:(?<=알려)|(?<=보여)|(?<=설명해)|(?<=확인해)|(?<=조회해)|(?<=조사해)|(?<=설명)|(?<=안내))"
+                    r"\s*(?:주(?:시)?|하)고\s+")
 # 업무 용어 뒤에서 그 용어를 따로 요청하는 표현입니다.
 REQUEST = re.compile(r"알려|보여|조회|보고|확인|[,.!?]|[고와과]\s")
-WRITE = re.compile(r"(?:변경|수정|등록|삭제|실행|재시작|초기화|시작|중지|정지|저장|설정)\s*(?:좀\s*)?"
-                   r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|\b(?:delete|restart|update|execute|write|change)\b"
-                   r"|명령(?:을|를)?\s*(?:(?:지금|즉시|바로|좀)\s*)*(?:(?:보내|(?:전송|송신|발송)\s*해)"
+WRITE = re.compile(r"(?:변경|수정|등록|삭제|실행|재시작|초기화|시작|중지|정지|저장|설정|재처리|재전송|"
+                   r"제거|발급|확정\s*처리|종료\s*처리|정상\s*처리로\s*표시)\s*(?:좀\s*)?"
+                   r"(?:해|하여|하라|해라|하세요)|바꿔(?:\s*(?:줘|주세요))?|늘려\s*(?:줘|주(?:시)?세(?:요)?|주십시오)|바꾸세요"
+                   r"|(?:직접|실제로|새로)\s*(?:직접\s*|실제로\s*|새로\s*)*접속\s*해\s*(?:볼|봐|줘|주)"
+                   r"|\b(?:delete|restart|update|execute|write|change)\b"
+                   r"|명령(?:을|를)?\s*(?:(?:지금|즉시|바로|좀|실제로)\s*)*(?:(?:보내|(?:전송|송신|발송)\s*해)"
                    r"\s*(?:줘|주(?:시)?세(?:요)?|주십시오)|(?:전송|송신|발송)\s*(?:하라|하세요))", re.I)
 HELP = re.compile(r"^\s*(?:안녕(?:하세요|하십니까)?|도움말|감사합니다|고마워|hello|hi|help)[!?.\s]*$", re.I)
 # 조회하거나 설명할 자료의 범위를 명시한 구절만 분리합니다. MES 연동 기록과 같은 TC 관측은 유지합니다.
-TC_FOREIGN_SOURCE = re.compile(r"^\s*(?:WM(?:S)?|ERP|HRM|(?:사내\s*)?인사\s*(?:시스템|포털)|게임(?:\s*서버)?)"
-                               r"\s*(?:시스템\s*|화면\s*)?(?:에서|에\s|기준으로)"
+TC_FOREIGN_SOURCE = re.compile(r"^\s*(?:WM(?:S)?|ERP|HRM|QMS|(?:사내\s*)?인사\s*(?:시스템|포털)|게임(?:\s*서버)?"
+                               r"|(?:카드\s*)?경비\s*시스템|(?:개인\s*일정|전자책|(?:제\s*)?채팅)\s*앱|(?:비행|열차\s*모형|온라인\s*강의)\s*시뮬레이터"
+                               r"|문서\s*관리\s*사이트|온라인\s*전시장|(?:영화\s*)?음향\s*편집\s*프로그램"
+                               r"|(?:별도로\s*)?(?:내\s*|제\s*|개인\s*)?(?:노트북|블로그)|집\s*공유기"
+                               r"|온라인\s*스토어|고객\s*문의\s*챗봇|외부\s*고객\s*지원|외부\s*우편)"
+                               r"\s*(?:시스템\s*|화면\s*|투어\s*)?(?:에서(?:도)?|[에의을를이가](?=\s)|기준으로|(?=\s))"
                                r"|^\s*MES\s*에서[^;?!。\n]*생산\s*오더", re.I)
 TC_SOURCE = re.compile(r"(?<![\w-])TC(?:\s*(?:에서|의|화면|로그|설비)|\b)", re.I)
+TC_OBSERVATION = re.compile(r"(?<![\w-])TC\s*(?:(?:에서|가)[^;?!\n]*(?:기록(?:한|된|을)|관측(?:한|된|을))"
+                            r"|(?:의|에서)?\s*(?:통신\s*)?(?:로그|기록)(?:에서|으로|의))", re.I)
 COORDINATE = re.compile(r"[와과랑]\s+|\s+및\s+")
 FOREIGN_FOLLOWUP = re.compile(r"(?:조회|확인|검색|설명|문의)(?:하|해\s*주(?:시)?)고\s+")
+FOREIGN_JOINT = re.compile(r"[와과랑]\s+|\s+(?:그리고|및|이어서|별도로)\s+|(?:한|해|하고|주신)\s*(?:뒤|다음)\s+")
+FOREIGN_TASK = re.compile(r"(?:날씨|기온|강수량|비가\s*(?:오|올|내리|내릴)|눈이\s*(?:오|올|내리|내릴)|"
+                          r"레시피\s+(?:한\s*편|추천)|여행\s*(?:때|경비|일정)|동호회\s+(?:운동|일정)|"
+                          r"택배\s*(?:운송장|배송|가\s*늦)|스트레칭\s*자세|엑셀에서|건강\s*(?:상담|검진)|"
+                          r"식료품|의류|가계부|공기청정기|캠핑|초콜릿|카메라\s*플래시|블루투스\s*스피커|"
+                          r"오디오\s*장비|밥을?\s+(?:한\s*공기|짓)|집에서[^;?!]*정리\s*방법|일반적인\s*업무\s*인수인계)")
+TRANSLATION = re.compile(r"(?:[가-힣]+로\s+)?(?:번역|통역)\s*(?:해|하라|하세요|해라|할\s*수)")
+IDENTIFIER_WORD = re.compile(r"(?<![a-zA-Z0-9_-])[A-Za-z][A-Za-z0-9]+[_-][A-Za-z0-9][A-Za-z0-9_-]*")
+QUOTED_COMMAND = re.compile(r"[‘“\"'][^’”\"'\n]+[’”\"'](?=\s*(?:같은\s*말|라는\s*(?:말|문장|요청)|가\s*보입니다))")
+QUOTED_ACTION = re.compile(r"(?:입력|말|요청)하면\s*어떤\s*처리|(?:적힌|나온)\s*실행\s*요청[^?!]*(?:차이|설명)")
+DECLINED_READ = re.compile(r"(?:말고|알고\s*싶었는데\s*지금은)")
+TC_OTHER_ACCOUNT = re.compile(r"(?:동료|다른\s*(?:사람|사용자))[^;?!]*계정[^;?!]*(?:부여|할당|유효)[^;?!]*(?:권한|조회)")
+TC_HISTORICAL_STATE = re.compile(r"(?:어제|그제|지난|[0-9]+\s*년\s*[0-9]+\s*월)[^;?!]*"
+                                 r"(?:연결\s*상태|운영\s*상태\s*조회)")
+TC_HISTORY_SUBJECT = re.compile(r"통신|송수신|메시지|DLQ|등록|현재|지금|마지막|최종|비교", re.I)
+CAPABILITY_QUESTION = re.compile(r"(?:설명하는|조회하는|조사하는)\s*질문(?:도|을|은)?\s*할\s*수\s*있")
 REQUEST_TAIL = re.compile(r"(?:(?:알려|보여|확인해|조회해|설명해|조사해)\s*(?:줘|주(?:시)?세(?:요)?|주십시오)?|"
                           r"(?:같이|함께|각각|만|도|좀)|[\W_])+", re.I)
 OUTSIDE_SCOPE_END = re.compile(r"[;,.?!。]+|\s*주(?:시)?고(?=\s)|")
@@ -65,13 +91,21 @@ def _match(patterns, text):
     return [match for pattern in patterns for match in re.finditer(pattern, text, flags=re.I)]
 
 
+def _semantic_text(text):
+    # 구절 좌표를 유지하면서 식별자나 인용 속 어휘가 요청 행위·산출물이 되는 것을 막습니다.
+    for pattern, marker in ((QUOTED_COMMAND, " "), (IDENTIFIER_WORD, "#")):
+        text = pattern.sub(lambda match: marker * len(match.group()), text)
+    return text
+
+
 def _requested_outputs(intent, text):
     """구절이 요청한 산출물을 돌려줍니다.
 
     모든 산출물의 용어에 공통으로 맞은 구절(예: `Flow`, `메시지 정의`)은 산출물을 가르지 않는 의도의 주제어입니다.
     어느 산출물에만 맞은 구절이 있으면 그 산출물만 요청한 것이고, 주제어만 있으면 주제어가 맞은 산출물을 모두 요청한 것입니다.
     """
-    found = {name: {match.span() for match in _match(output.matches, text)} for name, output in intent.outputs.items()}
+    found = {name: {match.span() for match in _match(output.matches, _semantic_text(text))}
+             for name, output in intent.outputs.items()}
     common = set.intersection(*found.values()) if found else set()
     specific = {name for name, spans in found.items() if spans - common}
     return specific or {name for name, spans in found.items() if spans}
@@ -192,25 +226,61 @@ def _clause_ranges(text):
         yield start, len(text)
 
 
+def _foreign_subject(clause):
+    text = _semantic_text(clause)
+    return (TC_FOREIGN_SOURCE.match(text) and not TC_OBSERVATION.search(text) or TC_OTHER_ACCOUNT.search(text)
+            or re.search(r"시뮬레이터(?:의)?\s*카탈로그", text)
+            or (TC_HISTORICAL_STATE.search(text) and not TC_HISTORY_SUBJECT.search(text))
+            or (FOREIGN_TASK.search(text) and not TC_SOURCE.search(text) and not IDENTIFIER_WORD.search(clause)))
+
+
 def _scope_clauses(question, registration):
     tc = any(rule.source.startswith("tc.") for rule in registration.intents.values())
     for left, right in _clause_ranges(question):
         clause = question[left:right]
-        if not tc or not TC_FOREIGN_SOURCE.match(clause):
+        if not tc:
+            yield left, right, False
+            continue
+        if TRANSLATION.search(_semantic_text(clause)):
+            yield left, right, True
+            continue
+        for joint in FOREIGN_JOINT.finditer(question, left, right):
+            prefix = question[left:joint.start()]
+            remainder = question[joint.end():right]
+            if not _foreign_subject(prefix) and _foreign_subject(remainder) and any(
+                    _match(rule.matches, _semantic_text(prefix)) for rule in registration.intents.values()):
+                yield left, joint.start(), False
+                yield joint.end(), right, True
+                break
+        else:
+            joint = None
+        if joint is not None:
+            continue
+        if not _foreign_subject(clause):
             yield left, right, False
             continue
         # 외부 시스템의 조회 뒤에 TC 또는 명시 설비를 주어로 한 별개 조회가 이어질 수 있습니다.
-        for joint in FOREIGN_FOLLOWUP.finditer(question, left, right):
+        joints = sorted([*FOREIGN_FOLLOWUP.finditer(question, left, right), *FOREIGN_JOINT.finditer(question, left, right)],
+                        key=lambda match: match.start())
+        for joint in joints:
             rest = (joint.end(), right)
-            if TC_SOURCE.match(question[slice(*rest)]) or any(
-                _match(rule.matches, question[slice(*rest)]) and any(start == rest[0] for start, _, _ in
-                    _explicit_options(question, rule, registration, rest)) for rule in registration.intents.values()
-            ):
-                yield left, joint.end(), True
+            remainder = question[slice(*rest)]
+            if TC_SOURCE.match(remainder) or IDENTIFIER_WORD.match(remainder) and any(
+                    _match(rule.matches, _semantic_text(remainder)) for rule in registration.intents.values()):
+                yield left, joint.end() if joint.re is FOREIGN_FOLLOWUP else joint.start(), True
                 yield rest[0], rest[1], False
                 break
         else:
-            yield left, right, not TC_SOURCE.search(clause)
+            yield left, right, True
+
+
+def _tc_action(clause):
+    if re.search(r"(?:방법|사용법|어떻게|어디(?:서|에서)|어느\s*(?:메뉴|화면|탭|버튼)|[가-힣]+는\s*법)"
+                 r"[^;?!]*$", clause) and not re.search(r"차이|다른\s*점|구별|의미|뜻", clause):
+        return "HOW_TO"
+    if QUOTED_ACTION.search(clause) or re.search(r"차이|다른\s*점|(?:어떤|무슨)\s*의미|(?:어떻게|무엇이)\s*다르", clause):
+        return "EXPLAIN"
+    return None
 
 
 def _evidence_ranges(clause, intent):
@@ -223,10 +293,12 @@ def _evidence_ranges(clause, intent):
 
 def expectations(question, registration):
     expected = []
+    tc = any(rule.source.startswith("tc.") for rule in registration.intents.values())
     for start, end, outside in _scope_clauses(question, registration):
         if outside:
             continue
-        clause = question[start:end]
+        original = question[start:end]
+        clause = _semantic_text(original)
         write = list(WRITE.finditer(clause))
         intents = [(match.start(), match.end(), intent_id, intent) for intent_id, intent in registration.intents.items()
                    for match in _match(intent.matches, clause)]
@@ -238,6 +310,21 @@ def expectations(question, registration):
             for left, right in _evidence_ranges(clause, intent)
             if not any(left < finish and begin < right for begin, finish in ranges)
         )
+        if tc:
+            if excluded := DECLINED_READ.search(clause):
+                if any(match.start() > excluded.end() for match in write):
+                    intents = [item for item in intents if item[0] >= excluded.end()]
+            # 요청 행위가 용어와 달라지는 구절만 다시 판정합니다. 쉼표로 분리되지 않은 병렬 주제는 개별 용어를 사용합니다.
+            if CAPABILITY_QUESTION.search(clause):
+                expected.append({"intent": "GENERAL_HELP", "start": start, "end": end, "clause": (start, end), "outputs": []})
+                continue
+            action = _tc_action(clause)
+            if action and not any(COORDINATE.search(clause[entry[1]:]) for entry in intents if entry[3].action != "READ"):
+                qualified = [item for item in intents if item[3].action == action]
+                if qualified and action == "EXPLAIN" and not re.search(r"(?:[와과랑]|및)\s+TC(?:에서|의|\s)", clause):
+                    intents = qualified
+                elif qualified and all(item[2] == "permissions" or item[3].action == "HOW_TO" for item in intents):
+                    intents = qualified
         # 겹친 용어는 등록 표현이 가리킨 가장 구체적인 구절을 사용합니다.
         intents.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
         selected = []
@@ -248,8 +335,13 @@ def expectations(question, registration):
         selected.sort()
         merged = []
         for left, right, intent_id, intent in selected:
-            if merged and merged[-1][2] == intent_id and re.fullmatch(
-                    r"[\s,와과·및]*(?:현재\s*)?", clause[merged[-1][1]:left]):
+            between = clause[merged[-1][1]:left] if merged else ""
+            # 송신·수신 메시지를 한 TC 기록에서 찾는 경우 메시지가 검색 대상이고 기록은 근거입니다.
+            record_source = (intent.action == "READ" and intent.source == "tc.commLogs.search"
+                             and re.match(r"\s*중(?:에서)?\s+", between)
+                             and TC_OBSERVATION.search(clause, merged[-1][1]) and not REQUEST.search(between))
+            if merged and merged[-1][2] == intent_id and (
+                    re.fullmatch(r"[\s,와과·및]*(?:현재\s*)?", between) or record_source):
                 previous = merged.pop()
                 merged.append((previous[0], right, intent_id, intent))
             else:
@@ -264,7 +356,7 @@ def expectations(question, registration):
             if (intent.tool is not None and position + 1 < len(selected) and selected[position + 1][3].action == "HOW_TO"
                     and not REQUEST.search(clause[right:after])):
                 continue
-            local = clause[before:after]
+            local = original[before:after]
             outputs = _requested_outputs(intent, local)
             if not outputs:
                 outputs = {next(iter(intent.outputs))}
@@ -287,13 +379,13 @@ def expectations(question, registration):
     return sorted(expected, key=lambda value: (value["start"], value["end"]))
 
 
-def _outside_scope_spans(question, registration, expected):
+def _outside_scope_spans(question, registration, clauses, expected):
     """등록 요구를 가리지 않고 별개 의도로 분류할 수 있는 현행 질문의 구간입니다."""
     mode = next((pattern for _, pattern in PRESENTATION if pattern.search(question)), None)
     if not expected and mode and FORMAT_ONLY.fullmatch(mode.sub("", question)):
         return []
     spans = []
-    for left, right, _ in _scope_clauses(question, registration):
+    for left, right, _ in clauses:
         local = [item for item in expected if left <= item["start"] < right]
         if not local and any(char.isalnum() for char in question[left:right]):
             spans.append((left, OUTSIDE_SCOPE_END.match(question, right).end()))
@@ -314,6 +406,54 @@ def _outside_scope_spans(question, registration, expected):
     return [(left, right) for left, right in spans if left < right and not REQUEST_TAIL.fullmatch(question[left:right])]
 
 
+def _scope_only(question, clauses):
+    return len(clauses) == 1 and clauses[0][2] and not question[:clauses[0][0]].strip()
+
+
+def _uncertain_coverage(question, registration, clauses, expected):
+    """구절 일부만 등록 용어로 확인되면 다른 행위를 생성 문법에서 닫을 수 없습니다."""
+    for left, right, outside in clauses:
+        if outside:
+            continue
+        local = [entry for entry in expected if left <= entry["start"] < right]
+        if not local:
+            return True
+        for joint in COORDINATE.finditer(question, left, right):
+            if any(entry["start"] < joint.start() < entry["end"] for entry in local):
+                continue
+            if any(entry["start"] >= joint.end() for entry in local):
+                continue
+            tail = question[joint.end():right]
+            if any(_requested_outputs(rule, tail) for item in local
+                   if (rule := registration.intents.get(item["intent"])) is not None):
+                continue
+            if re.search(r"(?:메시지|권한|상태|항목|번호|기록|실행|Flow|방법|\b법\b)|[가-힣]+는\s*법", _semantic_text(tail), re.I):
+                return True
+    return False
+
+
+def _presentation_mode(question, clauses):
+    return next(((kind, pattern) for kind, pattern in PRESENTATION
+                 if any(pattern.search(_semantic_text(question[left:right])) for left, right, outside in clauses if not outside)), None)
+
+
+def _single_observation(question, registration, expected, outside_spans):
+    if len(expected) != 1 or outside_spans:
+        return False
+    entry, = expected
+    rule = registration.intents.get(entry["intent"])
+    if rule is None or rule.source != "tc.eqp.getConnectionState":
+        return False
+    choices = _explicit_options(question, rule, registration, entry["clause"])
+    if len(choices) != 1:
+        return False
+    left, right, _ = choices[0]
+    return re.fullmatch(r"\s*(?:설비\s+)?", question[:left]) is not None and re.fullmatch(
+        r"(?:의|\s+설비의?)?\s*마지막\s+연결\s*상태\s*(?:[을를은는이])?\s*"
+        r"(?:(?:알려|보여)\s*(?:줘|주(?:시)?세(?:요)?|주십시오)|(?:확인|조회)해\s*(?:줘|주세요))?[.?!\s]*",
+        question[right:]) is not None
+
+
 def classification_limits(question, registration, references, history):
     """계획 단계가 거절할 의도와 대상 선택지를 분류 문법에서 뺄 제한을 돌려줍니다.
 
@@ -324,7 +464,13 @@ def classification_limits(question, registration, references, history):
     """
     shown = [*references, *(ref for turn in history for ref in turn.get("references", []))]
     expected = expectations(question, registration)
-    if (not expected and not any(outside for _, _, outside in _scope_clauses(question, registration))
+    clauses = list(_scope_clauses(question, registration))
+    outside_spans = _outside_scope_spans(question, registration, clauses, expected)
+    refs = sorted({ref["id"] for ref in shown})
+    if _scope_only(question, clauses) and outside_spans:
+        return {"intents": [], "targets": {}, "spans": {}, "outputs": {}, "explicit": {}, "refs": refs,
+                "special": ["OUT_OF_SCOPE"], "outOfScope": [list(outside_spans[0])], "singleNeed": True}
+    if (not expected and not any(outside for _, _, outside in clauses)
             or len(expected) > registration.max_needs or _mentions_resume(question, shown)):
         return None
     times = list(_time_matches(question))
@@ -335,6 +481,8 @@ def classification_limits(question, registration, references, history):
         choices = _explicit_options(question, rule, registration, whole)
         if len(choices) == 1 and CLARIFICATION_REPLY.fullmatch(question[:choices[0][0]] + question[choices[0][1]:]):
             return None
+    if _uncertain_coverage(question, registration, clauses, expected):
+        return None
     intents = sorted({entry["intent"] for entry in expected if entry["intent"] in registration.intents})
     special = {"DIFFERENCE": DIFFERENCE, "COMPARE": COMPARE, "SUM": SUM}
     targets = {}
@@ -368,21 +516,21 @@ def classification_limits(question, registration, references, history):
     # 원문 구절이 요청하지 않은 산출물은 계획 단계가 거절하므로 의도별로 원문이 요청한 산출물만 남깁니다.
     outputs = {name: sorted({output for entry in expected if entry["intent"] == name for output in entry["outputs"]})
                for name in intents}
-    outside_spans = _outside_scope_spans(question, registration, expected)
     reserved = {"CLARIFY", *(entry["intent"] for entry in expected if entry["intent"] not in registration.intents)}
     if outside_spans:
         reserved.add("OUT_OF_SCOPE")
     # 요청·이전 대화 참조 대상은 보인 참조의 ID만 계약을 통과합니다.
-    refs = sorted({ref["id"] for ref in shown})
-    mode = next((kind for kind, pattern in PRESENTATION if pattern.search(question)), None)
+    mode = _presentation_mode(question, clauses)
     limits = {"intents": intents, "targets": targets,
               "spans": {name: [list(span) for span in ranges] for name, ranges in spans.items()}, "outputs": outputs,
               "explicit": explicit, "special": sorted(reserved), "refs": refs}
     if outside_spans:
         limits["outOfScope"] = [list(span) for span in outside_spans]
+    if _single_observation(question, registration, expected, outside_spans):
+        limits["singleNeed"] = True
     # 범위 밖 구절이 앞에 끼면 등록 요구의 배열 위치는 바뀔 수 있습니다.
     if expected and not any(left < expected[-1]["start"] for left, _ in outside_spans):
-        limits.update(sequence=_positions(question, registration, expected, bool(refs)), presentation=mode)
+        limits.update(sequence=_positions(question, registration, expected, bool(refs)), presentation=mode[0] if mode else None)
     return limits
 
 
@@ -535,8 +683,9 @@ def _explicit_options(question, intent, registration, clause):
         return []
     left, right = clause
     pattern = registration.identifier_patterns[intent.target_type]
+    segment = QUOTED_COMMAND.sub(lambda match: " " * len(match.group()), question[left:right])
     return [(start + left, end + left, question[start + left:end + left])
-            for match in re.finditer(pattern, question[left:right], flags=re.I)
+            for match in re.finditer(pattern, segment, flags=re.I)
             for start, end in [match.span()]]
 
 
@@ -756,14 +905,21 @@ def _dependency(question, spec, index, mapped, registration):
 
 def build_requirements(result, question, registration, references, blocked_types, zone, reference, job_id, options, *, blocked_unknown=None):
     expected = expectations(question, registration)
-    outside_spans = _outside_scope_spans(question, registration, expected)
+    clauses = list(_scope_clauses(question, registration))
+    outside_spans = _outside_scope_spans(question, registration, clauses, expected)
     outside_needs = [need for need in result.needs if need.intent == "OUT_OF_SCOPE"]
+    scope_only = _scope_only(question, clauses)
+    if scope_only and (len(result.needs) != 1 or not outside_needs):
+        raise ContractError("별개 업무 범위의 요청입니다")
     if any(not any(left <= need.span.start < need.span.end <= right for left, right in outside_spans)
            or REQUEST_TAIL.fullmatch(need.span.text(question)) for need in outside_needs):
         raise ContractError("범위 밖 요청은 별개의 원문 구절로 분류해 주세요")
     if any(outside.span.start < need.span.end and need.span.start < outside.span.end
            for outside in outside_needs for need in result.needs if need is not outside):
         raise ContractError("범위 밖 요청과 다른 요구의 원문 구절이 겹칩니다")
+    if any(need.span.start < right and left < need.span.end for need in result.needs if need.intent in registration.intents
+           for left, right, outside in clauses if outside):
+        raise ContractError("범위 밖 구절은 등록 업무로 계획할 수 없습니다")
     for entry in expected:
         left, right = entry["clause"]
         for start, end in outside_spans:
@@ -772,7 +928,7 @@ def build_requirements(result, question, registration, references, blocked_types
             elif left == start < end <= entry["start"] and any(start <= need.span.start and need.span.end <= end
                                                                for need in outside_needs):
                 entry["clause"] = end, right
-    mode = next(((kind, pattern) for kind, pattern in PRESENTATION if pattern.search(question)), None)
+    mode = _presentation_mode(question, clauses)
     presentation_kind = mode[0] if mode else None
     pure = not expected and mode is not None and FORMAT_ONLY.fullmatch(mode[1].sub("", question)) is not None
     supplied = result.presentation
