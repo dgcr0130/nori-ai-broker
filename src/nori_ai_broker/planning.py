@@ -432,6 +432,25 @@ def _uncertain_coverage(question, registration, clauses, expected):
     return False
 
 
+def _required_mixed_scope(question, registration, clauses, expected, outside_spans, references):
+    if len(clauses) != 2 or len(expected) != 1 or len(outside_spans) != 1 or registration.max_needs < 2:
+        return None
+    inside = [clause for clause in clauses if not clause[2]]
+    entry, = expected
+    if (len(inside) != 1 or entry["clause"] != inside[0][:2] or entry.get("derived")
+            or _mentions_resume(question, references) or _uncertain_coverage(question, registration, clauses, expected)):
+        return None
+    rule = registration.intents.get(entry["intent"])
+    if rule is None or rule.conditions or not _match(rule.matches, _semantic_text(question[slice(*entry["clause"])])):
+        return None
+    if rule.target_type is not None and len(_explicit_options(question, rule, registration, entry["clause"])) != 1:
+        return None
+    external = next((left, OUTSIDE_SCOPE_END.match(question, right).end()) for left, right, outside in clauses if outside)
+    if external != outside_spans[0]:
+        return None
+    return external
+
+
 def _presentation_mode(question, clauses):
     return next(((kind, pattern) for kind, pattern in PRESENTATION
                  if any(pattern.search(_semantic_text(question[left:right])) for left, right, outside in clauses if not outside)), None)
@@ -528,8 +547,17 @@ def classification_limits(question, registration, references, history):
         limits["outOfScope"] = [list(span) for span in outside_spans]
     if _single_observation(question, registration, expected, outside_spans):
         limits["singleNeed"] = True
-    # 범위 밖 구절이 앞에 끼면 등록 요구의 배열 위치는 바뀔 수 있습니다.
-    if expected and not any(left < expected[-1]["start"] for left, _ in outside_spans):
+    external = _required_mixed_scope(question, registration, clauses, expected, outside_spans, shown)
+    if external:
+        left, _ = external
+        outside = {"intent": "OUT_OF_SCOPE", "start": left, "end": left + 1, "clause": external, "outputs": []}
+        ordered = sorted([*expected, outside], key=lambda entry: entry["start"])
+        sequence = _positions(question, registration, ordered, bool(refs))
+        for position, entry in zip(sequence, ordered):
+            position["start"][0] = entry["clause"][0]
+        limits.update(requiredMixedScope=True, sequence=sequence, presentation=mode[0] if mode else None)
+    elif expected and not any(left < expected[-1]["start"] for left, _ in outside_spans):
+        # 필수가 아닌 범위 밖 구절이 먼저 나오면 등록 요구의 배열 위치가 달라집니다.
         limits.update(sequence=_positions(question, registration, expected, bool(refs)), presentation=mode[0] if mode else None)
     return limits
 
@@ -627,9 +655,13 @@ def _positions(question, registration, expected, referenced):
             item["dependsOn"] = sorted(producers)
         if rule.target_type is not None and target is None:
             continue
-        # 대상이 원문 명시값으로 정해진 자리는 대상 누락이 없고(요청 참조와 다른 값은 참조가 있을 때만), 선행 기간은 기간 누락이 없습니다.
+        # 원문에 명시된 두 기간 경계 또는 선행값 기간이 있으면 분류에서 기간을 생략하지 않습니다.
+        period = item["period"]
+        explicit = period["span"] if period else None
+        full_period = explicit and len([match for match in time_matches
+                                        if explicit[0] <= match.start() and match.end() <= explicit[1]]) == 2
         item["missing"] = sorted(rule.fields - ({"target"} if target and not target["others"] and not referenced else set())
-                                 - ({"period"} if item["period"] and item["period"]["dependency"] else set()))
+                                 - ({"period"} if period and (period["dependency"] or full_period) else set()))
     return positions
 
 
@@ -908,6 +940,7 @@ def build_requirements(result, question, registration, references, blocked_types
     clauses = list(_scope_clauses(question, registration))
     outside_spans = _outside_scope_spans(question, registration, clauses, expected)
     outside_needs = [need for need in result.needs if need.intent == "OUT_OF_SCOPE"]
+    required_external = _required_mixed_scope(question, registration, clauses, expected, outside_spans, references.values())
     scope_only = _scope_only(question, clauses)
     if scope_only and (len(result.needs) != 1 or not outside_needs):
         raise ContractError("별개 업무 범위의 요청입니다")
@@ -1133,5 +1166,11 @@ def build_requirements(result, question, registration, references, blocked_types
         requirements.append({"id": str(uuid5(NAMESPACE_URL, f"{job_id}/omitted/{index}")), "index": None,
                              "intent": spec["intent"], "span": _span(spec["start"], spec["end"]), "outputs": [],
                              "missingOutputs": spec["outputs"], "inputs": [], "dependsOn": [], "error": "PLAN_INVALID"})
+    if required_external and not outside_needs:
+        # 분류가 외부 요구를 빼도 확정한 범위 안내는 보존하며 등록 업무의 실행을 막지 않습니다.
+        requirements.append({"id": str(uuid5(NAMESPACE_URL, f"{job_id}/omitted/out-of-scope")), "index": None,
+                             "intent": "OUT_OF_SCOPE", "span": _span(*required_external), "outputs": [], "missingOutputs": [],
+                             "inputs": [], "dependsOn": [], "error": "OUT_OF_SCOPE"})
+        requirements.sort(key=lambda requirement: requirement["span"]["start"])
     return {"requirements": requirements, "presentation": presentation_kind, "answer": None,
             "error": "PLAN_INVALID" if blocked_option else None, "searchRounds": registration.max_search_rounds}

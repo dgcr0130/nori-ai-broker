@@ -144,6 +144,45 @@ def test_outside_scope_neither_relabels_tc_nor_uses_references(execution_doubles
         plan(store, job, STOCK, registration, classification(falsely_registered))
 
 
+@pytest.mark.parametrize("question", [MIXED, f"{WEATHER_REQUEST} {CONNECTION}를 알려 줘."])
+def test_confirmed_mixed_scope_requires_both_sides_in_the_spoken_order(question, execution_doubles):
+    store, job, calls = execution_doubles
+    registration = workflow("tc")
+    read = need(question, "connection", ["connectionState"], text=CONNECTION, target=explicit(question, "ETC_083"))
+    weather = outside(question, WEATHER_REQUEST)
+    ordered = sorted([read, weather], key=lambda item: item["span"]["start"])
+    assert check_schema(question, registration, classification(*ordered))
+    assert not check_schema(question, registration, classification(*reversed(ordered)))
+    assert not check_schema(question, registration, classification(read))
+    assert not check_schema(question, registration, classification(weather))
+    clarify = need(question, "CLARIFY", [], text=WEATHER_REQUEST, action="CLARIFY")
+    assert not check_schema(question, registration, classification(*sorted([read, clarify], key=lambda item: item["span"]["start"])))
+    assert not check_schema(question, registration, classification(*ordered, weather))
+
+    # 저장된 분류나 이전 클라이언트가 외부 요구를 누락한 경우에도 확인된 업무 조회를 계속합니다.
+    prepared = plan(store, job, question, registration, classification(read))
+    assert [item["intent"] for item in prepared["requirements"]] == [item["intent"] for item in ordered]
+    collected = asyncio.run(execution.gather_requirements(store, job, registration, prepared, question))
+    assert calls == [("tc.eqp.getConnectionState", {"eqp": "ETC_083"})]
+    evidence = writing_evidence(job, collected)
+    verified, errors = verify_answer(chosen_sentences({"choices": [1]}, evidence), evidence)
+    assert not errors
+    output = build_result(collected, evidence, verified)
+    assert (output.job_status, output.result_status) == ("PARTIAL", "PARTIAL")
+    assert output.payload["answer"]["text"].endswith(execution.OUT_OF_SCOPE_TEXT)
+
+
+def test_unclear_and_multi_read_mixed_clauses_keep_unfixed_slots():
+    registration = workflow("tc")
+    for question in (
+        f"{CONNECTION} 알려주고 그건 어때요?",
+        f"연결 상태 알려주고 {WEATHER_REQUEST}",
+        f"{CONNECTION}와 ETC_078의 등록 IP를 알려 주세요. {WEATHER_REQUEST}",
+    ):
+        limits = classification_limits(question, registration, [], [])
+        assert not limits or "requiredMixedScope" not in limits
+
+
 def test_scope_split_preserves_real_tc_clause_and_controls(execution_doubles):
     store, job, _ = execution_doubles
     registration = workflow("tc")

@@ -367,6 +367,7 @@ def classification_schema(document, limits=None):
                 if limits.get("outputs", {}).get(intent):
                     option["properties"]["outputs"] = _allowed_array_schema(fields["outputs"], limits["outputs"][intent])
         if limits is not None and "sequence" in limits:
+            required_mixed = version == CLASSIFICATION_SCHEMA_VERSION and limits.get("requiredMixedScope") is True
             # 제한이 있는 질문은 원문 요구가 상한 이내이므로 초과 범위가 없고, 답변 형식은 원문 형식 구절로 정해집니다.
             schema["properties"]["overflowSpan"] = {"type": "null"}
             schema["properties"]["presentation"] = _presentation_schema(schema["properties"]["presentation"],
@@ -386,12 +387,29 @@ def classification_schema(document, limits=None):
                                                        if entry["period"] and entry["period"]["dependency"] else [])}
                        for entry in sequence]
             producers = set().union(*sources)
-            needs["prefixItems"] = [
-                {"anyOf": [*_position_options(by_intent[entry["intent"]], entry, index in producers, fields, period,
-                                              limits["refs"], document["questionLength"], target_refs.get(entry["intent"]),
-                                              strict=strict),
-                           *(specials if index not in producers else [])]}
-                for index, entry in enumerate(sequence)]
+            positions = []
+            for index, entry in enumerate(sequence):
+                name = entry["intent"]
+                length = document["questionLength"]
+                if required_mixed:
+                    # 범위 밖 요구는 확인 요구로 바뀔 수 없고, 두 요구 구절은 서로 겹치지 않습니다.
+                    if name == "OUT_OF_SCOPE":
+                        positions.append(by_intent[name])
+                        continue
+                    left, right = limits["outOfScope"][0]
+                    if index == 0:
+                        length = left
+                    else:
+                        low, high = entry["start"]
+                        entry = entry | {"start": [max(low, right), high]}
+                variants = _position_options(by_intent[name], entry, index in producers, fields, period, limits["refs"],
+                                             length, target_refs.get(name), strict=strict)
+                if not required_mixed and index not in producers:
+                    variants.extend(specials)
+                positions.append({"anyOf": variants})
+            needs["prefixItems"] = positions
+            if required_mixed:
+                needs["minItems"] = needs["maxItems"] = len(sequence)
             # 앞 자리의 요구가 뒤 자리의 선행값을 쓰면 그 자리까지 요구를 냅니다.
             later = [producer + 1 for index, found in enumerate(sources) for producer in found if producer > index]
             if later:
@@ -641,15 +659,16 @@ def classification_limits_valid(limits, document):
         return False
     version = document.get("classificationSchemaVersion")
     single = "singleNeed" in limits
+    required_mixed = "requiredMixedScope" in limits
     if single and (version != CLASSIFICATION_SCHEMA_VERSION or limits["singleNeed"] is not True):
         return False
-    if limits.keys() - {"outOfScope", "singleNeed"} not in ({"intents", "targets", "spans"},
-                                                           {"intents", "targets", "spans", "outputs"},
-                                                           {"intents", "targets", "spans", "outputs", "explicit"},
-                                                           {"intents", "targets", "spans", "outputs", "explicit",
-                                                            "special", "refs"},
-                                                           {"intents", "targets", "spans", "outputs", "explicit",
-                                                            "special", "refs", "sequence", "presentation"}):
+    if required_mixed and (version != CLASSIFICATION_SCHEMA_VERSION or single or limits["requiredMixedScope"] is not True):
+        return False
+    if limits.keys() - {"outOfScope", "singleNeed", "requiredMixedScope"} not in (
+            {"intents", "targets", "spans"}, {"intents", "targets", "spans", "outputs"},
+            {"intents", "targets", "spans", "outputs", "explicit"},
+            {"intents", "targets", "spans", "outputs", "explicit", "special", "refs"},
+            {"intents", "targets", "spans", "outputs", "explicit", "special", "refs", "sequence", "presentation"}):
         return False
     if limits.get("presentation") not in (None, "BRIEF", "LIST", "RESTYLE"):
         return False
@@ -699,6 +718,17 @@ def classification_limits_valid(limits, document):
             not _position_valid(entry, index, {*intents, *special}, registered, max_needs, valid)
             for index, entry in enumerate(sequence)):
         return False
+    if required_mixed:
+        outside_ranges = limits.get("outOfScope", [])
+        if (len(intents) != 1 or len(outside_ranges) != 1 or len(sequence) != 2
+                or {entry["intent"] for entry in sequence} != {intents[0], "OUT_OF_SCOPE"}):
+            return False
+        left, right = outside_ranges[0]
+        outside_first = sequence[0]["intent"] == "OUT_OF_SCOPE"
+        inside = sequence[1 if outside_first else 0]
+        if (inside["dependsOn"] or inside["period"] and inside["period"]["dependency"]
+                or outside_first and inside["start"][1] < right or not outside_first and inside["end"] > left):
+            return False
     return all(isinstance(ranges, list) and ranges and all(valid(span) for span in ranges)
                for ranges in [*targets.values(), *spans.values()]) and all(
         valid(span) for ranges in explicit.values() for span in ranges)

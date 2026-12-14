@@ -144,6 +144,7 @@ def test_explicit_period_with_abbreviated_end_is_projected_to_exact_utc_boundari
 
     assert classification_limits(question, workflow("tc"), [], [])["sequence"][0]["period"]["span"] == [
         question.index(period), question.index(period) + len(period)]
+    assert "period" not in classification_limits(question, workflow("tc"), [], [])["sequence"][0]["missing"]
 
 
 @pytest.mark.parametrize("separator", [". ", "과 "])
