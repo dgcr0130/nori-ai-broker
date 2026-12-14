@@ -32,6 +32,7 @@ USABLE = {"SUCCESS", "EMPTY", "PARTIAL"}
 HISTORY_TURNS = 12
 CLARIFICATION_QUESTION = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
 OVERFLOW_QUESTION = "질문을 최대 네 가지의 확인 항목으로 나누어 주세요."
+OUT_OF_SCOPE_TEXT = "등록된 업무 범위 밖의 요청은 처리할 수 없습니다."
 
 
 async def _stage(db, job, stage):
@@ -669,7 +670,7 @@ async def _execute_need(store, job, registration, item, completed, question):
     need = {"id": item["id"], "intent": item["intent"], "revision": job["revision"], "inputs": [], "facts": {},
             "requested": item["outputs"] + item["missingOutputs"], "scopes": [], "error": item.get("error"),
             "clarification": [], "operation": item["operation"] if item["index"] is not None else None}
-    if need["error"] and need["error"] != "UNSUPPORTED" or item["missingOutputs"]:
+    if need["error"] not in {None, "UNSUPPORTED", "OUT_OF_SCOPE"} or item["missingOutputs"]:
         need["clarification"] = (["outputs"] if item["missingOutputs"] else ["requirement"])
     if rule is None or need["error"]:
         return need
@@ -789,7 +790,13 @@ async def gather_requirements(store, job, registration, planned, question, drive
 
 
 def public_requirement_status(error):
-    return "SOURCE_UNAVAILABLE" if error == "PERMISSION_UNAVAILABLE" else error or "SUCCESS"
+    return {"PERMISSION_UNAVAILABLE": "SOURCE_UNAVAILABLE", "OUT_OF_SCOPE": "UNSUPPORTED"}.get(error, error or "SUCCESS")
+
+
+def outside_scope_notice(needs, text=None):
+    if any(need["error"] == "OUT_OF_SCOPE" for need in needs):
+        return "\n".join(part for part in (text, OUT_OF_SCOPE_TEXT) if part)
+    return text
 
 
 def public_outcome(gathered):
@@ -799,7 +806,8 @@ def public_outcome(gathered):
         return access_failure("UNKNOWN")
     needs = gathered["requirements"]
     supplements = [need["supplement"] for need in needs if "supplement" in need]
-    errors = [need["error"] for need in needs + supplements if need["error"]]
+    outside = any(need["error"] == "OUT_OF_SCOPE" for need in needs)
+    errors = [need["error"] for need in needs + supplements if need["error"] not in {None, "OUT_OF_SCOPE"}]
     clarification = [field for need in needs for field in need["clarification"]]
     deps = list({Scope.load(scope): scope for scope in
                  gathered.get("restyledScopes", []) + [scope for need in needs + supplements for scope in need["scopes"]]}.values())
@@ -823,7 +831,7 @@ def public_outcome(gathered):
         result = {"answer": {"kind": kind, "text": text, "citations": citations, "sentences": []}}
         if evidence:
             result["evidence"] = evidence
-        if supplements or any(need.get("investigation") or need.get("documents") or
+        if outside or supplements or any(need.get("investigation") or need.get("documents") or
                               need["error"] in {"RAG_INSUFFICIENT", "RAG_UNAVAILABLE", "PERMISSION_UNAVAILABLE"} for need in needs):
             result["requirements"] = []
             for need in needs:
@@ -839,6 +847,9 @@ def public_outcome(gathered):
     if (not gathered["hasFacts"] and "PERMISSION_UNAVAILABLE" in errors
             and set(errors) <= {"DENIED", "PERMISSION_UNAVAILABLE", "SOURCE_UNAVAILABLE", "RAG_UNAVAILABLE"}):
         outcome = access_failure("UNKNOWN")
+        if outside:
+            text = outside_scope_notice(needs, outcome.assistant_text)
+            return replace(outcome, assistant_text=text, payload=payload("NO_EVIDENCE", text))
         details = payload("NO_EVIDENCE", outcome.assistant_text).get("requirements")
         return replace(outcome, payload=outcome.payload | {"requirements": details}) if details else outcome
     if gathered["error"] or clarification or (not needs and not gathered.get("restyled")):
@@ -848,6 +859,7 @@ def public_outcome(gathered):
         else:
             text = OVERFLOW_QUESTION if gathered.get("overflow") else CLARIFICATION_QUESTION
         followup = {"reason": code, "fields": list(dict.fromkeys(clarification)) or ["requirement"]}
+        text = outside_scope_notice(needs, text)
         answer = payload("PARTIAL" if gathered["hasFacts"] else "NO_EVIDENCE", text)
         if gathered["hasFacts"]:
             return Outcome("PARTIAL", "PARTIAL", payload=answer, clarification=followup,
@@ -855,23 +867,32 @@ def public_outcome(gathered):
         return Outcome("FAILED", "FAILED", code, answer, followup, text)
     if errors and not gathered["hasFacts"]:
         if set(errors) == {"UNSUPPORTED"}:
-            text = "설정 변경이나 작업 실행은 지원하지 않습니다."
+            text = outside_scope_notice(needs, "설정 변경이나 작업 실행은 지원하지 않습니다.")
             return Outcome("SUCCEEDED", "UNSUPPORTED", payload=payload("NO_EVIDENCE", text), assistant_text=text)
         if "WORKER_INTERRUPTED" in errors:
+            if outside:
+                text = outside_scope_notice(needs, "자료 조회를 완료하지 못했습니다.")
+                return Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED", payload=payload("NO_EVIDENCE", text), assistant_text=text)
             return Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED")
         if set(errors) == {"RAG_INSUFFICIENT"}:
-            text = "질문에 답할 등록 문서 근거가 부족합니다."
+            text = outside_scope_notice(needs, "질문에 답할 등록 문서 근거가 부족합니다.")
             return Outcome("SUCCEEDED", "EMPTY", payload=payload("NO_EVIDENCE", text), assistant_text=text)
         if set(errors) <= {"PARTIAL", "DEPENDENCY_UNVERIFIED", "OUT_OF_RETENTION"} and ("PARTIAL" in errors or any(
                 operand["status"] in {"PARTIAL", "OUT_OF_RETENTION"} for need in needs for operand in need["inputs"])):
             retention = any("RETENTION_UNVERIFIED" in operand.get("warnings", []) for need in needs for operand in need["inputs"])
             text = ("보존 범위가 확인되지 않아 요청하신 자료를 확정할 수 없습니다." if retention
                     else "현재 확인된 관측만으로 요청하신 내용을 알 수 없습니다.")
+            text = outside_scope_notice(needs, text)
             return Outcome("PARTIAL", "PARTIAL", payload=payload("NO_EVIDENCE", text), assistant_text=text,
                            source_dependencies=source)
         if "RAG_UNAVAILABLE" in errors:
-            text = "문서 검색을 완료할 수 없습니다."
+            text = outside_scope_notice(needs, "문서 검색을 완료할 수 없습니다.")
             return Outcome("FAILED", "SOURCE_UNAVAILABLE", payload=payload("NO_EVIDENCE", text), assistant_text=text)
+        if outside:
+            outcome = access_failure("DENY") if set(errors) == {"DENIED"} else None
+            text = outside_scope_notice(needs, outcome.assistant_text if outcome else "자료를 확인하는 중 문제가 발생했습니다.")
+            return Outcome("FAILED", outcome.result_status if outcome else "SOURCE_UNAVAILABLE",
+                           payload=payload("NO_EVIDENCE", text), assistant_text=text)
         return Outcome("FAILED", "DENIED" if set(errors) == {"DENIED"} else "SOURCE_UNAVAILABLE")
     if errors:
         text = ("보존 범위가 확인되지 않아 일부 시각 또는 후속 조회를 확정할 수 없습니다."
@@ -884,10 +905,20 @@ def public_outcome(gathered):
             text = "문서 검색을 완료할 수 없어 확인된 자료만 표시합니다."
         elif supplements:
             text = "확인된 장애 관측을 표시합니다. 등록 문서로 확인하지 못한 범위가 있습니다."
+        text = outside_scope_notice(needs, text)
+        return Outcome("PARTIAL", "PARTIAL", payload=payload("PARTIAL", text), assistant_text=text, source_dependencies=source)
+    help_text = "등록된 정보의 조회, 용어 설명과 사용법을 질문할 수 있습니다."
+    if outside:
+        if all(need["error"] == "OUT_OF_SCOPE" for need in needs):
+            return Outcome("SUCCEEDED", "UNSUPPORTED", payload=payload("NO_EVIDENCE", OUT_OF_SCOPE_TEXT),
+                           assistant_text=OUT_OF_SCOPE_TEXT)
+        text = None if gathered["hasFacts"] else "확인된 자료가 없습니다."
+        if all(need["intent"] in {"GENERAL_HELP", "OUT_OF_SCOPE"} for need in needs):
+            text = help_text
+        text = outside_scope_notice(needs, text)
         return Outcome("PARTIAL", "PARTIAL", payload=payload("PARTIAL", text), assistant_text=text, source_dependencies=source)
     if needs and all(need["intent"] == "GENERAL_HELP" for need in needs):
-        text = "등록된 정보의 조회, 용어 설명과 사용법을 질문할 수 있습니다."
-        return Outcome("SUCCEEDED", "SUCCESS", payload=payload("NO_EVIDENCE", text), assistant_text=text)
+        return Outcome("SUCCEEDED", "SUCCESS", payload=payload("NO_EVIDENCE", help_text), assistant_text=help_text)
     if not gathered["hasFacts"]:
         text = "확인된 자료가 없습니다."
         return Outcome("SUCCEEDED", "EMPTY", payload={

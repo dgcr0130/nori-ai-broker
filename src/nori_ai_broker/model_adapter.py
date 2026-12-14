@@ -12,8 +12,7 @@ from langchain_core.outputs import ChatGeneration
 from langchain_core.runnables import Runnable, RunnableConfig
 
 from .classification import (
-    CLASSIFICATION_OUTPUT_POLICY, COMMON_POLICY, STRICT_TARGET_SCHEMA_VERSION,
-    classification_limits_valid, classification_request, classification_schema,
+    VERSIONED_SCHEMAS, classification_limits_valid, classification_policy, classification_request, classification_schema,
 )
 from .json_codec import canonical_json, read_json
 from .model_contract import TEXT_LIMIT, ModelInputError, ModelProfile, ModelResponseError, StructuredResponseError
@@ -109,14 +108,11 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             raise ModelInputError("모델 입력을 확인해 주세요")
         document = classification_request(text) if classification else None
         limits = data.get("limits")
-        versioned_schema = document is not None and document.get("classificationSchemaVersion") in (2, STRICT_TARGET_SCHEMA_VERSION)
-        if "limits" in data and (not versioned_schema or not classification_limits_valid(limits, document)):
+        version = document.get("classificationSchemaVersion") if document is not None else None
+        if "limits" in data and (version not in VERSIONED_SCHEMAS or not classification_limits_valid(limits, document)):
             raise ModelInputError("분류 제한을 확인해 주세요")
         if document is not None:
-            prompt += f"\n\n{COMMON_POLICY}"
-            if versioned_schema:
-                prompt += f" {CLASSIFICATION_OUTPUT_POLICY}"
-        if document is not None:
+            prompt += f"\n\n{classification_policy(version)}"
             schema = classification_schema(document, limits)
         elif writing:
             schema = writing_schema(_writing_facts(text))
@@ -142,7 +138,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             body["thinking_token_budget"] = profile.reasoning_tokens
         # 분류 v2와 작성은 같은 입력에 같은 선택을 내도록 탐욕 생성합니다. 작성은 보낸 사실을 모두 인용해야 완전한
         # 답이므로 표본 추출로 사실을 빠뜨리면 같은 질문이 실행마다 부분 답이 됩니다.
-        if writing or versioned_schema:
+        if writing or version in VERSIONED_SCHEMAS:
             body["temperature"] = 0
         return "/chat/completions", body, bound
 

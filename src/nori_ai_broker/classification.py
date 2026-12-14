@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .json_codec import canonical_json, read_json
 
-Action = Literal["READ", "EXPLAIN", "HOW_TO", "INVESTIGATE", "WRITE", "HELP", "CLARIFY"]
+Action = Literal["READ", "EXPLAIN", "HOW_TO", "INVESTIGATE", "WRITE", "HELP", "CLARIFY", "OUT_OF_SCOPE"]
 Index = Annotated[int, Field(ge=0)]
 Identifier = Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -178,7 +178,10 @@ def _expanded_schema():
 
 
 CLASSIFICATION_SCHEMA = _expanded_schema()
+CLASSIFICATION_SCHEMA["properties"]["needs"]["items"]["properties"]["action"]["enum"].remove("OUT_OF_SCOPE")
 STRICT_TARGET_SCHEMA_VERSION = 3
+OUT_OF_SCOPE_SCHEMA_VERSION = 4
+VERSIONED_SCHEMAS = (2, STRICT_TARGET_SCHEMA_VERSION, OUT_OF_SCOPE_SCHEMA_VERSION)
 COMMON_POLICY = (
     "현재 질문에서 사용자가 원하는 행위와 결과를 요구별로 구분하세요. 같은 뜻의 표현과 오타는 등록된 의미로 판단하세요. "
     "intent에는 intents의 id 또는 GENERAL_HELP, UNSUPPORTED, CLARIFY만 쓰세요. action은 그 의도의 행위입니다. "
@@ -194,7 +197,8 @@ COMMON_POLICY = (
     "형식만 바꾸면 needs는 비고 유효한 답변을 참조하세요."
 )
 
-_SPECIAL = {"UNSUPPORTED": "WRITE", "GENERAL_HELP": "HELP", "CLARIFY": "CLARIFY"}
+_PREVIOUS_SPECIAL = {"UNSUPPORTED": "WRITE", "GENERAL_HELP": "HELP", "CLARIFY": "CLARIFY"}
+_SPECIAL = _PREVIOUS_SPECIAL | {"OUT_OF_SCOPE": "OUT_OF_SCOPE"}
 # 대상 없는 의도의 target은 생략하거나 NONE만 씁니다. 생략은 검사에서 NONE으로 채웁니다.
 _NONE_TARGET = {"kind": "NONE", "span": None, "ref": None}
 _NONE_TARGET_SCHEMA = {"type": "object", "required": ["kind", "span", "ref"], "additionalProperties": False,
@@ -205,6 +209,17 @@ CLASSIFICATION_OUTPUT_POLICY = (
     "UNSUPPORTED는 실제 쓰기 요청에만 쓰며 행위는 WRITE, 산출물은 빈 배열입니다. "
     "단일 질문에 별개 요구가 없다면 주제를 포함한 질문 전체를 span으로 지정하세요."
 )
+def classification_policy(version):
+    policy = COMMON_POLICY + (f" {CLASSIFICATION_OUTPUT_POLICY}" if version in VERSIONED_SCHEMAS else "")
+    if version == OUT_OF_SCOPE_SCHEMA_VERSION:
+        # 구판 송신은 승인 당시 본문을 유지하고, 새 정책도 분류 입력 예산 안에서 동작해야 합니다.
+        return (policy.replace("intent에는 intents의 id 또는 GENERAL_HELP, UNSUPPORTED, CLARIFY만 쓰세요. action은 그 의도의 행위입니다.",
+                               "등록된 intent와 action을 짝지으세요. 인사·도움말은 GENERAL_HELP, 불명확하면 CLARIFY입니다.")
+                .replace("절차를 묻는 것은 HOW_TO, 실제로 변경하거나 실행해 달라는 요청은 WRITE/UNSUPPORTED입니다.",
+                         "절차는 HOW_TO, 등록 업무의 직접 변경·실행은 WRITE/UNSUPPORTED입니다.")
+                .replace("등록된 의도는 반드시 같은 항목의 action과 id를 함께 반환하고 요구한 등록 산출물을 넣으세요.",
+                         "타 시스템·미등록 업무는 용어가 같아도 OUT_OF_SCOPE입니다. 등록 업무와 나누고 수행 입력을 비우세요."))
+    return policy
 
 
 def classification_request(text):
@@ -222,7 +237,11 @@ def classification_schema(document, limits=None):
     needs["maxItems"] = document["maxNeeds"]
     fields = needs["items"]["properties"]
     intents = document["intents"]
-    fields["intent"]["enum"] = sorted({item["id"] for item in intents} | _SPECIAL.keys())
+    version = document.get("classificationSchemaVersion")
+    special_intents = _SPECIAL if version == OUT_OF_SCOPE_SCHEMA_VERSION else _PREVIOUS_SPECIAL
+    if version == OUT_OF_SCOPE_SCHEMA_VERSION:
+        fields["action"]["enum"].append("OUT_OF_SCOPE")
+    fields["intent"]["enum"] = sorted({item["id"] for item in intents} | special_intents.keys())
     outputs = sorted({output for item in intents for output in item["outputs"]})
     fields["outputs"]["items"]["enum"] = outputs
     fields["missingFields"]["items"]["enum"] = ["target", "period"]
@@ -244,14 +263,13 @@ def classification_schema(document, limits=None):
                 set_span_limit(child)
 
     set_span_limit(schema)
-    version = document.get("classificationSchemaVersion")
-    if version in (2, STRICT_TARGET_SCHEMA_VERSION):
+    if version in VERSIONED_SCHEMAS:
         # 공통 필드를 한 번만 정의하고 의도별 선택지에서 행위·산출물의 결합을 제한합니다.
         current = needs["items"]
         fixed = {"action", "intent", "outputs", "missingFields", "operation"}
         definitions = {key: value for key, value in fields.items() if key not in fixed}
         schema["$defs"] = definitions
-        strict = version == STRICT_TARGET_SCHEMA_VERSION
+        strict = version >= STRICT_TARGET_SCHEMA_VERSION
         shown = [*document.get("references", []), *(ref for turn in document.get("history", [])
                                                      for ref in turn.get("references", []))] if strict else []
         period_refs = _ids_by_source(shown, "period") if strict else None
@@ -261,7 +279,7 @@ def classification_schema(document, limits=None):
         target_refs = {}
         alternatives = []
         for intent in [*intents, *({"id": key, "action": action, "outputs": {}, "target": None,
-                                    "fields": [], "operations": []} for key, action in _SPECIAL.items())]:
+                                    "fields": [], "operations": []} for key, action in special_intents.items())]:
             properties = {key: {"$ref": f"#/$defs/{key}"} for key in definitions}
             properties["action"] = {"const": intent["action"]}
             properties["intent"] = {"const": intent["id"]}
@@ -290,10 +308,19 @@ def classification_schema(document, limits=None):
                 # 정렬 송신에서 target은 마지막 키라, 필수이면 span 뒤 공백 폭주를 끝낼 수 없습니다(vLLM 0.19 xgrammar).
                 properties["target"] = deepcopy(_NONE_TARGET_SCHEMA)
                 alternative["required"] = [key for key in current["required"] if key != "target"]
+            if intent["id"] == "OUT_OF_SCOPE":
+                properties.update({key: {"type": "null"} for key in ("periodSpan", "periodRef", "resumeNeedId")})
+                properties["dependsOn"] = fields["dependsOn"] | {"maxItems": 0}
+                if limits is not None and limits.get("outOfScope"):
+                    properties["span"] = {"anyOf": [
+                        {"type": "object", "additionalProperties": False, "required": ["start", "end"],
+                         "properties": {"start": {"type": "integer", "minimum": left, "maximum": right - 1},
+                                        "end": {"type": "integer", "minimum": left + 1, "maximum": right}}}
+                        for left, right in limits["outOfScope"]]}
             alternatives.append(alternative)
         if limits is not None:
             # 계획 단계가 거절할 의도와 대상만 빼므로, 남은 문법 안의 응답은 제한 전과 같습니다.
-            allowed = {*limits.get("special", _SPECIAL), *limits["intents"]}
+            allowed = {*limits.get("special", special_intents), *limits["intents"]}
             alternatives = [option for option in alternatives if option["properties"]["intent"]["const"] in allowed]
             for option in alternatives:
                 intent = option["properties"]["intent"]["const"]
@@ -323,10 +350,10 @@ def classification_schema(document, limits=None):
             # 밖의 각 자리에서 그대로 받습니다.
             period = _closed_period_schema(fields["periodRef"], limits["refs"], period_refs)
             for option in alternatives:
-                if option["properties"]["intent"]["const"] in _SPECIAL:
+                if option["properties"]["intent"]["const"] in special_intents:
                     option["properties"]["dependsOn"] = fields["dependsOn"] | {"maxItems": 0}
             by_intent = {option["properties"]["intent"]["const"]: option for option in alternatives}
-            specials = [variant for option in alternatives if option["properties"]["intent"]["const"] in _SPECIAL
+            specials = [variant for option in alternatives if option["properties"]["intent"]["const"] in special_intents
                         for variant in _single_period_options(option, period)]
             sequence = limits["sequence"]
             sources = [{*(entry["dependsOn"] or []), *([entry["period"]["dependency"]["producer"]]
@@ -499,6 +526,8 @@ def _closed_period_schema(period_ref, refs, period_refs=None):
 
 def _single_period_options(option, period):
     """기간 출처가 하나뿐인(구간 또는 참조) 두 갈래 선택지입니다. 피연산자도 같은 계약을 따릅니다."""
+    if option["properties"]["intent"].get("const") == "OUT_OF_SCOPE":
+        return [option]
     option = deepcopy(option)
     operation = option["properties"]["operation"]
     for variant in operation.get("anyOf", []):
@@ -578,7 +607,7 @@ def classification_limits_valid(limits, document):
     그 도입 전에, 특수 의도·참조 제한(`special`·`refs`)이 없는 제한은 그 도입 전에, 요구 자리·답변 형식 제한
     (`sequence`·`presentation`)이 없는 제한은 그 도입 전에 준비를 끝낸 호출의 형식입니다.
     """
-    if not isinstance(limits, dict) or limits.keys() not in ({"intents", "targets", "spans"},
+    if not isinstance(limits, dict) or limits.keys() - {"outOfScope"} not in ({"intents", "targets", "spans"},
                                                              {"intents", "targets", "spans", "outputs"},
                                                              {"intents", "targets", "spans", "outputs", "explicit"},
                                                              {"intents", "targets", "spans", "outputs", "explicit",
@@ -588,8 +617,11 @@ def classification_limits_valid(limits, document):
         return False
     if limits.get("presentation") not in (None, "BRIEF", "LIST", "RESTYLE"):
         return False
-    special, refs = limits.get("special", sorted(_SPECIAL)), limits.get("refs", [])
-    if (not isinstance(special, list) or len(set(special)) != len(special) or not set(special) <= _SPECIAL.keys()
+    outside_enabled = document.get("classificationSchemaVersion") == OUT_OF_SCOPE_SCHEMA_VERSION
+    special_intents = _SPECIAL if outside_enabled else _PREVIOUS_SPECIAL
+    special, refs = limits.get("special", sorted(special_intents)), limits.get("refs", [])
+    if (not isinstance(special, list) or not all(isinstance(name, str) for name in special)
+            or len(set(special)) != len(special) or not set(special) <= special_intents.keys()
             or not isinstance(refs, list) or len(set(refs)) != len(refs)
             or any(not isinstance(ref, str) or not 0 < len(ref) <= 128 for ref in refs)):
         return False
@@ -615,6 +647,11 @@ def classification_limits_valid(limits, document):
     def valid(span):
         return (isinstance(span, list) and len(span) == 2 and all(type(index) is int for index in span)
                 and 0 <= span[0] < span[1] <= length)
+
+    if "outOfScope" in limits and (not outside_enabled or "OUT_OF_SCOPE" not in special
+            or not isinstance(limits["outOfScope"], list) or not limits["outOfScope"]
+            or not all(valid(span) for span in limits["outOfScope"])):
+        return False
 
     sequence = limits.get("sequence", [])
     registered = {item["id"]: item for item in document["intents"]}
@@ -723,6 +760,9 @@ def validate_classification(raw, question, registration):
                 raise ContractError("등록하지 않은 산출물, 필드 또는 연산입니다")
             if not intent and (need.outputs or need.missingFields or need.operation or need.dependsOn):
                 raise ContractError("실행할 수 없는 의도에 수행 항목이 있습니다")
+            if need.intent == "OUT_OF_SCOPE" and (need.target.kind != "NONE" or need.periodSpan is not None
+                                                   or need.periodRef is not None or need.resumeNeedId is not None):
+                raise ContractError("범위 밖 요청에는 실행 입력이나 보충 참조를 지정할 수 없습니다")
             inputs = [need, *(need.operation.operands if need.operation else [])]
             dependencies = set()
             for slots in inputs:
@@ -820,7 +860,7 @@ def classify(question, registration, references, history, fits):
     # 구판 입력은 집행 시 승인된 본문을 그대로 재구성해야 하므로 새 입력에만 새 문법을 표시합니다.
     document = {"intents": descriptions, "question": question, "questionLength": len(question),
                 "references": references, "maxNeeds": registration.max_needs,
-                "classificationSchemaVersion": STRICT_TARGET_SCHEMA_VERSION}
+                "classificationSchemaVersion": OUT_OF_SCOPE_SCHEMA_VERSION}
 
     def data(value):
         return {"text": canonical_json(value).decode("utf-8"), "classification": True}

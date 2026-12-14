@@ -398,25 +398,29 @@ def restyled_result(job, gathered):
 
 
 def build_result(gathered, evidence, sentences, *, writing_error=False):
-    from .execution import CLARIFICATION_QUESTION, public_outcome
+    from .execution import CLARIFICATION_QUESTION, outside_scope_notice, public_outcome
     from .jobs import DENIED_TEXT, PARTIAL_PERMISSION_TEXT, access_failure
 
     baseline = public_outcome(gathered)
     details = {key: value for key, value in baseline.payload.items() if key == "requirements"}
     if not sentences:
         if writing_error == "INPUT_BUDGET_EXCEEDED":
-            text = "확인한 자료가 답변 작성 한도를 넘었습니다. 요청 범위를 나누어 주세요."
+            text = outside_scope_notice(gathered["requirements"], "확인한 자료가 답변 작성 한도를 넘었습니다. 요청 범위를 나누어 주세요.")
             return replace(baseline, job_status="FAILED", result_status="FAILED", error_code=writing_error,
                            assistant_text=text, payload=details | {"answer": _safe_answer("NO_EVIDENCE", text)})
         if writing_error in {"DENIED", "PERMISSION_UNAVAILABLE"}:
             outcome = access_failure("DENY" if writing_error == "DENIED" else "UNKNOWN")
             if not evidence:
+                text = outside_scope_notice(gathered["requirements"], outcome.assistant_text)
+                if text != outcome.assistant_text:
+                    return replace(outcome, assistant_text=text, payload=details | {"answer": _safe_answer("NO_EVIDENCE", text)})
                 return replace(outcome, payload=details | outcome.payload)
             text = DENIED_TEXT if writing_error == "DENIED" else PARTIAL_PERMISSION_TEXT
+            text = outside_scope_notice(gathered["requirements"], text)
             return replace(baseline, job_status="PARTIAL", result_status="PARTIAL", error_code=None,
                            assistant_text=text, payload=details | {"answer": _safe_answer("NO_EVIDENCE", text)})
         if writing_error:
-            text = "자료는 확인했지만 답변 작성 또는 검증을 완료할 수 없습니다."
+            text = outside_scope_notice(gathered["requirements"], "자료는 확인했지만 답변 작성 또는 검증을 완료할 수 없습니다.")
             status = "PARTIAL" if evidence else "FAILED"
             return replace(baseline, job_status=status, result_status=status, error_code="LLM_UNAVAILABLE",
                            assistant_text=text, payload=details | {"answer": _safe_answer("NO_EVIDENCE", text),
