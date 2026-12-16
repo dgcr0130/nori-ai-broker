@@ -24,6 +24,8 @@ from nori_ai_broker.understanding.types import (
     ContextRef,
     DecidedBy,
     DecisionType,
+    DocMarker,
+    DocTerm,
     Draft,
     FormatKind,
     FormatTerm,
@@ -431,6 +433,8 @@ def test_answer_topic_round_trip() -> None:
     text = _text(question, ("앞의 답들", MentionType.REFERENCE, ReferenceTerm(ReferenceKind.ANSWER, None, None)),
                  (topic + " 답", MentionType.REFERENCE,
                             ReferenceTerm(ReferenceKind.ANSWER, None, _span(question, topic))),
+                 ("방법", MentionType.INTENT, IntentTerm(("howTo",))),
+                 ("설명", MentionType.INTENT, IntentTerm(("explain",))),
                  ("세 줄 이내", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
     how = _ref("a1", RefTag.ANSWER, answer_intents=("howTo",))
     unrelated = _ref("a2", RefTag.ANSWER, answer_intents=("registration",))
@@ -450,6 +454,98 @@ def test_answer_topic_round_trip() -> None:
     assert not result.points
     result = resolve_presentation(text, context, (), {point.key: (NONE_OPTION,)})
     assert result.slot.answer.status == SlotStatus.UNRESOLVED
+
+
+@pytest.mark.parametrize(("topic", "intent"), [("건수", "communications"), ("데드레터 큐", "dlq")])
+def test_header_answer_topic_uses_registered_mentions(topic: str, intent: str) -> None:
+    registration = workflow("header")
+    question = f"앞의 답들 중 {topic}를 설명한 답만 세 줄 이내로 줄여 주세요"
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    context = _context(_ref("a1", RefTag.ANSWER, answer_intents=("communications",)),
+                       _ref("a2", RefTag.ANSWER, answer_intents=("dlq",)))
+    result = resolve_presentation(text, context, (), {}, registration=registration)
+    assert result.slot.pure
+    assert (result.slot.answer.status, result.slot.answer.ref) == (
+        SlotStatus.FIXED, "a1" if intent == "communications" else "a2")
+
+
+def test_header_answer_topic_ignores_unregistered_word() -> None:
+    registration = workflow("header")
+    question = "앞의 답들 중 포트를 설명한 답만 세 줄 이내로 줄여 주세요"
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    context = _context(_ref("a1", RefTag.ANSWER, answer_intents=("registration",)),
+                       _ref("a2", RefTag.ANSWER, answer_intents=("communications",)))
+    result = resolve_presentation(text, context, (), {}, registration=registration)
+    assert result.slot.answer.status == SlotStatus.UNRESOLVED
+    assert not result.points
+
+
+def test_header_resume_uses_output_topic_without_treating_it_as_a_reply() -> None:
+    registration = workflow("header")
+    question = "앞에서 못 끝낸 건수 건을 이어서 확인해 주세요"
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    topic = _span(question, "건수")
+    selector = Mention("resume", MentionType.REFERENCE, topic, text.clauses[0].id,
+                       ReferenceTerm(ReferenceKind.RESUME, None, topic))
+    references = tuple(item for item in text.mentions if item.type != MentionType.REFERENCE)
+    text = replace(text, mentions=(*references, selector))
+    draft = _draft(text, "CLARIFY")
+    context = _context(_ref("n1", RefTag.RESUME, intent="communications", missing=("period",)),
+                       _ref("n2", RefTag.RESUME, intent="dlq", missing=("period",)))
+    result = resolve_resume(draft, text, context, {}, registration=registration)
+    assert (result.slot.status, result.slot.ref) == (SlotStatus.FIXED, "n1")
+
+
+@pytest.mark.parametrize(("marker", "action"), [
+    (DocMarker.HOW, "HOW_TO"), (DocMarker.PROCEDURE, "HOW_TO"), (DocMarker.EXPLAIN, "EXPLAIN"),
+])
+def test_topic_doc_marker_uses_registration_action(marker: DocMarker, action: str) -> None:
+    registration = workflow("header")
+    tc = workflow("tc")
+    rule = next(rule for rule in tc.intents.values() if rule.action == action)
+    question = "순서를 다룬 답만 짧게 정리해 주세요"
+    text = _text(question, ("순서", MentionType.DOC, DocTerm(marker)),
+                 ("순서를 다룬 답만", MentionType.REFERENCE,
+                  ReferenceTerm(ReferenceKind.ANSWER, None, _span(question, "순서"))),
+                 ("짧게", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
+    context = _context(_ref("a1", RefTag.ANSWER, answer_intents=("guide",)),
+                       _ref("a2", RefTag.ANSWER, answer_intents=("communications",)))
+    assert resolve_presentation(text, context, (), {}, registration=registration).slot.answer.status == SlotStatus.UNRESOLVED
+    registration = replace(registration, intents={**registration.intents, "guide": rule})
+    result = resolve_presentation(text, context, (), {}, registration=registration)
+    assert (result.slot.answer.status, result.slot.answer.ref) == (SlotStatus.FIXED, "a1")
+
+
+def test_topic_document_variant_requires_intent_evidence() -> None:
+    registration = workflow("tc")
+    question = "앞의 답들 중 백업 방법을 설명한 답만 짧게 정리해 주세요"
+    text = _text(question, ("방법", MentionType.DOC, DocTerm(DocMarker.HOW)),
+                 ("방법", MentionType.INTENT, IntentTerm(("howTo",))),
+                 ("백업 방법을 설명한 답만", MentionType.REFERENCE,
+                  ReferenceTerm(ReferenceKind.ANSWER, None, _span(question, "백업 방법"))),
+                 ("짧게", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
+    normal = _ref("a1", RefTag.ANSWER, answer_intents=("howTo",))
+    admin = _ref("a2", RefTag.ANSWER, answer_intents=("adminHowTo",))
+    result = resolve_presentation(text, _context(normal, admin), (), {}, registration=registration)
+    assert (result.slot.answer.status, result.slot.answer.ref) == (SlotStatus.FIXED, "a1")
+    actual = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    result = resolve_presentation(actual, _context(normal, admin), (), {}, registration=registration)
+    assert (result.slot.answer.status, result.slot.answer.ref) == (SlotStatus.FIXED, "a2")
+    assert not result.points
+
+
+def test_resume_doc_topic_uses_registration_action() -> None:
+    tc = workflow("tc")
+    question = "앞에서 못 끝낸 순서 건을 이어서 확인해 주세요"
+    topic = _span(question, "순서")
+    text = _text(question, ("순서", MentionType.DOC, DocTerm(DocMarker.PROCEDURE)),
+                 ("못 끝낸 순서 건", MentionType.REFERENCE, ReferenceTerm(ReferenceKind.RESUME, None, topic)))
+    registration = workflow("header")
+    registration = replace(registration, intents={**registration.intents, "guide": tc.intents["howTo"]})
+    context = _context(_ref("n1", RefTag.RESUME, intent="guide", missing=("outputs",)),
+                       _ref("n2", RefTag.RESUME, intent="dlq", missing=("outputs",)))
+    result = resolve_resume(_draft(text, "CLARIFY"), text, context, {}, registration=registration)
+    assert (result.slot.status, result.slot.ref) == (SlotStatus.FIXED, "n1")
 
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -481,16 +577,19 @@ def _original_case(case_id: str) -> tuple[str, dict[str, str]]:
 
 
 def _original_draft(text: TextAnalysis, id_: str, intent: str, clause_id: str,
-                    anchors: tuple[str, ...]) -> Draft:
+                    excerpts: tuple[str, ...]) -> Draft:
     scope = text.clause(clause_id).span
-    mentions = tuple(text.mention(id_) for id_ in anchors)
-    assert all(m.type in {MentionType.INTENT, MentionType.OUTPUT, MentionType.VALUE,
-                          MentionType.TARGET, MentionType.PERIOD} for m in mentions)
+    regions = tuple(_span(text.question, excerpt) for excerpt in excerpts)
+    mentions = tuple(item for item in text.mentions
+                     if item.type in {MentionType.INTENT, MentionType.OUTPUT, MentionType.VALUE,
+                                      MentionType.TARGET, MentionType.PERIOD}
+                     and any(region.covers(item.span) for region in regions))
+    assert all(any(region.covers(item.span) for item in mentions) for region in regions)
     span = (Span(min(m.span.start for m in mentions), max(m.span.end for m in mentions))
             if mentions else scope)
     origin = (Origin.TERM if any(isinstance(m.payload, IntentTerm) and intent in m.payload.intents for m in mentions)
               else Origin.UNCOVERED)
-    return Draft(id_, intent, anchors, clause_id, span, origin)
+    return Draft(id_, intent, tuple(item.id for item in mentions), clause_id, span, origin)
 
 
 def _read_needs(expected: dict[str, str]) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
@@ -501,16 +600,16 @@ def _read_needs(expected: dict[str, str]) -> tuple[tuple[str, str, tuple[str, ..
 
 # TC-0048, TC-0065, TC-0037, TC-0148, NP27A, NP27B, NP30B, NP21A, NP22A, NP23A
 @pytest.mark.parametrize(("case_id", "scopes", "model_outputs"), [
-    ("TC-0048", (("c3", ("m1", "m6", "m7")),), False),
-    ("TC-0065", (("c2", ("m1", "m5", "m6")),), False),
-    ("TC-0037", (("c2", ("m1", "m3", "m6", "m7")),), True),
-    ("TC-0148", (("c1", ("m1", "m2", "m3")),), True),
-    ("NP27A", (("c1", ("m1", "m2", "m3", "m4", "m5")),), False),
-    ("NP27B", (("c1", ("m1", "m2", "m3", "m4", "m5")),), False),
-    ("NP30B", (("c1", ("m1", "m2", "m3")),), True),
-    ("NP21A", (("c1", ("m1", "m2", "m3", "m4", "m5")),), False),
-    ("NP22A", (("c1", ("m1", "m2", "m3", "m5", "m6")),), False),
-    ("NP23A", (("c1", ("m1", "m2")), ("c1", ("m1", "m4", "m5"))), False),
+    ("TC-0048", (("c3", ("EQP-O222", "진행 중인 작업 ID")),), False),
+    ("TC-0065", (("c2", ("EQP-R313", "등록 포트")),), False),
+    ("TC-0037", (("c2", ("EQP-O213", "운영 상태", "진행 작업")),), True),
+    ("TC-0148", (("c1", ("EQP-F604", "워크플로와 대응 메시지")),), True),
+    ("NP27A", (("c1", ("URN-60 등록 IP 말고 포트",)),), False),
+    ("NP27B", (("c1", ("URN-60 등록 포트 말고 IP",)),), False),
+    ("NP30B", (("c1", ("LATCH-88 설비 지금 가동 중",)),), True),
+    ("NP21A", (("c1", ("PRISM-9 등록 IP랑 포트",)),), False),
+    ("NP22A", (("c1", ("NOZZLE-14 운영 상태하고 현재 LOT",)),), False),
+    ("NP23A", (("c1", ("JIG-05", "연결 상태")), ("c1", ("JIG-05", "등록 포트"))), False),
 ])
 def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tuple[str, ...]], ...],
                                      model_outputs: bool) -> None:
@@ -546,12 +645,14 @@ def test_original_approved_request_target() -> None:
                             expected["needs"]))
     needs = _read_needs(expected)
     assert pairs == (("REQUEST", "", "count"), ("EXPLICIT", "STAMP-POLAR", "count"))
-    operands = (_original_draft(text, "S1a", needs[0][0], "c1", ("m1", "m3", "m4")),
-                _original_draft(text, "S1b", needs[0][0], "c1", ("m2", "m3", "m4")))
+    operands = (
+        _original_draft(text, "S1a", needs[0][0], "c1", ("이 화면에서 고른 설비", "통신 건수", "화면에 지정한 기간")),
+        _original_draft(text, "S1b", needs[0][0], "c1", ("STAMP-POLAR의 통신 건수", "화면에 지정한 기간")),
+    )
     target = _ref("r1", RefTag.TARGET, kind=RefKind.REQUEST, target="SCREEN-SELECT", target_type="EQP")
     period = replace(_ref("t1", RefTag.PERIOD, kind=RefKind.REQUEST),
                      period=(datetime(2026, 12, 14, 1, tzinfo=UTC), datetime(2026, 12, 14, 2, tzinfo=UTC)))
-    port = _original_draft(text, "S2", needs[1][0], "c1", ("m6", "m7", "m8"))
+    port = _original_draft(text, "S2", needs[1][0], "c1", ("STAMP-POLAR의 등록 포트",))
     drafts = (*operands, port)
     for context, first_status in ((ApprovedContext((target, period), _SEOUL.key, _REFERENCE), SlotStatus.FIXED),
                                   (ApprovedContext((period,), _SEOUL.key, _REFERENCE), SlotStatus.UNRESOLVED)):
@@ -572,8 +673,10 @@ def test_original_approved_request_target() -> None:
 
 # TC-0878, TC-0879
 @pytest.mark.parametrize(("case_id", "scopes"), [
-    ("TC-0878", (("c1", ("m1", "m2")), ("c2", ("m7", "m8", "m9")), ("c3", ("m10", "m11", "m12")))),
-    ("TC-0879", (("c1", ("m1", "m2", "m3")), ("c1", ("m5",)), ("c2", ("m6", "m7", "m8")))),
+    ("TC-0878", (("c1", ("DIE-AZURE에 연결돼",)), ("c2", ("해당 상대 설비의 현재 LOT",)),
+                 ("c3", ("DIE-AZURE 자체의 등록 포트",)))),
+    ("TC-0879", (("c1", ("2026년 11월 20일 10시부터 11시까지 BOND-MARSH에서 DLQ",)),
+                 ("c1", ("그 설비의 연결",)), ("c2", ("BOND-MARSH의 현재 LOT",)))),
 ])
 def test_original_produced_target_is_invalid(case_id: str, scopes: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
     question, expected = _original_case(case_id)
@@ -600,8 +703,8 @@ def test_original_produced_target_is_invalid(case_id: str, scopes: tuple[tuple[s
 
 # TC-0696, TC-0697, TC-0698
 @pytest.mark.parametrize(("case_id", "clause", "anchors", "status", "retained", "cancelled"), [
-    ("TC-0696", "c2", ("m2",), SlotStatus.FIXED, "n2", ()),
-    ("TC-0697", "c2", ("m2",), SlotStatus.UNRESOLVED, None, ()),
+    ("TC-0696", "c2", ("BAKE-CINNAMON",), SlotStatus.FIXED, "n2", ()),
+    ("TC-0697", "c2", ("그 설비",), SlotStatus.UNRESOLVED, None, ()),
     ("TC-0698", "c1", (), SlotStatus.ABSENT, None, ("n1",)),
 ])
 def test_original_resume(case_id: str, clause: str, anchors: tuple[str, ...], status: SlotStatus,
@@ -636,7 +739,8 @@ def test_original_resume(case_id: str, clause: str, anchors: tuple[str, ...], st
 @pytest.mark.parametrize("case_id", ["TC-0644", "TC-0646"])
 def test_original_pure_presentation(case_id: str) -> None:
     question, expected = _original_case(case_id)
-    text = analyze_text(question, workflow("tc"), _SEOUL, _REFERENCE)
+    registration = workflow("tc")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
     assert expected["needs"] == "-"
     older = _ref("a1", RefTag.ANSWER, order=2, answer_intents=("howTo",))
     newer = _ref("a2", RefTag.ANSWER, order=1, answer_intents=("registration",))
@@ -645,7 +749,7 @@ def test_original_pure_presentation(case_id: str) -> None:
         intent_ids = {item.id for item in text.of_type(MentionType.INTENT)}
         assert intent_ids and intent_ids <= {id_ for record in text.non_requests
                                             if record.reason == NonRequestReason.SELECTOR for id_ in record.mentions}
-    result = resolve_presentation(text, context, (), {})
+    result = resolve_presentation(text, context, (), {}, registration=registration)
     assert result.slot.pure and result.slot.kind == FormatKind(expected["presentation"])
     assert (result.slot.answer.status, result.slot.answer.source, result.slot.answer.ref) == (
         SlotStatus.FIXED, Source.HISTORY, older.id)

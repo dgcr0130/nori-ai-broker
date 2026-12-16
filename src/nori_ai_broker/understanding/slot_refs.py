@@ -7,9 +7,10 @@ import re
 from ..registration import WorkflowRegistration
 from .types import (
     NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, ClauseMood, ContextRef, DecidedBy, DecisionPoint,
-    DecisionType, Draft, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason, Option, OutputSlot,
-    OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind, ReferenceTerm,
-    RefKind, RefTag, Resolution, SlotStatus, SlotValue, Source, TargetKind, TargetTerm, TextAnalysis, ValueTerm,
+    DecisionType, DocMarker, DocTerm, Draft, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason,
+    Option, OutputSlot, OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind,
+    ReferenceTerm, RefKind, RefTag, Resolution, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm,
+    TextAnalysis, ValueTerm,
 )
 
 _CLARIFICATION_REPLY = re.compile(
@@ -27,16 +28,6 @@ _BLOCKED = frozenset({
     NonRequestReason.EXCLUDED, NonRequestReason.QUOTED, NonRequestReason.NEGATED,
     NonRequestReason.CANCELLED, NonRequestReason.COMPLETED, NonRequestReason.SELECTOR,
 })
-_TOPIC_INTENTS = (
-    (re.compile(r"관리자.*(?:방법|절차|설명|안내)"), ("adminHowTo",)),
-    (re.compile(r"방법|절차|사용법|설명|안내"), ("howTo", "explain")),
-    (re.compile(r"DLQ", re.IGNORECASE), ("dlq",)),
-    (re.compile(r"통신"), ("communications",)),
-    (re.compile(r"연결"), ("connection",)),
-    (re.compile(r"포트|등록\s*IP", re.IGNORECASE), ("registration",)),
-    (re.compile(r"운영\s*상태|진행\s*(?:중인\s*)?작업|\bLOT\b", re.IGNORECASE), ("operational",)),
-    (re.compile(r"권한"), ("permissions",)),
-)
 _MISSING_LABELS = (
     (re.compile(r"설비|장비|대상"), "target"),
     (re.compile(r"기간|시각|시간"), "period"),
@@ -263,6 +254,11 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
     unmatched = False
     siblings = tuple(sibling for sibling in drafts if sibling.id != draft.id and sibling.intent == draft.intent
                      and sibling.clause == draft.clause)
+    other_anchors = {anchor for other in drafts if other.id != draft.id and other.intent != draft.intent
+                     for anchor in other.anchors}
+    other_intents = tuple(item.span for item in text.of_type(MentionType.INTENT)
+                          if item.id in other_anchors and isinstance(item.payload, IntentTerm)
+                          and draft.intent not in item.payload.intents)
     scope = draft.span if siblings else text.clause(draft.clause).span
     plural = bool(_PLURAL_OUTPUTS.search(scope.text(text.question))
                   or _PLURAL_OUTPUTS.search(draft.span.text(text.question)))
@@ -276,6 +272,11 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
             continue
         if mention.id not in draft.anchors and siblings and (
             not draft.span.covers(mention.span) or any(mention.id in sibling.anchors for sibling in siblings)
+        ):
+            continue
+        # 다른 요구의 의도 표현에 속한 미대응 명사는 현재 요구의 산출물 근거가 될 수 없습니다.
+        if state == OutputState.UNMATCHED_COORDINATE and mention.id not in draft.anchors and (
+            mention.id in other_anchors or any(span.covers(mention.span) for span in other_intents)
         ):
             continue
         blocked = _BLOCKED - {NonRequestReason.EXCLUDED} if state == OutputState.EXCLUDED else _BLOCKED
@@ -323,6 +324,35 @@ def _reference_mentions(text: TextAnalysis, kind: ReferenceKind) -> tuple[tuple[
                  and not _marked(item, text).intersection(blocked))
 
 
+def _topic_intents(text: TextAnalysis, topic: Span, registration: WorkflowRegistration | None
+                   ) -> tuple[str, ...]:
+    # 선택 구절의 언급은 새 요구를 만들지 않지만 이전 요구를 고르는 근거가 됩니다.
+    blocked = _BLOCKED - {NonRequestReason.SELECTOR}
+    intents: dict[str, None] = {}
+    actions: dict[str, None] = {}
+    for mention in text.mentions:
+        if not topic.covers(mention.span) or _marked(mention, text).intersection(blocked):
+            continue
+        payload = mention.payload
+        if isinstance(payload, IntentTerm):
+            intents.update(dict.fromkeys(payload.intents))
+        elif isinstance(payload, OutputTerm):
+            intents.update(dict.fromkeys(intent for intent, _ in payload.outputs))
+        elif isinstance(payload, DocTerm):
+            action = "EXPLAIN" if payload.marker == DocMarker.EXPLAIN else "HOW_TO"
+            actions[action] = None
+    if registration is None:
+        return tuple(intents)
+    registered = {intent: None for intent in intents if intent in registration.intents}
+    for action in actions:
+        documents = tuple(name for name, rule in registration.intents.items()
+                          if rule.action == action and rule.document is not None)
+        # 같은 동작의 문서가 여럿이면 일반 문서 표지만으로 특정 문서를 가리키지 않습니다.
+        if len(documents) == 1:
+            registered[documents[0]] = None
+    return tuple(registered)
+
+
 def _reply_slots(text: TextAnalysis) -> tuple[tuple[Mention, str], ...]:
     slots: list[tuple[Mention, str]] = []
     for item in text.mentions:
@@ -352,7 +382,7 @@ def _short_reply(draft: Draft, text: TextAnalysis, refs: tuple[ContextRef, ...],
 
 
 def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
-                   answers: Answers) -> Resolution[SlotValue[str]]:
+                   answers: Answers, *, registration: WorkflowRegistration | None = None) -> Resolution[SlotValue[str]]:
     """6.9. 순번·의도·누락 칸에서 이어받을 미해결 요구를 고릅니다."""
     refs = _refs(context, RefTag.RESUME)
     detected = _reference_mentions(text, ReferenceKind.RESUME)
@@ -371,7 +401,6 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
     references = ordinals or references
     evidence = tuple(item.id for item, _ in references)
     cancelled = set(cancelled_resumes(text, context))
-    supplied = {slot for mention, slot in reply_slots if _in_scope(mention, draft)}
     matches: dict[str, SlotValue[str]] = {}
     narrowed = False
     for _, term in references:
@@ -381,13 +410,15 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
         if term.topic is not None:
             count = len(candidates)
             topic = term.topic.text(text.question)
-            intents = next((intents for pattern, intents in _TOPIC_INTENTS if pattern.search(topic)), ())
+            intents = _topic_intents(text, term.topic, registration)
             if intents:
                 candidates = tuple(ref for ref in candidates if ref.intent in intents)
             missing = {name for pattern, name in _MISSING_LABELS if pattern.search(topic)}
             if missing:
                 candidates = tuple(ref for ref in candidates if missing.intersection(ref.missing))
             narrowed |= len(candidates) < count
+        supplied = {slot for mention, slot in reply_slots if _in_scope(mention, draft)
+                    and (term.topic is None or not term.topic.covers(mention.span))}
         if supplied and term.ordinal is None:
             candidates = tuple(ref for ref in candidates if supplied.intersection(ref.missing))
         matches.update((ref.id, _fixed(ref.id, Source.HISTORY, (*evidence, ref.id), ref.id)) for ref in candidates)
@@ -400,7 +431,7 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
 
 
 def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: tuple[Draft, ...],
-                         answers: Answers) -> Resolution[Presentation]:
+                         answers: Answers, *, registration: WorkflowRegistration | None = None) -> Resolution[Presentation]:
     """6.9. 형식 표지와 답변 참조로 형식 변경과 이전 답변을 정합니다."""
     kind = next((item.payload.kind for item in text.of_type(MentionType.FORMAT)
                  if isinstance(item.payload, FormatTerm) and _active(item, text)), None)
@@ -415,8 +446,7 @@ def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: t
     for item, term in references:
         selected = _ordinal(refs, term.ordinal)
         if term.topic is not None:
-            topic = term.topic.text(text.question)
-            intents = next((intents for pattern, intents in _TOPIC_INTENTS if pattern.search(topic)), ())
+            intents = _topic_intents(text, term.topic, registration)
             selected = tuple(ref for ref in selected if set(intents).intersection(ref.answer_intents))
         candidates.update((ref.id, _fixed(ref.id, Source.HISTORY, (item.id, ref.id), ref.id)) for ref in selected)
     pure = not drafts
