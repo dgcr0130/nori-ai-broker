@@ -2,24 +2,24 @@ import json
 import os
 from hashlib import sha256
 from time import time
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 
 from nori_ai_broker import execution as workflow_execution
-from nori_ai_broker.classification import classify
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.execution import prepare_classification
 from nori_ai_broker.json_codec import canonical_json, encode_base64url
-from nori_ai_broker.model_contract import ModelProfile, fingerprint
+from nori_ai_broker.model_contract import fingerprint
 from nori_ai_broker.model_gateway import EgressClient, http_client
 from nori_ai_broker.registration import RegistrationRevision
 from nori_ai_broker.runtime import activate_runtime
 from nori_ai_broker.worker import claim_job
 from nori_ai_broker.workflow import build_graph
 
-from conftest import CONFIG_ROOT, HEADER_TOOLS, TC_TOOLS, classification, explicit, need, target_ref, workflow as registered_workflow
+from classification_support import verdict
+from conftest import CONFIG_ROOT, HEADER_TOOLS, TC_TOOLS, workflow as registered_workflow
 from test_host_protocol1 import current_headers, run_host
 from test_job_capacity import execution
 from test_model_routing import run_job
@@ -107,81 +107,36 @@ def result_item(ref, values):
 
 
 EMPTY_META = {"missingRanges": [], "unverifiedRanges": []}
-HELP_ANSWER = "등록된 정보의 조회, 용어 설명과 사용법을 질문할 수 있습니다."
-CONFIRM_ANSWER = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
 
-
-@pytest.mark.parametrize("tight_budget, history_window", [(False, 12), (True, 12), (False, 1)])
-def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarification(
-    launch, registration_files, signers, database, receiver, egress, monkeypatch, model_invocations,
-    tight_budget, history_window,
+@pytest.mark.parametrize("history_window", [12, 1])
+def test_pending_clarification_is_retained_without_sending_history_text(
+    launch, registration_files, signers, database, receiver, egress, monkeypatch, model_invocations, history_window,
 ):
-    from nori_ai_broker import planning
-    from nori_ai_broker.wire import mask_text
-
     monkeypatch.setattr(workflow_execution, "HISTORY_TURNS", history_window)
-    stable_resume = uuid5(NAMESPACE_URL, "phase5-testing/238/need/0")
-    assert mask_text(str(stable_resume)) != str(stable_resume)
     signer = signers[0]
     rights = ["EQP_READ"]
     unresolved, general, reply = "설비 연결 상태", "안녕하세요", "ETC_001이요"
-    first_question = f"{unresolved}; ETC_009 연결 상태" if tight_budget else unresolved
-    resume = {"tag": "resume", "kind": "HISTORY", "id": str(UUID(int=0)), "intent": "connection",
-              "outputs": ["connectionState"], "missing": ["target"], "target": None, "period": None}
-    pending_turn = {"question": None, "answer": CONFIRM_ANSWER, "references": [resume]}
-    general_turn = {"question": general, "answer": HELP_ANSWER, "references": []}
 
     with run_host() as host:
         typed_host(host, {"tc.eqp.getConnectionState": lambda args: ("SUCCESS", [
             result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}}),
         ], [], EMPTY_META)})
         registration = hosted(registration_files, signer, host, "tc")
-        config = runtime(receiver, registration)
-        profile = ModelProfile.model_validate(config["profiles"]["a-classification"])
-        workflow = registered_workflow("tc")
-        base = json.loads(classify(reply, workflow, [], [], lambda _: True)[0]["text"])
-
-        def bound(*history):
-            data = {"text": canonical_json(base | {"history": history}).decode("utf-8"), "classification": True}
-            return profile.prepare(data)[2]
-
-        if tight_budget:
-            profile_limit = bound(pending_turn)
-            assert bound(general_turn) < profile_limit < bound(pending_turn, general_turn)
-            for model in config["profiles"].values():
-                if model["role"] == "classification":
-                    model["input_tokens"] = profile_limit
-
         with launch(revision=registration, phase_one_admission=False) as api:
-            assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
+            assert api.run(activate_workflow(receiver, registration), timeout=30)
             store = api.app.state.jobs
-            first = submit(api, signer, {"query": first_question}, rights)
-            conv = first["conversationId"]
-            key_of_first = f"{first['jobId']}/need/0"
-            monkeypatch.setattr(planning, "uuid5", lambda namespace, name: stable_resume if name == key_of_first
-                                else uuid5(namespace, name))
 
             def respond(payload):
-                prompt = json.loads(payload["messages"][1]["content"])
-                question = prompt["question"]
-                if question == first_question:
-                    needs = [need(question, "connection", ["connectionState"], text=unresolved, missing=["target"])]
-                    if tight_budget:
-                        needs.append(need(question, "connection", ["connectionState"], text="ETC_009 연결 상태",
-                                          target=explicit(question, "ETC_009")))
-                    return classification(*needs)
-                if question == reply:
-                    resume_id = next(ref["id"] for turn in prompt["history"] for ref in turn["references"]
-                                     if ref["tag"] == "resume")
-                    return classification(need(question, "connection", ["connectionState"],
-                                               target=explicit(question, "ETC_001"), resume=resume_id))
-                return classification(need(question, "GENERAL_HELP", [], action="HELP"))
+                question = json.loads(payload["messages"][1]["content"])["question"]
+                if question in (unresolved, reply):
+                    return verdict(payload, connection=("connectionState",))
+                return verdict(payload, GENERAL_HELP=())
 
             receiver.structured = respond
+            first = submit(api, signer, {"query": unresolved}, rights)
+            conv = first["conversationId"]
             api.run(run_job(store, egress), timeout=30)
             requirement = stage(database, first["jobId"], "workflow.gather")["result"]["requirements"][0]
-            assert requirement["id"] == str(stable_resume)
-            pending_turn["references"][0]["id"] = requirement["id"]
             submit(api, signer, {"query": general}, rights, conversation=conv)
             api.run(run_job(store, egress), timeout=30)
 
@@ -192,7 +147,12 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             received = receiver.accepted[-1]
             payload = received["data"]
             wire = json.loads(payload["messages"][1]["content"])
-            assert wire["history"] == ([pending_turn] if tight_budget else [pending_turn, general_turn])
+            assert "history" not in wire and general not in payload["messages"][1]["content"]
+            prepared = stage(database, accepted["jobId"], "workflow.prepare")["result"]
+            assert prepared["references"][requirement["id"]]["order"] == 2
+            assert prepared["analysisDigest"] == fingerprint(wire)
+            sent = stage(database, accepted["jobId"], "classification")["input"]
+            assert sent["schema"] == payload["response_format"]["json_schema"]["schema"]
             call = database.admin.execute("""
                 SELECT c.call_id, c.digest, c.payload, c.receipt, a.input_digest
                 FROM broker.model_call c JOIN broker.workflow_model_approval a USING (call_id, attempt)
@@ -202,29 +162,26 @@ def test_history_sends_general_help_as_a_pair_and_prioritizes_pending_clarificat
             assert received["key"][1] == call["receipt"]["body"]["call_id"] == str(call["call_id"])
             assert call["digest"] == call["input_digest"] == call["receipt"]["body"]["digest"]
             assert call["digest"] == fingerprint(call["payload"]) and received["raw"] == canonical_json(call["payload"]["body"])
-            assert stage(database, accepted["jobId"], "workflow.prepare")["result"]["modelScopes"] == []
-            assert [call["data"]["response_format"]["json_schema"]["name"] for call in receiver.accepted].count("classification") == 3
-            assert len(receiver.accepted) == 3 + int(tight_budget) and receiver.denied == [] and len(host.calls) == int(tight_budget)
+            assert prepared["modelScopes"] == []
+            assert len(receiver.accepted) == 3 and receiver.denied == [] and not host.calls
             expire_lease(database.admin, accepted["jobId"])
             api.run(run_job(store, egress), timeout=30)
             assert stage(database, accepted["jobId"], "workflow.gather")["result"]["hasFacts"]
+            plan = stage(database, accepted["jobId"], "workflow.plan")["result"]
+            assert plan["requirements"][0]["resumeNeedId"] == requirement["id"]
             assert submit(api, signer, body, rights, key=key, conversation=conv) == accepted
             assert api.run(claim_job(store, uuid4())) is None
-            expected_writing = 1 + int(tight_budget)
-            assert len(model_invocations) == len(receiver.accepted) == 3 + expected_writing and len(host.calls) == 1 + int(tight_budget)
+            assert len(model_invocations) == len(receiver.accepted) == 4 and len(host.calls) == 1
 
-            if history_window == 1:
-                submit(api, signer, {"query": "고마워"}, rights, conversation=conv)
-                api.run(run_job(store, egress), timeout=30)
-            submit(api, signer, {"query": "감사합니다"}, rights, conversation=conv)
+            after = submit(api, signer, {"query": "감사합니다"}, rights, conversation=conv)
             api.run(run_job(store, egress), timeout=30)
-            after = json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])
-            assert all(ref["tag"] != "resume" for turn in after.get("history", []) for ref in turn["references"])
+            saved = stage(database, after["jobId"], "workflow.prepare")["result"]
+            assert requirement["id"] not in saved["references"]
 
             isolated = submit(api, signer, {"query": general}, rights)
             assert isolated["conversationId"] != conv
             api.run(run_job(store, egress), timeout=30)
-            assert "history" not in json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])
+            assert stage(database, isolated["jobId"], "workflow.prepare")["result"]["references"] == {}
 
 
 def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
@@ -249,10 +206,10 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
                 prompt = json.loads(payload["messages"][1]["content"])
                 masked = prompt["question"]
                 assert "비밀" not in masked
-                if masked == "목록으로":
-                    answer = next(ref["id"] for turn in prompt["history"] for ref in turn["references"] if ref["tag"] == "answer")
-                    return classification(presentation={"kind": "LIST", "answerRef": answer})
-                return classification(need(masked, "connection", ["connectionState"], target=explicit(masked, "ETC_001")))
+                if masked == "이전 답변을 목록으로":
+                    assert "history" not in prompt
+                    return verdict(payload)
+                return verdict(payload, connection=("connectionState",))
 
             receiver.structured = respond
             row = api.run(claim_job(store, uuid4()))
@@ -269,7 +226,7 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             assert stage(database, row["id"], "workflow.gather")["result"]["hasFacts"]
             assert submit(api, signer, body, permissions, key=key) == first
 
-            followup = submit(api, signer, {"query": "목록으로"}, permissions, conversation=first["conversationId"])
+            followup = submit(api, signer, {"query": "이전 답변을 목록으로"}, permissions, conversation=first["conversationId"])
             assert api.run(run_job(store, egress), timeout=30)["id"] == UUID(followup["jobId"])
             assert stage(database, followup["jobId"], "workflow.gather")["result"]["restyled"] == "LIST"
             assert len(receiver.accepted) == 3 and len(host.calls) == 1
@@ -293,7 +250,7 @@ def test_model_contract_failure_and_incomplete_response_do_not_send_tools(
             assert not host.calls and len(receiver.accepted) == 1
 
             receiver.response_mode = "valid"
-            receiver.structured = lambda _: classification(need("안녕하세요", "GENERAL_HELP", [], action="HELP"))
+            receiver.structured = lambda payload: verdict(payload, GENERAL_HELP=())
             followup = submit(api, signer, {"query": "안녕하세요"}, ["EQP_READ"], conversation=row["conversationId"])
             api.run(run_job(api.app.state.jobs, egress))
             assert len(receiver.accepted) == 2
@@ -351,15 +308,7 @@ def test_history_with_one_revoked_requirement_keeps_only_authorized_reference(
             first = "ETC_001 연결 상태; CLN_001 연결 상태"
             next_question = "그 설비 연결 상태"
 
-            def respond(payload):
-                prompt = json.loads(payload["messages"][1]["content"])
-                if prompt["question"] == first:
-                    return classification(*(need(first, "connection", ["connectionState"], text=f"{equipment} 연결 상태",
-                                                 target=explicit(first, equipment)) for equipment in ("ETC_001", "CLN_001")))
-                assert prompt["question"] == next_question
-                return classification(need(next_question, "connection", ["connectionState"], target=target_ref("h1", "HISTORY")))
-
-            receiver.structured = respond
+            receiver.structured = lambda payload: verdict(payload, connection=("connectionState",))
             accepted = submit(api, signer, {"query": first}, rights)
             api.run(run_job(api.app.state.jobs, egress), timeout=30)
             saved = database.admin.execute("SELECT status, result_dependencies FROM broker.job WHERE id = %s",
@@ -373,12 +322,10 @@ def test_history_with_one_revoked_requirement_keeps_only_authorized_reference(
             payload = next(call["data"] for call in reversed(receiver.accepted)
                            if call["data"]["response_format"]["json_schema"]["name"] == "classification")
             prompt = payload["messages"][1]["content"]
-            assert "CLN_001" not in prompt and "ETC_001" in prompt
-            references = [{"tag": "target", "kind": "HISTORY", "value": "ETC_001", "type": "EQP", "id": "h1"}]
-            if revoke_before_commit:
-                # 최초 종결부터 허용된 독립 사실만 저장한 답변은 해당 범위로 다시 참조할 수 있습니다.
-                references.append({"tag": "answer", "kind": "HISTORY", "id": "a1"})
-            assert json.loads(prompt)["history"] == [{"question": None, "answer": None, "references": references}]
+            assert "CLN_001" not in prompt and "history" not in json.loads(prompt)
+            references = stage(database, followup["jobId"], "workflow.prepare")["result"]["references"]
+            assert set(references) == ({"a1", "h1"} if revoke_before_commit else {"h1"})
+            assert references["h1"]["value"] == "ETC_001" and references["h1"]["order"] == 1
             digest = fingerprint({"path": "/chat/completions", "body": payload})
             asserted = [decision for decision in send_decisions if decision["inputDigest"] == digest]
             assert len(asserted) == 1

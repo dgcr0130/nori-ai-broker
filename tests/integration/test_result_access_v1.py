@@ -5,7 +5,8 @@ import pytest
 
 from nori_ai_broker.registration import RegistrationRevision, ToolContract
 
-from conftest import CONFIG_ROOT, TC_TOOLS, classification, explicit, need
+from classification_support import verdict
+from conftest import CONFIG_ROOT, TC_TOOLS
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, submit, typed_host
@@ -20,10 +21,7 @@ def test_current_request_requires_one_grant_per_source_and_every_row_field(
     first, second = "ETC_001 연결 상태", "ETC_002 운영 상태"
     question = f"{first}, {second}"
     rights = ["EQP_READ", "A1", "B2"]
-    receiver.structured = lambda _: classification(
-        need(question, "connection", ["connectionState"], text=first, target=explicit(question, "ETC_001")),
-        need(question, "operational", ["operationalState"], text=second, target=explicit(question, "ETC_002")),
-    )
+    receiver.structured = lambda payload: verdict(payload, connection=('connectionState',), operational=('operationalState',))
     with run_host() as host:
         typed_host(host, {
             "tc.eqp.getConnectionState": lambda args: ("SUCCESS", [

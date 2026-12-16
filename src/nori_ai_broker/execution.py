@@ -9,18 +9,22 @@ from .authorization import (
     ExecutionIdentity, Purpose, Scope, active_source_scopes, aggregate, approve_use, decide_scopes,
     permission_error, select_source_scopes, source_candidates,
 )
-from .classification import ContractError, classify, validate_classification
 from .host import QueryResult
 from .jobs import CommitResult, Outcome, PARTIAL_PERMISSION_TEXT, access_failure
-from .json_codec import read_json
+from .json_codec import canonical_json
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
-from .model_contract import ModelInputError, fingerprint
-from .planning import (
-    _canonical_time, _valid_window, build_requirements, classification_limits, expectations, resolve_references,
-)
+from .model_contract import ModelInputError, ModelProfile, fingerprint
+from .references import ContractError, _canonical_time, _valid_window, resolve_references
+from .registration import WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import _add_stage, current_time, owned_job
+from .understanding.candidates import analyze
+from .understanding.context import approved_context
+from .understanding.convert import to_plan
+from .understanding.decide import decide
+from .understanding.model_io import VerdictError, build_request, parse_verdict
+from .understanding.types import Analysis, DecisionType, JsonValue, ModelRequest
 from .wire import _time
 
 PREPARATION = "workflow.prepare"
@@ -30,6 +34,8 @@ GATHER = "workflow.gather"
 CALL_PREFIX = "workflow.read/"
 USABLE = {"SUCCESS", "EMPTY", "PARTIAL"}
 HISTORY_TURNS = 12
+# 프로필별 승인 측정(M2) 전 값이며, 측정 후 프로필 설정으로 옮깁니다.
+ADMITTED_DECISIONS = frozenset(DecisionType)
 CLARIFICATION_QUESTION = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
 OVERFLOW_QUESTION = "질문을 최대 네 가지의 확인 항목으로 나누어 주세요."
 OUT_OF_SCOPE_TEXT = "등록된 업무 범위 밖의 요청은 처리할 수 없습니다."
@@ -97,10 +103,6 @@ async def _documents_current(store, job, refs):
 
 def _stored_scopes(items):
     return [Scope.load(scope) for scope in items]
-
-
-def _public_reference(ref):
-    return {key: value for key, value in ref.items() if key not in {"scopes", "verified", "sourceJob", "documents"}}
 
 
 async def _history(store, job):
@@ -199,7 +201,7 @@ async def _prompt_history(store, job, registration, history, verdicts):
                                 "tag": tag, "kind": "HISTORY", "value": value,
                                 "type": tool.target_type if tag == "target" else None,
                                 "id": f"h{len(entry['references']) + 1}",
-                                "scopes": [scope.stored() for scope in scopes], "sourceJob": str(row["id"]),
+                                "scopes": [scope.stored() for scope in scopes], "sourceJob": str(row["id"]), "order": position,
                                 **({"documents": record["documents"]} if record.get("documents") else {}),
                             })
             missing = record["clarification"]
@@ -220,7 +222,7 @@ async def _prompt_history(store, job, registration, history, verdicts):
                     "tag": "resume", "kind": "HISTORY", "id": record["id"], "intent": record["intent"],
                     "outputs": record["requested"], "missing": missing,
                     "target": target, "period": period,
-                    "scopes": [scope.stored() for scope in scopes], "sourceJob": str(row["id"]),
+                    "scopes": [scope.stored() for scope in scopes], "sourceJob": str(row["id"]), "order": position,
                     **({"documents": record["documents"]} if record.get("documents") else {}),
                 })
         if whole_allowed:
@@ -228,7 +230,7 @@ async def _prompt_history(store, job, registration, history, verdicts):
             if snapshot.get("evidence") and (gathered_committed or not snapshot.get("workflow")):
                 entry["references"].append({
                     "tag": "answer", "kind": "HISTORY", "id": f"a{position}",
-                    "scopes": [scope.stored() for scope in whole_scopes], "sourceJob": str(row["id"]),
+                    "scopes": [scope.stored() for scope in whole_scopes], "sourceJob": str(row["id"]), "order": position,
                     "verified": gathered | {"snapshot": snapshot},
                     **({"documents": documents} if documents else {}),
                 })
@@ -242,23 +244,42 @@ async def _prompt_history(store, job, registration, history, verdicts):
     return turns
 
 
+def _classification_input(request: ModelRequest) -> dict[str, JsonValue]:
+    return {"text": canonical_json(request.document).decode("utf-8"), "classification": True, "schema": request.schema}
+
+
+def _classification_request(
+    analysis: Analysis, registration: WorkflowRegistration, profiles: tuple[ModelProfile, ...],
+) -> ModelRequest:
+    def fits(request: ModelRequest) -> bool:
+        data = _classification_input(request)
+        for profile in profiles:
+            try:
+                profile.prepare(data)
+            except ModelInputError:
+                continue
+            return True
+        return False
+
+    return build_request(analysis, registration, fits)
+
+
 async def prepare_classification(store, job, registration):
     async with store.pool.connection() as db:
         message = await one(db, "SELECT content FROM broker.message WHERE id = %s", (job["request_message_id"],))
         pinned = await runtime(db, job["runtime_revision"])
     question = message["content"]
     host = store.access.host(job["owner_system"])
-    names = {expected["intent"] for expected in expectations(question, registration)}
     rules = [rule for rule in registration.intents.values() if rule.tool in host.tools]
-    specific = {registration.intents[name].tool for name in names if name in registration.intents}
 
-    def candidate_scopes(kind, value):
+    def candidate_scopes(kind: str, value: str) -> list[Scope]:
         applicable = {rule.tool for rule in rules if rule.target_type == kind}
         # 현재 요청의 참조는 등록 대상과 도구별 승인으로 후보를 만들고 계획에서 다시 결속합니다.
-        tools = applicable & specific if names - {"CLARIFY"} else applicable
-        return [Scope.for_resource(tool, value, host.tools[tool]) for tool in sorted(tools)]
+        return [Scope.for_resource(tool, value, host.tools[tool]) for tool in sorted(applicable)]
 
-    candidates, window, _, _ = resolve_references(job["request_fields"], registration, job["created_at"], candidate_scopes)
+    candidates, window, zone, reference_time = resolve_references(
+        job["request_fields"], registration, job["created_at"], candidate_scopes,
+    )
     identity = ExecutionIdentity.from_job(job)
     history_rows = await _history(store, job)
     scopes = [scope for required in candidates.values() for scope in required or ()]
@@ -290,38 +311,15 @@ async def prepare_classification(store, job, registration):
     if window is not None:
         references["t1"] = {"id": "t1", "kind": "REQUEST", "tag": "period", "value": list(window), "scopes": []}
     history = await _prompt_history(store, job, registration, history_rows, checked)
-    public_history = [{"question": turn["question"], "answer": turn["answer"],
-                       "references": [_public_reference(ref) for ref in turn["references"]]} for turn in history]
-    profiles = [pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION]]
-
-    def fits(input_data):
-        for profile in profiles:
-            try:
-                profile.prepare(input_data)
-            except ModelInputError:
-                continue
-            return True
-        return False
-
-    data, included = classify(question, registration, [_public_reference(ref) for ref in references.values()],
-                              public_history, fits)
-    limits = classification_limits(question, registration, list(references.values()), included)
-    if limits is not None:
-        data = data | {"limits": limits}
-    # 질문 원문은 전체 턴으로 선택한 경우에만 해당 턴의 보호 범위를 사용합니다.
-    pair_scopes = {id(public): turn for public, turn in zip(public_history, history, strict=True)}
-    history_refs = {ref["id"]: ref for turn in history for ref in turn["references"]}
-    history_scopes, history_documents = [], []
-    for turn in included:
-        if turn["question"] is not None:
-            selected = pair_scopes[id(turn)]
-            history_scopes.extend(selected["scopes"])
-            history_documents.extend(selected.get("documents", []))
-        for shown in turn["references"]:
-            references[shown["id"]] = history_refs[shown["id"]]
-            history_documents.extend(references[shown["id"]].get("documents", []))
-    model_scopes = list(dict.fromkeys([scope for ref in references.values() for scope in _stored_scopes(ref["scopes"])]
-                                    + history_scopes))
+    references.update((ref["id"], ref) for turn in history for ref in turn["references"])
+    context = approved_context(references, zone, reference_time)
+    analysis = analyze(question, registration, context, ADMITTED_DECISIONS)
+    profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
+    request = _classification_request(analysis, registration, profiles)
+    data = _classification_input(request)
+    # 판단 선택지가 참조 값을 담을 수 있어 승인된 참조 전체의 보호 범위를 결속합니다.
+    model_scopes = list(dict.fromkeys(scope for ref in references.values() for scope in _stored_scopes(ref["scopes"])))
+    history_documents = [document for ref in references.values() for document in ref.get("documents", [])]
     async with store.pool.connection() as db, db.transaction():
         if await _current(db, store, job) is None:
             return False
@@ -331,6 +329,7 @@ async def prepare_classification(store, job, registration):
         await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
         await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked,
                                           "blockedUnknown": blocked_unknown, "referenceOrder": list(references),
+                                          "analysisDigest": fingerprint(request.document),
                                           "modelScopes": [scope.stored() for scope in model_scopes],
                                           **({"modelDocuments": history_documents} if history_documents else {})})
     return True
@@ -397,28 +396,37 @@ async def authorize_model_input(store, job, approval, timeout, scopes, documents
 
 async def plan_requirements(store, job, registration, preparation, raw):
     question = preparation["question"]
-    validated = validate_classification(raw, question, registration)
     refs = preparation["references"]
-    if refs:
-        order = preparation.get("referenceOrder")
-        if order is None:
-            # 기존 준비 행은 객체의 순서 대신 승인한 분류 송신 배열에서 순서를 복원합니다.
-            async with store.pool.connection() as db:
-                stage = await _stage(db, job, CLASSIFICATION)
-            try:
-                document = read_json(stage["input"]["text"].encode("utf-8"))
-                order = [ref["id"] for ref in document["references"]]
-                order.extend(ref["id"] for turn in document.get("history", []) for ref in turn["references"])
-            except (KeyError, TypeError, AttributeError, ValueError):
-                raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다") from None
-        if (not isinstance(order, list) or any(not isinstance(item, str) for item in order)
-                or len(order) != len(refs) or set(order) != refs.keys()):
-            raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다")
-        refs = {key: refs[key] for key in order}
-    _, _, zone, reference = resolve_references(job["request_fields"], registration, job["created_at"],
-                                               lambda _type, _value: ())
-    result = build_requirements(validated, question, registration, refs, preparation["blocked"], zone, reference,
-                                job["id"], job["request_fields"].get("options") or {}, blocked_unknown=preparation.get("blockedUnknown"))
+    order = preparation.get("referenceOrder")
+    if (not isinstance(order, list) or any(not isinstance(item, str) for item in order)
+            or len(order) != len(refs) or set(order) != refs.keys()):
+        raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다")
+    refs = {key: refs[key] for key in order}
+    _, _, zone, reference_time = resolve_references(
+        job["request_fields"], registration, job["created_at"], lambda _type, _value: (),
+    )
+    context = approved_context(refs, zone, reference_time)
+    analysis = analyze(question, registration, context, ADMITTED_DECISIONS)
+    async with store.pool.connection() as db:
+        pinned = await runtime(db, job["runtime_revision"])
+        stage = await _stage(db, job, CLASSIFICATION)
+    profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
+    try:
+        request = _classification_request(analysis, registration, profiles)
+    except ValueError as error:
+        if str(error) != "INPUT_BUDGET_EXCEEDED":
+            raise
+        raise ContractError("분류에 송신한 입력을 같은 예산에서 재현할 수 없습니다") from error
+    if (stage is None or _classification_input(request) != stage["input"]
+            or fingerprint(request.document) != preparation.get("analysisDigest")):
+        raise ContractError("분류에 송신한 입력과 재구성한 입력이 다릅니다")
+    try:
+        verdict = parse_verdict(raw, analysis, registration)
+    except VerdictError as error:
+        raise ContractError("분류 판정 계약을 충족하지 않습니다") from error
+    graph = decide(analysis, verdict, registration)
+    result = to_plan(graph, analysis.text, registration, refs, preparation["blocked"],
+                     preparation.get("blockedUnknown", {}), job["id"], job["request_fields"].get("options") or {})
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.
     identity = ExecutionIdentity.from_job(job)
     checked = await decide_scopes(
@@ -437,17 +445,11 @@ async def plan_requirements(store, job, registration, preparation, raw):
     for item in result["requirements"]:
         if item["index"] is None:
             continue
-        need = validated.needs[item["index"]]
-        slots = need.operation.operands if need.operation else [need]
-        for values, decoded in zip(item["inputs"], slots):
-            keys = {decoded.target.ref} if isinstance(decoded.target.ref, str) else set()
-            period = decoded.periodRef
-            if hasattr(period, "ref"):
-                keys.add(period.ref)
-            elif hasattr(period, "from_"):
-                keys.update(edge.ref for edge in (period.from_, period.to) if hasattr(edge, "ref"))
-            if need.resumeNeedId:
-                keys.add(need.resumeNeedId)
+        need = graph.needs[item["index"]]
+        slots = need.operation.operands if need.operation else (need,)
+        for values, operand in zip(item["inputs"], slots, strict=True):
+            keys = {key for key in (operand.target.ref, operand.period.start.ref, operand.period.end.ref,
+                                    need.resume.ref) if key is not None}
             if keys & revoked.keys():
                 values["error"] = permission_error(aggregate(revoked[key] for key in keys if key in revoked))
                 values["target"] = values["period"] = None
@@ -540,17 +542,16 @@ def _selected(bind, completed, question, rule):
             return None
         chosen = ordered[0]
     value = chosen["value"]
-    if bind["offsetSpan"] is not None:
-        start, end = (bind["offsetSpan"][name] for name in ("start", "end"))
-        minutes = int("".join(question[start:end].split()).removesuffix("분"))
-        if abs(minutes) > rule.max_offset:
-            return None
+    minutes = bind.get("offsetMinutes")
+    if type(minutes) is not int or abs(minutes) > rule.max_offset:
+        return None
+    if minutes:
         seconds, nanos = _time(value, UTC)
         value = _canonical_time((seconds + minutes * 60, nanos))
     return value, chosen["scopes"] + fact["completeScopes"], {
         "producer": producer["id"], "output": bind["output"], "selector": selector,
         "row": chosen["row"], "source": fact["source"], "unit": fact["unit"], "kind": fact["kind"],
-        "offset": bind["offsetSpan"], "value": value, "revision": producer["revision"],
+        "offset": minutes, "value": value, "revision": producer["revision"],
         **({"documents": chosen["documents"]} if chosen.get("documents") else {}),
     }
 

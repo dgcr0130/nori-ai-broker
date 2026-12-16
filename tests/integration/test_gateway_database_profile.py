@@ -18,7 +18,8 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from conftest import LiveBroker, LiveEgress, classification, need, wait_for
+from classification_support import verdict
+from conftest import LiveBroker, LiveEgress, wait_for
 from nori_ai_broker import db as broker_db
 from nori_ai_broker.authorization import Scope
 from nori_ai_broker.events import EventNotifications
@@ -241,7 +242,7 @@ def test_gateway_profile_migrates_and_runs_all_services(
     signer = signers[0]
     permissions = ["EQP_READ"]
     question = "안녕하세요"
-    receiver.structured = lambda _: classification(need(question, "GENERAL_HELP", [], action="HELP"))
+    receiver.structured = lambda payload: verdict(payload, GENERAL_HELP=())
     with (
         LiveBroker(None, registration, secrets.token_bytes(32), 0.1, None, phase_one_admission=False) as api,
         LiveEgress(None, receiver) as egress,

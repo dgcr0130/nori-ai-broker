@@ -82,7 +82,7 @@ def _local_day(value: str | None, reference: date, base: _Boundary | None) -> da
     return date.fromisoformat(value)
 
 
-def _boundary(match: re.Match[str], zone: ZoneInfo, reference: datetime,
+def _boundary(match: re.Match[str], zone: ZoneInfo | timezone, reference: datetime,
               base: _Boundary | None) -> _Boundary:
     if iso := match["iso"]:
         instant = _instant(iso, zone)
@@ -132,7 +132,7 @@ def _reference_period(question: str, match: re.Match[str]) -> ParsedPeriod:
     return ParsedPeriod(Span(match.start(), end), kind, edge, ParseStatus.VALUE, None, None, None)
 
 
-def _explicit_period(question: str, first: re.Match[str], zone: ZoneInfo, reference: datetime,
+def _explicit_period(question: str, first: re.Match[str], zone: ZoneInfo | timezone, reference: datetime,
                      previous: tuple[int, _Boundary | None] | None) -> tuple[ParsedPeriod, _Boundary | None]:
     join = _RANGE.match(question, first.end())
     second = _TOKEN.match(question, join.end()) if join else None
@@ -175,7 +175,7 @@ def _explicit_period(question: str, first: re.Match[str], zone: ZoneInfo, refere
     return ParsedPeriod(span, PeriodKind.EXPLICIT, edge, ParseStatus.VALUE, start, end, relative_to), boundary
 
 
-def find_periods(question: str, zone: ZoneInfo, reference: datetime) -> tuple[ParsedPeriod, ...]:
+def find_periods(question: str, zone: ZoneInfo | timezone, reference: datetime) -> tuple[ParsedPeriod, ...]:
     """질문의 기간·시각 표현을 위치 순서로 돌려줍니다. 어느 요구에 붙는지는 정하지 않습니다."""
     if reference.utcoffset() is None:
         raise ValueError("기준 시각에 시간대가 필요합니다")

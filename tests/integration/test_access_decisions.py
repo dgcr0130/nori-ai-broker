@@ -13,6 +13,7 @@ from uuid import uuid4
 from nori_ai_broker.authorization import Scope
 from nori_ai_broker.jobs import CommitResult, Outcome
 
+from classification_support import verdict
 from test_host_protocol1 import (
     TOOL, activate, current_headers, register, run_host, run_query, submit,
 )
@@ -157,16 +158,12 @@ def test_commit_fallback_distinguishes_unknown(protected_job):
 def test_document_unknown_is_permission_unavailable(
     launch, registration_files, signers, receiver, egress, tmp_path,
 ):
-    import json
-
-    from conftest import classification, need
     from rag_support import DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
     from test_workflow import activate_workflow, submit as submit_workflow
 
     signer = signers[0]
     query = "설비 사용법과 작동 방법을 알려 주세요"
-    receiver.structured = lambda data: classification(
-        need(json.loads(data["messages"][1]["content"])["question"], "howTo", ["guidance"], action="HOW_TO"))
+    receiver.structured = lambda data: verdict(data, howTo=("guidance",))
     with run_host() as host:
         registration = registration_for(registration_files, signer, host)
         with launch(revision=registration, phase_one_admission=False) as api:

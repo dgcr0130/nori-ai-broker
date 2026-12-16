@@ -8,7 +8,7 @@ import pytest
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.knowledge.index import revoke_document
 
-from conftest import classification, need
+from classification_support import verdict
 from rag_support import BUCKET, DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
@@ -22,7 +22,7 @@ def test_nonfactual_review_legacy_note_compatibility_and_atomic_conflict(
 ):
     signer = signers[0]
     question = "설비 연결 상태"
-    receiver.structured = lambda _: classification(need(question, "connection", ["connectionState"], missing=["target"]))
+    receiver.structured = lambda payload: verdict(payload, connection=('connectionState',))
     with run_host() as host:
         registration = hosted(registration_files, signer, host, "tc")
         with launch(revision=registration, phase_one_admission=False) as api:
@@ -84,8 +84,7 @@ def test_document_review_stores_validated_case_and_never_serves_revoked_source(
     question = "설비 사용법과 작동 방법을 알려 주세요"
     line = "설비 사용법과 작동 방법을 안내합니다."
     rights = [*DOC_READ, "AI_REVIEW"]
-    receiver.structured = lambda data: classification(need(json.loads(data["messages"][1]["content"])["question"],
-                                                           "howTo", ["guidance"], action="HOW_TO"))
+    receiver.structured = lambda data: verdict(data, howTo=('guidance',))
     with run_host() as host:
         registration = registration_for(registration_files, signer, host)
         with launch(revision=registration, phase_one_admission=False) as api:

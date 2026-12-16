@@ -182,9 +182,6 @@ class ModelProfile(Configuration):
         return adapter.prepare(self, data)
 
     def _schema(self, classification, writing=False):
-        if classification:
-            from .classification import CLASSIFICATION_SCHEMA
-            return CLASSIFICATION_SCHEMA
         if writing:
             from .answers import WRITING_SCHEMA
             return WRITING_SCHEMA

@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import workflow
@@ -53,7 +54,7 @@ def _point(
 
 
 def _empty(question: str = "") -> Analysis:
-    context = ApprovedContext((), "Asia/Seoul", datetime(2026, 12, 16, tzinfo=UTC))
+    context = ApprovedContext((), ZoneInfo("Asia/Seoul"), datetime(2026, 12, 16, tzinfo=UTC))
     return Analysis(TextAnalysis(question, (), (), ()), context, (), (), (), 5, ())
 
 

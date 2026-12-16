@@ -7,7 +7,7 @@ import pytest
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.knowledge.index import revoke_document
 
-from conftest import classification, need
+from classification_support import verdict
 from rag_support import BUCKET, DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_workflow import activate_workflow, submit
@@ -20,12 +20,12 @@ def test_independent_host_and_document_revocations_close_result_and_history(
 ):
     signer = signers[0]
     question = "설비 사용법과 작동 방법을 알려 주세요"
-    def respond(data):
-        context = json.loads(data["messages"][1]["content"])
-        if context["question"] == "짧게":
-            references = [ref for turn in context.get("history", []) for ref in turn["references"] if ref["tag"] == "answer"]
-            return classification(presentation={"kind": "BRIEF", "answerRef": references[0]["id"] if references else None})
-        return classification(need(context["question"], "howTo", ["guidance"], action="HOW_TO"))
+    def respond(payload):
+        context = json.loads(payload["messages"][1]["content"])
+        assert "history" not in context
+        if context["question"] == "이전 답변을 짧게":
+            return verdict(payload)
+        return verdict(payload, howTo=("guidance",))
 
     receiver.structured = respond
     with run_host() as host:
@@ -57,7 +57,7 @@ def test_independent_host_and_document_revocations_close_result_and_history(
             citations = read()["result"]["payload"]["answer"]["citations"]
             assert citations
             embedded = len([call for call in receiver.accepted if "input" in call["data"]])
-            changed = submit(api, signer, {"query": "짧게"}, DOC_READ, conversation=first["conversationId"])
+            changed = submit(api, signer, {"query": "이전 답변을 짧게"}, DOC_READ, conversation=first["conversationId"])
             api.run(process_job(api, egress), timeout=30)
             restyled = api.client.get("/v1/analyses/" + changed["jobId"],
                                       headers=current_headers(signer, "reader", DOC_READ)).json()
@@ -71,7 +71,7 @@ def test_independent_host_and_document_revocations_close_result_and_history(
                                      headers=current_headers(signer, "reader", DOC_READ)).json()
             assert history["messages"][-1]["content"]["resultAccess"] == "DENIED"
             assert any(decision["purpose"] == "HISTORY_READ" for decision in decisions)
-            stale = submit(api, signer, {"query": "짧게"}, DOC_READ, conversation=first["conversationId"])
+            stale = submit(api, signer, {"query": "이전 답변을 짧게"}, DOC_READ, conversation=first["conversationId"])
             api.run(process_job(api, egress), timeout=30)
             blocked = api.client.get("/v1/analyses/" + stale["jobId"], headers=current_headers(signer, "reader", DOC_READ)).json()
             assert blocked["result"]["errorCode"] == "PLAN_INVALID"
@@ -117,7 +117,7 @@ def test_document_policy_wins_after_host_model_approval_before_receiver(
     monkeypatch.setattr(workflow, "authorize_query", held)
     signer = signers[0]
     question = "설비 사용법과 작동 방법을 알려 주세요"
-    receiver.structured = lambda _: classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
+    receiver.structured = lambda payload: verdict(payload, howTo=("guidance",))
     with run_host() as host:
         registration = registration_for(registration_files, signer, host)
         with launch(revision=registration, phase_one_admission=False) as api:

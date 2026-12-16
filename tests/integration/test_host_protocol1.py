@@ -23,6 +23,7 @@ from nori_ai_broker.runtime import activate_runtime
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.worker import claim_job
 
+from classification_support import verdict
 pytestmark = pytest.mark.postgres
 TOOL = "example.read"
 PERMISSIONS = ["EQP_READ", "MODEL_READ"]
@@ -258,7 +259,6 @@ def test_host_delay_and_refusal_keep_other_system_running(
     from concurrent.futures import wait
     from time import perf_counter
 
-    from conftest import classification, explicit, need
     from nori_ai_broker.host import Protocol1Client
     from nori_ai_broker.model_gateway import EgressClient, http_client
     from nori_ai_broker.worker import resume_job
@@ -268,9 +268,7 @@ def test_host_delay_and_refusal_keep_other_system_running(
 
     a, b = signers
     question = "ETC_001 연결 상태를 알려 주세요"
-    receiver.structured = lambda _: classification(
-        need(question, "connection", ["connectionState"], target=explicit(question, "ETC_001"))
-    )
+    receiver.structured = lambda payload: verdict(payload, connection=('connectionState',))
     exchange = Protocol1Client._exchange
     connecting = Event()
     a_prepared = Event()
@@ -665,8 +663,8 @@ def test_header_postgres_proxy_browser_and_current_permissions(
     import psycopg
 
     from nori_ai_broker.jobs import CommitResult, Outcome
-    from conftest import CONFIG_ROOT, classification, explicit, need, span
-    from test_dependencies_retention import INITIAL_END, LATEST, START, offset_inputs
+    from conftest import CONFIG_ROOT
+    from test_dependencies_retention import INITIAL_END, LATEST, START
     from test_model_routing import run_job
     from test_workflow import activate_workflow, stage
 
@@ -795,20 +793,15 @@ def test_header_postgres_proxy_browser_and_current_permissions(
 
             initial_period = START + "부터 " + INITIAL_END + "까지"
             for dlq in (False, True):
-                suffix = "2026-12-01T10:00:00Z까지 DLQ 보여 줘" if dlq else "10분간 다시 조회해 줘"
-                question = f"LINE_1 {initial_period} 마지막 통신부터 {suffix}"
+                end, output = ("2026-12-01T10:00:00Z", "DLQ 항목을") if dlq else (INITIAL_END, "통신 로그를")
+                # TC-0764와 같이 선행 조회를 명시하고 그 시각을 다음 요청에서 사용합니다.
+                question = (f"LINE_1의 {initial_period} 마지막 통신 시각을 알려 주세요. "
+                            f"그때부터 {end}까지 LINE_1 {output} 보여 주세요")
 
-                def response(payload):
-                    masked = json.loads(payload["messages"][1]["content"])["question"]
-                    target = explicit(masked, "LINE_1")
-                    return classification(
-                        need(masked, "communications", ["occurredAt"], text=f"LINE_1 {initial_period} 마지막 통신",
-                             target=target, period=initial_period),
-                        need(masked, "dlq" if dlq else "communications", ["entries"] if dlq else ["communications"],
-                             text=suffix, target=target, ref=offset_inputs(masked, not dlq), dependencies=[0]),
-                    )
-
-                receiver.structured = response
+                requested = {"communications": ("occurredAt", "communications")}
+                if dlq:
+                    requested = {"communications": ("occurredAt",), "dlq": ("entries",)}
+                receiver.structured = lambda payload: verdict(payload, **requested)
                 before = len(receiver.accepted)
                 sent = client.post(frontend + "/prefix/api/ai/v1/query", headers=auth | {"Idempotency-Key": str(uuid4())},
                                    json={"query": question})

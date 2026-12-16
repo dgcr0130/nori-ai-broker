@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict, cast
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import workflow
@@ -26,7 +27,7 @@ QUESTIONS = ROOT / "docs/tc-classification-questions"
 SEALED = ROOT.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged/sealed-pairs-20261215/questions.tsv"
 EFFECTIVE_CONTEXTS = SEALED.parents[2] / "tc-1200-v5-full/effective_contexts.json"
 TC = workflow("tc")
-CONTEXT = ApprovedContext((), TC.timezone, datetime(2026, 12, 16, tzinfo=UTC))
+CONTEXT = ApprovedContext((), ZoneInfo(TC.timezone), datetime(2026, 12, 16, tzinfo=UTC))
 ADMITTED = frozenset(DecisionType)
 
 
@@ -205,7 +206,7 @@ def test_write_mood_choices(questions: dict[str, str], case: str) -> None:
 
 def test_header_read_uses_registered_intents_and_outputs() -> None:
     header = workflow("header")
-    context = replace(CONTEXT, zone=header.timezone)
+    context = replace(CONTEXT, zone=ZoneInfo(header.timezone))
     result = analyze("어제 EQP-A1의 통신 건수 알려줘", header, context, ADMITTED)
     candidate, = result.candidates
     assert candidate.draft.intent == "communications"
@@ -220,7 +221,7 @@ def test_header_read_uses_registered_intents_and_outputs() -> None:
 
 def test_header_write_mood_has_no_document_intents() -> None:
     header = workflow("header")
-    context = replace(CONTEXT, zone=header.timezone)
+    context = replace(CONTEXT, zone=ZoneInfo(header.timezone))
     result = analyze("이 값을 설정해야 하나요?", header, context, ADMITTED)
     candidate, = result.candidates
     assert candidate.judgement.type == DecisionType.WRITE_MOOD
@@ -231,7 +232,7 @@ def test_header_write_mood_has_no_document_intents() -> None:
 @pytest.mark.parametrize("question", ["이번 주말 부산 날씨를 알려 주세요.", "도움말"])
 def test_header_uncovered_offers_only_registered_outputs(question: str) -> None:
     header = workflow("header")
-    context = replace(CONTEXT, zone=header.timezone)
+    context = replace(CONTEXT, zone=ZoneInfo(header.timezone))
     result = analyze(question, header, context, ADMITTED)
     item, = result.uncovered
     assert [option.value for option in item.judgement.options] == [
@@ -248,7 +249,7 @@ def test_document_choices_follow_registration_action() -> None:
         "describeValue": TC.intents["explain"],
         "guideValue": TC.intents["howTo"],
     })
-    context = replace(CONTEXT, zone=registration.timezone)
+    context = replace(CONTEXT, zone=ZoneInfo(registration.timezone))
     read = analyze("어제 EQP-A1의 통신 건수 알려줘", registration, context, ADMITTED)
     candidate, = read.candidates
     assert [option.value for option in candidate.judgement.options] == [
@@ -307,7 +308,7 @@ def test_discourse_reference_uses_registered_antecedents(
     system: str, question: str, intents: tuple[str, ...], pointer: str,
 ) -> None:
     registration = workflow(system)
-    context = replace(CONTEXT, zone=registration.timezone)
+    context = replace(CONTEXT, zone=ZoneInfo(registration.timezone))
     result = analyze(question, registration, context, ADMITTED)
     drafts = tuple(item.draft for item in result.candidates)
     assert tuple(draft.intent for draft in drafts) == intents
@@ -325,7 +326,7 @@ def test_discourse_reference_uses_registered_antecedents(
 
 def test_discourse_intents_keep_their_own_antecedent_targets() -> None:
     header = workflow("header")
-    context = replace(CONTEXT, zone=header.timezone)
+    context = replace(CONTEXT, zone=ZoneInfo(header.timezone))
     question = "어제 EQP-A1의 통신 건수가 비어 있더라도 EQP-B2의 DLQ도 비어 있을 수 있는데, 둘 다 어떻게 나오나요?"
     result = analyze(question, header, context, ADMITTED)
     drafts = tuple(item.draft for item in result.candidates)
@@ -654,7 +655,7 @@ def test_cancelled_reference_is_not_resumed(
 def test_presentation_reference_approval(questions: dict[str, str]) -> None:
     refs = tuple(ContextRef(f"a{i}", RefKind.HISTORY, RefTag.ANSWER, None, None, None, None,
                             (), (), ("dlq", "howTo"), i) for i in (1, 2))
-    context = ApprovedContext(refs, TC.timezone, CONTEXT.reference_time)
+    context = ApprovedContext(refs, CONTEXT.zone, CONTEXT.reference_time)
     question = questions["TC-0646"]
     result = analyze(question, TC, context, ADMITTED)
     point, = result.points

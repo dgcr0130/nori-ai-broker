@@ -89,7 +89,7 @@ class Case:
     def resolve(self, draft: Draft, refs: tuple[ContextRef, ...] = (),
                 answers: dict[str, tuple[str, ...]] | None = None) -> Resolution[PeriodSlots]:
         return resolve_period(
-            draft, tuple(self.drafts), self.text, ApprovedContext(refs, ZONE.key, at(30, 12)),
+            draft, tuple(self.drafts), self.text, ApprovedContext(refs, ZONE, at(30, 12)),
             TC, {} if answers is None else answers,
         )
 
@@ -801,7 +801,7 @@ def test_corpus_period_selectors_and_conditions(identifier: str) -> None:
         "TC-0750": (_period_ref(RefKind.REQUEST, at(10, 6), at(10, 9)),),
         "TC-0787": (_period_ref(RefKind.HISTORY, at(11, 7), at(11, 10)),),
     }
-    context = ApprovedContext(fixtures.get(identifier, ()), ZONE.key, _REFERENCE)
+    context = ApprovedContext(fixtures.get(identifier, ()), ZONE, _REFERENCE)
     expected = _CORPUS_NEEDS[identifier]
     drafts = tuple(_corpus_draft(text, index, need) for index, need in enumerate(expected, 1))
     differences: list[tuple[str, str, object, object]] = []

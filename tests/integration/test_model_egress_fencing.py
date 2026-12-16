@@ -17,6 +17,7 @@ from nori_ai_broker.model_gateway import EgressClient, http_client
 from nori_ai_broker.worker import claim_job
 from nori_ai_broker.workflow import next_step
 
+from classification_support import verdict
 from test_job_capacity import execution, submit
 from test_model_routing import run_job
 from test_worker_recovery import expire_lease
@@ -590,7 +591,6 @@ def hold_unreceived(api, receiver, egress, signer, database, monkeypatch):
 def test_unknown_hold_rotates_generation_automatically(
     launch, receiver, registration_files, signers, egress, database, monkeypatch, capsys,
 ):
-    from conftest import classification, need
     from test_host_protocol1 import current_headers, run_host
     from test_workflow import activate_workflow, hosted, submit as submit_workflow
 
@@ -634,7 +634,7 @@ def test_unknown_hold_rotates_generation_automatically(
             assert call_record(database.admin, approval)["released_at"] == record["released_at"]
 
             question = "안녕하세요"
-            receiver.structured = lambda _: classification(need(question, "GENERAL_HELP", [], action="HELP"))
+            receiver.structured = lambda payload: verdict(payload, GENERAL_HELP=())
             next_job = submit_workflow(api, workflow_signer, {"query": question}, [])["jobId"]
             api.run(run_job(store, egress), timeout=30)
             view = api.client.get(

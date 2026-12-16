@@ -4,6 +4,7 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -22,7 +23,7 @@ from nori_ai_broker.understanding.types import (
 )
 
 
-CONTEXT = ApprovedContext((), "Asia/Seoul", datetime(2026, 12, 14, 3, tzinfo=UTC))
+CONTEXT = ApprovedContext((), ZoneInfo("Asia/Seoul"), datetime(2026, 12, 14, 3, tzinfo=UTC))
 EMPTY_VERDICT = Verdict((), (), (), ())
 
 

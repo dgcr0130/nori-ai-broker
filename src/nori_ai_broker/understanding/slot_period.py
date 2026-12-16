@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ..registration import IntentRule, WorkflowRegistration
@@ -270,7 +270,7 @@ def _chosen(slot: SlotValue[datetime], key: str | None) -> SlotValue[datetime]:
     return replace(slot, status=status, decided_by=DecidedBy.MODEL_CHOICE, evidence=(*slot.evidence, key))
 
 
-def _dates(mention: Mention, text: TextAnalysis, zone: ZoneInfo) -> tuple[datetime | None, datetime | None]:
+def _dates(mention: Mention, text: TextAnalysis, zone: ZoneInfo | timezone) -> tuple[datetime | None, datetime | None]:
     term = _period_term(mention)
     if term.relative_to is None:
         return term.start, term.end
@@ -299,7 +299,7 @@ def _period_boundary(mention: Mention, edge: PeriodEdge, text: TextAnalysis,
         return _empty(SlotStatus.UNPARSED, evidence, source, DecidedBy.SERVER_UNIQUE)
     ref_id = None
     if term.kind == PeriodKind.EXPLICIT:
-        start, end = _dates(mention, text, ZoneInfo(context.zone))
+        start, end = _dates(mention, text, context.zone)
         if term.relative_to is not None:
             evidence = (*evidence, term.relative_to)
     else:

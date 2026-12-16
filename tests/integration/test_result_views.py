@@ -5,7 +5,8 @@ import pytest
 
 from nori_ai_broker.registration import RegistrationRevision
 
-from conftest import CONFIG_ROOT, TC_TOOLS, classification, explicit, need
+from classification_support import verdict
+from conftest import CONFIG_ROOT, TC_TOOLS
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, runtime, submit, typed_host
@@ -16,24 +17,16 @@ pytestmark = pytest.mark.postgres
 def test_writing_once_and_no_writing_without_verified_input(launch, registration_files, signers, receiver, egress, database):
     signer = signers[0]
     rights = ["EQP_READ"]
-    choice = 0
-
     def respond(data):
         prompt = json.loads(data["messages"][1]["content"])
         question = prompt["question"]
         if question == "두 답 중 첫 번째를 목록으로":
-            history = prompt["history"]
-            assert [turn["question"] for turn in history] == ["ETC_001 연결 상태", "ETC_001 등록 포트"]
-            assert "연결 끊김" in history[0]["answer"] and "59104" in history[1]["answer"]
-            refs = [ref for turn in history for ref in turn["references"] if ref["tag"] == "answer"]
-            assert len(refs) == 2 and all(set(ref) == {"kind", "tag", "id"} for ref in refs)
+            assert "history" not in prompt
             assert "192.0.2.41" not in json.dumps(prompt)
-            return classification(presentation={"kind": "LIST", "answerRef": refs[choice]["id"] if choice is not None else None})
+            return verdict(data)
         if question == "ETC_001 등록 포트":
-            return classification(need(question, "registration", ["port"], target=explicit(question, "ETC_001")))
-        target = next((item for item in ("ETC_001", "ETC_002", "ETC_003") if item in question), None)
-        return classification(need(question, "connection", ["connectionState"],
-            target=explicit(question, target) if target else None, missing=[] if target else ["target"]))
+            return verdict(data, registration=("port",))
+        return verdict(data, connection=("connectionState",))
 
     receiver.structured = respond
     with run_host() as host:
@@ -76,11 +69,6 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
             assert result["status"] == "SUCCESS" and "연결 끊김" in answer["text"] and len(answer["sentences"]) == 1
             _, second, _ = finish("ETC_001 등록 포트", original["conversationId"])
             assert second["status"] == "SUCCESS" and "59104" in second["payload"]["answer"]["text"]
-            for choice in (1, None):
-                _, invalid, calls = finish("두 답 중 첫 번째를 목록으로", original["conversationId"])
-                assert invalid["errorCode"] == "CONTRACT_INVALID"
-                assert [call["role"] for call in calls] == ["classification"] and len(host.calls) == 2
-            choice = 0
             changed, listed, calls = finish("두 답 중 첫 번째를 목록으로", original["conversationId"])
             assert [call["role"] for call in calls] == ["classification"] and len(host.calls) == 2
             relisted = listed["payload"]["answer"]
@@ -97,23 +85,16 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
                 assert output["status"] == expected and output["payload"]["answer"]["citations"] == []
 
 
-def test_resume_ordinals_use_transmitted_order_after_jsonb_round_trip(launch, registration_files, signers, receiver, egress, database):
+def test_resume_ordinals_use_saved_turn_positions_after_jsonb_round_trip(launch, registration_files, signers, receiver, egress, database):
     signer = signers[0]
     rights = ["EQP_READ"]
     first, second = "설비 연결 상태", "장비 연결 상태"
-    followup = "첫 번째 요구의 ETC_001 연결 상태"
+    # TC-0696처럼 순번과 이어받기 의사를 함께 표현합니다.
+    followup = "ETC_001의 연결 상태를 첫 번째만 이어서 확인해 주세요"
     expected_ids = []
-    choice = 0
-
     def respond(data):
-        sent = json.loads(data["messages"][1]["content"])
-        question = sent["question"]
-        if question in (first, second):
-            return classification(need(question, "connection", ["connectionState"], missing=["target"]))
-        refs = [ref["id"] for turn in sent["history"] for ref in turn["references"] if ref["tag"] == "resume"]
-        assert refs == expected_ids
-        return classification(need(question, "connection", ["connectionState"], target=explicit(question, "ETC_001"),
-                                   resume=refs[choice] if choice is not None else None))
+        assert "history" not in json.loads(data["messages"][1]["content"])
+        return verdict(data, connection=("connectionState",))
 
     receiver.structured = respond
     with run_host() as host:
@@ -138,10 +119,6 @@ def test_resume_ordinals_use_transmitted_order_after_jsonb_round_trip(launch, re
                 row = database.admin.execute("SELECT result FROM broker.job_stage WHERE job_id=%s AND stage='workflow.gather'",
                                              (job["jobId"],)).fetchone()
                 expected_ids.append(row["result"]["requirements"][0]["id"])
-            for choice in (1, None):
-                _, rejected = finish(followup, conversation)
-                assert rejected["errorCode"] == "CONTRACT_INVALID" and not host.calls
-            choice = 0
             accepted, lawful = finish(followup, conversation)
             assert lawful["status"] == "SUCCESS" and len(host.calls) == 1
             params = (accepted["jobId"],)
@@ -157,8 +134,7 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
     period = "2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지"
     question = f"ETC_001 {period} 통신 장애 원인을 알려 주세요"
     rights = ["COMM_LOG_READ", "EQP_READ"]
-    receiver.structured = lambda _: classification(need(question, "investigate", ["observations"], action="INVESTIGATE",
-                                                          target=explicit(question, "ETC_001"), period=period))
+    receiver.structured = lambda payload: verdict(payload, investigate=("observations",))
     rows = [result_item("comm:1", {"messageName": "S1F1", "incidentId": "I_A", "eqpId": "ETC_001",
                                            "observationId": "OBS_1", "occurredAt": "2026-12-01T09:01:00Z"}),
             result_item("comm:2", {"messageName": "S1F2", "incidentId": "I_A", "eqpId": "ETC_001",
@@ -209,8 +185,7 @@ def test_writing_failure_is_separate_from_normal_no_data(launch, registration_fi
     signer = signers[0]
     question = "ETC_001 연결 상태"
     rights = ["EQP_READ"]
-    receiver.structured = lambda _: classification(need(question, "connection", ["connectionState"],
-                                                          target=explicit(question, "ETC_001")))
+    receiver.structured = lambda payload: verdict(payload, connection=("connectionState",))
     with run_host() as host:
         def facts(arguments):
             if failure == "length":

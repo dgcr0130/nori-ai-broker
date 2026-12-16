@@ -10,7 +10,8 @@ from uuid import uuid4
 
 import pytest
 
-from conftest import HEADER_TOOLS, TC_TOOLS, Signer, classification, need, reset_test_database
+from classification_support import verdict
+from conftest import HEADER_TOOLS, TC_TOOLS, Signer, reset_test_database
 from nori_ai_broker.authorization import Scope
 from nori_ai_broker.jobs import CommitResult, Outcome
 from nori_ai_broker.registration import RegistrationRevision
@@ -54,7 +55,7 @@ def seed_answer(api, signer):
 @pytest.fixture
 def isolation(launch, registration_files, signers, receiver, database, egress, tmp_path, two_system_registration):
     a, b = signers
-    receiver.structured = lambda _: classification(need(QUESTION, "GENERAL_HELP", [], action="HELP"))
+    receiver.structured = lambda payload: verdict(payload, GENERAL_HELP=())
     path, raw = registration_files
     original_raw = deepcopy(raw)
 

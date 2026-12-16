@@ -15,7 +15,8 @@ from nori_ai_broker.scheduler import current_time, enqueue_system_call, queue_st
 from nori_ai_broker.worker import claim_job, claim_system_call, resume_job
 from nori_ai_broker.workflow import build_graph, next_step
 
-from conftest import Signer, classification, explicit, need
+from classification_support import verdict
+from conftest import Signer
 from test_admission_sse import blocked_requests
 from test_job_capacity import execution, slot, submit
 from test_model_egress_fencing import call_record, egress_request, reconcile
@@ -366,10 +367,10 @@ def test_f4_after_classification_preserves_stage_results(
     a, _ = signers
     work, doc = "ETC_001 연결 상태를 알려 주세요", "설비 사용법을 알려 주세요"
     question = f"{work}; {doc}" if role == "query_embedding" else work
-    needs = [need(question, "connection", ["connectionState"], text=work, target=explicit(question, "ETC_001"))]
+    requested = {"connection": ("connectionState",)}
     if role == "query_embedding":
-        needs.append(need(question, "howTo", ["guidance"], text=doc, action="HOW_TO"))
-    receiver.structured = lambda _: classification(*needs)
+        requested["howTo"] = ("guidance",)
+    receiver.structured = lambda payload: verdict(payload, **requested)
     rights = DOC_READ + ["EQP_READ"]
     db = database.admin
     with run_host() as host:

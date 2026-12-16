@@ -17,6 +17,7 @@ from nori_ai_broker.scheduler import enqueue_system_call, queue_stage, record_lo
 from nori_ai_broker.worker import claim_job, claim_system_call, resume_job
 from nori_ai_broker.workflow import build_graph, next_step
 
+from classification_support import verdict
 pytestmark = pytest.mark.postgres
 
 
@@ -130,7 +131,6 @@ def incompatible_live_references(db):
 def test_rollback_runtime_leaves_no_unsupported_live_references(
     launch, receiver, registration_files, signers, egress, database, tmp_path,
 ):
-    from conftest import classification, need
     from nori_ai_broker.db import open_pool
     from nori_ai_broker.knowledge.index import stage_reindex
     from rag_support import KEY, approved_runtime, markdown, process_ingest, registration_for, stage_file
@@ -241,7 +241,7 @@ def test_rollback_runtime_leaves_no_unsupported_live_references(
             """).fetchone()
             assert wp_b_validation({active["revision"]: active["config"]}, tmp_path) == {default["revision"]: []}
             question = "안녕하세요"
-            receiver.structured = lambda _: classification(need(question, "GENERAL_HELP", [], action="HELP"))
+            receiver.structured = lambda payload: verdict(payload, GENERAL_HELP=())
             accepted = submit_query(api, a, {"query": question}, [])["jobId"]
             assert str(api.run(run_job(store, egress))["id"]) == accepted
             assert db.execute("SELECT status FROM broker.job WHERE id = %s", (accepted,)).fetchone() == {

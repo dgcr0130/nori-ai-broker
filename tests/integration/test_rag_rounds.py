@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 
-from conftest import classification, need
+from classification_support import verdict
 from rag_support import DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_workflow import activate_workflow, submit
@@ -23,10 +23,8 @@ def test_real_worker_searches_at_most_two_rounds_and_distinguishes_unavailable(
     def respond(payload):
         question = json.loads(payload["messages"][1]["content"])["question"]
         if question == general:
-            return classification(need(question, "GENERAL_HELP", [], action="HELP"))
-        if question == "; ".join(mixed):
-            return classification(*(need(question, "howTo", ["guidance"], text=part, action="HOW_TO") for part in mixed))
-        return classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
+            return verdict(payload, GENERAL_HELP=())
+        return verdict(payload, howTo=('guidance',))
 
     receiver.structured = respond
     with run_host() as host:
@@ -93,12 +91,8 @@ def test_document_work_document_chain_uses_two_rounds_and_registered_bindings(
     work = "그 설비 연결 상태 문서 기준 이후"
     b = "운영 문서 설명 연결 확인 이후"
     question = f"{a}; {work}; {b}"
-    target_binding = {"kind": "DEPENDENCY", "span": None,
-                      "ref": {"producerNeed": 0, "output": "targetId", "selector": "ONLY", "offsetSpan": None}}
-    receiver.structured = lambda _data: classification(
-        need(question, "documentA", ["targetId"], text=a, action="HOW_TO"),
-        need(question, "connection", ["connectionState"], text=work, target=target_binding, dependencies=[0]),
-        need(question, "documentB", ["guidance"], text=b, action="HOW_TO", dependencies=[1]),
+    receiver.structured = lambda payload: verdict(
+        payload, documentA=("targetId",), connection=("connectionState",), documentB=("guidance",),
     )
 
     with run_host() as host:
@@ -172,7 +166,6 @@ def test_registered_optional_documents_follow_confirmed_observations(
     database, launch, registration_files, signers, receiver, egress, tmp_path,
     mode, status, document_status, query_calls,
 ):
-    from conftest import explicit
     from test_workflow import EMPTY_META, result_item, typed_host
 
     signer = signers[0]
@@ -181,14 +174,11 @@ def test_registered_optional_documents_follow_confirmed_observations(
     ordinary = f"{equipment} 연결 상태를 알려 주세요"
     investigation = f"{equipment} {period} 통신 장애 원인을 알려 주세요"
     question = ordinary if mode == "ordinary" else investigation
-    target = explicit(question, equipment)
 
     def respond(payload):
-        actual = json.loads(payload["messages"][1]["content"])["question"]
         if mode == "ordinary":
-            return classification(need(actual, "connection", ["connectionState"], target=target))
-        return classification(need(actual, "investigate", ["observations"], action="INVESTIGATE",
-                                   target=target, period=period))
+            return verdict(payload, connection=('connectionState',))
+        return verdict(payload, investigate=('observations',))
 
     receiver.structured = respond
     with run_host() as host:
@@ -276,7 +266,7 @@ def test_tc_document_requests_only_use_the_registered_area_and_admin_requires_bo
     def respond(payload):
         question = json.loads(payload["messages"][1]["content"])["question"]
         intent = "howTo" if question == user_question else "adminHowTo"
-        return classification(need(question, intent, ["guidance"], action="HOW_TO"))
+        return verdict(payload, **{intent: ('guidance',)})
 
     receiver.structured = respond
     with run_host() as host:
@@ -359,7 +349,7 @@ def test_model_send_approval_covers_profile_timeout_beyond_host_decision_wait(
 
     signer = signers[0]
     question = "설비 사용법과 작동 방법을 알려 주세요"
-    receiver.structured = lambda _: classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
+    receiver.structured = lambda payload: verdict(payload, howTo=('guidance',))
     with run_host() as host:
         registration = registration_for(registration_files, signer, host)
         with launch(revision=registration, phase_one_admission=False) as api:

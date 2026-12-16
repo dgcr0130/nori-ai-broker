@@ -69,7 +69,7 @@ def _draft(text: TextAnalysis, intent: str, *anchors: str, id_: str = "S1") -> D
 
 
 def _context(*refs: ContextRef) -> ApprovedContext:
-    return ApprovedContext(refs, "Asia/Seoul", datetime(2026, 12, 16, tzinfo=UTC))
+    return ApprovedContext(refs, ZoneInfo("Asia/Seoul"), datetime(2026, 12, 16, tzinfo=UTC))
 
 
 def _ref(id_: str, tag: RefTag, *, kind: RefKind = RefKind.HISTORY, target: str | None = None,
@@ -707,7 +707,7 @@ def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tupl
     needs = _read_needs(expected)
     drafts = tuple(_original_draft(text, f"S{number}", intent, clause, anchors)
                    for number, ((intent, _, _), (clause, anchors)) in enumerate(zip(needs, scopes, strict=True), 1))
-    context = ApprovedContext((), _SEOUL.key, _REFERENCE)
+    context = ApprovedContext((), _SEOUL, _REFERENCE)
     for draft, (_, target, outputs) in zip(drafts, needs, strict=True):
         target_slot = resolve_target(draft, drafts, text, context, registration, {}).slot
         assert (target_slot.status, target_slot.source, target_slot.value) == (
@@ -760,8 +760,8 @@ def test_original_approved_request_target() -> None:
                      period=(datetime(2026, 12, 14, 1, tzinfo=UTC), datetime(2026, 12, 14, 2, tzinfo=UTC)))
     port = _original_draft(text, "S2", needs[1][0], "c1", ("STAMP-POLAR의 등록 포트",))
     drafts = (*operands, port)
-    for context, first_status in ((ApprovedContext((target, period), _SEOUL.key, _REFERENCE), SlotStatus.FIXED),
-                                  (ApprovedContext((period,), _SEOUL.key, _REFERENCE), SlotStatus.UNRESOLVED)):
+    for context, first_status in ((ApprovedContext((target, period), _SEOUL, _REFERENCE), SlotStatus.FIXED),
+                                  (ApprovedContext((period,), _SEOUL, _REFERENCE), SlotStatus.UNRESOLVED)):
         first = resolve_target(operands[0], drafts, text, context, registration, {}).slot
         assert (first.status, first.value, first.ref) == (
             first_status, target.target if first_status == SlotStatus.FIXED else None,
@@ -791,7 +791,7 @@ def test_original_produced_target_is_invalid(case_id: str, scopes: tuple[tuple[s
     needs = _read_needs(expected)
     drafts = tuple(_original_draft(text, f"S{number}", intent, clause, anchors)
                    for number, ((intent, _, _), (clause, anchors)) in enumerate(zip(needs, scopes, strict=True), 1))
-    context = ApprovedContext((), _SEOUL.key, _REFERENCE)
+    context = ApprovedContext((), _SEOUL, _REFERENCE)
     for draft, (_, target, outputs) in zip(drafts, needs, strict=True):
         resolved = resolve_target(draft, drafts, text, context, registration, {})
         if target == "DEPENDENCY":
@@ -825,7 +825,7 @@ def test_original_resume(case_id: str, clause: str, anchors: tuple[str, ...], st
     else:
         refs = (_ref("n1", RefTag.RESUME, intent="connection", missing=("target",), order=2),
                 replace(_ref("n2", RefTag.RESUME, intent="registration", missing=("target",)), outputs=("port",)))
-    context = ApprovedContext(refs, _SEOUL.key, _REFERENCE)
+    context = ApprovedContext(refs, _SEOUL, _REFERENCE)
     result = resolve_resume(draft, text, context, {}, registration=registration)
     assert (result.slot.status, result.slot.ref, result.slot.value) == (status, retained, retained)
     assert not result.points
@@ -850,7 +850,7 @@ def test_original_pure_presentation(case_id: str) -> None:
     assert expected["needs"] == "-"
     older = _ref("a1", RefTag.ANSWER, order=2, answer_intents=("howTo",))
     newer = _ref("a2", RefTag.ANSWER, order=1, answer_intents=("registration",))
-    context = ApprovedContext((newer, older), _SEOUL.key, _REFERENCE)
+    context = ApprovedContext((newer, older), _SEOUL, _REFERENCE)
     if case_id == "TC-0646":
         intent_ids = {item.id for item in text.of_type(MentionType.INTENT)}
         assert intent_ids and intent_ids <= {id_ for record in text.non_requests

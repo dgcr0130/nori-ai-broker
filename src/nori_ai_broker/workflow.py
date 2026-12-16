@@ -5,7 +5,6 @@ from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
 
 from .answers import WRITING_STAGE, compose_answer, writing_input
-from .classification import ContractError
 from .execution import (
     CLASSIFICATION, GATHER, PLAN, PREPARATION, _current, _save, _stage, authorize_classification,
     _stored_scopes, authorize_model_input, finish_workflow, gather_requirements, plan_requirements, prepare_classification,
@@ -15,6 +14,7 @@ from .authorization import permission_error
 from .jobs import JobStore, Outcome, access_failure, unavailable_outcome
 from .knowledge.workflow import QUERY_PREFIX, authorize_query
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
+from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import current_time, latest_calls, owned_job, reserve_stages, yield_job
 
@@ -205,6 +205,8 @@ def build_graph(store: JobStore, egress: EgressClient):
                 try:
                     if not await prepare_classification(store, job, registration):
                         return {"approval": None, "next_node": END}
+                except ContractError:
+                    return await fail(job, PREPARATION, "CONTRACT_INVALID")
                 except ValueError as error:
                     if str(error) != "INPUT_BUDGET_EXCEEDED":
                         raise

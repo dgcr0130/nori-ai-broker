@@ -10,7 +10,7 @@ from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..model_contract import fingerprint
-from ..planning import _canonical_time
+from ..references import _canonical_time
 from ..registration import IntentRule, WorkflowRegistration
 from ..wire import EPOCH
 from .types import (

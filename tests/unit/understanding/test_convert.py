@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, UUID, uuid5
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import workflow
@@ -345,7 +346,7 @@ def test_special_intent_uses_head_error(kind: NeedKind, error: str | None) -> No
 def test_unanswered_tc_0001_keeps_graph_evidence_out_of_work_inputs() -> None:
     # TC-0001
     question = "설비 EQP-C101은 마지막 관측에서 연결된 상태였나요?"
-    context = ApprovedContext((), "Asia/Seoul", datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
+    context = ApprovedContext((), ZoneInfo("Asia/Seoul"), datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
     analysis = analyze(question, TC, context, frozenset(DecisionType))
     graph = decide(analysis, None, TC)
     node, = graph.needs
@@ -378,7 +379,7 @@ def test_resumed_questions_use_original_target_and_confirmed_period(
         ref_id: {"kind": "HISTORY", "tag": "resume", "id": ref_id, "intent": intent,
                  "outputs": [output], "missing": list(missing), "target": saved_target, "period": None},
     }
-    context = ApprovedContext((ref,), "Asia/Seoul", datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
+    context = ApprovedContext((ref,), ZoneInfo("Asia/Seoul"), datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
     analysis = analyze(question, TC, context, frozenset(DecisionType))
     candidate, = analysis.candidates
     assert candidate.draft.intent == intent

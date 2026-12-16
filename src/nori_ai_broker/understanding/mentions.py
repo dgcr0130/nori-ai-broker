@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from ..registration import OutputRule, WorkflowRegistration
@@ -763,7 +763,7 @@ def _bind_mentions(question: str, hits: list[_Hit], clauses: tuple[Clause, ...],
     return tuple(bound)
 
 
-def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneInfo,
+def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneInfo | timezone,
                  reference: datetime) -> TextAnalysis:
     """마스킹한 현재 질문에서 절, 모든 유형의 언급, 문법상 확실한 비요청 기록을 결정적으로 만듭니다."""
     quoted, commands = _quoted(question)

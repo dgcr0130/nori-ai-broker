@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 
-from conftest import classification, explicit, need
+from classification_support import verdict
 from rag_support import DOC_READ, approved_runtime, registration_for
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
@@ -19,10 +19,10 @@ def test_required_tool_and_general_help_keep_wire_options(launch, registration_f
     def respond(payload):
         question = json.loads(payload["messages"][1]["content"])["question"]
         if question == "안녕하세요":
-            return classification(need(question, "GENERAL_HELP", [], action="HELP"))
+            return verdict(payload, GENERAL_HELP=())
         if question == "설비 작동 사용법":
-            return classification(need(question, "howTo", ["guidance"], action="HOW_TO"))
-        return classification(need(question, "connection", ["connectionState"], target=explicit(question, "ETC_001")))
+            return verdict(payload, howTo=('guidance',))
+        return verdict(payload, connection=('connectionState',))
 
     receiver.structured = respond
     with run_host() as host:

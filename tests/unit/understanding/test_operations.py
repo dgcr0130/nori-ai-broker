@@ -25,7 +25,7 @@ from nori_ai_broker.understanding.types import (
 TC = workflow("tc")
 START = datetime(2026, 11, 20, 5, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
-CONTEXT = ApprovedContext((), "Asia/Seoul", START)
+CONTEXT = ApprovedContext((), ZoneInfo("Asia/Seoul"), START)
 COMM = "communications"
 
 
@@ -647,7 +647,7 @@ _SEALED = (_REPOSITORY.parent / "_ai-broker-handoff/20261211/acceptance/tc-stage
            / "sealed-pairs-20261215/questions.tsv")
 _ZONE = ZoneInfo("Asia/Seoul")
 _REFERENCE = datetime(2026, 12, 14, 3, tzinfo=timezone.utc)
-_CORPUS_CONTEXT = ApprovedContext((), _ZONE.key, _REFERENCE)
+_CORPUS_CONTEXT = ApprovedContext((), _ZONE, _REFERENCE)
 
 
 def test_header_sum_resolves_a_registered_output_reference() -> None:

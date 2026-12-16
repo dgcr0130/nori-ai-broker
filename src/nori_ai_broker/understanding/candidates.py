@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from ..registration import WorkflowRegistration
 from .mentions import analyze_text
@@ -579,7 +578,7 @@ def _registration_facts(draft: Draft, text: TextAnalysis, registration: Workflow
 def analyze(question: str, registration: WorkflowRegistration, context: ApprovedContext,
             admitted: frozenset[DecisionType]) -> Analysis:
     """승인되지 않은 판단 종류는 묻지 않고 local_clarify에 넣습니다(5.4, 6.11)."""
-    text = analyze_text(question, registration, ZoneInfo(context.zone), context.reference_time)
+    text = analyze_text(question, registration, context.zone, context.reference_time)
     if question and not text.clauses:
         text = replace(text, clauses=(Clause("c1", Span(0, len(question)), ClauseMood.BACKGROUND),))
     text, resumes = _resume_drafts(text, context, registration)

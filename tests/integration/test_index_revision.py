@@ -8,6 +8,7 @@ from nori_ai_broker.knowledge.documents import DocumentError
 from nori_ai_broker.knowledge.index import stage_document, stage_reindex
 
 from rag_support import BUCKET, KEY, approved_runtime, markdown, process_ingest, registration_for, stage_file, stage_object
+from classification_support import verdict
 from test_host_protocol1 import run_host
 from test_workflow import activate_workflow
 
@@ -82,7 +83,6 @@ def test_approved_batches_keep_shared_turns_and_recover_an_unconsumed_reservatio
 ):
     from time import monotonic
 
-    from conftest import classification, need
     from nori_ai_broker.knowledge.index import ingest_batch
     from nori_ai_broker.worker import claim_system_call
     from rag_support import DOC_READ, process_job
@@ -91,7 +91,7 @@ def test_approved_batches_keep_shared_turns_and_recover_an_unconsumed_reservatio
 
     signer = signers[0]
     query = "안녕하세요"
-    receiver.structured = lambda _data: classification(need(query, "GENERAL_HELP", [], action="HELP"))
+    receiver.structured = lambda payload: verdict(payload, GENERAL_HELP=())
     with run_host() as host:
         registration = registration_for(registration_files, signer, host)
         with launch(revision=registration, phase_one_admission=False) as api:

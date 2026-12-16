@@ -5,17 +5,16 @@ from math import isfinite
 from uuid import UUID
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, convert_to_openai_messages
 from langchain_core.output_parsers import BaseOutputParser
 from langchain_core.outputs import ChatGeneration
 from langchain_core.runnables import Runnable, RunnableConfig
 
-from .classification import (
-    VERSIONED_SCHEMAS, classification_limits_valid, classification_policy, classification_request, classification_schema,
-)
 from .json_codec import canonical_json, read_json
-from .model_contract import TEXT_LIMIT, ModelInputError, ModelProfile, ModelResponseError, StructuredResponseError
+from .model_contract import TEXT_LIMIT, ModelInputError, ModelProfile, ModelResponseError, StructuredResponseError, _local_schema
+from .understanding.model_io import POLICY
 
 RESPONSE_ERROR = "등록된 모델 응답 계약을 충족하지 않습니다"
 RESPONSE_EXCEPTIONS = (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError, RecursionError)
@@ -34,6 +33,7 @@ class ApprovedModelCall:
 class StrictChatOutputParser(BaseOutputParser[dict]):
     response_schema: dict
     classification: bool
+    writing: bool = False
 
     def parse(self, text: str) -> dict:
         # 완결된 원문만 분석해 LangChain의 부분 JSON 복구나 마크다운 추출을 방지합니다.
@@ -41,31 +41,28 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
             parsed = read_json(text.encode("utf-8"))
             canonical_json(parsed)
         except (TypeError, ValueError, RecursionError):
-            if self.classification:
+            if self.classification or self.writing:
                 raise StructuredResponseError() from None
             raise ModelResponseError(RESPONSE_ERROR) from None
         valid = Draft202012Validator(self.response_schema).is_valid(parsed)
-        if self.classification:
-            from .wire import is_requirement_id, mask_text
+        if self.writing:
+            from .wire import mask_text
 
-            # 모델이 스키마 밖에서 만든 문자열을 그대로 보관하지 않습니다.
-            def masked(value, path=()):
+            def masked(value):
                 if isinstance(value, str):
-                    if (valid and len(path) == 3 and path[0] == "needs" and type(path[1]) is int
-                            and path[2] == "resumeNeedId" and is_requirement_id(value)):
-                        # 현재 Job에 결속된 참조인지 여부는 다음 계획 단계가 확인합니다.
-                        return value
                     return mask_text(value)
                 if isinstance(value, list):
-                    return [masked(item, (*path, index)) for index, item in enumerate(value)]
+                    return [masked(item) for item in value]
                 if isinstance(value, dict):
-                    return {mask_text(key): masked(item, (*path, key)) for key, item in value.items()}
+                    return {mask_text(key): masked(item) for key, item in value.items()}
                 return value
 
             safe = masked(parsed)
             if not valid or safe != parsed:
                 raise StructuredResponseError(safe)
         elif not valid:
+            if self.classification:
+                raise StructuredResponseError(diagnostic={"reason": "OUTPUT_SCHEMA"})
             raise ModelResponseError(RESPONSE_ERROR)
         return {"structured": parsed}
 
@@ -101,19 +98,21 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         if classification and profile.role != "classification":
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
-        if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - {
-            "text", "evidence", *({"classification", "limits"} if classification else set()),
-            *({"writing"} if writing else set()),
-        }:
+        allowed = {"text", "classification", "schema"} if classification else {"text", "evidence"}
+        if writing:
+            allowed.add("writing")
+        if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - allowed:
             raise ModelInputError("모델 입력을 확인해 주세요")
-        document = classification_request(text) if classification else None
-        limits = data.get("limits")
-        version = document.get("classificationSchemaVersion") if document is not None else None
-        if "limits" in data and (version not in VERSIONED_SCHEMAS or not classification_limits_valid(limits, document)):
-            raise ModelInputError("분류 제한을 확인해 주세요")
-        if document is not None:
-            prompt += f"\n\n{classification_policy(version)}"
-            schema = classification_schema(document, limits)
+        if classification:
+            prompt += f"\n\n{POLICY}"
+            schema = data.get("schema")
+            if not isinstance(schema, dict):
+                raise ModelInputError("분류 결과 스키마가 필요합니다")
+            try:
+                _local_schema(schema)
+                Draft202012Validator.check_schema(schema)
+            except (ValueError, SchemaError) as error:
+                raise ModelInputError("분류 결과 스키마를 확인해 주세요") from error
         elif writing:
             schema = writing_schema(_writing_facts(text))
         else:
@@ -138,7 +137,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             body["thinking_token_budget"] = profile.reasoning_tokens
         # 분류 v2와 작성은 같은 입력에 같은 선택을 내도록 탐욕 생성합니다. 작성은 보낸 사실을 모두 인용해야 완전한
         # 답이므로 표본 추출로 사실을 빠뜨리면 같은 질문이 실행마다 부분 답이 됩니다.
-        if writing or version in VERSIONED_SCHEMAS:
+        if writing or classification:
             body["temperature"] = 0
         return "/chat/completions", body, bound
 
@@ -186,9 +185,11 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
                 raise StructuredResponseError(diagnostic=diagnostic) from None
             raise ModelResponseError(RESPONSE_ERROR) from None
         message = AIMessage(content=content, id=str(call_id) if call_id is not None else None)
+        if classification and response_schema is None:
+            raise StructuredResponseError(diagnostic={"reason": "OUTPUT_SCHEMA"})
         parser = StrictChatOutputParser(
             response_schema=response_schema if response_schema is not None else profile._schema(classification, writing),
-            classification=bool(classification or writing),
+            classification=classification, writing=writing,
         )
         try:
             return parser.parse_result([ChatGeneration(message=message)])

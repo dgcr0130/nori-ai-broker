@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import StrEnum
+from zoneinfo import ZoneInfo
 
 type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
 
@@ -346,7 +347,7 @@ class ContextRef:
 @dataclass(frozen=True)
 class ApprovedContext:
     refs: tuple[ContextRef, ...]
-    zone: str                 # 등록 시간대(예: Asia/Seoul)
+    zone: ZoneInfo | timezone  # 요청에서 승인된 시간대 또는 등록 시간대
     reference_time: datetime  # Job 접수 시각(UTC)
 
 
