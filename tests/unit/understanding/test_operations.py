@@ -901,3 +901,133 @@ def test_overflow_from_question_corpus() -> None:
         for draft, (_, _, output) in zip(drafts, items, strict=True)
     )
     assert apply_overflow(merge_needs(needs, text), TC.max_needs) == ((), drafts[-1].span), record
+
+
+# NP08B, TC-0229, TC-0230, TC-0242의 격조사와 빼기 서술형입니다.
+@pytest.mark.parametrize(("phrase", "expected"), (
+    ("오늘 통신 건수에서 어제 통신 건수를 뺀 차이를 알려줘", (_local_window(12, 13), _local_window(12, 14))),
+    ("어제 통신 건수를 오늘 통신 건수에서 빼면 몇 건인가요?", (_local_window(12, 13), _local_window(12, 14))),
+    ("오늘과 어제의 통신 건수 차이를 알려줘", None),
+))
+def test_subtraction_uses_object_and_source_particles(
+    phrase: str, expected: tuple[tuple[datetime, datetime], tuple[datetime, datetime]] | None,
+) -> None:
+    header = workflow("header")
+    text = analyze_text(f"DEVICE-A의 {phrase}", header, _ZONE, _REFERENCE)
+    (operation,) = build_operations(text, header)
+    result = resolve_operation(operation, (), text, _CORPUS_CONTEXT, header)
+    if expected is None:
+        assert result.status == SlotStatus.HELD
+        assert tuple(item.role for item in result.operands) == (None, None)
+    else:
+        assert tuple(item.role for item in result.operands) == (OperandRole.BASELINE, OperandRole.COMPARAND)
+        assert tuple(_absolute_window(item.period) for item in result.operands) == expected
+
+
+# TC-0012, TC-0014 및 TC-0228의 비교 근거를 다른 문장으로 확인합니다.
+@pytest.mark.parametrize(("question", "targets", "output"), (
+    ("EQP-A11과 EQP-A12의 마지막 관측 연결 상태를 비교해 주세요", ("EQP-A11", "EQP-A12"), "connectionState"),
+    ("EQP-A11과 EQP-A12 가운데 연결 끊김으로 관측된 곳이 있나요?", ("EQP-A11", "EQP-A12"), "connectionState"),
+    ("EQP-A11과 EQP-A12의 연결 상태와 통신 건수를 알려 주세요", (), None),
+))
+def test_compared_values_require_registered_evidence(
+    question: str, targets: tuple[str, ...], output: str | None,
+) -> None:
+    text = analyze_text(question, TC, _ZONE, _REFERENCE)
+    operations = build_operations(text, TC)
+    if output is None:
+        assert not operations
+        return
+    (operation,) = operations
+    resolved = resolve_operation(operation, (), text, _CORPUS_CONTEXT, TC)
+    assert tuple(operand.target.value for operand in resolved.operands) == targets
+    assert tuple(operand.output.value for operand in resolved.operands) == (output,) * len(targets)
+
+
+def test_indirect_larger_question_and_comparison_share_one_operation() -> None:
+    # TC-0228의 간접 의문 뒤에 비교 요청이 이어집니다.
+    header = workflow("header")
+    question = "어제 DEVICE-A와 DEVICE-B의 통신 건수를 보여 주고 어느 쪽이 더 많았는지 비교해 주세요"
+    text = analyze_text(question, header, _ZONE, _REFERENCE)
+    (operation,) = build_operations(text, header)
+    assert operation.kind == OperationKind.COMPARE
+    resolved = resolve_operation(operation, (), text, _CORPUS_CONTEXT, header)
+    assert tuple(operand.target.value for operand in resolved.operands) == ("DEVICE-A", "DEVICE-B")
+
+
+def test_compare_keeps_registered_collection_output() -> None:
+    # TC-0238, TC-0239의 비교는 한 산출물의 복수 값을 나란히 보여 줍니다.
+    header = workflow("header")
+    text = analyze_text("어제 DEVICE-A와 DEVICE-B의 통신 내역을 비교해 주세요", header, _ZONE, _REFERENCE)
+    (operation,) = build_operations(text, header)
+    results = resolve_operation(operation, (), text, _CORPUS_CONTEXT, header)
+    assert tuple(operand.output.value for operand in results.operands) == ("communications", "communications")
+
+
+def test_compare_does_not_select_the_collection_containing_the_requested_value() -> None:
+    # TC-0243의 원본 집합과 비교할 시각 산출물을 분리합니다.
+    header = workflow("header")
+    text = analyze_text("어제 DEVICE-A와 DEVICE-B의 통신 로그에서 최초 발생 시각을 비교해 주세요",
+                        header, _ZONE, _REFERENCE)
+    (operation,) = build_operations(text, header)
+    result = resolve_operation(operation, (), text, _CORPUS_CONTEXT, header)
+    assert tuple(operand.output.value for operand in result.operands) == ("occurredAt", "occurredAt")
+
+
+def test_comparison_does_not_consume_an_output_suffix_as_a_third_target() -> None:
+    # TC-0239에서 산출물 구절의 끝에 붙은 조사는 독립 대상의 근거가 아닙니다.
+    case = Case("DEVICE-A와 DEVICE-B의 어제 항목 이름을 비교해 주세요")
+    targets = (case.target("DEVICE-A"), case.target("DEVICE-B"))
+    case.period("어제")
+    case.output("항목 이름", "communications")
+    case.target("이름을")
+    case.operation("비교", OperationKind.COMPARE)
+    (operation,) = build_operations(case.text, TC)
+    assert operation.operand_targets == targets
+
+
+# TC-0819, TC-0827의 후속 분배에 필요한 개수 일치입니다.
+@pytest.mark.parametrize(("reference", "prior_count", "expected"), (
+    ("두 장비", 2, ("DEVICE-A", "DEVICE-B")),
+    ("두 설비", 2, ("DEVICE-A", "DEVICE-B")),
+    ("두 설비", 3, ()),
+))
+def test_distribution_resolves_exact_counted_reference(
+    reference: str, prior_count: int, expected: tuple[str, ...],
+) -> None:
+    case = Case(f"DEVICE-A와 DEVICE-B{'와 DEVICE-C' if prior_count == 3 else ''}의 결과를 조회해 줘. "
+                f"{reference}의 건수를 각각 알려 줘",
+                f"DEVICE-A와 DEVICE-B{'와 DEVICE-C' if prior_count == 3 else ''}의 결과를 조회해 줘",
+                f"{reference}의 건수를 각각 알려 줘")
+    targets = tuple(case.mention(name, MentionType.TARGET, TargetTerm(TargetKind.EXPLICIT, "resource", name, None))
+                    for name in ("DEVICE-A", "DEVICE-B", "DEVICE-C")[:prior_count])
+    output = case.output("건수")
+    each = case.mention("각각", MentionType.DISTRIBUTIVE, DistributiveTerm(DistributiveKind.EACH))
+    draft = case.draft(COMM, (output, each), 1)
+    result = distribute((draft,), build_operations(case.text, workflow("header")), case.text, {})
+    if expected:
+        assert tuple(part.anchors[-1] for part in result.slot) == targets
+        assert all(part.clause == draft.clause and draft.span.covers(part.span) for part in result.slot)
+    else:
+        assert result.slot == (draft,)
+
+
+# TC-0792·TC-0794의 오류 슬롯 요구와, 업무 슬롯 없는 확인 및 소비 요구 대조입니다.
+@pytest.mark.parametrize(("slot_error", "independence", "counts"), (
+    ("target", Independence.INDEPENDENT, True),
+    ("period", Independence.INDEPENDENT, True),
+    ("target", Independence.CONSUMER, False),
+    (None, Independence.INDEPENDENT, False),
+))
+def test_overflow_counts_a_grounded_clarification_only_when_independent(
+    slot_error: str | None, independence: Independence, counts: bool,
+) -> None:
+    header = workflow("header")
+    ordinary = tuple(need(f"S{i}", i, COMM, "count", f"DEVICE-{i}") for i in range(4))
+    target = SlotValue(None, Source.EXPLICIT, SlotStatus.INVALID, DecidedBy.SERVER_UNIQUE, ("m1",), None, None)
+    period = SlotValue(None, Source.EXPLICIT, SlotStatus.INVALID, DecidedBy.SERVER_UNIQUE, ("m2",), None, None)
+    clarification = replace(need("S5", 5, NeedKind.CLARIFY, "count"), kind=NeedKind.CLARIFY,
+                            independence=independence, outputs=(), target=target if slot_error == "target" else absent(),
+                            period=PeriodSlots(period if slot_error == "period" else absent(), absent()))
+    all_needs = (*ordinary, clarification)
+    assert apply_overflow(all_needs, header.max_needs) == (((), clarification.span) if counts else (all_needs, None))

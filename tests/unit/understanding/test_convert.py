@@ -279,7 +279,7 @@ def test_missing_target_period_and_outputs_use_head_clarification_fields() -> No
     Operand(OperandRole.VALUE, fixed("CRANE-7"), window(), empty(SlotStatus.INVALID)),
 ])
 def test_invalid_period_and_operand_hold_only_their_requirement(operand: Operand) -> None:
-    # NP13B. v5의 INVALID는 칸 누락 오류와 달리 요구 항목 자체를 보류합니다.
+    # 값이 확정되지 않은 계약 위반은 해당 요구를 보류합니다.
     node = need("n1", "communications", Span(0, 2), "count", target="CRANE-7")
     node = replace(node, period=PeriodSlots(empty(SlotStatus.INVALID), fixed(END)))
     assert item(plan("조회", node))["error"] == "PLAN_INVALID"
@@ -288,6 +288,58 @@ def test_invalid_period_and_operand_hold_only_their_requirement(operand: Operand
     result = plan("합계", replace(node, period=PeriodSlots(empty(), empty()), operation=operation))
     assert result["error"] is None
     assert item(result)["error"] == "PLAN_INVALID"
+
+
+@pytest.mark.parametrize(("system", "question", "intent", "output", "target"), [
+    # TC-0255·TC-0873과 같은 상한 초과에 새 문장을 사용합니다.
+    ("tc", "EQP-R301의 2026-09-01T09:00:00+09:00부터 2026-10-05T09:00:00+09:00까지 통신 건수를 알려 주세요.",
+     "communications", "count", "EQP-R301"),
+    # TC-0290과 같은 상한 초과를 다른 시스템과 새 문장으로 확인합니다.
+    ("header", "2026-08-01T12:10:00+09:00부터 2026-09-01T12:11:00+09:00까지 DEVICE-12의 DLQ 항목을 보여 주세요.",
+     "dlq", "entries", "DEVICE-12"),
+])
+def test_overlong_explicit_period_is_input_clarification(
+    system: str, question: str, intent: str, output: str, target: str,
+) -> None:
+    registration = workflow(system)
+    context = ApprovedContext((), ZoneInfo(registration.timezone), START)
+    analysis = analyze(question, registration, context, frozenset(DecisionType))
+    candidate, = analysis.candidates
+    assert candidate.draft.intent == intent
+    points = tuple(PointVerdict(f"D{index}", (output,)) for index, point in enumerate(analysis.points, 1)
+                   if point.type == DecisionType.OUTPUTS)
+    verdict = Verdict((CandidateVerdict(candidate.draft.id, KEEP),), (), points, ())
+    graph = decide(analysis, verdict, registration)
+    node, = graph.needs
+    assert node.period.start.status == node.period.end.status == SlotStatus.INVALID
+    result = to_plan(graph, analysis.text, registration, {}, {}, {}, JOB, {})
+    planned = item(result)
+    assert result["error"] is None
+    assert planned.get("error") is None
+    assert planned["intent"] == intent
+    assert planned["outputs"] == [output]
+    assert planned["inputs"] == [input_value(target, error="TIME_WINDOW_REQUIRED")]
+
+
+@pytest.mark.parametrize("status", [SlotStatus.INVALID, SlotStatus.HELD])
+def test_invalid_dependency_or_explicit_hold_preserves_independent_read(status: SlotStatus) -> None:
+    # TC-0881·TC-0873의 반대 사례입니다. 기간에 대한 실행 보류와 독립 조회를 확인합니다.
+    question = "앞의 두 시각을 기준으로 항목을 보고 연결 상태도 알려 주세요."
+    producer = need("n1", "communications", Span(0, 8), "occurredAt", target="EQP-R301", period=window())
+    if status == SlotStatus.INVALID:
+        first = replace(bound("n1", Selector.LATEST, 2000), status=status)
+        last = fixed(END)
+    else:
+        first = replace(fixed(START), status=status)
+        last = fixed(START + timedelta(days=40))
+    consumer = need("n2", "dlq", Span(9, 18), "entries", target="EQP-R301", period=PeriodSlots(first, last))
+    independent = need("n3", "connection", Span(19, len(question)), "connectionState", target="EQP-R301")
+    result = plan(question, producer, consumer, independent)
+    assert result["error"] is None
+    assert item(result, 1)["error"] == "PLAN_INVALID"
+    assert item(result, 1)["inputs"] == [input_value("EQP-R301")]
+    assert item(result, 2).get("error") is None
+    assert item(result, 2)["inputs"] == [input_value("EQP-R301")]
 
 
 def test_registered_and_held_condition_use_head_condition_keys() -> None:

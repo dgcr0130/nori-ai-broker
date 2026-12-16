@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..model_contract import fingerprint
@@ -112,8 +112,15 @@ def _edge(slot: SlotValue[datetime], references: References, positions: dict[str
     return _canonical_time((delta.days * 86_400 + delta.seconds, delta.microseconds * 1_000))
 
 
-def _period(slots: PeriodSlots, references: References, positions: dict[str, int]) -> tuple[JsonValue, str | None]:
+def _period(slots: PeriodSlots, references: References, positions: dict[str, int],
+            max_minutes: int) -> tuple[JsonValue, str | None]:
     statuses = {slots.start.status, slots.end.status}
+    if statuses == {SlotStatus.INVALID} and slots.start.source == slots.end.source == Source.EXPLICIT:
+        start_time, end_time = slots.start.value, slots.end.value
+        # 명시 기간의 상한 초과는 실행기의 기간 확인으로 전달합니다.
+        if (start_time is not None and end_time is not None
+                and end_time.astimezone(UTC) - start_time.astimezone(UTC) > timedelta(minutes=max_minutes)):
+            return None, "TIME_WINDOW_REQUIRED"
     if statuses & _HELD or statuses == {SlotStatus.ABSENT}:
         return None, None
     start = _edge(slots.start, references, positions, 0)
@@ -148,13 +155,13 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
         tuple((operand.target, operand.period, operand.output.value, operand.role) for operand in operation.operands)
         if operation else ((need.target, need.period, None, None),)
     )
-    statuses = {need.target.status, need.period.start.status, need.period.end.status, need.resume.status,
+    statuses = {need.target.status, need.resume.status,
                 *(slot.status for slot in need.selectors), *(output.status for output in need.outputs)}
     outputs = [output.name for output in need.outputs if output.status in _RESOLVED]
     missing_outputs = [output.name for output in need.outputs if output.status == SlotStatus.UNRESOLVED]
     unresolved_operands: list[str | None] = []
     if operation:
-        statuses.add(operation.status)
+        statuses.update((operation.status, need.period.start.status, need.period.end.status))
         statuses.update(operand.output.status for operand in operation.operands)
         unresolved_operands = [operand.output.value for operand in operation.operands
                                if operand.output.status == SlotStatus.UNRESOLVED]
@@ -167,14 +174,16 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
     dependencies: set[int] = set()
     inputs: list[JsonValue] = []
     for target_slot, period_slots, output, role in input_slots:
-        statuses.update((target_slot.status, period_slots.start.status, period_slots.end.status))
+        statuses.add(target_slot.status)
         for slot in (target_slot, period_slots.start, period_slots.end):
             dependency = _dependency(slot)
             if dependency is not None:
                 dependencies.add(positions[dependency.producer])
         target, target_error = _target(target_slot, references, positions, rule.target_type,
                                        blocked, blocked_unknown)
-        period, period_error = _period(period_slots, references, positions)
+        period, period_error = _period(period_slots, references, positions, rule.max_minutes)
+        if period_error is None:
+            statuses.update((period_slots.start.status, period_slots.end.status))
         inputs.append({"target": target, "period": period, "error": target_error or period_error,
                        "output": output, "role": role.value if role is not None else None})
 

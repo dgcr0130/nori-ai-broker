@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from itertools import groupby
 
 from ..registration import WorkflowRegistration
 from .operations import OperationDraft, apply_overflow, build_operations, distribute, merge_needs, resolve_operation
@@ -11,14 +13,16 @@ from .slot_period import resolve_conditions, resolve_period, resolve_selectors
 from .slot_refs import cancelled_resumes, resolve_outputs, resolve_presentation, resolve_resume, resolve_target
 from .types import (
     KEEP, NONE_OPTION, NOT_REQUEST, SPECIAL_INTENTS, Analysis, Answers, ClauseMood, DecidedBy,
-    DecisionPoint, DecisionType, Draft, ExtraVerdict, FormatTerm, Independence, MentionType, Need, NeedKind,
-    NonRequest, NonRequestReason, Operation, Origin, OutputSlot, PeriodSlots, ReferenceKind, ReferenceTerm, RefTag,
+    DecisionPoint, DecisionType, Draft, ExtraVerdict, FormatTerm, Independence, IntentTerm, MentionType, Need, NeedKind,
+    NonRequest, NonRequestReason, Operation, Origin, OutputSlot, OutputTerm, PeriodSlots, ReferenceKind, ReferenceTerm, RefTag,
     RequirementGraph, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueTerm, Verdict,
 )
 
 
 _RESOLVED = frozenset({SlotStatus.FIXED, SlotStatus.CHOSEN})
 _NON_REQUEST = frozenset(NonRequestReason) - {NonRequestReason.SELECTOR, NonRequestReason.SELF_CONDITION}
+_EXTRA_BOUNDARY = re.compile(r"[,;!?。](?=\s|$)|\n")
+_EDGE_PUNCTUATION = ",;.!?。"
 
 
 @dataclass(frozen=True)
@@ -69,8 +73,8 @@ def _kind(intent: str, operation: Operation | OperationDraft | None,
         return NeedKind(intent)
     if operation is not None:
         return NeedKind.OPERATION
-    return {"READ": NeedKind.READ, "INVESTIGATE": NeedKind.READ,
-            "EXPLAIN": NeedKind.DOC, "HOW_TO": NeedKind.DOC}[registration.intents[intent].action]
+    rule = registration.intents[intent]
+    return NeedKind.DOC if rule.action in {"EXPLAIN", "HOW_TO"} and rule.document is not None else NeedKind.READ
 
 
 def _block_records(text: TextAnalysis) -> tuple[NonRequest, ...]:
@@ -80,6 +84,21 @@ def _block_records(text: TextAnalysis) -> tuple[NonRequest, ...]:
 def _record(text: TextAnalysis, clause: str, span: Span, reason: NonRequestReason) -> NonRequest:
     return NonRequest(span, reason, clause,
                       tuple(item.id for item in text.mentions if item.clause == clause and span.covers(item.span)))
+
+
+def _extra_span(text: TextAnalysis, clause: Span, anchor: Span, reserved: tuple[Span, ...]) -> Span | None:
+    if not clause.covers(anchor) or any(span.overlaps(anchor) for span in reserved):
+        return None
+    separators = tuple(Span(match.start(), match.end()) for match in
+                       _EXTRA_BOUNDARY.finditer(text.question, clause.start, clause.end))
+    boundaries = (*reserved, *separators)
+    start = max((span.end for span in boundaries if clause.start <= span.end <= anchor.start), default=clause.start)
+    end = min((span.start for span in boundaries if anchor.end <= span.start <= clause.end), default=clause.end)
+    while start < anchor.start and (text.question[start].isspace() or text.question[start] in _EDGE_PUNCTUATION):
+        start += 1
+    while end > anchor.end and (text.question[end - 1].isspace() or text.question[end - 1] in _EDGE_PUNCTUATION):
+        end -= 1
+    return Span(start, end)
 
 
 def _extra_requests(analysis: Analysis, extras: tuple[ExtraVerdict, ...], judged: list[_Judged],
@@ -100,11 +119,16 @@ def _extra_requests(analysis: Analysis, extras: tuple[ExtraVerdict, ...], judged
     for anchor in sorted(options, key=lambda item: (mentions[item].span if item in mentions else clauses[item].span, item)):
         mention = mentions.get(anchor)
         clause = clauses[mention.clause if mention is not None else anchor]
-        span = mention.span if mention is not None else clause.span
-        if anchor in occupied or _covers(span, tuple(record.span for record in records)):
+        if anchor in occupied:
             continue
-        anchors = (anchor,) if mention is not None else tuple(
+        reserved = (*(record.span for record in records),
+                    *(item.draft.span for item in (*judged, *result) if item.draft.clause == clause.id))
+        span = _extra_span(text, clause.span, mention.span if mention is not None else clause.span, reserved)
+        if span is None:
+            continue
+        anchors = tuple(
             item.id for item in text.mentions if item.clause == clause.id and item.id not in occupied
+            and span.covers(item.span)
         )
         intents = {intent for intent, _ in options[anchor]}
         intent = min(intents)
@@ -214,6 +238,18 @@ def _independence(target: SlotValue[str], period: PeriodSlots, operation: Operat
     return Independence.CONDITIONAL if has_conditions else Independence.INDEPENDENT
 
 
+def _targetless_slot(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
+                     registration: WorkflowRegistration) -> SlotValue[str]:
+    peers = tuple(peer for peer in drafts if peer.id != draft.id
+                  and (rule := registration.intents.get(peer.intent)) is not None and rule.target_type is not None)
+    evidence = tuple(mention.id for mention in text.of_type(MentionType.TARGET, draft.clause)
+                     if mention.id in draft.anchors and draft.span.covers(mention.span)
+                     and not any(mention.id in peer.anchors for peer in peers))
+    if evidence:
+        return SlotValue(None, Source.NONE, SlotStatus.INVALID, DecidedBy.SERVER_UNIQUE, evidence, None, None)
+    return _unfilled()
+
+
 def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, answers: Answers,
                operation: OperationDraft | None, registration: WorkflowRegistration) -> Need:
     draft, text, context = item.draft, analysis.text, analysis.context
@@ -228,11 +264,11 @@ def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, ans
     resume = resolve_resume(draft, text, context, answers, registration=registration).slot
     if rule is not None:
         if operation is None:
-            if rule.target_type is not None or rule.action in {"READ", "INVESTIGATE"}:
+            if rule.target_type is not None:
                 target = resolve_target(draft, drafts, text, context, registration, answers).slot
+            elif rule.action in {"READ", "INVESTIGATE"}:
+                target = _targetless_slot(draft, drafts, text, registration)
             period = resolve_period(draft, drafts, text, context, registration, answers).slot
-            clarify |= (target.status == SlotStatus.INVALID and target.source != Source.DEPENDENCY
-                        or "period" not in rule.fields and period.start.status == SlotStatus.INVALID)
         else:
             resolved_operation = resolve_operation(operation, drafts, text, context, registration)
         conditions = resolve_conditions(draft, drafts, text, registration)
@@ -250,8 +286,6 @@ def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, ans
             if inherited.period is not None and "period" in rule.fields:
                 period = PeriodSlots(_inherited(period.start, inherited.period[0], inherited.id),
                                      _inherited(period.end, inherited.period[1], inherited.id))
-    if resume.status == SlotStatus.UNRESOLVED:
-        clarify = True
     intent = NeedKind.CLARIFY if clarify else draft.intent
     kind = _kind(intent, resolved_operation, registration)
     return Need(draft.id, kind, intent, DecidedBy.SERVER_UNIQUE if clarify else DecidedBy.MODEL_CHOICE,
@@ -260,8 +294,45 @@ def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, ans
                 selectors, resolved_operation, conditions, resume)
 
 
-def _check_producers(needs: tuple[Need, ...]) -> tuple[tuple[Need, ...], tuple[str, ...]]:
-    producers = {need.id: need for need in needs if need.kind in {NeedKind.READ, NeedKind.OPERATION, NeedKind.DOC}}
+def _slot_requires_clarification(need: Need, registration: WorkflowRegistration) -> bool:
+    rule = registration.intents.get(need.intent)
+    return (need.resume.status == SlotStatus.UNRESOLVED
+            or (need.target.status == SlotStatus.INVALID and need.target.source != Source.DEPENDENCY)
+            or (rule is not None and "period" not in rule.fields and need.period.start.status == SlotStatus.INVALID))
+
+
+def _clarify_slots(need: Need, registration: WorkflowRegistration) -> Need:
+    if _slot_requires_clarification(need, registration):
+        return replace(need, kind=NeedKind.CLARIFY, intent=NeedKind.CLARIFY, decided_by=DecidedBy.SERVER_UNIQUE)
+    return need
+
+
+def _own_position(need: Need, text: TextAnalysis) -> int:
+    own = (item.span.start for anchor in need.anchors if (
+        isinstance((item := text.mention(anchor)).payload, IntentTerm) and need.intent in item.payload.intents
+    ) or (
+        isinstance(item.payload, OutputTerm) and any(intent == need.intent for intent, _ in item.payload.outputs)
+    ) or (need.kind == NeedKind.DOC and item.type == MentionType.DOC))
+    return min(own, default=need.span.start)
+
+
+def _order_same_start(needs: tuple[Need, ...], text: TextAnalysis) -> tuple[Need, ...]:
+    ordered: list[Need] = []
+    for _, peers in groupby(sorted(needs, key=lambda item: item.span.start), key=lambda item: item.span.start):
+        group = tuple(peers)
+        if len(group) > 1 and len({item.clause for item in group}) == 1 and all(
+            item.independence == Independence.INDEPENDENT and item.kind in {NeedKind.READ, NeedKind.DOC}
+            for item in group
+        ):
+            group = tuple(sorted(group, key=lambda item: _own_position(item, text)))
+        ordered.extend(group)
+    return tuple(ordered)
+
+
+def _check_producers(needs: tuple[Need, ...], registration: WorkflowRegistration,
+                     ) -> tuple[tuple[Need, ...], tuple[str, ...]]:
+    producers = {need.id: need for need in needs if need.kind in {NeedKind.READ, NeedKind.OPERATION, NeedKind.DOC}
+                 and not _slot_requires_clarification(need, registration)}
     checked: list[Need] = []
     unanswered: list[str] = []
     for need in needs:
@@ -379,14 +450,19 @@ def decide(analysis: Analysis, verdict: Verdict | None, registration: WorkflowRe
             for clause in text.clauses if clause.id in formatting and not any(need.clause == clause.id for need in needs)
         ))))
     # 합치기는 존재하는 생산자 ID만 재번호화할 수 있습니다.
-    needs, invalid_before = _check_producers(needs)
-    needs, invalid_after = _check_producers(merge_needs(needs, text))
+    needs, invalid_before = _check_producers(needs, registration)
+    merged = merge_needs(_order_same_start(needs, text), text)
+    needs, invalid_after = _check_producers(merged, registration)
+    # 슬롯 오류가 있는 독립 요청도 사용자가 요청한 의도 수에 들어갑니다.
+    _, overflow = apply_overflow(tuple(need for need in needs if need.kind != NeedKind.CLARIFY), registration.max_needs)
+    needs = tuple(_clarify_slots(need, registration) for need in needs)
     unmatched = _uncovered_evidence(needs, text, records)
     if unmatched and presentation.pure:
         presentation = replace(presentation, pure=False)
     positions = {part.id: part.span for part in (*text.clauses, *text.mentions)}
     unanswered = tuple(sorted(dict.fromkeys((*unmatched, *invalid_before, *invalid_after)), key=positions.__getitem__))
-    needs, overflow = apply_overflow(needs, registration.max_needs)
+    if overflow is not None:
+        needs = ()
     operand_overflow = min((operation.span for identifier, operation in selected_operations.items()
                             if operation.overflow and not by_id[identifier].clarify), default=None)
     if operand_overflow is not None and (overflow is None or operand_overflow < overflow):

@@ -13,7 +13,8 @@ from .types import (
     NONE_OPTION, Answers, ApprovedContext, Clause, DecidedBy, DecisionPoint, DecisionType,
     DistributiveKind, DistributiveTerm, Draft, Independence, IntentTerm, Mention, MentionType, Need, NeedKind,
     NonRequestReason, Operand, OperandRole, Operation, OperationKind, OperationTerm, Option, Origin,
-    OutputState, OutputTerm, PeriodEdge, PeriodSlots, PeriodTerm, ReferenceKind, ReferenceTerm, Resolution, Selector,
+    OutputState, OutputTerm, ParseStatus, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, ReferenceKind, ReferenceTerm,
+    Resolution, Selector,
     SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
 )
 
@@ -38,7 +39,15 @@ _SKIPPED = frozenset({
     NonRequestReason.QUOTED, NonRequestReason.NEGATED, NonRequestReason.CANCELLED,
     NonRequestReason.COMPLETED, NonRequestReason.PARAMETER, NonRequestReason.PRESENTATION,
 })
-_COORDINATE = re.compile(r"^[\s,]*(?:각각|(?:그|이|두|같은)\s*(?:두\s*)?(?:장비|설비))")
+_COORDINATE = re.compile(r"^[\s,]*(?:각각|(?:그|이|두|같은)\s*(?:두\s*)?(?:장비|설비)|어느\s*(?:쪽|것)|둘의)")
+_TARGET_GROUP = re.compile(r"(?<!\w)(?P<count>두|세|네|다섯|[2-9])\s*(?:장비|설비|대상)")
+_SAME_ROLE = re.compile(r"(?:같은|동일한|그)\s*$")
+_SAME_TIME = re.compile(r"(?:같은|동일한)\s*(?:시간대?|기간|구간)")
+_SUBTRACTION = re.compile(r"\s+(?:빼(?:면|서|고|는|기|줘|어)|뺀|뺄)(?=\s|[,.?!]|$)")
+_SUBTRACTION_PARTICLE = re.compile(r"(에서|을|를)\s*$")
+_INDIRECT_QUESTION = re.compile(r"(?:는지|은지|인지)\s*")
+_NOMINAL_PARTICLE = re.compile(r"(?:은|는|이|가|을|를|와|과|의|까지|부터)")
+_SOURCE_PARTICLE = re.compile(r"(?:에서|에)(?=\s|$)")
 _OUTPUT_REFERENCE = re.compile(r"^[\s,]*(?:그|이|두|같은)\s*")
 _DERIVED_WINDOW = re.compile(
     r"(?:(?:그|이|같은|후속|앞의)\s*|"
@@ -102,6 +111,20 @@ def _operand_targets(local: tuple[Mention, ...], prior: tuple[Mention, ...]) -> 
             return ()
         resolved.extend(earlier)
     return _distinct_targets(tuple(resolved))
+
+
+def _group_targets(text: TextAnalysis, start: int, end: int, mentions: tuple[Mention, ...]) -> tuple[Mention, ...]:
+    reference = _TARGET_GROUP.search(text.question, start, end)
+    if reference is None:
+        return ()
+    explicit = tuple(item for item in mentions if item.span.end <= reference.start()
+                     and isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT)
+    if not explicit:
+        return ()
+    group = _distinct_targets(tuple(item for item in explicit if item.clause == explicit[-1].clause))
+    number = reference["count"]
+    count = int(number) if number.isascii() else _ORDINAL_NUMBERS[number]
+    return group if len(group) == count else ()
 
 
 @dataclass(frozen=True)
@@ -212,6 +235,8 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
     connector = re.search(r"(?:,|고\s+|며\s+|다음\s+)", text.question[x.span.end:next_x])
     if next_x < clause.span.end and connector:
         next_x = x.span.end + connector.start()
+    if _OUTPUT_CONJUNCTION.match(text.question, x.span.end):
+        next_x = x.span.end
     local = tuple(item for item in siblings if local_start <= item.span.start < next_x)
     earlier = tuple(item for item in active if item.span.end <= local_start)
     nearby = tuple(item for item in earlier if item.clause == x.clause or
@@ -219,18 +244,32 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
     phrase = text.question[local_start:x.span.start].lstrip(" ,")
     if local_start == clause.span.start:
         local = (*_coordinated_fragments(clause, prior_clauses, earlier, text.question), *local)
+    outputs = tuple(item.span for item in local
+                    if isinstance(item.payload, OutputTerm) and item.payload.state == OutputState.POSITIVE)
+    local = tuple(item for item in local if not isinstance(item.payload, TargetTerm) or not any(
+        span.start < item.span.start < span.end and (
+            item.span.end <= span.end or _NOMINAL_PARTICLE.fullmatch(text.question[span.end:item.span.end])
+        ) for span in outputs
+    ))
     refers_to_window = _DERIVED_WINDOW.match(phrase) is not None
-    coordinated = refers_to_window or _coordinate_reference(text.question, local_start, x.span.start, local) or any(
+    same_role = (isinstance(x.payload, OperationTerm) and x.payload.role_marker is not None and _SAME_ROLE.search(
+        text.question[clause.span.start:x.payload.role_marker.start]
+    ) is not None)
+    coordinated = refers_to_window or same_role or _coordinate_reference(
+        text.question, clause.span.start, x.span.start, siblings,
+    ) or any(
         isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.EACH for item in local
     )
     targets = _operand_targets(local, earlier)
-    if not any(item.type == MentionType.TARGET for item in local) and coordinated:
-        targets = _operand_targets(nearby, earlier)
+    if not any(item.type == MentionType.TARGET for item in local):
+        targets = _group_targets(text, local_start, x.span.start, active)
+        if not targets and coordinated:
+            targets = _operand_targets(nearby, earlier)
     if not _intent_names(local) and coordinated:
         local = (*tuple(item for item in nearby if item.type in {MentionType.INTENT, MentionType.OUTPUT}), *local)
     windows = _windows(local)
     previous_windows = _windows(nearby)
-    if not windows and coordinated and (len(previous_windows) == 1 or not targets):
+    if not windows and coordinated:
         windows = previous_windows
     if len(windows) == 1 and refers_to_window:
         derived = tuple(window for window in previous_windows
@@ -247,15 +286,37 @@ def _period_anchor(window: tuple[Mention, ...]) -> Span:
     return Span(window[0].span.start, window[-1].span.end)
 
 
-def _roles(term: OperationTerm, positions: tuple[Span, ...]) -> tuple[OperandRole, ...]:
+def _roles(term: OperationTerm, positions: tuple[Span, ...], x: Mention, text: TextAnalysis) -> tuple[OperandRole, ...]:
     if term.kind != OperationKind.DIFFERENCE:
         return (OperandRole.VALUE,) * len(positions)
-    if term.role_marker is None or len(positions) != 2:
+    if len(positions) != 2:
         return ()
-    before = tuple(index for index, span in enumerate(positions) if span.end <= term.role_marker.start)
-    if not before:
-        return ()
-    baseline = max(before, key=lambda index: positions[index].end)
+    first, second = positions
+    marker = term.role_marker
+    clause = text.clause(x.clause)
+    if marker is None:
+        subtract = _SUBTRACTION.search(text.question, second.end, clause.span.end)
+        if subtract is None:
+            return ()
+        left = _SUBTRACTION_PARTICLE.search(text.question, first.end, second.start)
+        right = _SUBTRACTION_PARTICLE.search(text.question, second.end, subtract.start())
+        if left is None or right is None or (left[1] == "에서") == (right[1] == "에서"):
+            return ()
+        baseline = 1 if left[1] == "에서" else 0
+    else:
+        if second.end <= clause.span.start and _SAME_ROLE.search(text.question[clause.span.start:marker.start]):
+            earlier = tuple(item.payload.role_marker for item in text.of_type(MentionType.OPERATION)
+                            if item.span.end <= clause.span.start and isinstance(item.payload, OperationTerm)
+                            and item.payload.role_marker is not None
+                            and first.start <= item.payload.role_marker.start
+                            and item.payload.role_marker.end <= item.span.start)
+            if len(set(earlier)) != 1:
+                return ()
+            marker = earlier[0]
+        before = tuple(index for index, span in enumerate(positions) if span.end <= marker.start)
+        if not before:
+            return ()
+        baseline = max(before, key=lambda index: positions[index].end)
     return tuple(OperandRole.BASELINE if index == baseline else OperandRole.COMPARAND for index in range(2))
 
 
@@ -270,6 +331,13 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
             for item in text.non_requests
         ):
             continue
+        if term.kind == OperationKind.DIFFERENCE and term.role_marker is None and any(
+            isinstance(later.payload, OperationTerm) and later.payload.kind == OperationKind.COMPARE
+            and later.clause == mention.clause and mention.span.end <= later.span.start
+            and _INDIRECT_QUESTION.fullmatch(text.question[mention.span.end:later.span.start])
+            for later in active
+        ):
+            continue
         scope = _scope(mention, text, active)
         types = {item.payload.target_type for item in scope.targets if isinstance(item.payload, TargetTerm)}
         choices = tuple(
@@ -277,6 +345,17 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
             if (rule := registration.intents.get(name)) is not None and types == {rule.target_type}
             and term.kind in rule.operations
         )
+        if term.kind == OperationKind.COMPARE:
+            if not choices:
+                choices = tuple(name for name, rule in registration.intents.items()
+                                if types == {rule.target_type} and term.kind in rule.operations
+                                and _display_outputs(rule, mention, text.question))
+            elif len(choices) > 1:
+                grounded = {name for item in scope.mentions if isinstance(item.payload, IntentTerm)
+                            for name in item.payload.intents}
+                choices = tuple(name for name in choices if name in grounded or _operation_output(
+                    scope, name, term.kind, registration.intents[name], mention, text.question,
+                ).status == SlotStatus.FIXED)
         if len(choices) != 1 or not scope.targets:
             continue
         by_period = len(scope.targets) == 1
@@ -284,7 +363,7 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
                      else tuple(item.span for item in scope.targets))
         if len(positions) < 2:
             continue
-        roles = _roles(term, positions)
+        roles = _roles(term, positions, mention, text)
         start = min(mention.span.start, positions[0].start, *(item.span.start for item in scope.mentions))
         end = max(mention.span.end, positions[-1].end, *(item.span.end for item in scope.mentions))
         result.append(OperationDraft(
@@ -297,29 +376,55 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
     return tuple(result)
 
 
-def _operation_output(scope: _Scope, operation: OperationDraft, rule: IntentRule) -> SlotValue[str]:
+def _display_outputs(rule: IntentRule, trigger: Mention, question: str) -> tuple[str, ...]:
+    phrase = trigger.span.text(question)
+    return tuple(
+        name for name, output in rule.outputs.items() if any(
+            re.search(r"\s*".join(map(re.escape, label.split())), phrase, re.I)
+            for label in output.display_values.values() if label
+        )
+    )
+
+
+def _operation_output(scope: _Scope, intent: str, kind: OperationKind, rule: IntentRule,
+                      trigger: Mention, question: str) -> SlotValue[str]:
     mentioned: dict[str, list[str]] = {}
     for item in scope.mentions:
         term = item.payload
         if isinstance(term, OutputTerm) and term.state == OutputState.POSITIVE:
-            for intent, name in term.outputs:
-                if intent == operation.intent and name in rule.outputs:
+            for owner, name in term.outputs:
+                if owner == intent and name in rule.outputs:
                     mentioned.setdefault(name, []).append(item.id)
+    values = tuple(item for item in scope.mentions if isinstance(item.payload, ValueTerm)
+                   and item.payload.selector is not None and item.payload.edge == ValueEdge.NONE)
     selected = {
-        name for item in scope.mentions if isinstance(item.payload, ValueTerm) and item.payload.selector is not None
-        and item.payload.edge == ValueEdge.NONE
-        for intent, name in item.payload.outputs if intent == operation.intent and name in rule.outputs
+        name for item in values if isinstance(item.payload, ValueTerm)
+        for owner, name in item.payload.outputs if owner == intent and name in rule.outputs
         and item.payload.selector in rule.outputs[name].selectors
     }
+    source_outputs: set[str] = set()
+    if selected and kind == OperationKind.COMPARE:
+        first_value = min(item.span.start for item in values)
+        for name, evidence in mentioned.items():
+            if name in selected or rule.outputs[name].cardinality != "multiple":
+                continue
+            terms = tuple(item for item in scope.mentions if item.id in evidence)
+            if all(item.span.end <= first_value for item in terms) and any(
+                _SOURCE_PARTICLE.match(question, item.span.end) for item in terms
+            ):
+                source_outputs.add(name)
     # 별도 O 용어를 등록하지 않은 단일 출력은 그 출력을 요청한 I 언급으로 결속합니다.
     if not mentioned and len(rule.outputs) == 1:
         evidence = [item.id for item in scope.mentions if isinstance(item.payload, IntentTerm)
-                    and operation.intent in item.payload.intents]
+                    and intent in item.payload.intents]
         mentioned = {name: evidence for name, output in rule.outputs.items() if not output.matches and evidence}
+    if not mentioned and kind == OperationKind.COMPARE:
+        mentioned = {name: [trigger.id] for name in _display_outputs(rule, trigger, question)}
     eligible = tuple(
         name for name in mentioned
-        if (rule.outputs[name].cardinality == "single" or name in selected)
-        and (operation.kind == OperationKind.COMPARE or rule.outputs[name].kind == "integer")
+        if name not in source_outputs and (rule.outputs[name].cardinality == "single" or name in selected
+            or (kind == OperationKind.COMPARE and rule.outputs[name].kind in {"string", "strings"}))
+        and (kind == OperationKind.COMPARE or rule.outputs[name].kind == "integer")
     )
     if len(eligible) == 1:
         (name,) = eligible
@@ -330,19 +435,35 @@ def _operation_output(scope: _Scope, operation: OperationDraft, rule: IntentRule
     return SlotValue(None, Source.NONE, SlotStatus.UNRESOLVED, None, evidence, None, None)
 
 
-def _target_windows(scope: _Scope) -> tuple[tuple[Mention, ...], ...]:
-    if not scope.windows:
+def _target_windows(scope: _Scope, text: TextAnalysis) -> tuple[tuple[Mention, ...], ...]:
+    windows: list[tuple[Mention, ...]] = []
+    for window in scope.windows:
+        term = window[0].payload
+        if len(window) == 1 and isinstance(term, PeriodTerm):
+            if term.relative_to is not None and any(
+                len(prior) == 1 and prior[0].id == term.relative_to and isinstance(base := prior[0].payload, PeriodTerm)
+                and term.kind == base.kind == PeriodKind.EXPLICIT
+                and term.status == base.status == ParseStatus.VALUE
+                and (term.start, term.end) == (base.start, base.end) for prior in windows
+            ):
+                continue
+            if term.kind == PeriodKind.HISTORY and _SAME_TIME.fullmatch(window[0].span.text(text.question)) and len(windows) == 1:
+                base = windows[0][0].payload
+                if len(windows[0]) == 1 and isinstance(base, PeriodTerm) and base.edge == PeriodEdge.WINDOW:
+                    continue
+        windows.append(window)
+    if not windows:
         return ((),) * len(scope.targets)
-    if len(scope.windows) == 1:
-        (window,) = scope.windows
+    if len(windows) == 1:
+        (window,) = windows
         span = _period_anchor(window)
         if span.end <= scope.targets[0].span.start or (
             span.start >= scope.targets[-1].span.end and all(item.type == MentionType.PERIOD for item in window)
         ):
-            return scope.windows * len(scope.targets)
-    preceding = _period_anchor(scope.windows[0]).end <= scope.targets[0].span.start
+            return (window,) * len(scope.targets)
+    preceding = _period_anchor(windows[0]).end <= scope.targets[0].span.start
     groups: list[list[Mention]] = [[] for _ in scope.targets]
-    for window in scope.windows:
+    for window in windows:
         span = _period_anchor(window)
         if preceding:
             index = next((i for i, item in enumerate(scope.targets) if span.start < item.span.start),
@@ -374,12 +495,13 @@ def _operand_period(operation: OperationDraft, index: int, target: Mention, wind
 def resolve_operation(operation: OperationDraft, drafts: tuple[Draft, ...], text: TextAnalysis,
                       context: ApprovedContext, registration: WorkflowRegistration) -> Operation:
     """6.4의 6·7. 피연산자마다 대상·기간·산출물 칸을 채운 연산을 만듭니다."""
-    scope = _scope(text.mention(operation.mention), text, _active(text))
+    trigger = text.mention(operation.mention)
+    scope = _scope(trigger, text, _active(text))
     rule = registration.intents[operation.intent]
-    output = _operation_output(scope, operation, rule)
+    output = _operation_output(scope, operation.intent, operation.kind, rule, trigger, text.question)
     if operation.operand_targets:
         targets = tuple(text.mention(identifier) for identifier in operation.operand_targets)
-        windows = _target_windows(replace(scope, targets=targets))
+        windows = _target_windows(replace(scope, targets=targets), text)
     else:
         period_ids = set(operation.operand_periods)
         windows = tuple(window for window in scope.windows if all(
@@ -405,7 +527,8 @@ def _split_draft(draft: Draft, groups: tuple[tuple[Mention, ...], ...]) -> tuple
         replace(draft, id=f"{draft.id}.{index}",
                 anchors=tuple(anchor for anchor in draft.anchors
                               if anchor not in varying or anchor in {item.id for item in group}),
-                span=Span(min(item.span.start for item in group), max(item.span.end for item in group)))
+                span=(Span(min(item.span.start for item in group), max(item.span.end for item in group))
+                      if all(item.clause == draft.clause for item in group) else draft.span))
         for index, group in enumerate(groups, 1)
     )
 
@@ -477,6 +600,8 @@ def distribute(drafts: tuple[Draft, ...], operations: tuple[OperationDraft, ...]
             result.append(draft)
             continue
         targets = _operand_targets(scope, active)
+        if not any(item.type == MentionType.TARGET for item in scope):
+            targets = _group_targets(text, draft.span.start, draft.span.end, active)
         target_keys = {_target_key(item) for item in targets}
         comparable = tuple(
             (operation, {_target_key(text.mention(identifier)) for identifier in operation.operand_targets})
@@ -694,8 +819,16 @@ def merge_needs(needs: tuple[Need, ...], text: TextAnalysis) -> tuple[Need, ...]
 
 def apply_overflow(needs: tuple[Need, ...], limit: int) -> tuple[tuple[Need, ...], Span | None]:
     """6.10. 독립 요구 수가 상한을 넘으면 요구를 비우고 첫 초과 요구의 위치를 돌려줍니다."""
-    independent = tuple(need for need in needs if need.independence == Independence.INDEPENDENT
-                        and need.kind in {NeedKind.READ, NeedKind.OPERATION, NeedKind.DOC})
+    independent = tuple(
+        need for need in needs if need.independence == Independence.INDEPENDENT and (
+            need.kind in {NeedKind.READ, NeedKind.OPERATION, NeedKind.DOC}
+            or (need.kind == NeedKind.CLARIFY and (
+                need.operation is not None or need.outputs or any(
+                    slot.evidence for slot in (need.target, need.period.start, need.period.end)
+                )
+            ))
+        )
+    )
     if limit < 0:
         raise ValueError("독립 요구 상한은 음수가 될 수 없습니다")
     if len(independent) > limit:

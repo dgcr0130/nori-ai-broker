@@ -13,7 +13,7 @@ from .time_parse import _SCREEN_SELECTION, _SELECTION, find_periods
 from .types import (
     Clause, ClauseMood, ConditionTerm, DistributiveKind, DistributiveTerm, DocMarker, DocTerm, FormatKind,
     FormatTerm, IntentTerm, Mention, MentionType, NonRequest, NonRequestReason, OffsetStatus,
-    OperationKind, OperationTerm, OutputState, OutputTerm, Payload, PeriodTerm, ReferenceKind,
+    OperationKind, OperationTerm, OutputState, OutputTerm, ParseStatus, Payload, PeriodEdge, PeriodKind, PeriodTerm, ReferenceKind,
     ReferenceTerm, Selector, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm, WriteMood,
     WriteTerm,
 )
@@ -22,22 +22,28 @@ from .types import (
 _CLAUSE_PUNCTUATION = re.compile(r"[;?!？！。\n]+|\.+(?=\s|$)|,")
 _CLAUSE_LINK = re.compile(r"(?<![\w-])(?:그리고|또한|그런데|이어서|그\s*다음(?:에(?:는)?)?|"
                           r"그(?:거|것)(?:이?랑|과|와)\s*별개로|별도로)(?![\w-])")
+_RESTATEMENT = re.compile(r"[ \t]*(?:그러니까|즉|다시\s+말해(?:서)?)(?=[\s,]|$)")
+_SENTENCE_END = re.compile(r"[?!？！。;\n]|\.+(?=\s|$)")
 _CONNECTIVE_END = re.compile(
     r"(?<![\w-])(?P<stem>[가-힣]+?)(?P<ending>고[ \t]+나서|다는데(?:요)?|는데(?:요)?|"
-    r"은데(?:요)?|데(?:요)?|지만|으?면서|으?며|으?니까|고(?:요)?)(?=\s|[,.?!？！。;]|$)"
+    r"은데(?:요)?|데(?:요)?|지만|으?면서|으?며|으?니까|고(?:요)?|[ \t]+다음)(?=\s|[,.?!？！。;]|$)"
 )
 _GO_AUXILIARY = re.compile(r"[ \t]+(?:싶|있|없|나면|나니|난\s|보니|보면|말았)")
 _BEFORE_PREDICATE = re.compile(r"[가-힣\d]+(?:을|를|이|가|은|는|도|에(?:서)?|으로|부터|는지|은지|인지)[ \t]+$")
 _BEFORE_VOLITION = re.compile(r"[가-힣\d]+(?:을|를|는지|은지|인지)[ \t]+$")
+_LOCATIVE_TOPIC = re.compile(r"[가-힣\d]+(?:을|를|은|는)[ \t]+[\w-]+(?:에|에서)[ \t]+$")
 _DEPENDENT_NOUN = re.compile(r"(?:가운데|군데|그런데|근데)")
 _COORDINATED_DESIRE = re.compile(r"고[ \t]+싶고(?:요)?$")
+_REQUEST_ASSUME = re.compile(r"(?:싶은데|궁금한데|필요한데|려는데)(?:요)?$|필요하지만$")
+_ADDED_REQUEST = re.compile(r"(?:도|까지)\s*(?:같이|함께)|(?:^|[,;]\s*)(?:그리고|또한|별도로)\s+")
+_INDIRECT_QUESTION = re.compile(r"(?:는지|은지|인지|무엇인지|뭔지)(?:만|도)?[ \t]+$")
 _CLAUSE_CONTINUES = re.compile(r"[ \t]*,?[ \t]*[^,.;?!？！。\s]")
 _DECLARATIVE_END = re.compile(r"(?:[아어]요|다)$")
 _REQUEST_END = re.compile(
     r"(?:주(?:세요|십시오|시겠어요|시겠습니까|실래요|실\s*수\s*있나요|(?:시)?고(?:요)?|라|어(?:요)?)|줘(?:요|라)?|"
     r"부탁(?:해|드려|합니다|드립니다)(?:요)?|고\s*싶(?:어요|습니다|은데요)|(?:궁금|필요)(?:해요|합니다)|"
     r"나요|까요|[는은인]가요|습니까|[았었였겠]죠|죠|[는은인]지요|니|였지|인지|인가|이야|"
-    r"세요|십시오|[라해놔둬봐써펴쳐려여])$"
+    r"(?:묻는|요청하는)\s*거(?:예요|입니다)|세요|십시오|[라해놔둬봐써펴쳐려여])$"
 )
 _CONDITION = re.compile(r"[가-힣]*(?:다면|라면|으면|[가나두되보오이키하켜히으]면|더라도|(?:있|없)어도|비어도|비었어도)(?=\s|[,;.!?]|$)")
 _CONCESSIVE = re.compile(r"[^,.?!]*?(?:더라도|(?:있|없)어도|비어도|비었어도)")
@@ -75,14 +81,17 @@ _CANCELLED_REFERENCE = re.compile(
     r"(?:요청|조회|확인|조사)(?:은|는|을|를)?\s*(?:지금\s*)?(?:철회|취소)(?:합니|하겠|할게|하세|해)"
 )
 _RESULT_FILTER = re.compile(r"(?:^|\s)(?:다른|나머지)\s+[^,.;?!\n]+?(?:은|는|을|를)\s*제외(?:해|하)")
+_DECLINED = re.compile(r"하지\s+말고(?=\s|[,;.!?]|$)")
+_TARGET_SUBSTITUTION = re.compile(r"\s*대신\s+")
 _DIRECT_REQUEST = re.compile(r"(?:알려|보여|확인해|조회해|설명해|안내해|조사해)\s*(?:줘|주[시세실]|주십시오)|"
                              r"(?:조회|확인|검색|조사|설명|실행)(?:해|하)(?:\s|[?!.]|$)")
 _QUOTED_TASK = re.compile(r"\s*(?:(?:같은\s*말|라는\s*(?:말|문장|요청)|라고\s*(?:적혀|쓰여|표시|기재))"
                           r"|(?:은|는)?\s*(?:하지\s*말|요청은\s*취소))")
 _IDENTIFIER_WORD = re.compile(r"(?<![a-zA-Z0-9_-])[A-Za-z][A-Za-z0-9]+[_-][A-Za-z0-9][A-Za-z0-9_-]*")
 _ADNOMINAL = r"[가-힣]+(?:한|할|된|될|는|던|힌|른|진)"
-_TARGET_MODIFIER = re.compile(rf"{_ADNOMINAL}|[가-힣]+의|해당|현재|같은|어느|어떤|이전|최근|직전|모든|"
-                              r"당시|오늘|어제|그제|일부|여러|상대")
+_TARGET_MODIFIER = re.compile(rf"{_ADNOMINAL}|[가-힣]+(?:의|고|는데|지만|까지|부터|으로|과|와|해)|"
+                              r"해당|현재|같은|어느|어떤|이전|최근|직전|모든|당시|오늘|어제|그제|"
+                              r"일부|여러|상대|전에|하루")
 _TARGET_NOUN = r"(?:설비|장비|대상)"
 _NUMBER = r"[1-9]\d*|첫(?:째)?|한|두|둘째|둘|세|셋째|셋|네|넷째|넷"
 _NUMBERS = {"첫": 1, "첫째": 1, "한": 1, "두": 2, "둘째": 2, "둘": 2,
@@ -101,16 +110,29 @@ _SELECTORS = (
 _SELECTOR = "|".join(f"(?P<{kind.name}>{pattern})" for kind, pattern in _SELECTORS)
 _VALUE_SELECTOR_PRE = re.compile(rf"(?:맨\s*)?(?:{_SELECTOR})\s*$")
 _TIME_NOUN = r"시각|시점|시간|언제"
-_ANAPHOR_VALUE = re.compile(r"(?:그\s*)?두\s*시각\s*사이|그때|그\s*(?:시각|시점|뒤|이후)")
+_ANAPHOR_VALUE = re.compile(r"(?:그\s*)?두\s*시각\s*사이|그때|(?:그|이|해당)\s*(?:시각|시점|뒤|이후)")
 _VALUE_OFFSET = re.compile(r"(?:\s*(?:에서|의|으로|로|부터|기준으로))?\s*(?:정확히\s*)?"
-                           r"(?P<minutes>\d+)\s*분\s*(?:(?P<seconds>\d+)\s*초\s*)?(?P<direction>동안|전|후|뒤|간)")
+                           r"(?P<minutes>\d+)\s*분\s*(?:(?P<seconds>\d+)\s*초\s*)?(?P<direction>동안|전|후|뒤|간|구간)")
 _VALUE_OFFSET_FRONT = re.compile(r"(?P<minutes>\d+)\s*분\s*(?:(?P<seconds>\d+)\s*초\s*)?(?P<direction>동안|전|후|뒤|간)\s*(?:의\s*)?$")
 _VALUE_EDGE = re.compile(r"\s*(?:에서)?\s*(부터|까지)")
 _VALUE_ROLE = re.compile(r"\s*(?:을|를)?\s*(시작|종료|끝)(?:\s*(?:시각|시점))?\s*(?:으로|로)")
+_IMPLICIT_SHIFT = re.compile(r"(?:뒤|다음)\s+(?P<left>(?P<left_minutes>\d+)\s*분\s*전부터)\s*"
+                             r"(?P<right>(?P<right_minutes>\d+)\s*분\s*(?:후|뒤)까지)")
+_BETWEEN_SUFFIX = re.compile(r"\s*(?P<cue>사이)")
+_LOCAL_WINDOW_POINTER = re.compile(r"(?<![\w-])(?:그때|(?:이|그|해당)\s*(?:시간|기간|구간))"
+                                    r"(?![가-힣]*(?:부터|까지))(?=에|의|[ \t,.;?!]|$)")
+_WINDOW_SCOPE_END = re.compile(r"[;?!？！。\n]|\.(?=\s|$)")
 _COORDINATE = re.compile(r"(?:이랑|와|과|랑)\s+|\s+및\s+")
 _NOUN = re.compile(r"[가-힣A-Za-z][가-힣A-Za-z0-9_-]*")
 _ADJACENT_NOUN = re.compile(r"[ \t]+(?P<noun>[가-힣A-Za-z][가-힣A-Za-z0-9_-]*)")
 _POSTPOSITION = r"(?:[이가은는을를의]|으로|로)?"
+_TARGET_LABEL = re.compile(rf"\s*{_TARGET_NOUN}(?=\s|[이가은는을를에도의을]|$)")
+_DISTRIBUTED_TARGET = re.compile(rf"\s*{_TARGET_NOUN}별(?:로)?(?=[\s,.?!]|$)")
+_FIELD_SUFFIX = re.compile(r"(?:번호|ID|식별자|코드|이름|명칭)$", re.I)
+_FIELD_GAP = re.compile(r"\s*(?:(?:[이가은는을를]|에|에서|의)\s*)?(?:(?:목록|집합)(?:에|에서|중)?\s*)?(?:중\s*)?$")
+_QUERY_SCOPE = re.compile(r"(?:으)?로\s+(?:묻|질문하)[가-힣]*(?=\s|[.?!]|$)")
+_VALUE_ATTRIBUTE = re.compile(r"[가-힣]+(?:한|된|난|힌)\s*$")
+_VALUE_ATTRIBUTE_AFTER = re.compile(r"^(?:[이가은는]|에|의|으로|로)\s+[가-힣]+(?:한|된|난|힌)\s+")
 _COMPOUND_ATTRIBUTIVE = re.compile(r"(?<=[가-힣)])된(?=\\s[+*])")
 _OUTPUT_PREFIX = re.compile(r"(?:\s*(?:현재|등록(?:된)?|저장된|진행\s*중인|생성|실행|전체|총|실제|개별|"
                             r"관측된|마지막|최초|첫|오늘|어제|그제|서로\s*다른))+\s*")
@@ -120,9 +142,12 @@ _NON_NOMINAL = re.compile(r"(?:함께|같이|각각|따로|별도로|상관없�
 _ROLE = re.compile(r"기준으로|보다|에\s*비해|대비")
 _OPERATIONS = (
     (OperationKind.COMPARE, re.compile(r"비교|더\s*많은(?:지)?|앞섰는지|같은지|\bcompare\b", re.I)),
-    (OperationKind.SUM, re.compile(r"합계|합산|합쳐|\bsum\b", re.I)),
-    (OperationKind.DIFFERENCE, re.compile(r"차이|늘었|줄었|많았|\bdifference\b", re.I)),
+    (OperationKind.SUM, re.compile(r"합계|합산|합쳐|합치(?:면|고|는)|합(?:해|하[고면])|"
+                                  r"더(?:해|하[고면])|의\s*합(?=\s|[이가은는을를도]|$)|\bsum\b", re.I)),
+    (OperationKind.DIFFERENCE, re.compile(r"차이|늘었|줄었|많았|적었|빼(?:면|서|고)|"
+                                         r"얼마나\s*다른지|\bdifference\b", re.I)),
 )
+_CHOOSE_OPERAND = re.compile(r"(?:중|가운데)[^,;?!。]*?(?:어느\s*(?:쪽|것)|쪽이\s*어디|[가-힣]+\s*있나요)")
 _ENUMERATION = re.compile(r"한\s*번(?=\s|[,;.!?]|$)[^;?!。\n]*?한\s*번(?=\s|[,;.!?]|$)")
 _DISTRIBUTIVES = (
     (DistributiveKind.EACH, re.compile(r"각각")),
@@ -132,12 +157,18 @@ _DISTRIBUTIVES = (
 )
 _SELF = re.compile(r"(?:있(?:었다면|다면|으면)|없(?:었다면|다면|으면))$")
 _EXISTENCE_GAP = re.compile(r"\s*(?:(?:항목|번호|ID)\s*)?(?:[이가은는]\s*)?$", re.I)
+_RESULT_ABSENCE = re.compile(r"(?:없으면|없다면|비어\s*있으면|비었다면|알\s*수\s*없으면|(?:않|못하)으면)$")
+_ANSWER_MODE = re.compile(r"(?:그렇게|그대로|그\s*점(?:도|을)?|없다고|비었다고|구분해|표시해|알려)")
+_RESULT_THRESHOLD = re.compile(r"(?:이상|이하|초과|미만)(?:이)?면$")
+_ANSWER_CONTINUATION = re.compile(r"^\W*(?:그대로|(?:그|이|해당)\s+\S+(?:을|를)\s*(?:같이\s*)?(?:보여|볼\s*수))")
+_EXPLANATORY_ANSWER = re.compile(r"어떻게|무엇|어떤\s*(?:단위|정보|처리|절차|방법)|(?:하|되)(?:면|어도)\s*되나요|되나요|설명해")
 _DOC_MARKERS = (
     (DocMarker.HOW, re.compile(r"방법|어떻게")), (DocMarker.EXPLAIN, re.compile(r"설명|무엇인가요|뜻")),
     (DocMarker.PROCEDURE, re.compile(r"절차|순서")),
 )
 _ORDINAL = rf"(?P<ordinal>{_NUMBER})\s*번째|(?P<alternate>첫째|둘째|셋째|넷째)\s*(?:건|요구|답|것)"
-_ANSWER = re.compile(rf"(?:앞선|앞의|앞서|이전|직전|아까|그|방금|마지막)\s*(?:답변|답들|답)(?:\s*(?:{_NUMBER})\s*개)?"
+_ANSWER = re.compile(rf"(?:앞선|앞의|앞서|앞에서|이전|직전|아까|그|방금|마지막)\s*(?:받은\s+)?"
+                     rf"(?:답변|답들|답)(?:\s*(?:{_NUMBER})\s*개)?"
                      rf"(?:\s*중\s*(?:{_ORDINAL}))?")
 _ANSWER_TOPIC = re.compile(r"(?P<topic>[^,;?!。\n]+?)\s*(?:을|를)\s*(?:설명한|안내한|다룬)\s*답(?:변)?만")
 _ANSWER_GROUP = re.compile(r"\s*중\s+")
@@ -146,10 +177,20 @@ _RESUME = re.compile(rf"(?:앞에서\s*못\s*끝낸(?:\s*(?:{_NUMBER})\s*가지\
                      r"|(?:마저|이어서|계속)\s*(?:확인|조회|조사|진행|처리))")
 _RESUME_ORDINAL = re.compile(rf"(?:{_ORDINAL})(?:만|을|를)?\s*(?:마저|이어서|계속)\s*(?:확인|조회|조사|진행|처리)")
 _SKIP = re.compile(r"넘어가고|건너뛰고")
+_LAYOUT = r"(?:글머리표(?:\s*목록)?|목록|표|리스트)(?:으로|로)"
+_LINE_LAYOUT = (rf"(?:{_NUMBER})\s*줄(?:마다|당|에)\s*(?:{_NUMBER}|하나)"
+                r"(?:\s*의\s+[가-힣]+(?:으)?로|(?:\s*개)?(?:씩|(?:으)?로)?)")
+_LINE_LIMIT = rf"(?:{_NUMBER})\s*(?:줄|문장)(?:\s*이내(?:로)?|(?:으)?로|씩)"
+_FORMAT_TAIL = re.compile(r"\s*[가-힣]")
+_EDITED_SETTING = re.compile(r"(?:설정|간격|크기|길이|수량)(?:을|를)\s*(?:더\s*)?$")
+_BRIEF_ADVERB = re.compile(r"짧게|간단히|간략히")
+_RESPONSE_OBJECT = re.compile(r"(?:답변|답|문장|설명)(?:을|를)?\s*(?:더\s*)?$")
 _FORMAT_MARKERS = (
-    (FormatKind.LIST, re.compile(r"글머리표(?:\s*목록)?|목록(?:으로|만)?|(?:표|리스트)로|\bas a (?:list|table)\b", re.I)),
-    (FormatKind.BRIEF, re.compile(rf"(?:{_NUMBER})\s*줄(?:\s*이내(?:로)?)?|짧게|간단히|요약|\b(?:brief|summarize)\b", re.I)),
-    (FormatKind.RESTYLE, re.compile(r"형식|문체|말투|다시\s*(?:써|표현)|\b(?:rephrase|restyle)\b", re.I)),
+    (FormatKind.LIST, re.compile(rf"(?<![가-힣])(?:{_LAYOUT}|글머리표|{_LINE_LAYOUT})|\bas a (?:list|table)\b", re.I)),
+    (FormatKind.BRIEF, re.compile(rf"(?<![가-힣])(?:{_LINE_LIMIT}|짧게|간단히|간략히|값만)"
+                                  r"|(?<![가-힣])요약해(?:\s*(?:줘|주))|\b(?:brief|summarize)\b", re.I)),
+    (FormatKind.RESTYLE, re.compile(r"(?<![가-힣])(?:문장으로|(?:문체|말투|형식)(?:으로|로))"
+                                    r"|\b(?:rephrase|restyle)\b", re.I)),
 )
 
 
@@ -185,6 +226,7 @@ def _request_ending(phrase: str) -> bool:
     phrase = phrase.rstrip(" \t\r\n.!?。？！")
     return (bool(_REQUEST_END.search(phrase))
             or phrase.endswith(("가요", "지요")) and len(phrase) > 2 and _has_final(phrase[-3], 4)
+            or phrase.endswith("래요") and len(phrase) > 2 and _has_final(phrase[-3], 8)
             or phrase.endswith("니까") and len(phrase) > 2 and _has_final(phrase[-3], 17))
 
 
@@ -202,7 +244,7 @@ def _go_mood(question: str, masked: str, match: re.Match[str], nominal_words: se
     stem = match["stem"]
     previous = question[:match.start()]
     following = masked[match.end():]
-    has_object = bool(_BEFORE_VOLITION.search(previous))
+    has_object = bool(_BEFORE_VOLITION.search(previous) or _LOCATIVE_TOPIC.search(previous))
     has_comma = following.lstrip().startswith(",")
     # 목적어와 문장 부호는 명사 접속 조사 '하고'와 서술어 '하고'를 가릅니다.
     if (stem.endswith(("다", "라", "냐", "자")) or _GO_AUXILIARY.match(masked, match.end())
@@ -210,13 +252,16 @@ def _go_mood(question: str, masked: str, match: re.Match[str], nominal_words: se
             or stem.endswith("하") and stem[:-1] in nominal_words and not (has_object or has_comma)):
         return None
     if (_request_ending(match.group()) or _request_ending(stem)
-            or _COORDINATED_DESIRE.search(masked, 0, match.end())):
+            or _COORDINATED_DESIRE.search(masked, 0, match.end())
+            or re.fullmatch(r"(?:무엇|누구|어디)이?", stem)):
         return ClauseMood.REQUEST
+    if any(kind == OperationKind.SUM and pattern.match(following.lstrip()) for kind, pattern in _OPERATIONS):
+        return None
     past = _has_final(stem[-1], 20)
     if past or stem.endswith("않"):
         return ClauseMood.BACKGROUND
     raw_following = question[match.end():]
-    if (stem.endswith("하") or has_object) and (
+    if (stem.endswith("하") or has_object or stem == "보" or _INDIRECT_QUESTION.search(previous)) and (
         _request_ending(raw_following) or following.rstrip().endswith(("?", "？"))
     ):
         return ClauseMood.REQUEST
@@ -230,7 +275,8 @@ def _connective_breaks(question: str, masked: str, nominal_words: set[str]) -> d
     links = {match.span() for match in _CLAUSE_LINK.finditer(masked)}
     endings: dict[int, ClauseMood] = {}
     for match in _CONNECTIVE_END.finditer(masked):
-        if (match.span() in links or match.end() in excluded or _DEPENDENT_NOUN.fullmatch(match.group())
+        if (match.span() in links or match.end() in excluded or _RESTATEMENT.fullmatch(match.group())
+                or _DEPENDENT_NOUN.fullmatch(match.group())
                 or not _CLAUSE_CONTINUES.match(masked, match.end())):
             continue
         stem, ending = match["stem"], match["ending"]
@@ -241,6 +287,24 @@ def _connective_breaks(question: str, masked: str, nominal_words: set[str]) -> d
         if ending in {"고", "고요"}:
             if (mood := _go_mood(question, masked, match, nominal_words)) is not None:
                 endings[match.end()] = mood
+            continue
+        if stem.endswith("려") and ending in {"는데", "는데요"}:
+            sentence_end = _SENTENCE_END.search(masked, match.end())
+            limit = sentence_end.start() if sentence_end else len(masked)
+            # 별도 요청이나 조건이 없으면 목적절과 뒤 요청을 함께 읽습니다.
+            if not (_ADDED_REQUEST.search(masked, match.end(), limit)
+                    or _CONDITION.search(masked, match.end(), limit)):
+                continue
+        if _REQUEST_ASSUME.search(match.group()) and (
+            _request_ending(question[match.end():]) or masked.rstrip().endswith(("?", "？"))
+        ):
+            endings[match.end()] = ClauseMood.REQUEST
+            continue
+        if ending.strip() == "다음":
+            if _has_final(stem[-1], 4) and _INDIRECT_QUESTION.search(masked[:match.start()]):
+                endings[match.end()] = ClauseMood.REQUEST
+            continue
+        if ending == "지만" and stem.endswith("는") and match.group().endswith("는지만"):
             continue
         is_request = (_request_ending(match.group()) or (
             ending not in {"다는데", "다는데요", "는데", "는데요", "은데", "은데요", "데", "데요"}
@@ -258,9 +322,17 @@ def _clauses(question: str, protected: tuple[Span, ...], registration: WorkflowR
     condition_ends = {match.end() for match in _CONDITION.finditer(masked)}
     endings = _connective_breaks(question, masked, _registered_words(registration))
     endings.update((end, ClauseMood.CONDITION) for end in condition_ends)
+    for declined in _DECLINED.finditer(masked):
+        end = declined.end()
+        sentence_end = _SENTENCE_END.search(masked, end)
+        limit = sentence_end.start() if sentence_end else len(question)
+        if _CLAUSE_CONTINUES.match(masked, end) and not _WRITE.search(question, end, limit):
+            endings[end] = ClauseMood.BACKGROUND
     breaks: list[tuple[int, int, ClauseMood | None]] = [(end, end, mood) for end, mood in endings.items()]
     for match in _CLAUSE_PUNCTUATION.finditer(masked):
         word = match.group()
+        if _RESTATEMENT.match(masked, match.end()):
+            continue
         left = question[:match.start()].rstrip()
         if word == "," and len(left) not in endings and not (_request_ending(left) or _DECLARATIVE_END.search(left)):
             continue
@@ -306,12 +378,19 @@ def _quoted(question: str) -> tuple[tuple[Span, ...], tuple[Span, ...]]:
     return tuple(sorted(quoted)), tuple(sorted(set(commands)))
 
 
-def _cancelled(question: str, clauses: tuple[Clause, ...], quoted: tuple[Span, ...]) -> tuple[Span, ...]:
+def _cancelled(question: str, clauses: tuple[Clause, ...], quoted: tuple[Span, ...],
+               targets: list[_Hit]) -> tuple[Span, ...]:
     active = _mask(question, quoted)
     spans: set[Span] = set()
     for index, clause in enumerate(clauses):
         left, right = clause.span.start, clause.span.end
         filters = tuple(_span(match) for match in _RESULT_FILTER.finditer(active, left, right))
+        spans.update(Span(left, match.end()) for match in _DECLINED.finditer(active, left, right))
+        local = sorted(item.span for item in targets if clause.span.covers(item.span)
+                       and isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT)
+        for first, second in zip(local, local[1:]):
+            if _TARGET_SUBSTITUTION.fullmatch(active[first.end:second.start]):
+                spans.add(Span(first.start, second.start))
         spans.update(Span(left, match.end()) for match in _CANCELLED.finditer(active, left, right)
                      if not any(span.covers(_span(match)) for span in filters))
         if _CANCELLED_REFERENCE.search(active, left, right):
@@ -329,14 +408,64 @@ def _targets(question: str, registration: WorkflowRegistration, commands: tuple[
                            _number(match.groupdict().get("count"))))
                       for kind, regex in _TARGETS for match in regex.finditer(question)]
         targets.extend(references)
+        matches = tuple(match for match in re.finditer(pattern, question, re.I)
+                        if (match.start() > 0 and question[match.start() - 1] in '"“'
+                            or not _TARGET_MODIFIER.fullmatch(match.group()))
+                        and not any(span.overlaps(_span(match)) for span in commands)
+                        and not any(item.span.overlaps(_span(match)) for item in references))
         targets.extend(_Hit(MentionType.TARGET, _span(match), TargetTerm(TargetKind.EXPLICIT, target_type, match.group(), None))
-                       for match in re.finditer(pattern, question, re.I)
-                       if not any(span.overlaps(_span(match)) for span in commands)
-                       and not any(item.span.overlaps(_span(match)) for item in references)
-                       and (match.start() > 0 and question[match.start() - 1] in '"“'
-                            or not _TARGET_MODIFIER.fullmatch(match.group())
-                            and not _different_target_type(question, match.end(), target_type, registration)))
+                       for match in matches
+                       if (match.start() > 0 and question[match.start() - 1] in '"“'
+                           or not _different_target_type(question, match.end(), target_type, registration)
+                           and not _is_field_value(question, match, matches, registration)))
     return targets
+
+
+def _is_field_value(question: str, match: re.Match[str], candidates: tuple[re.Match[str], ...],
+                    registration: WorkflowRegistration) -> bool:
+    suffix = question[match.end():]
+    prefix = question[:match.start()]
+    if re.fullmatch(r"[가-힣]+", match.group()) and _DISTRIBUTED_TARGET.match(suffix):
+        return True
+    if prefix.endswith("\x60") and suffix.startswith("\x60"):
+        prefix, suffix = prefix[:-1], suffix[1:]
+    if _TARGET_LABEL.match(suffix):
+        following_label = _TARGET_LABEL.match(suffix)
+        assert following_label is not None
+        return (bool(re.fullmatch(r"[가-힣]+", match.group()))
+                and any(other.start() > match.end() and not question[match.end() + following_label.end():other.start()].strip()
+                        and not re.fullmatch(r"[가-힣]+", other.group()) for other in candidates))
+    if _QUERY_SCOPE.match(suffix):
+        return False
+    before = re.split(r"[.!?。;\n]", prefix)[-1]
+    coordinated = any(other.end() <= match.start() and _COORDINATE.fullmatch(question[other.end():match.start()])
+                      for other in candidates)
+    if len(candidates) > 1 and not coordinated and (_VALUE_ATTRIBUTE.search(before) or _VALUE_ATTRIBUTE_AFTER.match(suffix)):
+        return True
+    for rule in registration.intents.values():
+        if rule.target_type is None and rule.action == "READ":
+            lexemes = {word for pattern in rule.matches for word in _NOUN.findall(pattern)}
+            fields = {word for output in rule.outputs.values() for word in _NOUN.findall(output.description)} & lexemes
+            # 등록된 출력 명사에 인접하거나 그 명사로 시작하는 값 나열에 속해야 합니다.
+            left = re.sub(r"(?:[A-Za-z][A-Za-z0-9_-]*)(?:이랑|와|과|랑|나|이나)\s+", "", before)
+            if any(re.search(rf"(?<!\w){re.escape(word)}(?:에|의)?\s*(?:목록|중|코드)?(?:에|에서|이|가)?\s*$", left, re.I)
+                   or re.match(rf"{_POSTPOSITION}[ \t]+(?:[가-힣]+[ \t]+)?{re.escape(word)}"
+                               r"(?=$|[\s,.?!]|은|는|이|가|으?로|을|를)", suffix, re.I)
+                   for word in fields):
+                return True
+            if (any(re.search(rf"(?<!\w){re.escape(word)}(?:에|에서)\s*$", left, re.I) for word in lexemes)
+                    and any(re.match(rf"[이가]\s+(?:[가-힣]+로\s+)?{re.escape(word)}(?:돼|되어|된)",
+                                     suffix, re.I) for word in lexemes)):
+                return True
+        for output in rule.outputs.values():
+            if before and any(_FIELD_SUFFIX.search(term.text(before)) and _FIELD_GAP.fullmatch(before[term.end:])
+                              for term in _term_matches(output.matches, before, Span(0, len(before)))):
+                return True
+            if suffix.startswith(("라는 ", "이라는 ")) and any(
+                re.match(pattern, re.sub(r"^(?:이)?라는\s+", "", suffix), re.I) for pattern in output.matches
+            ):
+                return True
+    return False
 
 
 def _different_target_type(question: str, end: int, target_type: str, registration: WorkflowRegistration) -> bool:
@@ -520,10 +649,13 @@ def _value_at(question: str, clause: Span, anchor: Span, outputs: tuple[_Output,
         else:
             offset_status = OffsetStatus.MINUTES
             minutes = (int(offset["minutes"]) + extra_minutes) * (-1 if offset["direction"] == "전" else 1)
+    starts_at_anchor = bool(offset and re.search(r"부터|(?:그|이|해당)\s*(?:뒤|이후)",
+                                                question[anchor.start:offset.start("minutes")]))
     if suffix := _VALUE_EDGE.match(question, end, clause.end):
-        edge = ValueEdge.FROM if suffix[1] == "부터" else ValueEdge.TO
+        edge = (ValueEdge.BETWEEN if suffix[1] == "까지" and starts_at_anchor
+                else ValueEdge.FROM if suffix[1] == "부터" else ValueEdge.TO)
         end = suffix.end()
-    elif offset and offset["direction"] in {"동안", "간"} and re.search(r"부터|그\s*(?:뒤|이후)", question[anchor.start:offset.start("minutes")]):
+    elif offset and offset["direction"] in {"동안", "간", "구간"} and starts_at_anchor:
         # 시작값과 그 값에서 이동한 끝값을 한 구절이 함께 지정합니다.
         edge = ValueEdge.BETWEEN
     elif role := _VALUE_ROLE.match(question, end, clause.end):
@@ -545,7 +677,7 @@ def _selected_value_pattern(instants: dict[_Output, OutputRule]) -> re.Pattern[s
     return re.compile(
         rf"(?:(?P<demonstrative>그)[ \t]+)?(?:맨[ \t]*)?(?:{topic}(?:의)?[ \t]+)?(?:{_SELECTOR})[ \t]*"
         rf"(?:(?:(?:{topic}(?:한|된|의)?|{_ADNOMINAL})[ \t]+){{0,3}}(?:{_TIME_NOUN})"
-        rf"|{topic}(?=[ \t.,?!]|[이가은는와과랑의를을]|$))",
+        rf"|{topic}(?:한|된)(?=[ \t])|{topic}(?=[ \t.,?!]|[이가은는와과랑의를을]|$))",
         re.I,
     )
 
@@ -592,14 +724,57 @@ def _values(question: str, clause: Span, registered: list[_Hit], instants: dict[
             hit = _value_at(question, clause, anchor, outputs, selector, False)
             if hit:
                 hits.append(hit)
+    producers = [item for item in hits if isinstance(item.payload, ValueTerm)
+                 and item.payload.selector is not None and not item.payload.anaphor and item.payload.edge == ValueEdge.NONE]
+    for range_match in _IMPLICIT_SHIFT.finditer(question, clause.start, clause.end):
+        if any(item.span.end <= range_match.start() for item in producers):
+            for group, edge, sign in (("left", ValueEdge.FROM, -1), ("right", ValueEdge.TO, 1)):
+                hits.append(_Hit(MentionType.VALUE, Span(*range_match.span(group)), ValueTerm(
+                    (), None, OffsetStatus.MINUTES, sign * int(range_match[f"{group}_minutes"]), edge, True, None,
+                )))
+    for first, last in zip(producers, producers[1:]):
+        if (isinstance(first.payload, ValueTerm) and isinstance(last.payload, ValueTerm)
+                and (first.payload.selector, last.payload.selector) == (Selector.EARLIEST, Selector.LATEST)
+                and _COORDINATE.fullmatch(question[first.span.end:last.span.start])
+                and (suffix := _BETWEEN_SUFFIX.match(question, last.span.end, clause.end))):
+            hits.append(_Hit(MentionType.VALUE, Span(*suffix.span("cue")),
+                             ValueTerm((), None, OffsetStatus.NONE, None, ValueEdge.BETWEEN, True, None)))
     return hits
+
+
+def _local_window_mentions(question: str, hits: list[_Hit]) -> tuple[list[_Hit], dict[Span, Span]]:
+    windows = [item for item in hits if isinstance(item.payload, PeriodTerm) and item.payload.kind == PeriodKind.EXPLICIT
+               and item.payload.edge == PeriodEdge.WINDOW and item.payload.status == ParseStatus.VALUE]
+    replacements: dict[Span, _Hit] = {}
+    links: dict[Span, Span] = {}
+    quoted = [_span(match) for match in _QUOTE_PAIR.finditer(question)]
+    for match in _LOCAL_WINDOW_POINTER.finditer(question):
+        span = _span(match)
+        if any(item.overlaps(span) for item in quoted):
+            continue
+        if match.group() == "그때" and question[span.end:].startswith("의"):
+            continue
+        preceding = [item for item in windows if item.span.end <= span.start
+                     and not _WINDOW_SCOPE_END.search(question, item.span.end, span.start)]
+        if len(preceding) != 1:
+            continue
+        base, = preceding
+        if any(isinstance(item.payload, ValueTerm) and base.span.end <= item.span.start < span.start
+               and (item.payload.selector is not None or item.payload.edge != ValueEdge.POINT)
+               for item in hits):
+            continue
+        links[span] = base.span
+        replacements[span] = _Hit(MentionType.PERIOD, span, base.payload)
+    return ([*(item for item in hits if item.span not in replacements or item.type not in {MentionType.PERIOD, MentionType.VALUE}),
+             *replacements.values()], links)
 
 
 def _role_distance(role: Span, operation: Span) -> tuple[int, Span]:
     return max(operation.start - role.end, role.start - operation.end, 0), role
 
 
-def _operations(question: str, clause: Span) -> list[_Hit]:
+def _operations(question: str, clause: Span, registered: list[_Hit], targets: list[_Hit],
+                registration: WorkflowRegistration) -> list[_Hit]:
     markers = [_span(match) for match in _ROLE.finditer(question, clause.start, clause.end)]
     hits: list[_Hit] = []
     for kind, pattern in _OPERATIONS:
@@ -607,6 +782,18 @@ def _operations(question: str, clause: Span) -> list[_Hit]:
             span = _span(match)
             marker = min(markers, key=lambda role: _role_distance(role, span), default=None)
             hits.append(_Hit(MentionType.OPERATION, span, OperationTerm(kind, marker)))
+    local_targets = {item.payload.value for item in targets if clause.covers(item.span)
+                     and isinstance(item.payload, TargetTerm) and item.payload.value is not None}
+    comparable = any(OperationKind.COMPARE in registration.intents[name].operations
+                     for item in registered if isinstance(item.payload, IntentTerm) for name in item.payload.intents)
+    comparable = comparable or any(
+        _display_pattern(label).search(question, clause.start, clause.end)
+        for rule in registration.intents.values() if OperationKind.COMPARE in rule.operations
+        for output in rule.outputs.values() for label in output.display_values.values()
+    )
+    if not hits and len(local_targets) > 1 and comparable:
+        if match := _CHOOSE_OPERAND.search(question, clause.start, clause.end):
+            hits.append(_Hit(MentionType.OPERATION, _span(match), OperationTerm(OperationKind.COMPARE, None)))
     return hits
 
 
@@ -658,6 +845,8 @@ def _conditions(question: str, clause: Span, registration: WorkflowRegistration,
     hits: list[_Hit] = []
     marks: list[_Mark] = []
     for condition in _CONDITION.finditer(question, clause.start, clause.end):
+        if _CONCESSIVE.fullmatch(condition.group()):
+            continue
         predicates: list[tuple[Span, _Output, str]] = []
         for name, rule in registration.intents.items():
             for output_name, output in rule.outputs.items():
@@ -667,6 +856,13 @@ def _conditions(question: str, clause: Span, registration: WorkflowRegistration,
         if predicates:
             hits.extend(_Hit(MentionType.CONDITION, span, ConditionTerm(False, output, value))
                         for span, output, value in predicates)
+            continue
+
+        following = question[condition.end():].split(".", 1)[0]
+        if (_RESULT_ABSENCE.search(question[clause.start:condition.end()]) and _ANSWER_MODE.search(following)
+                or _RESULT_THRESHOLD.search(condition.group()) and _ANSWER_CONTINUATION.search(following)
+                or _ANSWER_CONTINUATION.match(following.lstrip()) and following.lstrip().startswith("그대로")
+                or _EXPLANATORY_ANSWER.search(following)):
             continue
 
         existence = _SELF.search(condition.group())
@@ -726,16 +922,39 @@ def _references(question: str, clause: Span) -> tuple[list[_Hit], list[_Mark]]:
     return hits, marks
 
 
-def _clause_hits(question: str, clause: Clause) -> list[_Hit]:
+def _clause_hits(question: str, clause: Clause, writes: list[_Hit]) -> list[_Hit]:
     left, right = clause.span.start, clause.span.end
     return [
         *(_Hit(MentionType.DISTRIBUTIVE, _span(match), DistributiveTerm(kind))
           for kind, pattern in _DISTRIBUTIVES for match in pattern.finditer(question, left, right)),
         *(_Hit(MentionType.DOC, _span(match), DocTerm(kind))
           for kind, pattern in _DOC_MARKERS for match in pattern.finditer(question, left, right)),
-        *(_Hit(MentionType.FORMAT, _span(match), FormatTerm(kind))
-          for kind, pattern in _FORMAT_MARKERS for match in pattern.finditer(question, left, right)),
+        *_formats(question, clause, writes),
     ]
+
+
+def _formats(question: str, clause: Clause, writes: list[_Hit]) -> list[_Hit]:
+    if clause.mood != ClauseMood.REQUEST:
+        return []
+    left, right = clause.span.start, clause.span.end
+    hits: list[_Hit] = []
+    for kind, pattern in _FORMAT_MARKERS:
+        for match in pattern.finditer(question, left, right):
+            span = _span(match)
+            if (_EDITED_SETTING.search(question, left, span.start)
+                    or kind == FormatKind.LIST and re.search(r"(?:빈|비어\s+있는)\s+$", question[left:span.start])
+                    or match.group() == "값만" and question[left:span.start].strip()
+                    or kind == FormatKind.RESTYLE and any(item.span.covers(span) for item in hits)):
+                continue
+            if (_BRIEF_ADVERB.fullmatch(match.group()) and not _RESPONSE_OBJECT.search(question, left, span.start)
+                    and any(span.end <= item.span.start and clause.span.covers(item.span)
+                            and isinstance(item.payload, WriteTerm)
+                            and item.payload.mood in {WriteMood.IMPERATIVE, WriteMood.AMBIGUOUS} for item in writes)):
+                continue
+            if (_FORMAT_TAIL.match(question, span.end, right) or match.group().isascii()
+                    or _request_ending(match.group())):
+                hits.append(_Hit(MentionType.FORMAT, span, FormatTerm(kind)))
+    return hits
 
 
 def _target_modifier(question: str, value: Mention, targets: tuple[Mention, ...]) -> str | None:
@@ -776,7 +995,7 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
     write_matches = tuple(_WRITE.finditer(question))
     clauses = _clauses(question, (*quoted, *(period.span for period in periods), *(item.span for item in targets),
                                   *(_span(match) for match in write_matches)), registration)
-    cancelled = _cancelled(question, clauses, quoted)
+    cancelled = _cancelled(question, clauses, quoted, targets)
     semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)))
     excluded = tuple(_span(match) for match in _EXCLUDED.finditer(question))
     instants = {(name, output_name): output for name, rule in registration.intents.items()
@@ -796,7 +1015,8 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
         conditions, condition_marks = _conditions(question, clause.span, registration, registered, instants)
         references, reference_marks = _references(question, clause.span)
         hits.extend((*registered, *conditions, *references, *_values(question, clause.span, registered, instants, selected_value),
-                     *_operations(question, clause.span), *_clause_hits(question, clause)))
+                     *_operations(question, clause.span, registered, targets, registration),
+                     *_clause_hits(question, clause, writes)))
         marks.extend((*condition_marks, *reference_marks))
         marks.extend((span, NonRequestReason.CONCESSIVE) for span in concessions)
         # 제외 표현은 앞쪽의 일치한 산출물과 나머지 요청을 구분합니다.
@@ -805,7 +1025,8 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
         if clause.mood == ClauseMood.BACKGROUND:
             marks.append((clause.span, NonRequestReason.BACKGROUND))
 
-    mentions = _bind_mentions(question, hits, clauses, period_links)
+    hits, window_links = _local_window_mentions(question, hits)
+    mentions = _bind_mentions(question, hits, clauses, period_links | window_links)
     non_requests = tuple(NonRequest(span, reason, clause.id,
                                     tuple(item.id for item in mentions if item.clause == clause.id and span.covers(item.span)))
                          for span, reason in sorted(set(marks)) for clause in clauses if clause.span.overlaps(span))

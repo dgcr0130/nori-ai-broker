@@ -15,7 +15,6 @@ REFERENCE = datetime(2026, 12, 14, 1, tzinfo=UTC)
     ("어제", PeriodEdge.WINDOW, "2026-12-12T15:00", "2026-12-13T15:00"),
     ("10시부터", PeriodEdge.FROM, "2026-12-14T01:00", None),
     ("11시까지", PeriodEdge.TO, None, "2026-12-14T02:00"),
-    ("07시~08시", PeriodEdge.WINDOW, "2026-12-13T22:00", "2026-12-13T23:00"),
     ("7시 30분", PeriodEdge.POINT, "2026-12-13T22:30", None),
     # NP18A
     ("12월 1일 아침 6시~9시", PeriodEdge.WINDOW, "2026-11-30T21:00", "2026-12-01T00:00"),
@@ -90,3 +89,37 @@ def test_screen_selected_period(expression: str) -> None:
     assert period.span.text(question) == expression
     assert (period.kind, period.edge, period.status) == (PeriodKind.REQUEST, PeriodEdge.WINDOW, ParseStatus.VALUE)
     assert period.start is period.end is None
+
+
+@pytest.mark.parametrize(("question", "day"), [
+    ("어제 HATCH-2와의 오전 8시부터 9시까지", 13),
+    ("그제 BOX-6의 오전 10시~11시", 12),
+    # NP16B
+    ("12월 8일 오전 9시부터 11시까지 자료를 확인하고, 오전 11시부터 오후 1시까지 기록도 보여 주세요.", 8),
+])
+def test_separated_day_respects_clause_boundary(question: str, day: int) -> None:
+    # TC-1147의 날짜와 시각 사이 수식 관계를 검증합니다.
+    _, window = find_periods(question, ZONE, REFERENCE)
+    assert window.start and window.start.astimezone(ZONE).day == day
+
+
+def test_dependent_start_preserves_date_of_explicit_end() -> None:
+    # TC-0760
+    question = "2026년 11월 21일 07시부터 08시까지의 최초 시각을 찾아 주시고, 그때부터 08시까지 기록도 알려 주세요."
+    _, ending = find_periods(question, ZONE, REFERENCE)
+    assert ending.edge == PeriodEdge.TO and ending.end == datetime(2026, 11, 20, 23, tzinfo=UTC)
+
+
+# TC-1122, TC-1133, TC-1114
+@pytest.mark.parametrize("phrase", ["오전 10~11시", "오전 6~7시", "07시~08시", "어제 자료를 확인하고, 오전 10시~11시"])
+def test_clock_range_without_inheritable_date_has_no_boundaries(phrase: str) -> None:
+    window = find_periods(phrase, ZONE, REFERENCE)[-1]
+    assert window.edge == PeriodEdge.WINDOW
+    assert window.status == ParseStatus.UNPARSED and window.start is window.end is None
+
+
+# TC-0761
+def test_dependent_end_preserves_date_of_explicit_start() -> None:
+    question = "2026년 11월 23일 오후 2시부터 3시까지의 마지막 시각을 확인하고, 오후 2시부터 그 시각까지 알려 주세요."
+    _, beginning = find_periods(question, ZONE, REFERENCE)
+    assert beginning.edge == PeriodEdge.FROM and beginning.start == datetime(2026, 11, 23, 5, tzinfo=UTC)

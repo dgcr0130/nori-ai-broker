@@ -5,13 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 
-from ..registration import WorkflowRegistration
+from ..registration import IntentRule, WorkflowRegistration
 from .types import (
-    NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, ContextRef, DecidedBy, DecisionPoint,
-    DecisionType, DocMarker, DocTerm, Draft, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason,
-    Option, OutputSlot, OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind,
+    NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy,
+    DecisionPoint, DecisionType, DocMarker, DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType,
+    NonRequestReason, Option, OutputSlot, OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind,
     ReferenceTerm, RefKind, RefTag, Resolution, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm,
-    TextAnalysis, ValueTerm,
+    TextAnalysis, ValueTerm, WriteMood, WriteTerm,
 )
 
 _CLARIFICATION_REPLY = re.compile(
@@ -20,8 +20,40 @@ _CLARIFICATION_REPLY = re.compile(
 )
 _PLURAL_OUTPUTS = re.compile(r"두\s*항목|둘\s*다|각각|모두")
 _RECENT_TARGET = re.compile(r"직전|마지막|바로\s*전")
+_HISTORY_MODIFIER = re.compile(
+    r"(?<!\w)(?:아까|앞서|먼저|이전(?:에)?|직전(?:에)?|전에)(?:\s+[가-힣]+(?:한|던|본|은))?\s+$"
+)
+_RECENT_REFERENCE = re.compile(r"방금|직전|마지막|바로\s*전")
 _CONTINUATION = re.compile(r"마저|이어서|계속")
 _SENTENCE_END = re.compile(r"[.;?!。？！\r\n]")
+_FOLLOWUP = re.compile(r"(?:도|이어서|함께|마저|아울러)\s|(?:이|그|해당|같은)\s+")
+_DECLARED_TARGET = re.compile(r"\s*(?:입니다|이에요|예요|이다)\s*$")
+_LABEL_MARKER = re.compile(r"(?:이?라는|이?란|인)\s*")
+_FILTER_MARKER = re.compile(r"(?:만)?(?:으로|로|과|와|에(?:서)?|의)(?=\s|$)")
+_FINITE_END = re.compile(r"[가-힣]+(?:는데|지만|습니다|았고|었고|했고|이고)")
+_QUANTIFIED_FILTER = re.compile(r"\d+(?:만|을|를)\s+$")
+_SOURCE_MARKER = re.compile(r"(?:의|에서|에(?:는|도)?|로부터|으로부터|된|한)(?=\s|$)|\s+중(?=\s|$)")
+_ATTRIBUTE_SUBJECT = re.compile(r"\s*(?:(?:이|가|은|는)\s+)?")
+_CONDITIONAL_SUBJECT = re.compile(r"(?:이|가|은|는)(?=\s|$)")
+_REQUESTED_OBJECT_LINK = re.compile(r"(?:을|를)\s+[가-힣]+(?:려는데|려면|려고)\s*$")
+_COORDINATE_END = re.compile(r"(?:이|아니|뭐|누구|어디|언제|무엇(?:이)?)고\s*$")
+_PAIRED_ATTACHMENT = re.compile(r"(?<!\w)(?:그|각(?:각의)?)\s+[\w-]+(?:에|에게)\s+")
+_GROUP_KEY = re.compile(r"(?:같은|동일한)\s*$")
+_GROUP_RELATION = re.compile(r"(?:을|를)\s+[가-힣]+(?:는|던|은)\s+")
+_ROWS_SEPARATELY = re.compile(r"(?:행|항목|건)(?:마다|별로|도)(?=\s|$)")
+_MANY_ROWS = re.compile(r"여럿|복수|여러\s*(?:행|항목|건|개)")
+_SOLE_OUTPUT = re.compile(r"\s*만(?!이?\s*아니라|큼)")
+_ABSENCE_END = re.compile(r"(?:없|비어 있)(?:으)?면\s*$")
+_PRESENCE_ONLY = re.compile(r"\s*(?:있|존재하)(?:으)?면\s*")
+_EMPTY_RESULT = re.compile(r"(?:비어\s*있는|빈)\s*$")
+_FORMAT_OBJECT = re.compile(r"(?:을|를|에(?:서|는|도)?|의|이(?:고|면|라|지)?|과|와|은|는)(?=\s|$)")
+_FORMAT_CASE = re.compile(r"^\s*(?:으로|로)(?=\s|$)")
+_FORMAT_CASE_END = re.compile(r"(?:으로|로)$")
+_LINE_LAYOUT = re.compile(r"(?:[1-9]\d*|한|두|세|네)\s*줄에\s+(?:[1-9]\d*|하나|둘|셋|넷|한|두|세|네)(?=\s|의|$)")
+_FORMAT_QUESTION = re.compile(r"(?:어떤|어느|무슨)\s*$")
+_FORMAT_SUBORDINATE = re.compile(r"\s*[가-힣]+(?:을\s*때|다면|으면|는데)(?=\s|$)")
+_RESULTATIVE_COMPLEMENT = re.compile(r"\s*(?:맞추|맞춰|조정|설정|유지)")
+_CORRECTION = re.compile(r"정정|수정|바로잡|바[꾸꿔]|고[쳐치]")
 _TARGET_FROM_RESULT = re.compile(
     r"\s*(?:항목\s*)?(?:에(?:서)?\s*(?:적힌|담긴|포함된|나온|있는)\s*(?:상대\s*)?설비"
     r"|(?:상태\s*)?에서\s*(?:꺼내|뽑아|골라|가져와|얻어))[^,.!?;]*"
@@ -111,8 +143,9 @@ def _preceding_clauses(clause: Clause, text: TextAnalysis) -> Iterator[Clause]:
 
 
 def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
-                     target_type: str | None) -> tuple[Mention, ...]:
-    active = tuple(mention for mention in text.of_type(MentionType.TARGET) if _active(mention, text))
+                     target_type: str, action: str) -> tuple[Mention, ...]:
+    active = tuple(mention for mention in text.of_type(MentionType.TARGET)
+                   if _active(mention, text) and not _is_target_label(mention, draft.intent, text))
     anchored = tuple(mention for mention in active if mention.id in draft.anchors)
     used_by_sibling = {
         anchor for sibling in drafts if sibling.id != draft.id and sibling.intent == draft.intent
@@ -123,7 +156,7 @@ def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis
     same_clause = tuple(mention for mention in local if mention.clause == draft.clause)
     direct = anchored or contained or same_clause
     clause = text.clause(draft.clause)
-    if target_type is None or clause.mood != ClauseMood.REQUEST:
+    if clause.mood == ClauseMood.BACKGROUND:
         return direct
 
     typed = tuple(mention for mention in active if isinstance(mention.payload, TargetTerm)
@@ -137,15 +170,70 @@ def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis
 
     # 생략된 대상은 같은 문장에서 명시 대상을 말한 가장 가까운 절에서 받습니다.
     for previous in _preceding_clauses(clause, text):
-        explicit: dict[str, Mention] = {}
-        for mention in typed:
-            term = mention.payload
-            if (mention.clause == previous.id and isinstance(term, TargetTerm)
-                    and term.kind == TargetKind.EXPLICIT and term.value is not None):
-                explicit.setdefault(term.value, mention)
+        explicit = _explicit_targets(typed, {previous.id})
         if explicit:
             return tuple(explicit.values())
+    if clause.mood == ClauseMood.REQUEST:
+        return _discourse_targets(typed, clause, text, action) or direct
     return direct
+
+
+def _is_target_label(mention: Mention, intent: str, text: TextAnalysis) -> bool:
+    term = mention.payload
+    if not isinstance(term, TargetTerm) or term.kind != TargetKind.EXPLICIT:
+        return False
+    clue = mention.span.text(text.question)
+    if _FINITE_END.fullmatch(clue) or (re.fullmatch(r"[가-힣]+", clue) and
+                                      _QUANTIFIED_FILTER.search(text.question[:mention.span.start])):
+        return True
+    for output in text.of_type(MentionType.OUTPUT, mention.clause):
+        payload = output.payload
+        if not isinstance(payload, OutputTerm) or not any(owner != intent for owner, _ in payload.outputs):
+            continue
+        if output.span.start == mention.span.start and output.span.end < mention.span.end:
+            if _FILTER_MARKER.fullmatch(text.question[output.span.end:mention.span.end]):
+                return True
+        if mention.span.end <= output.span.start and _LABEL_MARKER.fullmatch(
+            text.question[mention.span.end:output.span.start]
+        ):
+            return True
+    return False
+
+
+def _explicit_targets(mentions: tuple[Mention, ...], clauses: set[str]) -> dict[str, Mention]:
+    values: dict[str, Mention] = {}
+    for mention in mentions:
+        term = mention.payload
+        if (mention.clause in clauses and isinstance(term, TargetTerm)
+                and term.kind == TargetKind.EXPLICIT and term.value is not None):
+            values.setdefault(term.value, mention)
+    return values
+
+
+def _discourse_targets(mentions: tuple[Mention, ...], clause: Clause, text: TextAnalysis,
+                       action: str) -> tuple[Mention, ...]:
+    local = tuple(_preceding_clauses(clause, text))
+    boundary = local[-1].span.start if local else clause.span.start
+    previous = tuple(item for item in text.clauses if item.span.end <= boundary)
+    antecedents: set[str] = set()
+    for item in reversed(previous):
+        if item.mood == ClauseMood.REQUEST:
+            break
+        antecedents.add(item.id)
+    values = _explicit_targets(mentions, antecedents)
+    if len(values) == 1:
+        mention = next(iter(values.values()))
+        tail = text.question[mention.span.end:text.clause(mention.clause).span.end]
+        if action == "INVESTIGATE" or _DECLARED_TARGET.fullmatch(tail) or _FOLLOWUP.search(clause.span.text(text.question)):
+            return (mention,)
+    if values or not previous:
+        return ()
+    if any(isinstance(item.payload, ValueTerm) and item.payload.anaphor
+           for item in text.of_type(MentionType.VALUE, clause.id)):
+        values = _explicit_targets(mentions, {previous[-1].id})
+        if len(values) == 1:
+            return tuple(values.values())
+    return ()
 
 
 def _producer_evidence(target: Mention, text: TextAnalysis,
@@ -192,14 +280,22 @@ def _anaphor(mention: Mention, term: TargetTerm, text: TextAnalysis,
              context: ApprovedContext) -> SlotValue[str] | None:
     if term.count not in (None, 1):
         return None
+    clause = text.clause(mention.clause).span
+    if _HISTORY_MODIFIER.search(text.question[clause.start:mention.span.start]):
+        refs = tuple(ref for ref in _target_refs(context, term.target_type, RefKind.HISTORY) if ref.target)
+        return _context_target(refs[0], Source.HISTORY, (mention.id,)) if len(refs) == 1 else None
     prior = tuple((item.id, item.payload.value) for item in text.of_type(MentionType.TARGET)
                   if item.span.end <= mention.span.start and _active(item, text)
                   and isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT
                   and item.payload.target_type == term.target_type and item.payload.value is not None)
-    if len(prior) == 1:
+    if len({value for _, value in prior}) == 1:
         id_, value = prior[0]
         return _fixed(value, Source.EXPLICIT, (mention.id, id_))
     if not prior:
+        requested = _target_refs(context, term.target_type, RefKind.REQUEST)
+        if requested:
+            return _context_target(requested[0], Source.REQUEST, (mention.id,)) if (
+                len(requested) == 1 and requested[0].target) else None
         refs = _target_refs(context, term.target_type, RefKind.HISTORY)
         if len(refs) == 1 and refs[0].target:
             return _context_target(refs[0], Source.HISTORY, (mention.id,))
@@ -210,15 +306,10 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
                    registration: WorkflowRegistration, answers: Answers) -> Resolution[SlotValue[str]]:
     """6.7. 원문 명시·이번 요청·이력·생산값의 근거에서 대상을 정합니다."""
     rule = registration.intents.get(draft.intent)
-    target_type = rule.target_type if rule is not None else None
-    mentions = _target_mentions(draft, drafts, text, target_type)
-    if target_type is None:
-        direct = tuple(item.id for item in mentions if item.id in draft.anchors or (
-            draft.span.covers(item.span) and not any(
-                sibling.id != draft.id and item.id in sibling.anchors for sibling in drafts
-            )
-        ))
-        return Resolution(_empty(SlotStatus.INVALID if direct else SlotStatus.ABSENT, direct), ())
+    if rule is None or rule.target_type is None:
+        return Resolution(_empty(SlotStatus.ABSENT), ())
+    target_type = rule.target_type
+    mentions = _target_mentions(draft, drafts, text, target_type, rule.action)
 
     matching = [(item, item.payload) for item in mentions
                 if isinstance(item.payload, TargetTerm) and item.payload.target_type == target_type]
@@ -270,6 +361,106 @@ def _preceding_background(draft: Draft, drafts: tuple[Draft, ...], text: TextAna
     return result
 
 
+def _shared_output_record(names: set[str], rule: IntentRule) -> bool:
+    paths = {rule.outputs[name].path for name in names}
+    parents = {(path or "").rpartition(".")[0] for path in paths}
+    return len(paths) > 1 and len(parents) == 1 and "" not in parents
+
+
+def _requested_outputs(positive: list[tuple[Mention, set[str]]], text: TextAnalysis, rule: IntentRule,
+                       region: Span) -> set[str]:
+    requested: set[str] = set()
+    scope = region.text(text.question)
+    exclusive = any(_SOLE_OUTPUT.match(text.question[item.span.end:region.end]) for item, _ in positive)
+    paired_rows = not exclusive and (_ROWS_SEPARATELY.search(scope) or (
+        _MANY_ROWS.search(scope) and _PLURAL_OUTPUTS.search(scope)
+    ))
+    instant = any(rule.outputs[name].kind == "instant" for _, names in positive for name in names)
+    for mention, names in positive:
+        tail = text.question[mention.span.end:]
+        clause = text.clause(mention.clause)
+        paired_fields = (not exclusive and _shared_output_record(names, rule)
+                         and _PAIRED_ATTACHMENT.search(text.question[mention.span.end:region.end]))
+        group_key = (not exclusive and _PLURAL_OUTPUTS.search(scope)
+                     and _GROUP_KEY.search(text.question[clause.span.start:mention.span.start])
+                     and _GROUP_RELATION.match(tail))
+        retain_rows = paired_rows and instant and any(
+            rule.outputs[name].cardinality == "multiple" and rule.outputs[name].evidence == "row"
+            for name in names
+        )
+        if paired_fields or group_key or retain_rows:
+            requested.update(names)
+            continue
+        source = _SOURCE_MARKER.match(tail) and any(
+            item.clause == mention.clause and names != values and not _SOURCE_MARKER.match(text.question[item.span.end:])
+            for item, values in positive
+        )
+        generic = any(
+            values < names and item.clause == mention.clause
+            and (item.span.overlaps(mention.span) or
+                 not text.question[min(item.span.end, mention.span.end):max(item.span.start, mention.span.start)].strip())
+            for item, values in positive
+        )
+        modifier = any(
+            values.isdisjoint(names) and item.clause == mention.clause and item.span.start >= mention.span.end
+            and _ATTRIBUTE_SUBJECT.fullmatch(text.question[mention.span.end:item.span.start])
+            and all(rule.outputs[name].cardinality == "multiple" for name in names)
+            and all(rule.outputs[name].kind in {"instant", "integer"} for name in values)
+            for item, values in positive
+        )
+        condition = text.clause(mention.clause).mood == ClauseMood.CONDITION and any(
+            item.span.start > mention.span.end and text.clause(item.clause).mood == ClauseMood.REQUEST
+            and (names.isdisjoint(values) or values < names) for item, values in positive
+        )
+        conditional_subject = (clause.mood == ClauseMood.CONDITION and _CONDITIONAL_SUBJECT.match(tail)
+                               and any(item.clause == mention.clause and item.span.end <= mention.span.start
+                                       and names != values and _REQUESTED_OBJECT_LINK.fullmatch(
+                                           text.question[item.span.end:mention.span.start])
+                                       for item, values in positive))
+        if not (source or generic or modifier or condition or conditional_subject):
+            requested.update(names)
+    return requested
+
+
+def _joined_background(draft: Draft, text: TextAnalysis, background: set[str]) -> set[str]:
+    current = _explicit_targets(text.of_type(MentionType.TARGET, draft.clause), {draft.clause})
+    result: set[str] = set()
+    for clause in text.clauses:
+        if (clause.id not in background or clause.mood != ClauseMood.BACKGROUND
+                or not _COORDINATE_END.search(clause.span.text(text.question))):
+            continue
+        former = _explicit_targets(text.of_type(MentionType.TARGET, clause.id), {clause.id})
+        if not former or not current or former.keys() == current.keys():
+            result.add(clause.id)
+    return result
+
+
+def _condition_output_clause(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> str | None:
+    clause = text.clause(draft.clause)
+    if clause.mood != ClauseMood.CONDITION or any(
+        isinstance(item.payload, ConditionTerm) and item.payload.output is not None and not item.payload.self_condition
+        for item in text.of_type(MentionType.CONDITION, clause.id)
+    ):
+        return None
+    followers = tuple(item for item in text.clauses if item.span.start >= clause.span.end)
+    following = followers[0] if followers else None
+    if (following is None or following.mood != ClauseMood.REQUEST
+            or _SENTENCE_END.search(text.question[clause.span.end:following.span.start])
+            or any(other.clause == following.id for other in drafts)
+            or text.of_type(MentionType.TARGET, following.id)):
+        return None
+    if (_ABSENCE_END.search(clause.span.text(text.question)) and len(followers) >= 3
+            and not text.of_type(MentionType.OUTPUT, following.id)):
+        alternative, final_request = followers[1:3]
+        if (alternative.mood == ClauseMood.CONDITION and final_request.mood == ClauseMood.REQUEST
+                and _PRESENCE_ONLY.fullmatch(alternative.span.text(text.question))
+                and not _SENTENCE_END.search(text.question[following.span.end:final_request.span.start])
+                and not any(other.clause in {alternative.id, final_request.id} for other in drafts)
+                and not text.of_type(MentionType.TARGET, final_request.id)):
+            return final_request.id
+    return following.id
+
+
 def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration,
                     answers: Answers) -> Resolution[tuple[OutputSlot, ...]]:
     """6.3. 산출물 상태에서 집합을 정하고 모호하면 OUTPUTS 판단 지점을 냅니다."""
@@ -277,6 +468,7 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
     if rule is None or not rule.outputs:
         return Resolution((), ())
     states: dict[OutputState, set[str]] = {state: set() for state in OutputState}
+    positive_terms: list[tuple[Mention, set[str]]] = []
     unmatched = False
     siblings = tuple(sibling for sibling in drafts if sibling.id != draft.id and sibling.intent == draft.intent
                      and sibling.clause == draft.clause)
@@ -285,12 +477,16 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
     other_intents = tuple(item.span for item in text.of_type(MentionType.INTENT)
                           if item.id in other_anchors and isinstance(item.payload, IntentTerm)
                           and draft.intent not in item.payload.intents)
+    other_spans = tuple(other.span for other in drafts
+                        if other.id != draft.id and other.intent != draft.intent and other.clause == draft.clause)
     scope = draft.span if siblings else text.clause(draft.clause).span
     plural = bool(_PLURAL_OUTPUTS.search(scope.text(text.question))
                   or _PLURAL_OUTPUTS.search(draft.span.text(text.question)))
     preceding = _preceding_background(draft, drafts, text)
+    joined = _joined_background(draft, text, preceding)
+    condition_request = _condition_output_clause(draft, drafts, text)
     background_clauses = {clause.id for clause in text.clauses
-                          if clause.id in preceding and clause.mood == ClauseMood.BACKGROUND}
+                          if clause.id in preceding and clause.mood == ClauseMood.BACKGROUND and clause.id not in joined}
     for mention in text.of_type(MentionType.OUTPUT):
         if not isinstance(mention.payload, OutputTerm):
             continue
@@ -298,24 +494,53 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
         if state == OutputState.POSITIVE and mention.clause in background_clauses:
             state = OutputState.CONCESSIVE
         from_background = mention.clause in preceding and state == OutputState.CONCESSIVE
-        if not (_in_scope(mention, draft) or from_background):
+        if not (_in_scope(mention, draft) or from_background or mention.clause in joined
+                or mention.clause == condition_request and state == OutputState.POSITIVE):
             continue
         if mention.id not in draft.anchors and siblings and (
             not draft.span.covers(mention.span) or any(mention.id in sibling.anchors for sibling in siblings)
         ):
+            continue
+        if (mention.id not in draft.anchors and mention.clause == draft.clause
+                and not draft.span.covers(mention.span) and any(span.covers(mention.span) for span in other_spans)):
             continue
         # 다른 요구의 의도 표현에 속한 미대응 명사는 현재 요구의 산출물 근거가 될 수 없습니다.
         if state == OutputState.UNMATCHED_COORDINATE and mention.id not in draft.anchors and (
             mention.id in other_anchors or any(span.covers(mention.span) for span in other_intents)
         ):
             continue
+        if state == OutputState.UNMATCHED_COORDINATE and any(
+            item.span.overlaps(mention.span) and isinstance(item.payload, IntentTerm)
+            and draft.intent not in item.payload.intents
+            for item in text.of_type(MentionType.INTENT, mention.clause)
+        ):
+            continue
         blocked = _BLOCKED - {NonRequestReason.EXCLUDED} if state == OutputState.EXCLUDED else _BLOCKED
         if _marked(mention, text).intersection(blocked):
             continue
-        states[state].update(name for intent, name in mention.payload.outputs
-                             if intent == draft.intent and name in rule.outputs)
+        names = {name for intent, name in mention.payload.outputs if intent == draft.intent and name in rule.outputs}
+        if state == OutputState.POSITIVE and names:
+            positive_terms.append((mention, names))
+        else:
+            states[state].update(names)
         unmatched |= state == OutputState.UNMATCHED_COORDINATE
 
+    output_scope = (Span(scope.start, text.clause(condition_request).span.end)
+                    if condition_request is not None else scope)
+    states[OutputState.POSITIVE] = _requested_outputs(positive_terms, text, rule, output_scope)
+    document_sibling = any(
+        other.id != draft.id and other.clause == draft.clause
+        and (other_rule := registration.intents.get(other.intent)) is not None and other_rule.document is not None
+        for other in drafts
+    )
+    if document_sibling and len(states[OutputState.POSITIVE]) > 1:
+        unmatched |= any(
+            isinstance(item.payload, IntentTerm) and draft.intent not in item.payload.intents
+            and any((intent_rule := registration.intents.get(intent)) is not None and intent_rule.document is not None
+                    for intent in item.payload.intents)
+            and any(item.span.covers(output.span) for output, _ in positive_terms)
+            for item in text.of_type(MentionType.INTENT, draft.clause)
+        )
     excluded = states[OutputState.EXCLUDED]
     if len(rule.outputs) == 1:
         return Resolution(tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
@@ -447,7 +672,12 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
         supplied = {slot for mention, slot in reply_slots if _in_scope(mention, draft)
                     and (term.topic is None or not term.topic.covers(mention.span))}
         if supplied and term.ordinal is None:
-            candidates = tuple(ref for ref in candidates if supplied.intersection(ref.missing))
+            corrections = _CORRECTION.search(text.clause(draft.clause).span.text(text.question))
+            candidates = tuple(ref for ref in candidates if supplied.intersection(ref.missing) or (
+                corrections and ("target" in supplied and ref.target is not None
+                                 or "period" in supplied and ref.period is not None
+                                 or "outputs" in supplied and bool(ref.outputs))
+            ))
         matches.update((ref.id, _fixed(ref.id, Source.HISTORY, (*evidence, ref.id), ref.id)) for ref in candidates)
     if len(matches) == 1:
         return Resolution(next(iter(matches.values())), ())
@@ -457,11 +687,46 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
     return Resolution(_empty(SlotStatus.UNRESOLVED, evidence), ())
 
 
+def _format_kind(text: TextAnalysis) -> FormatKind | None:
+    for item in text.of_type(MentionType.FORMAT):
+        if not isinstance(item.payload, FormatTerm) or not _active(item, text):
+            continue
+        clause = text.clause(item.clause)
+        before = text.question[clause.span.start:item.span.start]
+        if _FORMAT_QUESTION.search(before):
+            continue
+        excerpt = item.span.text(text.question)
+        tail = text.question[item.span.end:clause.span.end]
+        case = _FORMAT_CASE.match(tail)
+        marked = case is not None or _FORMAT_CASE_END.search(excerpt)
+        if clause.mood != ClauseMood.REQUEST or excerpt.strip() == "다시":
+            continue
+        if any(isinstance(write.payload, WriteTerm) and write.span.start >= item.span.end
+               and write.payload.mood in {WriteMood.IMPERATIVE, WriteMood.AMBIGUOUS}
+               and _active(write, text) for write in text.of_type(MentionType.WRITE, clause.id)):
+            continue
+        if not marked and _FORMAT_OBJECT.match(tail):
+            continue
+        if item.payload.kind == FormatKind.LIST and not marked and not _LINE_LAYOUT.match(excerpt):
+            continue
+        if item.payload.kind == FormatKind.LIST and _EMPTY_RESULT.search(before):
+            preceding = next(_preceding_clauses(clause, text), None)
+            if preceding and preceding.mood == ClauseMood.CONDITION and _ABSENCE_END.search(
+                preceding.span.text(text.question)
+            ):
+                continue
+        if case:
+            tail = tail[case.end():]
+        if _FORMAT_SUBORDINATE.match(tail) or _RESULTATIVE_COMPLEMENT.match(tail):
+            continue
+        return item.payload.kind
+    return None
+
+
 def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: tuple[Draft, ...],
                          answers: Answers, *, registration: WorkflowRegistration) -> Resolution[Presentation]:
     """6.9. 형식 표지와 답변 참조로 형식 변경과 이전 답변을 정합니다."""
-    kind = next((item.payload.kind for item in text.of_type(MentionType.FORMAT)
-                 if isinstance(item.payload, FormatTerm) and _active(item, text)), None)
+    kind = _format_kind(text)
     references = _reference_mentions(text, ReferenceKind.ANSWER)
     if kind is None or not references:
         return Resolution(Presentation(kind, _empty(SlotStatus.ABSENT), False), ())
@@ -475,6 +740,10 @@ def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: t
         if term.topic is not None:
             intents = _topic_intents(text, term.topic, registration)
             selected = tuple(ref for ref in selected if set(intents).intersection(ref.answer_intents))
+        selector_end = item.span.end if term.topic is None else term.topic.start
+        if term.ordinal is None and _RECENT_REFERENCE.search(text.question[item.span.start:selector_end]) and selected:
+            latest = min(ref.order for ref in selected)
+            selected = tuple(ref for ref in selected if ref.order == latest)
         candidates.update((ref.id, _fixed(ref.id, Source.HISTORY, (item.id, ref.id), ref.id)) for ref in selected)
     pure = not drafts
     evidence = tuple(item.id for item, _ in references)

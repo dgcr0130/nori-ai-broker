@@ -28,6 +28,8 @@ _RELATIVE_DAY = re.compile(_RELATIVE)
 _RANGE = re.compile(r"[ \t]*(?P<join>부터|에서|[~～∼]|-|to)[ \t]*")
 _EDGE = re.compile(r"[ \t]*(부터|까지|사이)")
 _SENTENCE_END = re.compile(r"[.!?。;\n]")
+_CLAUSE_END = re.compile(r"(?:하고|[았었였했]고|주시?고(?:요)?|[았었였했]는데(?:요)?)\s*,")
+_REFERENCED_START = re.compile(r"(?:그때|(?:그|이|해당)\s*(?:시각|시점))\s*부터\s*$")
 _SELECTION = r"(?:고른|지정한|선택한|설정한|선택된)"
 _SCREEN_SELECTION = rf"(?:(?:이|현재)[ \t]*)?화면(?:에서|에)[ \t]*{_SELECTION}"
 _REFERENCE = re.compile(
@@ -154,6 +156,8 @@ def _explicit_period(question: str, first: re.Match[str], zone: ZoneInfo | timez
         base = relative[1] if relative else None
         if relative and base is None:
             raise ValueError("기준 날짜를 해석할 수 없습니다")
+        if second and first["day"] is None and first["iso"] is None and second["day"] is None and second["iso"] is None and base is None:
+            raise ValueError("시각 구간의 날짜가 필요합니다")
         # 생략된 오전·오후는 한 구간 안의 두 시각 사이에서만 계승합니다.
         if base:
             base = _Boundary(base.day, base.zone, None, base.instant, base.next_day)
@@ -189,10 +193,13 @@ def find_periods(question: str, zone: ZoneInfo | timezone, reference: datetime) 
             periods.append(_reference_period(question, match))
             continue
         base = previous
-        if base and not _RELATIVE_DAY.fullmatch(match["day"] or "") and _SENTENCE_END.search(
-            question, periods[base[0]].span.end, match.start()
-        ):
-            base = None
+        if base and not _RELATIVE_DAY.fullmatch(match["day"] or ""):
+            intervening = question[periods[base[0]].span.end:match.start()]
+            date_only = base[1] is not None and base[1].next_day is not None
+            if _SENTENCE_END.search(intervening) or (
+                date_only and _CLAUSE_END.search(intervening) and not _REFERENCED_START.search(intervening)
+            ):
+                base = None
         period, boundary = _explicit_period(question, match, zone, reference, base)
         if match["iso"] or (match["day"] and not _RELATIVE_DAY.fullmatch(match["day"])):
             previous = len(periods), boundary

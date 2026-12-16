@@ -394,14 +394,21 @@ def test_distribution_approval() -> None:
     assert local.points == tuple(item for item in result.points if item != point)
 
 
-# TC-0228
+# TC-0584
 def test_period_attachment_approval(questions: dict[str, str]) -> None:
-    question = questions["TC-0228"]
+    question = questions["TC-0584"]
     result = analyze(question, TC, CONTEXT, ADMITTED)
     point, = (item for item in result.points if item.type == DecisionType.PERIOD_ATTACHMENT)
     local = analyze(question, TC, CONTEXT, ADMITTED - {DecisionType.PERIOD_ATTACHMENT})
     assert local.local_clarify == (point.key,)
     assert local.points == tuple(item for item in result.points if item != point)
+
+
+# TC-0228
+def test_equivalent_period_evidence_does_not_require_approval(questions: dict[str, str]) -> None:
+    result = analyze(questions["TC-0228"], TC, CONTEXT, ADMITTED - {DecisionType.PERIOD_ATTACHMENT})
+    assert not any(point.type == DecisionType.PERIOD_ATTACHMENT for point in result.points)
+    assert result.local_clarify == ()
 
 
 # NP20A, NP20B, TC-0750, TC-0760, TC-0880
@@ -675,3 +682,228 @@ def test_corpus_analysis(questions: dict[str, str]) -> None:
             check_analysis(analyze(question, TC, CONTEXT, ADMITTED), question)
         except AssertionError as error:
             raise AssertionError(case) from error
+
+
+# TC-1057·1072·1076의 요청 논항과 인용 경계 대조입니다.
+@pytest.mark.parametrize(("question", "focus"), [
+    ("목록에서 맨 끝 행만 삭제해 주세요.", "목록에서 맨 끝 행만 삭제해 주세요"),
+    ("알림 간격을 20분으로 바꿔 주세요.", "알림 간격을 20분으로 바꿔 주세요"),
+    ("‘재시작해’라는 문구는 예시예요. 화면 설정은 변경해 주세요.", "화면 설정은 변경해 주세요"),
+])
+def test_write_scope_includes_arguments(question: str, focus: str) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    draft, = (item.draft for item in result.candidates if item.draft.intent == "UNSUPPORTED")
+    assert draft.span.text(question) == focus
+
+
+# TC-1109·1112의 공유 술어와 TC-0065의 같은 요구 대조입니다.
+@pytest.mark.parametrize(("question", "missing"), [
+    ("EQP-A1의 등록 포트와 내 휴가 잔여 일수를 구분해서 알려 주세요.", "내 휴가 잔여 일수"),
+    ("EQP-A1의 연결 상태랑 부산행 버스 출발 시각을 한 번에 알려 줘.", "부산행 버스 출발 시각"),
+    ("EQP-A1의 등록 포트를 확인한 뒤 야구 경기 시작 시각을 알려 주세요.", "야구 경기 시작 시각"),
+    ("EQP-A1의 등록 IP와 포트를 각각 알려 주세요.", None),
+])
+def test_shared_predicate_retains_independent_uncovered_argument(question: str, missing: str | None) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    if missing is None:
+        assert not result.uncovered
+        assert len(result.candidates) == 1
+    else:
+        item, = result.uncovered
+        assert missing in item.span.text(question)
+        assert not item.span.overlaps(result.candidates[0].draft.span)
+
+
+# TC-0657·0669와 NP10A·B의 등위 요구입니다.
+@pytest.mark.parametrize(("question", "ordered"), [
+    ("EQP-A1의 등록 포트와 EQP-B2의 연결 상태를 알려 주세요.", ("registration", "connection")),
+    ("EQP-A1의 연결 상태, EQP-B2의 등록 포트를 알려 주세요.", ("connection", "registration")),
+    ("EQP-A1의 등록 IP와 EQP-B2의 등록 포트를 알려 주세요.", ("registration", "registration")),
+    ("EQP-A1의 등록 IP와 EQP-B2의 등록 IP를 알려 주세요.", ("registration", "registration")),
+])
+def test_coordinated_requirements_keep_their_own_source_order(question: str, ordered: tuple[str, ...]) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    first, second = tuple(item.draft for item in result.candidates)
+    assert (first.intent, second.intent) == ordered
+    assert "EQP-A1" in first.span.text(question) and "EQP-B2" not in first.span.text(question)
+    assert "EQP-B2" in second.span.text(question) and "EQP-A1" not in second.span.text(question)
+    assert first.span.end <= second.span.start
+
+
+# TC-0706과 TC-0313의 문서 주제와 독립 조회 대조입니다.
+@pytest.mark.parametrize(("question", "ordered"), [
+    ("EQP-A1의 등록 포트를 알려 주세요. 화면에서 등록값 보는 방법과 제 로그인 권한도 알려 주세요.",
+     ("registration", "howTo", "permissions")),
+    ("EQP-A1의 연결 상태를 보여 주세요. 연결 상태를 화면에서 확인하는 방법도 알려 주세요.",
+     ("connection", "howTo")),
+    ("화면에서 등록값 보는 방법과 EQP-A1의 실제 등록 포트를 각각 알려 주세요.",
+     ("howTo", "registration")),
+])
+def test_document_topic_does_not_duplicate_earlier_read(question: str, ordered: tuple[str, ...]) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    assert tuple(item.draft.intent for item in result.candidates) == ordered
+
+
+# TC-0662의 문서 주제를 독립 운영 조회로 재사용하지 않습니다.
+def test_document_comparison_does_not_repeat_an_operational_read(questions: dict[str, str]) -> None:
+    result = analyze(questions["TC-0662"], TC, CONTEXT, ADMITTED)
+    assert [item.draft.intent for item in result.candidates].count("operational") == 1
+    assert any(item.draft.intent == "explain" for item in result.candidates)
+
+
+# TC-0095의 공통 요청과 TC-0752의 다른 의도 산출물 대조입니다.
+@pytest.mark.parametrize(("question", "name"), [
+    ("EQP-M421의 MES 메시지 이름은 어떤 것들이고, SOCKET 정의는 무엇인가요?", "MES"),
+    ("EQP-M421의 SOCKET 메시지 이름은 어떤 것들이고, MES 정의는 무엇인가요?", "SOCKET"),
+])
+def test_coordinated_background_output_has_candidate_evidence(question: str, name: str) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert any(result.text.mention(anchor).type == MentionType.OUTPUT
+               and result.text.mention(anchor).span.text(question) == name for anchor in candidate.draft.anchors)
+
+
+# TC-0752·0781의 명시 경계와 선행 시각 혼합입니다.
+@pytest.mark.parametrize("name", ["첫", "마지막"])
+def test_value_consumer_keeps_explicit_boundary(name: str) -> None:
+    question = f"어제 EQP-A1의 {name} 통신 시각을 확인하고, 08시부터 그 시각까지 DLQ 항목을 알려 주세요."
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    producer, consumer = drafts
+    assert producer.intent == "communications" and consumer.intent == "dlq"
+    assert consumer.span.text(question).startswith("08시부터")
+    assert any(result.text.mention(anchor).span.text(question) == "08시부터" for anchor in consumer.anchors)
+
+
+# TC-0693·0694와 같은 보충값이 들어오되 이어받기 요청 절에 등록 용어도 있습니다.
+@pytest.mark.parametrize(("case", "question", "intent", "field"), [
+    ("TC-0693", "ETCH-BIRCH예요. 그 설비의 연결 상태를 계속 확인해 주시겠어요?", "connection", MentionType.TARGET),
+    ("TC-0694", "어제 오전 8시부터 9시까지예요. 그 시간으로 통신 건수를 이어서 확인해 주세요.",
+     "communications", MentionType.PERIOD),
+])
+def test_named_resume_retains_previous_clause_argument(
+    resume_contexts: dict[str, ApprovedContext], case: str, question: str, intent: str, field: MentionType,
+) -> None:
+    context = resume_contexts[case]
+    analysis = analyze(question, TC, context, ADMITTED)
+    candidate, = analysis.candidates
+    draft = candidate.draft
+    assert draft.intent == intent
+    assert any(item.type == field and item.clause != draft.clause for item in
+               (analysis.text.mention(anchor) for anchor in draft.anchors))
+    assert resolve_resume(draft, analysis.text, context, {}, registration=TC).slot.ref == context.refs[0].id
+    without_context = analyze(question, TC, CONTEXT, ADMITTED)
+    ordinary, = without_context.candidates
+    assert resolve_resume(ordinary.draft, without_context.text, CONTEXT, {}, registration=TC).slot.ref is None
+
+
+# TC-0064의 자기 존재 조건과 별도 대상 대조입니다.
+@pytest.mark.parametrize(("question", "count"), [
+    ("EQP-A1의 등록 IP를 확인하고, 등록 포트가 있으면 같이 알려 주세요.", 1),
+    ("EQP-A1의 등록 포트를 확인하고, 등록 IP가 있으면 함께 알려 주세요.", 1),
+    ("EQP-A1의 등록 IP를 확인하고, EQP-B2의 등록 포트가 있으면 같이 알려 주세요.", 2),
+    ("EQP-A1의 등록 IP를 먼저 확인해 주세요. 등록 포트가 있으면 같이 알려 주세요.", 2),
+])
+def test_self_condition_join_only_shares_same_request(question: str, count: int) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    assert len([item for item in result.candidates if item.draft.intent == "registration"]) == count
+    assert not result.uncovered
+
+
+def test_header_coordinated_scope_uses_registered_intents_and_targets() -> None:
+    header = workflow("header")
+    context = replace(CONTEXT, zone=ZoneInfo(header.timezone))
+    analysis = analyze("어제 EQP-A1의 통신 건수와 EQP-B2의 DLQ 항목을 알려 주세요.", header, context, ADMITTED)
+    drafts = tuple(item.draft for item in analysis.candidates)
+    assert tuple(draft.intent for draft in drafts) == ("communications", "dlq")
+    assert [resolve_target(draft, drafts, analysis.text, context, header, {}).slot.value
+            for draft in drafts] == ["EQP-A1", "EQP-B2"]
+    assert not analysis.uncovered
+
+
+# TC-0237: 문두 기간은 등위 조회에 공유되고 새 기간은 독립합니다.
+@pytest.mark.parametrize(("system", "question", "shared"), [
+    ("tc", "어제 EQP-A1의 마지막 통신 시각과 EQP-B2의 통신 건수를 각각 알려 주세요.", True),
+    ("header", "어제 EQP-A1의 마지막 통신 시각과 오늘 EQP-B2의 통신 건수를 각각 알려 주세요.", False),
+])
+def test_parallel_reads_distinguish_shared_prefix_from_local_window(
+    system: str, question: str, shared: bool,
+) -> None:
+    registration = workflow(system)
+    analysis = analyze(question, registration, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in analysis.candidates)
+    first, second = (resolve_period(draft, drafts, analysis.text, CONTEXT, registration, {}).slot for draft in drafts)
+    assert first.start.status == second.start.status == SlotStatus.FIXED
+    assert (first.start.value == second.start.value) is shared
+
+
+# TC-0692: 같은 조회의 시각·건수에 뒤따르는 공통 기간을 붙입니다.
+@pytest.mark.parametrize("system", ["tc", "header"])
+def test_coordinated_outputs_keep_trailing_window(system: str) -> None:
+    registration = workflow(system)
+    analysis = analyze("EQP-A1의 최초 통신 시각과 건수를 어제 기준으로 알려 주세요.", registration, CONTEXT, ADMITTED)
+    candidate, = analysis.candidates
+    assert not analysis.uncovered
+    draft = candidate.draft
+    period = resolve_period(draft, (draft,), analysis.text, CONTEXT, registration, {}).slot
+    assert period.start.status == period.end.status == SlotStatus.FIXED
+    assert {slot.name for slot in resolve_outputs(draft, (draft,), analysis.text, registration, {}).slot} == {
+        "occurredAt", "count",
+    }
+
+
+# TC-0733: 실제 조회와 설명의 등위 주제를 분리합니다.
+def test_read_scope_excludes_terms_from_explanation_topic(questions: dict[str, str]) -> None:
+    analysis = analyze(questions["TC-0733"], TC, CONTEXT, ADMITTED)
+    read, = (item.draft for item in analysis.candidates if item.draft.intent == "modelDefinition")
+    explanation, = (item.draft for item in analysis.candidates if item.draft.intent == "explain")
+    assert read.span.end <= explanation.span.start
+    assert "모델 메시지 정의와 실제 통신 기록" in explanation.span.text(analysis.text.question)
+    outputs = resolve_outputs(read, tuple(item.draft for item in analysis.candidates), analysis.text, TC, {})
+    assert {slot.name for slot in outputs.slot} == {"secsMessage", "socketMessage", "mesMessage"}
+
+
+# TC-1113과 독립 요청이 나란히 있는 대조입니다.
+@pytest.mark.parametrize(("question", "intents"), [
+    ("TC 권한 코드가 뜻하는 바를 설명해 주고 내 권한을 늘려 줘.", ("explain", "UNSUPPORTED")),
+    ("EQP-A1의 등록 포트를 확인하고 EQP-B2의 등록 포트도 변경해 주세요.",
+     ("registration", "UNSUPPORTED")),
+])
+def test_write_object_does_not_become_another_read(question: str, intents: tuple[str, ...]) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    assert tuple(item.draft.intent for item in result.candidates) == intents
+
+
+# TC-0761: 명시한 시작 경계와 생산값 종료 경계를 같은 소비 후보에 보존합니다.
+def test_dependency_edge_stays_with_its_consumer(questions: dict[str, str]) -> None:
+    analysis = analyze(questions["TC-0761"], TC, CONTEXT, ADMITTED)
+    producer, consumer, independent = (item.draft for item in analysis.candidates)
+    assert {analysis.text.mention(anchor).span.text(analysis.text.question) for anchor in consumer.anchors} >= {
+        "오후 2시부터", "그 시각까지",
+    }
+    assert consumer.span.end <= independent.span.start
+    period = resolve_period(consumer, (producer, consumer, independent), analysis.text, CONTEXT, TC, {}).slot
+    assert period.end.dependency is not None and period.end.dependency.producer == producer.id
+    independent_period = resolve_period(independent, (producer, consumer, independent), analysis.text, CONTEXT, TC, {}).slot
+    assert independent_period.start.status == independent_period.end.status == SlotStatus.ABSENT
+
+
+# TC-0851: 이어받을 대상이 승인 문맥과 일치할 때만 앞 문장의 대상 정정을 결합합니다.
+@pytest.mark.parametrize("original", ["TAPE-PLUME", "TAPE-CEDAR"])
+def test_target_replacement_is_owned_by_the_approved_resume(original: str) -> None:
+    source = cast(dict[str, ContextFixture], json.loads(EFFECTIVE_CONTEXTS.read_text(encoding="utf-8-sig")))
+    context = replace(CONTEXT, refs=tuple(replace(_resume_ref(item), target_type=None)
+                                         for item in source["TC-0851"]["refs"].values()))
+    question = f"먼저 요청한 DLQ의 설비를 {original}에서 TAPE-BEECH로 바꿔 주세요. 같은 DLQ만 이어서 확인해 주세요."
+    result = analyze(question, TC, context, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    displaced = {question[record.span.start:record.span.end] for record in result.text.non_requests
+                 if record.reason == NonRequestReason.PARAMETER}
+    if original == "TAPE-PLUME":
+        resumed, = drafts
+        assert resolve_resume(resumed, result.text, context, {}, registration=TC).slot.ref == context.refs[0].id
+        assert resolve_target(resumed, drafts, result.text, context, TC, {}).slot.value == "TAPE-BEECH"
+        assert original in displaced
+    else:
+        assert any(draft.intent == "UNSUPPORTED" for draft in drafts)
+        assert original not in displaced

@@ -13,7 +13,7 @@ from .types import (
     DecidedBy, DecisionPoint, DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft,
     Mention, MentionType, NonRequestReason, OffsetStatus, Option, Origin, OutputState, OutputTerm, ParseStatus,
     PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag, Resolution, Selector, SlotStatus, SlotValue, Source,
-    TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
+    Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
 )
 
 _INDEPENDENT = frozenset({DistributiveKind.SEPARATE, DistributiveKind.REGARDLESS})
@@ -25,6 +25,22 @@ _START_EDGES = frozenset({PeriodEdge.FROM, PeriodEdge.WINDOW})
 _END_EDGES = frozenset({PeriodEdge.TO, PeriodEdge.WINDOW})
 _COORDINATOR = re.compile(r"\s*(?:와|과|및|하고|랑|[·,])\s*")
 _POINT_ROLE = re.compile(r"\s*(?:을|를)?\s*(시작|종료|끝)(?:\s*(?:시각|시점))?\s*(?:으로|로)")
+_SENTENCE_END = re.compile(r"[!?。\n]|\.(?!\d)")
+_INDEPENDENT_PREFIX = re.compile(r"\s*(?:별개로|별도로|따로|또한|또|현재|지금|최근)\s")
+_NEW_SCOPE = re.compile(r"(?:^|\s)(?:현재|지금|별개로|별도로|따로|또|그리고|같은\s+\S+의|[이그]\s+\S+의)")
+_NEW_POSSESSOR = re.compile(r"(?:^|\s)(?:[제내]|우리)\s|\s\S+의\s")
+_JOIN = re.compile(r"(?:와|과|랑|하고|,|·)(?=\s|$)|(?:^|\s)및\s")
+_SCOPE_CONNECTIVE = re.compile(r"[,;]|\S+(?:해서|아서|어서|면서|하고|[았었였했]고)(?=\s|$)")
+_LOCAL_TIME = re.compile(
+    r"(?<!\w)(?:그때|(?:이|그|같은|해당)\s*(?:시간대|시간|기간|구간))(?:에(?:서)?|의|을|를|은|는)?(?!\w)"
+)
+_TIME_EQUALITY = re.compile(r"(?<!\w)(?:그|이|해당)\s*(?:시각|시점)[과와]\s+[^.!?\n]*?같(?:은|을)")
+_RESULT_CONDITION = re.compile(
+    r"(?:없(?:으)?면|비(?:면|어\s*있으면)|않으면|못하면|이상(?:이)?면|이하(?:이)?면)$"
+)
+_CONCESSION_END = re.compile(r"(?:더라도|[아어]도|돼도|해도)$")
+_CONCESSION_LINK = re.compile(r"(?:더라도|[아어]도|돼도|해도)(?:\s|,)")
+_OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|후)\s*까지$")
 
 
 def _empty[T](status: SlotStatus, evidence: tuple[str, ...] = (), source: Source = Source.NONE,
@@ -127,11 +143,14 @@ def _produced_values(draft: Draft, text: TextAnalysis, registration: WorkflowReg
 def _boundary_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
                        registration: WorkflowRegistration) -> tuple[Mention, ...]:
     produced = _produced_values(draft, text, registration)
+    references = tuple(item.span for item in text.of_type(MentionType.PERIOD, draft.clause)
+                       if _period_term(item).kind != PeriodKind.EXPLICIT and _usable(item, text))
     candidates = tuple(
         item for item in text.of_type(MentionType.VALUE)
         if (item.clause == draft.clause or item.id in draft.anchors)
         and _value_term(item).edge != ValueEdge.NONE and _usable(item, text)
         and item not in produced
+        and not any(span.covers(item.span) for span in references)
     )
     scoped = tuple(item for item in candidates if _in_scope(item, draft))
     if scoped:
@@ -164,6 +183,156 @@ def _preceding_clause(draft: Draft, text: TextAnalysis) -> Clause | None:
     )
 
 
+def _topic(draft: Draft, text: TextAnalysis) -> Span | None:
+    terms = [
+        item.span for item in text.mentions if item.id in draft.anchors and item.clause == draft.clause
+        and (item.type in (MentionType.INTENT, MentionType.OUTPUT)
+             or isinstance(item.payload, ValueTerm) and item.payload.edge == ValueEdge.NONE)
+    ]
+    return Span(min(item.start for item in terms), max(item.end for item in terms)) if terms else None
+
+
+def _coordination_gap(text: TextAnalysis, left: Span, right: Span, target_type: str) -> str:
+    gap = text.question[left.end:right.start]
+    modifiers = tuple(
+        item for item in text.of_type(MentionType.TARGET)
+        if left.end <= item.span.start and item.span.end < right.start and _usable(item, text)
+        and isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT
+        and item.payload.target_type == target_type and text.question[item.span.end] == "의"
+    )
+    if len(modifiers) != 1:
+        return gap
+    (modifier,) = modifiers
+    # 등위 항의 등록 대상은 그 항의 주어만 바꾸므로 별개의 기간 수식으로 보지 않습니다.
+    return text.question[left.end:modifier.span.start] + text.question[modifier.span.end + 1:right.start]
+
+
+def _local_period_owners(period: Mention, peers: tuple[Draft, ...], text: TextAnalysis,
+                         registration: WorkflowRegistration) -> set[str]:
+    topics = sorted(
+        ((scope, draft) for draft in peers if (scope := _topic(draft, text)) is not None),
+        key=lambda item: item[0],
+    )
+    if len(topics) < 2 or _period_edge(period, text) != PeriodEdge.WINDOW:
+        return set()
+    explicit = {draft.id for draft in peers if period.id in draft.anchors}
+    if explicit:
+        return explicit
+    before = [index for index, (scope, _) in enumerate(topics) if scope.start < period.span.start]
+    after = [index for index, (scope, _) in enumerate(topics) if scope.start >= period.span.end]
+    if before and (not after or text.question[topics[before[-1]][0].end:period.span.start].rstrip().endswith("(")):
+        return {topics[before[-1]][1].id}
+    if not after:
+        return set()
+    first_scope, first = topics[after[0]]
+    owners = {first.id}
+    if before:
+        return owners
+    # 문두의 구간은 별개의 수식 표지가 없는 등위 명사구까지만 공유합니다.
+    first_rule = registration.intents.get(first.intent)
+    for scope, peer in topics[after[0] + 1:]:
+        if any(
+            first_scope.end <= item.span.start and item.span.end <= scope.start and _usable(item, text)
+            for item in text.of_type(MentionType.PERIOD, peer.clause)
+        ):
+            break
+        if peer.intent == first.intent and (
+            scope == first_scope or peer.origin == first.origin == Origin.OPERATION
+        ):
+            owners.add(peer.id)
+            first_scope = scope
+            continue
+        gap = text.question[first_scope.end:scope.start]
+        peer_rule = registration.intents.get(peer.intent)
+        if peer.intent == first.intent and peer_rule is not None and peer_rule.target_type is not None:
+            gap = _coordination_gap(text, first_scope, scope, peer_rule.target_type)
+        between = gap + scope.text(text.question)
+        if (first_rule is None or peer_rule is None or first_rule.action != peer_rule.action
+                or _NEW_SCOPE.search(between) or _NEW_POSSESSOR.search(between) or _SENTENCE_END.search(between)
+                or not _JOIN.search(gap)):
+            break
+        owners.add(peer.id)
+        first_scope = scope
+    return owners
+
+
+def _recent_clauses(before: int, text: TextAnalysis) -> tuple[Clause, ...]:
+    clauses = []
+    for clause in reversed(text.clauses):
+        if clause.span.end > before:
+            continue
+        if len(_SENTENCE_END.findall(text.question[clause.span.end:before])) > 1:
+            break
+        clauses.append(clause)
+    return tuple(clauses)
+
+
+def _complete_window(mention: Mention, text: TextAnalysis) -> bool:
+    term = _period_term(mention)
+    return (
+        term.kind == PeriodKind.EXPLICIT and term.edge == PeriodEdge.WINDOW
+        and term.start is not None and term.end is not None and term.start < term.end and _usable(mention, text)
+    )
+
+
+def _explicit_targets(mentions: tuple[Mention, ...]) -> set[tuple[str, str | None]]:
+    return {(item.payload.target_type, item.payload.value) for item in mentions
+            if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT}
+
+
+def _background_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> Mention | None:
+    clause = text.clause(draft.clause)
+    if clause.mood != ClauseMood.REQUEST or _INDEPENDENT_PREFIX.match(clause.span.text(text.question)):
+        return None
+    targets = _explicit_targets(text.of_type(MentionType.TARGET, draft.clause))
+    windows: list[Mention] = []
+    next_clause = clause
+    background_in_sentence = False
+    claimed = {item.clause for item in drafts if item.id != draft.id}
+    for previous in _recent_clauses(clause.span.start, text):
+        crosses_sentence = bool(_SENTENCE_END.search(text.question[previous.span.end:next_clause.span.start]))
+        if crosses_sentence:
+            background_in_sentence = False
+        next_clause = previous
+        if previous.mood == ClauseMood.REQUEST:
+            if previous.id in claimed or crosses_sentence:
+                break
+            if not background_in_sentence:
+                continue
+        elif previous.mood == ClauseMood.BACKGROUND:
+            background_in_sentence = True
+        else:
+            continue
+        previous_targets = _explicit_targets(text.of_type(MentionType.TARGET, previous.id))
+        if targets and previous_targets and targets.isdisjoint(previous_targets):
+            break
+        windows.extend(item for item in text.of_type(MentionType.PERIOD, previous.id)
+                       if _complete_window(item, text))
+    return windows[0] if len(windows) == 1 else None
+
+
+def _narrowed_windows(periods: tuple[Mention, ...], text: TextAnalysis,
+                      zone: ZoneInfo | timezone) -> tuple[Mention, ...]:
+    bases: set[str] = set()
+    for item in periods:
+        term = _period_term(item)
+        if not _complete_window(item, text) or term.relative_to is None:
+            continue
+        base = text.mention(term.relative_to)
+        parent = _period_term(base)
+        if base not in periods or base.clause != item.clause or not _complete_window(base, text):
+            continue
+        assert parent.start is not None and parent.end is not None and term.start is not None and term.end is not None
+        left, right = parent.start.astimezone(zone), parent.end.astimezone(zone)
+        if (left.time() == right.time() == datetime.min.time()
+                and right.date() - left.date() == timedelta(days=1)
+                and parent.start <= term.start < term.end <= parent.end
+                and term.end - term.start < parent.end - parent.start
+                and not _JOIN.search(text.question[base.span.end:item.span.start])):
+            bases.add(base.id)
+    return tuple(item for item in periods if item.id not in bases)
+
+
 def _attached_periods(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
                       registration: WorkflowRegistration) -> tuple[Mention, ...]:
     rule = registration.intents.get(draft.intent)
@@ -189,6 +358,9 @@ def _attached_periods(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysi
     has_boundary = bool(_boundary_mentions(draft, drafts, text, registration))
     attached: list[Mention] = []
     for period in periods:
+        owners = _local_period_owners(period, peers, text, registration)
+        if owners and draft.id not in owners:
+            continue
         if period in owned:
             attached.append(period)
             continue
@@ -202,8 +374,10 @@ def _attached_periods(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysi
             for other in peers if other.id != draft.id
         ):
             continue
-        if len(peers) > 1 and period.span.start >= draft.span.end:
-            continue
+        if period.span.start >= draft.span.end:
+            gap = text.question[draft.span.end:period.span.start]
+            if not owners and (len(peers) > 1 or _SCOPE_CONNECTIVE.search(gap)):
+                continue
 
         # P와 다음 시각 출력 사이에 다른 기간이 끼면 그 출력의 기간으로 보지 않습니다.
         next_period = min(
@@ -329,7 +503,7 @@ def _producer_options(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: 
     term = _value_term(mention)
     modifier = _target_values(text.mention(term.target_modifier), text) if term.target_modifier else frozenset()
     offset = term.offset_minutes or 0
-    if term.edge == ValueEdge.BETWEEN and edge == PeriodEdge.FROM:
+    if _value_edge(mention, text) == ValueEdge.BETWEEN and edge == PeriodEdge.FROM:
         offset = 0
     candidates: list[tuple[Draft, Mention, Dependency]] = []
     for producer in drafts:
@@ -358,7 +532,7 @@ def _producer_options(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: 
     direct = [item for item in candidates if item[1].id == mention.id]
     if direct:
         candidates = direct
-    if term.edge == ValueEdge.BETWEEN and term.offset_status == OffsetStatus.NONE and term.selector is None:
+    if _value_edge(mention, text) == ValueEdge.BETWEEN and term.offset_status == OffsetStatus.NONE and term.selector is None:
         distinct = {(dep.producer, dep.output, dep.selector) for _, _, dep in candidates}
         if len({(producer, output) for producer, output, _ in distinct}) == 1 and {
             selector for _, _, selector in distinct
@@ -388,7 +562,7 @@ def _dependency_boundary(mention: Mention, edge: PeriodEdge, draft: Draft, draft
     if term.offset_status == OffsetStatus.NOT_INTEGER or (
         term.offset_status == OffsetStatus.MINUTES
         and (type(term.offset_minutes) is not int or abs(term.offset_minutes) > max_offset)
-        and not (term.edge == ValueEdge.BETWEEN and edge == PeriodEdge.FROM)
+        and not (_value_edge(mention, text) == ValueEdge.BETWEEN and edge == PeriodEdge.FROM)
     ):
         return Resolution(_empty(SlotStatus.INVALID, evidence, Source.DEPENDENCY, DecidedBy.SERVER_UNIQUE), ())
     boundary = "start" if edge == PeriodEdge.FROM else "end"
@@ -404,11 +578,61 @@ def _dependency_boundary(mention: Mention, edge: PeriodEdge, draft: Draft, draft
     return Resolution(_chosen(slot, key), ())
 
 
+def _referenced_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
+                       registration: WorkflowRegistration, periods: tuple[Mention, ...],
+                       values: tuple[Mention, ...]) -> Mention | None:
+    if any(_period_term(item).kind == PeriodKind.REQUEST
+           or not _LOCAL_TIME.fullmatch(item.span.text(text.question)) for item in periods):
+        return None
+    if any(_value_term(item).edge != ValueEdge.POINT for item in values):
+        return None
+    clause = text.clause(draft.clause)
+    topic = _topic(draft, text)
+    start = max(clause.span.start, draft.span.start)
+    end = topic.start if topic is not None else draft.span.end
+    for match in _LOCAL_TIME.finditer(text.question, start, end):
+        if re.match(r"\s*(?:부터|까지)", text.question[match.end():]):
+            continue
+        if any(value.span.end <= match.start() for other in drafts if other.id != draft.id
+               for value in _produced_values(other, text, registration)):
+            continue
+        recent = {item.id for item in _recent_clauses(clause.span.start, text)[:1]}
+        windows = tuple(item for item in text.of_type(MentionType.PERIOD)
+                        if item.clause in recent | {draft.clause} and item.span.end <= match.start()
+                        and _complete_window(item, text))
+        if len(windows) == 1:
+            return windows[0]
+    # 시각 등식은 결과에서 비교할 값을 가리키며, 조회에는 앞의 완결 구간이 필요합니다.
+    if values and _TIME_EQUALITY.search(text.question, start, end):
+        previous = _recent_clauses(clause.span.start, text)[:1]
+        windows = tuple(item for item in text.of_type(MentionType.PERIOD)
+                        if any(item.clause == part.id for part in previous) and _complete_window(item, text))
+        if len(windows) == 1:
+            return windows[0]
+    return None
+
+
 def _sources(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
-             registration: WorkflowRegistration) -> tuple[tuple[Mention, ...], tuple[Mention, ...]]:
-    periods = _attached_periods(draft, drafts, text, registration)
-    values = () if _independent(draft, drafts, text) else _boundary_mentions(draft, drafts, text, registration)
+             context: ApprovedContext, registration: WorkflowRegistration) -> tuple[tuple[Mention, ...], tuple[Mention, ...]]:
+    periods = _narrowed_windows(_attached_periods(draft, drafts, text, registration), text, context.zone)
+    if _independent(draft, drafts, text):
+        return periods, ()
+    values = _boundary_mentions(draft, drafts, text, registration)
+    if window := _referenced_window(draft, drafts, text, registration, periods, values):
+        return (window,), ()
+    if (not periods and all(_value_term(item).edge == ValueEdge.POINT for item in values)
+            and (window := _background_window(draft, drafts, text))):
+        return (window,), ()
     return periods, values
+
+
+def _value_edge(mention: Mention, text: TextAnalysis) -> ValueEdge:
+    term = _value_term(mention)
+    if term.edge == ValueEdge.TO and term.offset_status != OffsetStatus.NONE and _OFFSET_FROM_START.search(
+        mention.span.text(text.question)
+    ):
+        return ValueEdge.BETWEEN
+    return term.edge
 
 
 def _edge_mentions(periods: tuple[Mention, ...], values: tuple[Mention, ...],
@@ -416,7 +640,7 @@ def _edge_mentions(periods: tuple[Mention, ...], values: tuple[Mention, ...],
     period_edges = _START_EDGES if edge == PeriodEdge.FROM else _END_EDGES
     value_edge = ValueEdge.FROM if edge == PeriodEdge.FROM else ValueEdge.TO
     matching_periods = tuple(item for item in periods if _period_edge(item, text) in period_edges)
-    matching_values = tuple(item for item in values if _value_term(item).edge in {value_edge, ValueEdge.BETWEEN})
+    matching_values = tuple(item for item in values if _value_edge(item, text) in {value_edge, ValueEdge.BETWEEN})
     if matching_periods or matching_values:
         return (*matching_periods, *matching_values)
     other_periods = _END_EDGES if edge == PeriodEdge.FROM else _START_EDGES
@@ -458,7 +682,7 @@ def _resolve_edge(draft: Draft, edge: PeriodEdge, periods: tuple[Mention, ...], 
 
 def _period_slots(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
                   registration: WorkflowRegistration, answers: Answers, rule: IntentRule) -> Resolution[PeriodSlots]:
-    periods, values = _sources(draft, drafts, text, registration)
+    periods, values = _sources(draft, drafts, text, context, registration)
     selected_period = None
     if any(_period_edge(mention, text) == PeriodEdge.WINDOW for mention in periods):
         choices = {item.id: (item.span.text(text.question), item) for item in sorted(periods, key=lambda item: item.span)}
@@ -611,7 +835,7 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
     if _independent(draft, drafts, text):
         return ()
     rule = registration.intents.get(draft.intent)
-    if rule is None:
+    if rule is None or rule.action in ("EXPLAIN", "HOW_TO") or rule.document is not None:
         return ()
     preceding = _preceding_clause(draft, text)
     clause = text.clause(draft.clause)
@@ -620,6 +844,12 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
         term = mention.payload
         assert isinstance(term, ConditionTerm)
         if term.self_condition or not _usable(mention, text):
+            continue
+        predicate_text = mention.span.text(text.question)
+        if _CONCESSION_END.search(predicate_text) or any(
+            item.reason == NonRequestReason.CONCESSIVE and item.span.covers(mention.span)
+            for item in text.non_requests
+        ):
             continue
         if (mention.id not in draft.anchors
                 and not (clause.mood != ClauseMood.CONDITION and mention.clause == clause.id
@@ -640,13 +870,17 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
         producer_id = candidates[0].id if len(candidates) == 1 else None
         if producer_id == draft.id:
             continue
-        predicate_text = mention.span.text(text.question)
         registered = any(
             (predicate_output is None or (item.intent, item.output) == predicate_output)
             and (term.value is None or item.equals == term.value)
             and any(re.search(pattern, predicate_text) for pattern in item.matches)
             for item in rule.conditions
         )
+        if not registered and predicate_output is None and (
+            _RESULT_CONDITION.search(predicate_text)
+            or _CONCESSION_LINK.search(text.clause(mention.clause).span.text(text.question))
+        ):
+            continue
         if not registered:
             status = SlotStatus.HELD
         elif producer_id is None or predicate_output is None or term.value is None:

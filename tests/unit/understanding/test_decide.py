@@ -4,6 +4,7 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,10 +13,11 @@ from conftest import workflow
 from nori_ai_broker.registration import WorkflowRegistration
 from nori_ai_broker.understanding import decide as decision
 from nori_ai_broker.understanding.candidates import analyze
+from nori_ai_broker.understanding.convert import to_plan
 from nori_ai_broker.understanding.types import (
     KEEP, NONE_OPTION, NOT_REQUEST, Analysis, Answers, ApprovedContext, Candidate, CandidateVerdict,
     Clause, ClauseMood, ContextRef, CoverageVerdict, DecidedBy, DecisionPoint, DecisionType, Dependency,
-    Draft, ExtraVerdict, Mention, MentionType, NeedKind, NonRequestReason, Option, Origin,
+    Draft, ExtraVerdict, IntentTerm, JsonValue, Mention, MentionType, NeedKind, NonRequest, NonRequestReason, Option, Origin,
     Need, ParseStatus, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, PointVerdict,
     ReferenceKind, ReferenceTerm, RefKind, RefTag, Resolution, Selector,
     SlotStatus, SlotValue, Source, Span,
@@ -218,11 +220,9 @@ _CASES = (
 
 _UPSTREAM = {
     "TC-0775": "P1/P7: 조건절의 연결 선행 후보 대신 상관없이 절의 연결 후보가 나옵니다",
-    "TC-0787": "P2/P7: DLQ가 앞 절의 SINTER-SPARK를 쓰지 못해 대상이 UNRESOLVED입니다",
     "TC-0838": "P2/P7: DLQ의 대상 ETCH-RILL이 UNRESOLVED입니다",
     "TC-0879": "P7: 소비 connection 후보와 미대응 절이 모두 빠졌습니다",
     "TC-0880": "P2: 생산자 출력은 occurredAt만 요청했으나 communications도 FIXED입니다",
-    "TC-0881": "P4/P7: 시작 좌표가 더 앞인 운영 후보가 DLQ보다 먼저 정렬됩니다",
 }
 
 # 정답의 현지 시각을 고정해 서버 파서의 값을 독립적으로 대조합니다.
@@ -518,3 +518,134 @@ def test_condition_branch_holds_without_changing_neighbors(original_cases: dict[
     condition, = conditional.conditions
     assert (condition.producer, condition.output, condition.equals) == (producer.id, "connectionState", "OFFLINE")
     assert (condition.registered, condition.status) == (False, SlotStatus.HELD)
+
+
+def _plan(analysis: Analysis, verdict: Verdict, registration: WorkflowRegistration) -> dict[str, JsonValue]:
+    return to_plan(decision.decide(analysis, verdict, registration), analysis.text, registration,
+                   {}, {}, {}, UUID(int=0), {})
+
+
+@pytest.mark.parametrize("intent,argument", [("connection", "지난달 당시"), ("registration", "어제 오후")])
+def test_accepted_request_with_invalid_slot_still_counts_for_overflow(intent: str, argument: str) -> None:
+    # TC-0792/0794와 같은 초과를 다른 서술과 명시 입력으로 재현합니다.
+    analysis = _analysis(5)
+    offset = len(argument) + 1
+
+    def shifted(span: Span) -> Span:
+        return Span(span.start + offset, span.end + offset)
+
+    drafts = tuple(replace(item.draft, span=shifted(item.draft.span)) for item in analysis.candidates)
+    first, *others = drafts
+    local_span = Span(0, first.span.end)
+    clauses = (replace(analysis.text.clauses[0], span=local_span), *(
+        replace(clause, span=shifted(clause.span)) for clause in analysis.text.clauses[1:]
+    ))
+    dates = (datetime(2026, 12, 12, tzinfo=UTC), datetime(2026, 12, 13, tzinfo=UTC))
+    period = Mention("m6", MentionType.PERIOD, Span(0, len(argument)), first.clause,
+                     PeriodTerm(PeriodKind.EXPLICIT, PeriodEdge.WINDOW, ParseStatus.VALUE, *dates, None))
+    targets = tuple(replace(item, span=shifted(item.span)) for item in analysis.text.mentions)
+    analysis = replace(analysis, text=TextAnalysis(f"{argument} {analysis.text.question}", clauses, (*targets, period), ()),
+                       candidates=(_candidate(replace(first, intent=intent, span=local_span,
+                                                      anchors=(*first.anchors, period.id))),
+                                   *map(_candidate, others)))
+    contract = workflow("tc")
+    assert _plan(analysis, _keep(analysis), contract)["overflow"] is True
+    four = replace(analysis, candidates=analysis.candidates[:4],
+                   text=replace(analysis.text, clauses=analysis.text.clauses[:4],
+                                mentions=(*analysis.text.mentions[:4], period)))
+    graph = decision.decide(four, _keep(four), contract)
+    assert graph.overflow is None and [need.intent for need in graph.needs] == ["CLARIFY", *["connection"] * 3]
+    verdict = replace(_keep(analysis), candidates=(CandidateVerdict("S1", NONE_OPTION),
+                                                    *_keep(analysis).candidates[1:]))
+    assert decision.decide(analysis, verdict, contract).overflow is None
+
+
+@pytest.mark.parametrize("question,topic", [
+    ("알림 설정에서 오래된 항목을 삭제해 주세요.", "알림 설정에서 오래된 항목을 삭제해 주세요"),
+    ("이메일 수신 방식을 매일 발송으로 바꿔 주세요.", "이메일 수신 방식을 매일 발송으로 바꿔 주세요"),
+])
+def test_extra_write_anchor_retains_local_argument(question: str, topic: str) -> None:
+    # TC-1076/1072와 같이 동사 언급만 추가 판정의 근거로 받습니다.
+    contract = workflow("tc")
+    analysis = analyze(question, contract, CONTEXT, frozenset(DecisionType))
+    write = next(item for item in analysis.text.mentions if item.type == MentionType.WRITE)
+    missed = replace(analysis, candidates=(), uncovered=(), points=())
+    verdict = replace(EMPTY_VERDICT, extra=(ExtraVerdict(write.id, "UNSUPPORTED", "UNSUPPORTED"),))
+    need, = decision.decide(missed, verdict, contract).needs
+    assert need.span.text(question).rstrip(".") == topic
+
+
+def test_extra_scope_stops_at_neighbor_and_nonrequest() -> None:
+    # TC-0889의 별개 요청과 인접 인용을 추가 근거에 합치지 않습니다.
+    contract = workflow("tc")
+    question = "ANVIL-01 연결 확인, ‘외부 주소 변경’, 알림 설정을 바꿔 주세요"
+    span = Span(0, len(question))
+    peer = Span(0, question.index(","))
+    quote = Span(question.index("‘"), question.index("’") + 1)
+    start = question.index("바꿔")
+    target = Mention("m1", MentionType.TARGET, Span(0, 8), "c1",
+                     TargetTerm(TargetKind.EXPLICIT, "EQP", "ANVIL-01", None))
+    anchor = Mention("m2", MentionType.INTENT, Span(start, start + 2), "c1", IntentTerm(()))
+    record = NonRequest(quote, NonRequestReason.QUOTED, "c1", ())
+    text = TextAnalysis(question, (Clause("c1", span, ClauseMood.REQUEST),), (target, anchor), (record,))
+    candidate = _candidate(Draft("S1", "connection", (target.id,), "c1", peer, Origin.TERM))
+    analysis = Analysis(text, CONTEXT, (candidate,), (), (), 5, ())
+    verdict = replace(_keep(analysis), extra=(ExtraVerdict(anchor.id, "UNSUPPORTED", "UNSUPPORTED"),))
+    read, extra = decision.decide(analysis, verdict, contract).needs
+    assert read.span == peer and extra.span.text(question) == "알림 설정을 바꿔 주세요"
+
+
+@pytest.mark.parametrize("names", [("registration", "connection"), ("permissions", "registration")])
+def test_same_start_different_arguments_follow_own_anchors(names: tuple[str, str]) -> None:
+    # TC-0628/0657의 범위가 겹치는 두 후보를 역순으로 제공합니다.
+    question = "첫 항목과 두번째 항목을 봐 주세요"
+    span = Span(0, len(question))
+    mentions = (Mention("m1", MentionType.INTENT, Span(0, 4), "c1", IntentTerm((names[0],))),
+                Mention("m2", MentionType.INTENT, Span(6, 12), "c1", IntentTerm((names[1],))))
+    drafts = tuple(Draft(f"S{index}", name, (mention.id,), "c1", span, Origin.TERM)
+                   for index, (name, mention) in enumerate(zip(names, mentions, strict=True), 1))
+    analysis = Analysis(TextAnalysis(question, (Clause("c1", span, ClauseMood.REQUEST),), mentions, ()),
+                        CONTEXT, tuple(map(_candidate, reversed(drafts))), (), (), 5, ())
+    graph = decision.decide(analysis, _keep(analysis), workflow("tc"))
+    assert tuple(need.intent for need in graph.needs) == names
+    shared = replace(mentions[0], payload=IntentTerm(names))
+    same_predicate = replace(analysis, text=replace(analysis.text, mentions=(shared,)), candidates=(
+        _candidate(replace(drafts[1], anchors=(shared.id,))), _candidate(drafts[0]),
+    ))
+    assert tuple(need.intent for need in decision.decide(same_predicate, _keep(same_predicate), workflow("tc")).needs
+                 ) == tuple(reversed(names))
+
+
+@pytest.mark.parametrize("question", ["ETCH-TIGER의 등록 포트와 제 계정 권한을 보여 주시겠어요?",
+                                      "제 로그인 권한과 PRESS-BIRCH의 등록 IP를 확인해 주세요."])
+def test_targetless_request_does_not_use_peer_argument(question: str) -> None:
+    # TC-0865/0614와 같이 대상이 있는 요구를 앞뒤로 바꿉니다.
+    contract = workflow("tc")
+    analysis = analyze(question, contract, CONTEXT, frozenset(DecisionType))
+    graph = decision.decide(analysis, _keep(analysis), contract)
+    read, = (need for need in graph.needs if need.intent == "permissions")
+    assert read.target.status == SlotStatus.ABSENT
+    assert any(need.intent == "registration" and need.target.status == SlotStatus.FIXED for need in graph.needs)
+
+
+def test_explicit_target_on_targetless_request_is_invalid() -> None:
+    # TC-0865의 반대 사례로 대상이 해당 요구의 유일한 명시 논항입니다.
+    analysis = _analysis()
+    item = analysis.candidates[0]
+    analysis = replace(analysis, candidates=(_candidate(replace(item.draft, intent="permissions")),))
+    need, = decision.decide(analysis, _keep(analysis), workflow("tc")).needs
+    assert need.kind == NeedKind.CLARIFY and need.target.status == SlotStatus.INVALID
+
+
+def test_header_registration_drives_graph_and_plan() -> None:
+    # TC-0792와 같은 조회 형식을 다른 시스템의 등록 정보로 해석합니다.
+    contract = workflow("header")
+    question = "어제 DEVICE-17의 통신 건수를 알려 주실래요?"
+    analysis = analyze(question, contract, CONTEXT, frozenset(DecisionType))
+    expected = [("communications", "EXPLICIT:DEVICE-17", "EXPLICIT:어제", ("count",), "-")]
+    verdict = _model_answer(analysis, expected, KEEP)
+    graph = decision.decide(analysis, verdict, contract)
+    need, = graph.needs
+    assert need.intent in contract.intents
+    assert {slot.name for slot in need.outputs} == {"count"} <= set(contract.intents[need.intent].outputs)
+    assert need.target.value == "DEVICE-17" and _plan(analysis, verdict, contract)["error"] is None
