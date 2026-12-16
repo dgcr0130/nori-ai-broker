@@ -8,12 +8,15 @@ from conftest import workflow
 
 from nori_ai_broker.execution import _execute_need
 from nori_ai_broker.model_contract import fingerprint
+from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.convert import to_plan
+from nori_ai_broker.understanding.decide import decide
 from nori_ai_broker.understanding.types import (
-    Clause, ClauseMood, Condition, DecidedBy, Dependency, FormatKind, Independence, IntentTerm,
+    KEEP, ApprovedContext, CandidateVerdict, Clause, ClauseMood, Condition, ContextRef, DecidedBy,
+    DecisionType, Dependency, FormatKind, Independence, IntentTerm,
     JsonValue, Mention, MentionType, Need, NeedKind, Operand, OperandRole, Operation,
-    OperationKind, OutputSlot, PeriodSlots, Presentation, RequirementGraph, Selector,
-    SlotStatus, SlotValue, Source, Span, TextAnalysis,
+    OperationKind, OutputSlot, PeriodSlots, PointVerdict, Presentation, RefKind, RefTag,
+    RequirementGraph, Selector, SlotStatus, SlotValue, Source, Span, TextAnalysis, Verdict,
 )
 
 
@@ -324,10 +327,97 @@ def test_explicit_blocked_target_uses_head_fingerprint_and_error_priority() -> N
     (NeedKind.OUT_OF_SCOPE, "OUT_OF_SCOPE"),  # NP26A
 ])
 def test_special_intent_uses_head_error(kind: NeedKind, error: str | None) -> None:
-    result = plan("요청", need("n1", kind.value, Span(0, 2), kind=kind))
+    node = need("n1", kind.value, Span(0, 2), "count", kind=kind, target="EQP-C101", period=window())
+    node = replace(node, outputs=(*node.outputs, OutputSlot("occurredAt", SlotStatus.UNRESOLVED, None)),
+                   operation=Operation(OperationKind.SUM, (), SlotStatus.HELD),
+                   conditions=(Condition("missing", "count", 0, True, SlotStatus.FIXED, ()),),
+                   selectors=(fixed(Selector.LATEST),))
+    result = plan("요청", node)
     assert result["error"] is None
-    assert item(result)["error"] == error
-    assert item(result)["inputs"] == [input_value(None)]
+    planned = item(result)
+    assert planned["error"] == error
+    assert planned["operation"] is None
+    for key in ("inputs", "outputs", "missingOutputs", "conditions", "dependsOn"):
+        assert planned[key] == []
+    assert "displaySelector" not in planned
+
+
+def test_unanswered_tc_0001_keeps_graph_evidence_out_of_work_inputs() -> None:
+    # TC-0001
+    question = "설비 EQP-C101은 마지막 관측에서 연결된 상태였나요?"
+    context = ApprovedContext((), "Asia/Seoul", datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
+    analysis = analyze(question, TC, context, frozenset(DecisionType))
+    graph = decide(analysis, None, TC)
+    node, = graph.needs
+    assert node.intent == "CLARIFY"
+    assert node.target.value == "EQP-C101"
+    planned = item(to_plan(graph, analysis.text, TC, {}, {}, {}, JOB, {}))
+    assert planned["intent"] == "CLARIFY"
+    assert planned["inputs"] == planned["outputs"] == planned["missingOutputs"] == []
+    assert planned["error"] == "PLAN_INVALID"
+
+
+@pytest.mark.parametrize(("question", "intent", "output", "ref_id", "missing", "saved_target", "target", "period"), [
+    # TC-0694
+    ("2026년 11월 12일 14시부터 15시까지예요. 그 시간으로 이어서 봐 주실래요?", "communications", "count",
+     "3e451a6c-f57a-5f06-8d3e-9040cc2f24d2", ("period",), "TCFIX-0694", "TCFIX-0694",
+     ("2026-11-12T05:00:00Z", "2026-11-12T06:00:00Z")),
+    # TC-0695
+    ("설비는 SORT-IBIS고 2026년 11월 15일 07시부터 08시까지예요. 이 두 가지로 이어서 봐 주시겠어요?", "dlq", "entries",
+     "e6c450bb-7e4a-5728-baaf-b4976ec17c14", ("target", "period"), None, "SORT-IBIS",
+     ("2026-11-14T22:00:00Z", "2026-11-14T23:00:00Z")),
+])
+def test_resumed_questions_use_original_target_and_confirmed_period(
+    question: str, intent: str, output: str, ref_id: str, missing: tuple[str, ...],
+    saved_target: str | None, target: str, period: tuple[str, str],
+) -> None:
+    # tc-1200-v5-full/effective_contexts.json의 두 미해결 참조 행을 사용합니다.
+    ref = ContextRef(ref_id, RefKind.HISTORY, RefTag.RESUME, None, saved_target, None, intent,
+                     (output,), missing, (), 1)
+    references: dict[str, dict[str, JsonValue]] = {
+        ref_id: {"kind": "HISTORY", "tag": "resume", "id": ref_id, "intent": intent,
+                 "outputs": [output], "missing": list(missing), "target": saved_target, "period": None},
+    }
+    context = ApprovedContext((ref,), "Asia/Seoul", datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
+    analysis = analyze(question, TC, context, frozenset(DecisionType))
+    candidate, = analysis.candidates
+    assert candidate.draft.intent == intent
+    points = tuple(PointVerdict(f"D{index}", (output,)) for index, point in enumerate(analysis.points, 1)
+                   if point.type == DecisionType.OUTPUTS)
+    verdict = Verdict((CandidateVerdict(candidate.draft.id, KEEP),), (), points, ())
+    graph = decide(analysis, verdict, TC)
+    node, = graph.needs
+    assert node.resume.ref == ref_id
+    assert node.target.source == (Source.HISTORY if saved_target else Source.EXPLICIT)
+    result = to_plan(graph, analysis.text, TC, references, {}, {}, JOB, {})
+    planned = item(result)
+    assert result["error"] is None and "error" not in planned
+    assert planned["intent"] == intent
+    assert planned["resumeNeedId"] == ref_id
+    assert planned["outputs"] == [output]
+    assert planned["inputs"] == [input_value(target, list(period))]
+
+
+def test_header_registration_keeps_its_intent_outputs_and_resumed_period() -> None:
+    registration = workflow("header")
+    question = "DEVICE-12 계속 조회"
+    intent, output, ref_id = "communications", "count", "resume-header"
+    period: list[JsonValue] = ["2026-12-02T01:00:00.123456789Z", "2026-12-02T03:00:00Z"]
+    references: dict[str, dict[str, JsonValue]] = {
+        ref_id: {"id": ref_id, "kind": "HISTORY", "tag": "resume", "intent": intent,
+                 "target": None, "period": period, "outputs": [output], "missing": ["target"]},
+    }
+    node = need("n1", intent, Span(0, len(question)), output, target="DEVICE-12",
+                period=PeriodSlots(fixed(START, Source.HISTORY, ref_id), fixed(END, Source.HISTORY, ref_id)))
+    node = replace(node, resume=fixed(ref_id, Source.HISTORY, ref_id))
+    graph = RequirementGraph((node,), (), Presentation(None, empty(), False), None, (), ())
+    planned = item(to_plan(graph, TextAnalysis(question, (), (), ()), registration, references, {}, {}, JOB, {}))
+    assert registration.intents[intent].target_type == "resource"
+    assert output in registration.intents[intent].outputs
+    assert planned["intent"] == intent
+    assert planned["outputs"] == [output]
+    assert planned["resumeNeedId"] == ref_id
+    assert planned["inputs"] == [input_value("DEVICE-12", period)]
 
 
 @pytest.mark.parametrize(("intent", "option", "kind"), [

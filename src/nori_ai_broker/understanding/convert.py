@@ -14,8 +14,8 @@ from ..planning import _canonical_time
 from ..registration import IntentRule, WorkflowRegistration
 from ..wire import EPOCH
 from .types import (
-    Dependency, JsonValue, Need, OperandRole, PeriodSlots, RequirementGraph, Selector, SlotStatus, SlotValue,
-    Source, Span, TextAnalysis,
+    Dependency, JsonValue, Need, NeedKind, OperandRole, PeriodSlots, RefTag, RequirementGraph, Selector,
+    SlotStatus, SlotValue, Source, Span, TextAnalysis,
 )
 
 
@@ -25,8 +25,9 @@ type Inputs = tuple[SlotValue[str], PeriodSlots, str | None, OperandRole | None]
 _RESOLVED = frozenset({SlotStatus.FIXED, SlotStatus.CHOSEN})
 _HELD = frozenset({SlotStatus.INVALID, SlotStatus.HELD})
 _CONTEXT = frozenset({Source.REQUEST, Source.HISTORY})
-_SPECIAL_ERRORS = {
-    "GENERAL_HELP": None, "UNSUPPORTED": "UNSUPPORTED", "CLARIFY": "PLAN_INVALID", "OUT_OF_SCOPE": "OUT_OF_SCOPE",
+_SPECIAL_ERRORS: dict[str, str | None] = {
+    NeedKind.GENERAL_HELP: None, NeedKind.UNSUPPORTED: "UNSUPPORTED",
+    NeedKind.CLARIFY: "PLAN_INVALID", NeedKind.OUT_OF_SCOPE: "OUT_OF_SCOPE",
 }
 
 
@@ -34,11 +35,16 @@ def _span(span: Span) -> dict[str, JsonValue]:
     return {"start": span.start, "end": span.end}
 
 
-def _reference[T](slot: SlotValue[T], references: References, tag: str) -> dict[str, JsonValue] | None:
+def _reference[T](slot: SlotValue[T], references: References, tag: RefTag) -> dict[str, JsonValue] | None:
     if slot.status not in _RESOLVED or slot.ref is None or slot.source not in _CONTEXT:
         return None
     row = references.get(slot.ref)
-    if row is not None and row.get("tag") == tag and row.get("kind") == slot.source:
+    if row is None or row.get("kind") != slot.source:
+        return None
+    stored_tag = row.get("tag")
+    if stored_tag == tag:
+        return row
+    if slot.source == Source.HISTORY and stored_tag == RefTag.RESUME and tag in {RefTag.TARGET, RefTag.PERIOD}:
         return row
     return None
 
@@ -67,8 +73,13 @@ def _target(slot: SlotValue[str], references: References, positions: dict[str, i
             positions[dependency.producer], dependency.output, dependency.selector, dependency.offset_minutes,
         )}, None
     if slot.source in _CONTEXT:
-        row = _reference(slot, references, "target")
-        value = row.get("value") if row is not None and row.get("type") == target_type else None
+        row = _reference(slot, references, RefTag.TARGET)
+        value = None
+        if row is not None and target_type is not None:
+            if row.get("tag") == RefTag.RESUME:
+                value = row.get("target")
+            elif row.get("type") == target_type:
+                value = row.get("value")
         return (value, None) if isinstance(value, str) else (None, "RESOURCE_NOT_FOUND")
     if slot.source != Source.EXPLICIT or slot.value is None or target_type is None:
         raise ValueError("확정된 대상 칸에 식별자나 대상 유형이 없습니다")
@@ -90,8 +101,8 @@ def _edge(slot: SlotValue[datetime], references: References, positions: dict[str
             positions[dependency.producer], dependency.output, dependency.selector, dependency.offset_minutes,
         )}
     if slot.source in _CONTEXT:
-        row = _reference(slot, references, "period")
-        values = row.get("value") if row is not None else None
+        row = _reference(slot, references, RefTag.PERIOD)
+        values = row.get("period" if row.get("tag") == RefTag.RESUME else "value") if row is not None else None
         if isinstance(values, list) and len(values) == 2 and isinstance(value := values[edge_index], str):
             return value
         return None
@@ -122,7 +133,16 @@ def _option_blocked(rule: IntentRule, options: dict[str, bool]) -> bool:
 def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int], references: References,
                  registration: WorkflowRegistration, blocked: dict[str, list[str]],
                  blocked_unknown: dict[str, list[str]], options: dict[str, bool]) -> dict[str, JsonValue]:
-    rule = registration.intents.get(need.intent)
+    item: dict[str, JsonValue] = {
+        "id": str(uuid5(NAMESPACE_URL, f"{job_id}/need/{index}")), "index": index, "intent": need.intent,
+        "span": _span(need.span), "resumeNeedId": need.resume.ref if need.resume.status in _RESOLVED else None,
+    }
+    # 특수 의도에 남은 칸은 그래프의 판정 근거이며 계획의 업무 입력에서 제외합니다.
+    if need.intent in _SPECIAL_ERRORS:
+        return item | {"inputs": [], "outputs": [], "missingOutputs": [], "conditions": [],
+                       "dependsOn": [], "operation": None, "error": _SPECIAL_ERRORS[need.intent]}
+
+    rule = registration.intents[need.intent]
     operation = need.operation
     input_slots: tuple[Inputs, ...] = (
         tuple((operand.target, operand.period, operand.output.value, operand.role) for operand in operation.operands)
@@ -142,7 +162,7 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
         missing_outputs.extend(name for name in unresolved_operands if name is not None)
         # 현행 소비자가 산출물 확인을 표시하려면 이름 목록이 필요합니다.
         if not missing_outputs:
-            missing_outputs.extend(outputs or (list(rule.outputs) if rule is not None else []))
+            missing_outputs.extend(outputs or list(rule.outputs))
         outputs = [name for name in outputs if name not in missing_outputs]
     dependencies: set[int] = set()
     inputs: list[JsonValue] = []
@@ -152,7 +172,7 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
             dependency = _dependency(slot)
             if dependency is not None:
                 dependencies.add(positions[dependency.producer])
-        target, target_error = _target(target_slot, references, positions, rule.target_type if rule else None,
+        target, target_error = _target(target_slot, references, positions, rule.target_type,
                                        blocked, blocked_unknown)
         period, period_error = _period(period_slots, references, positions)
         inputs.append({"target": target, "period": period, "error": target_error or period_error,
@@ -169,23 +189,16 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
         else:
             statuses.add(SlotStatus.HELD)
 
-    item: dict[str, JsonValue] = {
-        "id": str(uuid5(NAMESPACE_URL, f"{job_id}/need/{index}")), "index": index, "intent": need.intent,
-        "span": _span(need.span), "outputs": outputs, "missingOutputs": list(dict.fromkeys(missing_outputs)),
-        "dependsOn": sorted(dependencies),
-        "resumeNeedId": need.resume.ref if need.resume.status in _RESOLVED else None,
+    item.update({
+        "outputs": outputs, "missingOutputs": list(dict.fromkeys(missing_outputs)), "dependsOn": sorted(dependencies),
         "operation": operation.kind.value if operation else None, "inputs": inputs, "conditions": conditions,
-    }
-    if rule is None:
-        item["error"] = _SPECIAL_ERRORS[need.intent]
-    else:
-        if _option_blocked(rule, options):
-            statuses.add(SlotStatus.HELD)
-        if rule.optional_document and options.get("allowKnowledge") is not False:
-            item["optionalDocument"] = rule.optional_document
-        if rule.supplemental_tool and registration.max_supplements:
-            item["supplementalTool"] = rule.supplemental_tool
-    if statuses & _HELD or unresolved_operands or need.resume.status == SlotStatus.UNRESOLVED:
+    })
+    if rule.optional_document and options.get("allowKnowledge") is not False:
+        item["optionalDocument"] = rule.optional_document
+    if rule.supplemental_tool and registration.max_supplements:
+        item["supplementalTool"] = rule.supplemental_tool
+    if (statuses & _HELD or unresolved_operands or need.resume.status == SlotStatus.UNRESOLVED
+            or _option_blocked(rule, options)):
         item["error"] = "PLAN_INVALID"
     selectors = {slot.value for slot in need.selectors if slot.status == SlotStatus.FIXED and slot.value is not None}
     # 현행 소비자는 표시 선택 하나를 받습니다. 두 극값의 실행 결속은 각 기간 경계에 남깁니다.
@@ -202,7 +215,7 @@ def to_plan(graph: RequirementGraph, text: TextAnalysis, registration: WorkflowR
     kind = graph.presentation.kind
     presentation = kind.value if kind is not None else None
     if graph.presentation.pure:
-        answer = _reference(graph.presentation.answer, references, "answer")
+        answer = _reference(graph.presentation.answer, references, RefTag.ANSWER)
         return {"requirements": [], "presentation": presentation, "answer": answer,
                 "error": None if answer else "PLAN_INVALID"}
     if graph.overflow is not None:
