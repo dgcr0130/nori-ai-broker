@@ -19,14 +19,26 @@ from .types import (
 )
 
 
-_CLAUSE = re.compile(r"[;?!。\n]+|\.(?=\s|$)|,\s+|\s+(?:그리고|또한|그런데)\s+"
-                     r"|(?:(?<=알려)|(?<=보여)|(?<=설명해)|(?<=확인해)|(?<=조회해)|(?<=조사해)|(?<=설명)|(?<=안내))"
-                     r"\s*(?:주(?:시)?|하)고(?=\s|,|$)")
-_REQUEST_END = re.compile(r"(?:알려|보여|확인해|조회해|설명해|조사해|안내해|봐|부탁(?:해|드립니다)|"
-                          r"하라|해라|하세요|바꾸세요|해|줘|주라|달라|주세요|주십시오|"
-                          r"주(?:시겠어요|시겠습니까|실래요|실\s*수\s*있나요)|"
-                          r"(?:[나가]요|습니까|을까요|ㄹ까요|할까요|일까요|였지|인지|인가|이야)|"
-                          r"(?:확인|조회|검색|조사|설명|비교|집계)하고)\s*[.!?。]*$")
+_CLAUSE_PUNCTUATION = re.compile(r"[;?!？！。\n]+|\.+(?=\s|$)|,")
+_CLAUSE_LINK = re.compile(r"(?<![\w-])(?:그리고|또한|그런데|이어서|그\s*다음(?:에(?:는)?)?|"
+                          r"그(?:거|것)(?:이?랑|과|와)\s*별개로|별도로)(?![\w-])")
+_CONNECTIVE_END = re.compile(
+    r"(?<![\w-])(?P<stem>[가-힣]+?)(?P<ending>고[ \t]+나서|다는데(?:요)?|는데(?:요)?|"
+    r"은데(?:요)?|데(?:요)?|지만|으?면서|으?며|으?니까|고(?:요)?)(?=\s|[,.?!？！。;]|$)"
+)
+_GO_AUXILIARY = re.compile(r"[ \t]+(?:싶|있|없|나면|나니|난\s|보니|보면|말았)")
+_BEFORE_PREDICATE = re.compile(r"[가-힣\d]+(?:을|를|이|가|은|는|도|에(?:서)?|으로|부터|는지|은지|인지)[ \t]+$")
+_BEFORE_VOLITION = re.compile(r"[가-힣\d]+(?:을|를|는지|은지|인지)[ \t]+$")
+_DEPENDENT_NOUN = re.compile(r"(?:가운데|군데|그런데|근데)")
+_COORDINATED_DESIRE = re.compile(r"고[ \t]+싶고(?:요)?$")
+_CLAUSE_CONTINUES = re.compile(r"[ \t]*,?[ \t]*[^,.;?!？！。\s]")
+_DECLARATIVE_END = re.compile(r"(?:[아어]요|다)$")
+_REQUEST_END = re.compile(
+    r"(?:주(?:세요|십시오|시겠어요|시겠습니까|실래요|실\s*수\s*있나요|(?:시)?고(?:요)?|라|어(?:요)?)|줘(?:요|라)?|"
+    r"부탁(?:해|드려|합니다|드립니다)(?:요)?|고\s*싶(?:어요|습니다|은데요)|(?:궁금|필요)(?:해요|합니다)|"
+    r"나요|까요|[는은인]가요|습니까|[았었였겠]죠|죠|[는은인]지요|니|였지|인지|인가|이야|"
+    r"세요|십시오|[라해놔둬봐써펴쳐려여])$"
+)
 _CONDITION = re.compile(r"[가-힣]*(?:다면|라면|으면|[가나두되보오이키하켜히으]면|더라도|(?:있|없)어도|비어도|비었어도)(?=\s|[,;.!?]|$)")
 _CONCESSIVE = re.compile(r"[^,.?!]*?(?:더라도|(?:있|없)어도|비어도|비었어도)")
 _EXCLUDED = re.compile(r"(?:\S+\s+){0,2}\S+?\s*(?:말고|빼고|제외하고)|(?:\S+\s+){0,2}\S+?(?:은|는)\s*제외")
@@ -169,21 +181,94 @@ def _number(text: str | None) -> int | None:
     return _NUMBERS[text] if text in _NUMBERS else int(text)
 
 
-def _clauses(question: str, protected: tuple[Span, ...]) -> tuple[Clause, ...]:
+def _request_ending(phrase: str) -> bool:
+    phrase = phrase.rstrip(" \t\r\n.!?。？！")
+    return (bool(_REQUEST_END.search(phrase))
+            or phrase.endswith(("가요", "지요")) and len(phrase) > 2 and _has_final(phrase[-3], 4)
+            or phrase.endswith("니까") and len(phrase) > 2 and _has_final(phrase[-3], 17))
+
+
+def _has_final(syllable: str, final: int) -> bool:
+    return "가" <= syllable <= "힣" and (ord(syllable) - ord("가")) % 28 == final
+
+
+def _registered_words(registration: WorkflowRegistration) -> set[str]:
+    return {word for rule in registration.intents.values()
+            for text in (rule.description, *(output.description for output in rule.outputs.values()))
+            for word in _NOUN.findall(text)}
+
+
+def _go_mood(question: str, masked: str, match: re.Match[str], nominal_words: set[str]) -> ClauseMood | None:
+    stem = match["stem"]
+    previous = question[:match.start()]
+    following = masked[match.end():]
+    has_object = bool(_BEFORE_VOLITION.search(previous))
+    has_comma = following.lstrip().startswith(",")
+    # 목적어와 문장 부호는 명사 접속 조사 '하고'와 서술어 '하고'를 가릅니다.
+    if (stem.endswith(("다", "라", "냐", "자")) or _GO_AUXILIARY.match(masked, match.end())
+            or stem == "하" and match.start() > 0 and masked[match.start() - 1] == "·"
+            or stem.endswith("하") and stem[:-1] in nominal_words and not (has_object or has_comma)):
+        return None
+    if (_request_ending(match.group()) or _request_ending(stem)
+            or _COORDINATED_DESIRE.search(masked, 0, match.end())):
+        return ClauseMood.REQUEST
+    past = _has_final(stem[-1], 20)
+    if past or stem.endswith("않"):
+        return ClauseMood.BACKGROUND
+    raw_following = question[match.end():]
+    if (stem.endswith("하") or has_object) and (
+        _request_ending(raw_following) or following.rstrip().endswith(("?", "？"))
+    ):
+        return ClauseMood.REQUEST
+    if _BEFORE_PREDICATE.search(previous) or has_comma or _CLAUSE_LINK.match(following.lstrip()):
+        return ClauseMood.BACKGROUND
+    return None
+
+
+def _connective_breaks(question: str, masked: str, nominal_words: set[str]) -> dict[int, ClauseMood]:
+    excluded = {match.end() for match in _EXCLUDED.finditer(masked)}
+    links = {match.span() for match in _CLAUSE_LINK.finditer(masked)}
+    endings: dict[int, ClauseMood] = {}
+    for match in _CONNECTIVE_END.finditer(masked):
+        if (match.span() in links or match.end() in excluded or _DEPENDENT_NOUN.fullmatch(match.group())
+                or not _CLAUSE_CONTINUES.match(masked, match.end())):
+            continue
+        stem, ending = match["stem"], match["ending"]
+        if ending in {"데", "데요"} and not _has_final(stem[-1], 4):
+            continue
+        if ending == "지만" and stem + "지" in nominal_words:
+            continue
+        if ending in {"고", "고요"}:
+            if (mood := _go_mood(question, masked, match, nominal_words)) is not None:
+                endings[match.end()] = mood
+            continue
+        is_request = (_request_ending(match.group()) or (
+            ending not in {"다는데", "다는데요", "는데", "는데요", "은데", "은데요", "데", "데요"}
+            and _request_ending(stem)
+        ))
+        endings[match.end()] = ClauseMood.REQUEST if is_request else ClauseMood.BACKGROUND
+    return endings
+
+
+def _clauses(question: str, protected: tuple[Span, ...], registration: WorkflowRegistration) -> tuple[Clause, ...]:
     chars = list(question)
     for span in protected:
         chars[span.start:span.end] = "·" * (span.end - span.start)
     masked = "".join(chars)
     condition_ends = {match.end() for match in _CONDITION.finditer(masked)}
-    breaks: list[tuple[int, int, ClauseMood | None]] = [(end, end, ClauseMood.CONDITION) for end in condition_ends]
-    for match in _CLAUSE.finditer(masked):
-        word = match.group().strip()
-        if word == "," and match.start() not in condition_ends and not _REQUEST_END.search(question[:match.start()]):
+    endings = _connective_breaks(question, masked, _registered_words(registration))
+    endings.update((end, ClauseMood.CONDITION) for end in condition_ends)
+    breaks: list[tuple[int, int, ClauseMood | None]] = [(end, end, mood) for end, mood in endings.items()]
+    for match in _CLAUSE_PUNCTUATION.finditer(masked):
+        word = match.group()
+        left = question[:match.start()].rstrip()
+        if word == "," and len(left) not in endings and not (_request_ending(left) or _DECLARATIVE_END.search(left)):
             continue
-        if word.startswith("주") or word == "하고":
-            breaks.append((match.end(), match.end(), ClauseMood.REQUEST))
-        else:
-            breaks.append((match.start(), match.end(), ClauseMood.REQUEST if "?" in word else None))
+        breaks.append((match.start(), match.end(), ClauseMood.REQUEST if set(word) & {"?", "？"} else None))
+    for match in _CLAUSE_LINK.finditer(masked):
+        left = question[:match.start()].rstrip(" \t,")
+        if len(left) in endings or _request_ending(left) or _DECLARATIVE_END.search(left):
+            breaks.append((match.start(), match.start(), None))
     breaks.append((len(question), len(question), None))
     clauses: list[Clause] = []
     start = 0
@@ -195,9 +280,16 @@ def _clauses(question: str, protected: tuple[Span, ...]) -> tuple[Clause, ...]:
         if trimmed:
             left = start + len(phrase) - len(phrase.lstrip())
             span = Span(left, left + len(trimmed))
-            mood = mood or (ClauseMood.REQUEST if _REQUEST_END.search(trimmed) else ClauseMood.BACKGROUND)
+            mood = mood or (ClauseMood.REQUEST if _request_ending(trimmed) else ClauseMood.BACKGROUND)
             clauses.append(Clause(f"c{len(clauses) + 1}", span, mood))
         start = following
+    if question and not clauses:
+        mood = ClauseMood.REQUEST if "?" in masked or "？" in masked else ClauseMood.BACKGROUND
+        clauses.append(Clause("c1", Span(0, len(question)), mood))
+    elif len(clauses) == 1 and clauses[0].mood == ClauseMood.BACKGROUND:
+        phrase = clauses[0].span.text(question)
+        if not _DECLARATIVE_END.search(phrase) and not endings:
+            clauses[0] = replace(clauses[0], span=Span(0, len(question)))
     return tuple(clauses)
 
 
@@ -683,7 +775,7 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
     quoted = tuple(span for span in quoted if span not in quoted_identifiers)
     write_matches = tuple(_WRITE.finditer(question))
     clauses = _clauses(question, (*quoted, *(period.span for period in periods), *(item.span for item in targets),
-                                  *(_span(match) for match in write_matches)))
+                                  *(_span(match) for match in write_matches)), registration)
     cancelled = _cancelled(question, clauses, quoted)
     semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)))
     excluded = tuple(_span(match) for match in _EXCLUDED.finditer(question))

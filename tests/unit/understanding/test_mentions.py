@@ -52,6 +52,88 @@ def _analyze(question: str) -> TextAnalysis:
     return analyze_text(question, REGISTRATION, ZONE, REFERENCE)
 
 
+# NP15A, NP19B, NP28B
+@pytest.mark.parametrize(("key", "endings", "moods"), [
+    ("NP15A", ("있었다는데", "부탁해요"), (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("NP19B", ("주시고요", "부탁드려요"), (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+    ("NP28B", ("읽어 주고", "바꿔 놔"), (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+])
+def test_m1_clause_boundaries(cases: dict[str, str], key: str, endings: tuple[str, ...],
+                              moods: tuple[ClauseMood, ...]) -> None:
+    result = _analyze(cases[key])
+    assert tuple(clause.mood for clause in result.clauses) == moods
+    for clause, ending in zip(result.clauses, endings, strict=True):
+        assert clause.span.text(result.question).endswith(ending)
+    if key == "NP28B":
+        write, = result.of_type(MentionType.WRITE)
+        assert write.clause == result.clauses[1].id
+        assert write.payload == WriteTerm(WriteMood.AMBIGUOUS)
+
+
+# NP15A, NP19B, NP28B의 문법을 다른 동사와 서법으로 검증합니다.
+@pytest.mark.parametrize(("question", "left", "moods"), [
+    ("받은 편지가 사라졌다는데 이유가 궁금해요", "받은 편지가 사라졌다는데", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("찬 바람이 부는데 창문을 닫아 주세요", "찬 바람이 부는데", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("그날 사진을 모아 주시고요, 그다음에는 색을 골라 주세요", "그날 사진을 모아 주시고요", (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+    ("편지를 접어 주고 그리고 상자에 넣어 줘", "편지를 접어 주고", (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+    ("편지를 접어 주고,이어서 상자에 넣어 줘", "편지를 접어 주고", (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+    ("벽의 색을 골라 주고, 그거랑 별개로 나무판을 밀어 놔", "벽의 색을 골라 주고", (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+    ("바퀴를 굴려 주고 그다음 종이를 책상에 펴 둬", "바퀴를 굴려 주고", (ClauseMood.REQUEST, ClauseMood.REQUEST)),
+    ("얼굴이 창백한데 이유를 알고 싶어요", "얼굴이 창백한데", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("편지를 접고 나서 봉투를 닫아라", "편지를 접고 나서", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("비가 그쳤으니까 나가고 싶어요", "비가 그쳤으니까", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("나뭇잎이 흔들리며 새가 노래합니다", "나뭇잎이 흔들리며", (ClauseMood.BACKGROUND, ClauseMood.BACKGROUND)),
+    ("문을 열면서 안을 볼 수 있나요", "문을 열면서", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+    ("가깝지만 걸어서 얼마나 걸리는지요", "가깝지만", (ClauseMood.BACKGROUND, ClauseMood.REQUEST)),
+])
+def test_clause_endings_work_with_new_verbs(question: str, left: str, moods: tuple[ClauseMood, ...]) -> None:
+    result = _analyze(question)
+    assert tuple(clause.mood for clause in result.clauses) == moods
+    assert result.clauses[0].span.text(question) == left
+
+
+@pytest.mark.parametrize("question", [
+    "이유를 알고 싶어요", "따뜻한 물이 필요합니다", "그냥 궁금해요", "그림을 선물해 주라",
+    "편지가 왔는지요", "깊이가 어느 정도였죠", "그림을 그리는 데 며칠이 걸리니",
+])
+def test_terminal_request_endings(question: str) -> None:
+    clause, = _analyze(question).clauses
+    assert clause.mood == ClauseMood.REQUEST
+
+
+@pytest.mark.parametrize(("question", "mood"), [
+    ("??", ClauseMood.REQUEST), ("....", ClauseMood.BACKGROUND), ("🙂", ClauseMood.BACKGROUND),
+    ("ㅋㅋ", ClauseMood.BACKGROUND), ("１２３", ClauseMood.BACKGROUND), ("다시.", ClauseMood.BACKGROUND),
+])
+def test_short_unmatched_input_has_one_whole_clause(question: str, mood: ClauseMood) -> None:
+    clause, = _analyze(question).clauses
+    assert clause.span.text(question) == question
+    assert clause.mood == mood
+
+
+# NP09A, NP22A/B, TC-0014, TC-0021, TC-0416
+@pytest.mark.parametrize("key", ["NP09A", "NP22A", "NP22B", "TC-0014", "TC-0021", "TC-0416"])
+def test_nominal_particles_and_indirect_quotes_stay_inside_the_request(cases: dict[str, str], key: str) -> None:
+    clause, = _analyze(cases[key]).clauses
+    assert clause.mood == ClauseMood.REQUEST
+
+
+# NP16A/B, NP28A
+@pytest.mark.parametrize("key", ["NP16A", "NP16B", "NP28A"])
+def test_coordinated_requests_keep_the_first_request(cases: dict[str, str], key: str) -> None:
+    result = _analyze(cases[key])
+    assert [clause.mood for clause in result.clauses] == [ClauseMood.REQUEST, ClauseMood.REQUEST]
+
+
+def test_registered_gold_requests_have_a_request_clause(
+    corpora: tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]],
+) -> None:
+    missing = [key for rows in corpora for key, question, needs in rows
+               if any(need.partition("(")[0] in REGISTRATION.intents for need in needs.split(" || "))
+               and not any(clause.mood == ClauseMood.REQUEST for clause in _analyze(question).clauses)]
+    assert not missing, missing
+
+
 # TC-0022, TC-0387, TC-0416, TC-0894, TC-1054, TC-0899, TC-1198, TC-0882, TC-0644, NP02A/B, NP29A, NP28B
 @pytest.mark.parametrize(("key", "mood"), [
     ("TC-0022", WriteMood.ABOUT_ACTION), ("TC-0387", WriteMood.ABOUT_ACTION),
