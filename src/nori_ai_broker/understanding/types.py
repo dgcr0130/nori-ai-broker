@@ -568,10 +568,10 @@ class OperandRole(StrEnum):
 
 @dataclass(frozen=True)
 class Operand:
-    role: OperandRole
+    role: OperandRole | None  # 역할 표지 없는 DIFFERENCE면 None이고 연산 status는 HELD입니다(TC-0872)
     target: SlotValue[str]
     period: PeriodSlots
-    output: str
+    output: SlotValue[str]  # 정할 수 없으면 UNRESOLVED입니다
 
 
 @dataclass(frozen=True)
