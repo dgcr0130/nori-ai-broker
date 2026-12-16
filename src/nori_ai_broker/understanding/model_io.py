@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TypedDict, cast
 
 from jsonschema import Draft202012Validator
@@ -17,21 +17,23 @@ from .types import (
     CandidateVerdict,
     CoverageVerdict,
     DecisionPoint,
+    DecisionType,
     ExtraVerdict,
     JsonValue,
     ModelRequest,
     NeedKind,
     PointVerdict,
+    Span,
     UncoveredClause,
     Verdict,
 )
 
 
 POLICY: str = (
-    "현재 질문의 원문과 표시된 근거를 읽고 각 판단에 제공된 선택지 안에서만 고릅니다. "
-    "원문에 선택을 가르는 근거가 없으면 NONE을 고릅니다. "
-    "대상, 기간, 산출물, 생산자 등 어떤 값이나 식별자도 새로 만들지 않습니다. "
-    "추가 요청은 허용된 근거 ID의 언급이나 절에 실제 요청이 있을 때만 냅니다."
+    "원문 근거로 선택지에서 고릅니다. 근거가 없으면 NONE입니다. 값을 만들지 않습니다. "
+    "추가 요청은 허용 근거의 실제 요청만 냅니다. "
+    "decision→decisions, 질문 ID→questions, type 없으면 common_candidate_options+options. "
+    "미대응 outputs→coverage_outputs(생략 시 intents의 outputs). 좌표 [시작,끝), mentions [종류,시작,끝]."
 )
 
 
@@ -90,35 +92,6 @@ def _extra_anchors(analysis: Analysis) -> list[str]:
     used.update(mention_id for record in analysis.text.non_requests for mention_id in record.mentions)
     available = {mention.id for mention in analysis.text.mentions} | {clause.id for clause in analysis.text.clauses}
     return sorted(available - used)
-
-
-def _decision_document(point: DecisionPoint) -> dict[str, JsonValue]:
-    return {
-        "multiple": point.multiple,
-        "options": [{"label": option.label, "value": option.value} for option in point.options],
-        "question": point.question,
-        "subject": point.subject,
-        "type": point.type.value,
-    }
-
-
-def _candidate_document(
-    candidate: Candidate, question: str, registration: WorkflowRegistration,
-) -> dict[str, JsonValue]:
-    draft = candidate.draft
-    description = (
-        candidate.judgement.question if draft.intent in SPECIAL_INTENTS
-        else registration.intents[draft.intent].description
-    )
-    return {
-        **_decision_document(candidate.judgement),
-        "anchors": list(draft.anchors),
-        "clause": draft.clause,
-        "description": description,
-        "facts": list(candidate.facts),
-        "intent": draft.intent,
-        "text": draft.span.text(question),
-    }
 
 
 def _bigrams(text: str, patterns: Iterable[str]) -> set[tuple[str, str]]:
@@ -239,62 +212,172 @@ def _verdict_schema(
     })
 
 
+def _share(table: dict[str, JsonValue], prefix: str, value: dict[str, JsonValue]) -> str:
+    for ref, previous in table.items():
+        if value == previous:
+            return ref
+    ref = f"{prefix}{len(table) + 1}"
+    table[ref] = value
+    return ref
+
+
+def _span(span: Span) -> list[JsonValue]:
+    return [span.start, span.end]
+
+
+def _intent_documents(
+    registration: WorkflowRegistration, names: set[str], outputs: Mapping[str, set[str]],
+) -> dict[str, JsonValue]:
+    documents: dict[str, JsonValue] = {}
+    for name in sorted(names.intersection(registration.intents)):
+        rule = registration.intents[name]
+        entry: dict[str, JsonValue] = {"action": rule.action, "description": rule.description}
+        if rule.operations:
+            entry["operations"] = sorted(rule.operations)
+        if name in outputs:
+            entry["outputs"] = {key: rule.outputs[key].description for key in sorted(outputs[name] & rule.outputs.keys())}
+        if rule.period_required:
+            entry["needs_period"] = True
+        if rule.target_type is not None:
+            entry["target"] = rule.target_type
+        documents[name] = entry
+    return documents
+
+
+def _request_document(
+    analysis: Analysis,
+    registration: WorkflowRegistration,
+    candidates: dict[str, Candidate],
+    coverage: dict[str, UncoveredClause],
+) -> dict[str, JsonValue]:
+    decisions: dict[str, JsonValue] = {}
+    coverage_outputs: dict[str, JsonValue] = {}
+    output_names: dict[str, set[str]] = {}
+    labels: dict[str, JsonValue] = {}
+    questions: dict[str, JsonValue] = {}
+    intent_names: set[str] = set()
+    descriptions = {name: rule.description for name, rule in registration.intents.items()}
+    extra_anchors = _extra_anchors(analysis)
+    if analysis.extra_limit and extra_anchors:
+        # 추가 요청의 의도 enum은 등록 의도 전체를 받습니다.
+        intent_names.update(descriptions)
+    used_mentions = set(extra_anchors)
+    point_refs = {point.subject for point in analysis.points}
+    point_refs.update(option.value for point in analysis.points for option in point.options)
+    candidate_options = [
+        {option.value for option in item.judgement.options} for item in candidates.values()
+        if item.judgement.type == DecisionType.CANDIDATE
+    ]
+    common_options = set.intersection(*candidate_options) if len(candidate_options) > 1 else set()
+
+    def use_decision(point: DecisionPoint, definitions: Mapping[str, str]) -> str:
+        used_mentions.add(point.subject)
+        used_mentions.update(option.value for option in point.options)
+        if point.question not in questions:
+            questions[point.question] = f"Q{len(questions) + 1}"
+        decision: dict[str, JsonValue] = {"question": questions[point.question]}
+        if point.type != DecisionType.CANDIDATE:
+            decision["type"] = point.type.value
+        overrides: dict[str, JsonValue] = {}
+        for option in point.options:
+            if option.value in definitions:
+                if definitions[option.value] != option.label:
+                    overrides[option.value] = option.label
+            elif labels.setdefault(option.value, option.label) != option.label:
+                overrides[option.value] = option.label
+        if overrides:
+            decision["labels"] = overrides
+        if point.type != DecisionType.UNCOVERED:
+            decision["options"] = [option.value for option in point.options
+                                   if point.type != DecisionType.CANDIDATE or option.value not in common_options]
+        if point.multiple:
+            decision["multiple"] = True
+        return _share(decisions, "J", decision)
+
+    candidate_entries: dict[str, JsonValue] = {}
+    for ref, candidate in candidates.items():
+        draft = candidate.draft
+        intent_names.add(draft.intent)
+        intent_names.update(option.value for option in candidate.judgement.options)
+        used_mentions.update(draft.anchors)
+        entry: dict[str, JsonValue] = {
+            "anchors": list(draft.anchors), "clause": draft.clause, "intent": draft.intent,
+            "span": _span(draft.span),
+            "decision": use_decision(candidate.judgement, descriptions),
+        }
+        if draft.id in point_refs:
+            entry["subject"] = draft.id
+        if candidate.facts:
+            entry["facts"] = list(candidate.facts)
+        candidate_entries[ref] = entry
+
+    uncovered_entries: dict[str, JsonValue] = {}
+    for ref, item in coverage.items():
+        intent_names.update(option.value for option in item.judgement.options)
+        for name, outputs in item.outputs:
+            output_names.setdefault(name, set()).update(outputs)
+        intent_names.update(name for name, _ in item.outputs)
+        entry: dict[str, JsonValue] = {
+            "clause": item.clause, "span": _span(item.span),
+            "decision": use_decision(item.judgement, descriptions),
+            "options": [{"value": option.value} for option in item.judgement.options],
+        }
+        if item.id in point_refs:
+            entry["subject"] = item.id
+        eligible = {option.value for option in item.judgement.options if option.value in registration.intents}
+        registered = {name: set(registration.intents[name].outputs) for name in eligible}
+        if {name: set(outputs) for name, outputs in item.outputs} != registered:
+            entry["outputs"] = _share(coverage_outputs, "O", {name: list(outputs) for name, outputs in item.outputs})
+        uncovered_entries[ref] = entry
+
+    draft_intents = {candidate.draft.id: candidate.draft.intent for candidate in analysis.candidates}
+    point_entries: dict[str, JsonValue] = {}
+    for ref, point in zip(_display_ids("D", len(analysis.points)), analysis.points, strict=True):
+        intent = draft_intents.get(point.subject)
+        rule = registration.intents.get(intent) if intent is not None else None
+        definitions: dict[str, str] = {}
+        if point.type == DecisionType.OUTPUTS and rule is not None and intent is not None:
+            definitions = {option.value: rule.outputs[option.value].description
+                           for option in point.options if option.value in rule.outputs}
+            output_names.setdefault(intent, set()).update(definitions)
+            intent_names.add(intent)
+        point_entries[ref] = {"subject": point.subject, "decision": use_decision(point, definitions)}
+
+    document: dict[str, JsonValue] = {
+        "candidates": candidate_entries,
+        "clauses": {clause.id: _span(clause.span) for clause in analysis.text.clauses},
+        "common_candidate_options": sorted(common_options),
+        "decisions": decisions,
+        "extra_limit": analysis.extra_limit,
+        "intents": _intent_documents(registration, intent_names, output_names),
+        "labels": labels,
+        "mentions": {
+            mention.id: [mention.type.value, mention.span.start, mention.span.end]
+            for mention in analysis.text.mentions if mention.id in used_mentions
+        },
+        "points": point_entries,
+        "question": analysis.text.question,
+        "questions": {ref: question for question, ref in questions.items()},
+        "uncovered": uncovered_entries,
+    }
+    if coverage_outputs:
+        document["coverage_outputs"] = coverage_outputs
+    return document
+
+
 def build_request(
     analysis: Analysis,
     registration: WorkflowRegistration,
     fits: Callable[[ModelRequest], bool],
 ) -> ModelRequest:
     """판정 요청을 만들고 예산에 맞는 대조 예를 붙입니다."""
-    question = analysis.text.question
     candidates, coverage = _model_judgements(analysis)
-    document: dict[str, JsonValue] = {
-        "candidates": {
-            ref: _candidate_document(candidate, question, registration)
-            for ref, candidate in candidates.items()
-        },
-        "clauses": [
-            {"id": clause.id, "start": clause.span.start, "end": clause.span.end, "text": clause.span.text(question)}
-            for clause in analysis.text.clauses
-        ],
-        "extra_limit": analysis.extra_limit,
-        "intents": {
-            name: {
-                "action": rule.action,
-                "description": rule.description,
-                "operations": sorted(rule.operations),
-                "outputs": {output_id: output.description for output_id, output in sorted(rule.outputs.items())},
-                "period_required": rule.period_required,
-                "target_type": rule.target_type,
-            }
-            for name, rule in sorted(registration.intents.items())
-        },
-        "mentions": [
-            {
-                "id": mention.id, "type": mention.type.value,
-                "start": mention.span.start, "end": mention.span.end, "text": mention.span.text(question),
-            }
-            for mention in analysis.text.mentions
-        ],
-        "points": {
-            ref: _decision_document(point)
-            for ref, point in zip(_display_ids("D", len(analysis.points)), analysis.points, strict=True)
-        },
-        "question": question,
-        "uncovered": {
-            ref: {
-                **_decision_document(item.judgement),
-                "clause": item.clause,
-                "outputs": {intent: list(outputs) for intent, outputs in item.outputs},
-                "text": item.span.text(question),
-            }
-            for ref, item in coverage.items()
-        },
-    }
+    document = _request_document(analysis, registration, candidates, coverage)
     request = ModelRequest(document, _verdict_schema(analysis, registration, candidates, coverage))
     if not fits(request):
         raise ValueError("INPUT_BUDGET_EXCEEDED")
     if registration.contrast_enabled:
-        return _with_contrast_examples(request, question, registration, fits)
+        return _with_contrast_examples(request, analysis.text.question, registration, fits)
     return request
 
 
