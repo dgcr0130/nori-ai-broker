@@ -18,7 +18,7 @@ from nori_ai_broker.understanding.operations import (
 )
 from nori_ai_broker.understanding.types import (
     KEEP, NONE_OPTION, ApprovedContext, CandidateVerdict, Clause, ClauseMood, Condition, ContextRef, CoverageVerdict, DecidedBy,
-    DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft, Independence,
+    DecisionType, Dependency, DistributiveKind, DistributiveTerm, DocMarker, DocTerm, Draft, Independence,
     IntentTerm, Mention, MentionType, Need, NeedKind, NonRequest, NonRequestReason, OffsetStatus, OperandRole,
     OperationKind, OperationTerm, Origin, OutputSlot, OutputState, OutputTerm, ParseStatus, Payload, PeriodEdge,
     PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag, ReferenceKind, ReferenceTerm, Selector, SlotStatus, SlotValue,
@@ -1088,3 +1088,166 @@ def test_overflow_counts_a_grounded_clarification_only_when_independent(
                             period=PeriodSlots(period if slot_error == "period" else absent(), absent()))
     all_needs = (*ordinary, clarification)
     assert apply_overflow(all_needs, header.max_needs) == (((), clarification.span) if counts else (all_needs, None))
+
+
+# TC-0730의 같은 의도에 속하는 문서 주제를 구별합니다.
+@pytest.mark.parametrize(("left", "right", "size"), (
+    ("조회 화면을 여는 법", "기록을 지우는 법", 2),
+    ("기록을 내려받는 절차", "화면에서 항목을 고르는 절차", 2),
+    ("조회 화면을 여는 법", "조회  화면을 여는 법", 1),
+))
+def test_document_merge_requires_the_same_topic(left: str, right: str, size: int) -> None:
+    question = f"{left}. {right}"
+    source = Case(question, left, right)
+    docs = tuple(replace(need(f"S{i}", i, "howTo", "instructions"), kind=NeedKind.DOC,
+                         span=clause.span, clause=clause.id, target=absent())
+                 for i, clause in enumerate(source.clauses, 1))
+    assert len(merge_needs(docs, source.text)) == size
+
+
+# TC-0637의 등위 문서 논항은 하나의 질문을 구성합니다.
+@pytest.mark.parametrize(("left", "size"), (("기록 목록", 1), ("기록 목록 사용법", 2)))
+def test_doc_topic_keeps_coordinated_nouns_with_one_document_marker(left: str, size: int) -> None:
+    right = "상세 화면에서 무엇을 볼 수 있는지 알려 주세요"
+    question = f"{left}과 {right}"
+    case = Case(question)
+    first = case.intent("기록 목록", COMM)
+    second = case.intent("무엇을 볼 수", "explain")
+    if size == 2:
+        case.mention("사용법", MentionType.DOC, DocTerm(DocMarker.HOW))
+    docs = tuple(replace(need(f"S{i}", i, "explain", "guidance"), kind=NeedKind.DOC, clause="c1",
+                         span=area(question, phrase), anchors=(anchor,), target=absent())
+                 for i, (phrase, anchor) in enumerate(((left, first), (right, second)), 1))
+    result = merge_needs(docs, case.text)
+    assert len(result) == size
+    if size == 1:
+        assert result[0].span.text(question) == question
+
+
+# TC-0628의 조회 방법과 실제 상태 질문을 구별합니다.
+@pytest.mark.parametrize(("predicate", "kinds"), (
+    ("표시돼 있나요", (NeedKind.DOC, NeedKind.READ)),
+    ("남아 있습니까", (NeedKind.DOC, NeedKind.READ)),
+    ("표시돼 있어야 하나요", (NeedKind.DOC, NeedKind.READ, NeedKind.DOC)),
+    ("조회하는지 설명해 주세요", (NeedKind.DOC, NeedKind.READ, NeedKind.DOC)),
+))
+def test_doc_merge_distinguishes_a_method_from_a_concrete_state_question(
+    predicate: str, kinds: tuple[NeedKind, ...],
+) -> None:
+    first = "화면에서 항목 값을 어디서 보는지 알려 주고"
+    second = f"DEVICE-A의 항목 값은 지금 어떻게 {predicate}"
+    case = Case(f"{first}, {second}?", first, second)
+    how_to = case.intent("어디서 보는지", "howTo")
+    target = case.target("DEVICE-A")
+    read_intent = case.intent("항목 값은", COMM)
+    ambiguous = case.intent("지금 어떻게", "howTo")
+    case.mention("어떻게", MentionType.DOC, DocTerm(DocMarker.HOW))
+    if "설명" in second:
+        case.mention("설명", MentionType.DOC, DocTerm(DocMarker.EXPLAIN))
+    first_span, second_span = (clause.span for clause in case.clauses)
+    guide = replace(need("S1", 0, "howTo", "guidance"), kind=NeedKind.DOC, anchors=(how_to,),
+                    span=first_span, target=absent())
+    read = replace(need("S2", 1, COMM, "count"), anchors=(read_intent,), clause="c2", span=second_span,
+                   target=replace(fixed("DEVICE-A"), evidence=(target,)))
+    second_doc = replace(guide, id="S3", anchors=(ambiguous,), clause="c2", span=second_span)
+
+    merged = merge_needs((guide, read, second_doc), case.text)
+    assert tuple(item.kind for item in merged) == kinds
+    assert merged[0].span == first_span
+    assert merged[1].span == second_span
+    assert merge_needs((guide, second_doc), case.text)[1].span == second_span
+
+
+def test_header_reads_still_merge_across_different_request_phrases() -> None:
+    header = workflow("header")
+    question = "DEVICE-A의 통신 건수를 보여 주세요. DEVICE-A의 통신 건수를 다시 알려 주세요."
+    source = analyze_text(question, header, _ZONE, _REFERENCE)
+    assert len(source.clauses) == 2
+    reads = tuple(replace(need(f"S{i}", i, COMM, "count", "DEVICE-A"),
+                          span=clause.span, clause=clause.id)
+                  for i, clause in enumerate(source.clauses, 1))
+    (merged,) = merge_needs(reads, source)
+    assert merged.intent in header.intents
+    assert tuple(output.name for output in merged.outputs) == ("count",)
+
+
+# TC-0758의 생산 요청 뒤에 붙는 비교에서 생산 기간과 소비 기간을 구별합니다.
+@pytest.mark.parametrize(("selector_phrase", "join", "selector"), (
+    ("최초 발생 시각", "찾아", Selector.EARLIEST),
+    ("마지막 발생 시각", "구해서", Selector.LATEST),
+    ("마지막 발생 시각", "별도로 알려 주고", Selector.LATEST),
+))
+def test_operation_uses_the_consumer_window_after_a_value_producer(
+    selector_phrase: str, join: str, selector: Selector,
+) -> None:
+    header = workflow("header")
+    producer_phrase = f"9시부터 10시까지 DEVICE-A의 {selector_phrase}을 {join}"
+    independent = join == "별도로 알려 주고"
+    consumer_period = "11시부터 12시까지" if independent else "그 시각부터 10시까지"
+    consumer_phrase = f"{consumer_period} DEVICE-A와 DEVICE-B의 통신 건수를 비교해 주세요"
+    question = f"{producer_phrase} {consumer_phrase}"
+    case = Case(question, producer_phrase, consumer_phrase) if independent else Case(question)
+    producer_period = case.period("9시부터 10시까지")
+    first_target = case.mention("DEVICE-A", MentionType.TARGET, TargetTerm(TargetKind.EXPLICIT, "resource", "DEVICE-A", None))
+    value = case.value(selector_phrase, selector)
+    case.output(selector_phrase, "occurredAt")
+    if independent:
+        case.period(consumer_period, START + 2 * HOUR)
+    else:
+        case.mention("그 시각부터", MentionType.VALUE, ValueTerm(
+            (), None, OffsetStatus.NONE, None, ValueEdge.FROM, True, None,
+        ))
+        case.mention("10시까지", MentionType.PERIOD, PeriodTerm(
+            PeriodKind.EXPLICIT, PeriodEdge.TO, ParseStatus.VALUE, None, START + HOUR, producer_period,
+        ), after=len(producer_phrase))
+    first_consumer = case.mention("DEVICE-A", MentionType.TARGET,
+                                 TargetTerm(TargetKind.EXPLICIT, "resource", "DEVICE-A", None),
+                                 after=len(producer_phrase))
+    second_consumer = case.mention("DEVICE-B", MentionType.TARGET,
+                                  TargetTerm(TargetKind.EXPLICIT, "resource", "DEVICE-B", None))
+    case.output("건수")
+    case.operation("비교", OperationKind.COMPARE)
+    producer = replace(case.draft(COMM, (producer_period, first_target, value)),
+                       span=area(question, producer_phrase))
+    (draft,) = build_operations(case.text, header)
+    assert draft.operand_targets == (first_consumer, second_consumer)
+    comparison = resolve_operation(draft, (producer,), case.text, _CORPUS_CONTEXT, header)
+    assert draft.intent in header.intents
+    assert tuple(operand.output.value for operand in comparison.operands) == ("count", "count")
+    for operand in comparison.operands:
+        if independent:
+            assert _absolute_window(operand.period) == (START + 2 * HOUR, START + 3 * HOUR)
+            assert operand.period.start.dependency is None
+        else:
+            assert operand.period.start.dependency == Dependency("S1", "occurredAt", selector, 0)
+            assert operand.period.end.value == START + HOUR
+
+
+# TC-0773의 공통 대상 지시어와 두 개의 비교 기간입니다.
+@pytest.mark.parametrize(("reference", "periods", "approval_count"), (
+    ("그 장비에서", "어제 통신 건수와 오늘 통신 건수", 1),
+    ("그 설비에서", "그제 통신 건수와 어제 통신 건수", 1),
+    ("그 장비에서", "어제 통신 건수와 오늘 통신 건수", 2),
+))
+def test_period_comparison_resolves_one_shared_approved_target(
+    reference: str, periods: str, approval_count: int,
+) -> None:
+    header = workflow("header")
+    text = analyze_text(f"{reference} {periods}를 비교해 주세요", header, _ZONE, _REFERENCE)
+    targets = text.of_type(MentionType.TARGET)
+    (target,) = targets
+    assert isinstance(target.payload, TargetTerm)
+    approved = tuple(ContextRef(f"r{i}", RefKind.REQUEST, RefTag.TARGET, target.payload.target_type,
+                                f"DEVICE-{i}", None, None, (), (), (), 0) for i in range(approval_count))
+    (draft,) = build_operations(text, header)
+    assert draft.intent in header.intents
+    assert draft.operand_periods == tuple(item.id for item in text.of_type(MentionType.PERIOD))
+    result = resolve_operation(draft, (), text, replace(_CORPUS_CONTEXT, refs=approved), header)
+    assert tuple(item.output.value for item in result.operands) == ("count", "count")
+    assert tuple(item.role for item in result.operands) == (OperandRole.VALUE, OperandRole.VALUE)
+    assert result.operands[0].period != result.operands[1].period
+    for operand in result.operands:
+        if approval_count == 1:
+            assert (operand.target.source, operand.target.value) == (Source.REQUEST, "DEVICE-0")
+        else:
+            assert operand.target.status == SlotStatus.UNRESOLVED

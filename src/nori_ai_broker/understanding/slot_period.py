@@ -244,7 +244,7 @@ def _local_period_owners(period: Mention, peers: tuple[Draft, ...], text: TextAn
     first_rule = registration.intents.get(first.intent)
     if before or _current_snapshot_day(period, first, text, first_rule):
         return owners
-    # 문두의 구간은 별개의 수식 표지가 없는 등위 명사구까지만 공유합니다.
+    # 문두의 구간은 같은 조회 범위에 속하는 등위 명사구까지만 공유합니다.
     for scope, peer in topics[after[0] + 1:]:
         if any(
             first_scope.end <= item.span.start and item.span.end <= scope.start and _usable(item, text)
@@ -263,6 +263,7 @@ def _local_period_owners(period: Mention, peers: tuple[Draft, ...], text: TextAn
             gap = _coordination_gap(text, first_scope, scope, peer_rule.target_type)
         between = gap + scope.text(text.question)
         if (first_rule is None or peer_rule is None or first_rule.action != peer_rule.action
+                or ("period" in first_rule.fields and "period" not in peer_rule.fields)
                 or _NEW_SCOPE.search(between) or _NEW_POSSESSOR.search(between) or _SENTENCE_END.search(between)
                 or not _JOIN.search(gap)):
             break

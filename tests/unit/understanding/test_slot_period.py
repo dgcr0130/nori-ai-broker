@@ -983,6 +983,53 @@ def test_a1_header_uses_only_registered_intents_and_outputs():
     assert resolve_conditions(draft, (draft,), text, header) == ()
 
 
+@pytest.mark.parametrize(("question", "timed_intent", "start", "end", "independent_intents"), [
+    # TC-0711
+    (_question_and_needs("TC-0711")[0], "dlq", at(26, 15), at(26, 16),
+     {"demoScenario", "connection", "operational"}),
+    ("LINE-NEON에서 11월 8일 오전 10시부터 11시까지 DLQ로 간 항목과 데모 실행 결과도 알려 주세요.",
+     "dlq", at(8, 10), at(8, 11), {"demoScenario"}),
+    ("11월 9일 14시부터 15시까지 LINE-CEDAR의 통신 건수와 연결 여부를 알려 주세요.",
+     "communications", at(9, 14), at(9, 15), {"connection"}),
+])
+def test_window_stays_with_the_leading_timed_request(
+    question: str, timed_intent: str, start: datetime, end: datetime, independent_intents: set[str],
+) -> None:
+    analysis = _a1_analyze(question)
+    drafts = tuple(item.draft for item in analysis.candidates)
+    (timed,) = (draft for draft in drafts if draft.intent == timed_intent)
+    independent = tuple(draft for draft in drafts if draft != timed)
+    assert {draft.intent for draft in independent} == independent_intents
+    period = _a1_period(analysis, timed, drafts)
+    assert (period.start.value, period.end.value) == (start, end)
+    assert period.start.source == period.end.source == Source.EXPLICIT
+    for draft in independent:
+        period = _a1_period(analysis, draft, drafts)
+        assert period.start.status == period.end.status == SlotStatus.ABSENT
+
+
+def test_window_directly_modifying_an_unsupported_request_remains_invalid() -> None:
+    question = "11월 8일 오전 10시부터 11시까지 LINE-NEON의 데모 실행 결과를 알려 주세요."
+    analysis = _a1_analyze(question)
+    (candidate,) = analysis.candidates
+    assert candidate.draft.intent == "demoScenario"
+    period = _a1_period(analysis, candidate.draft, (candidate.draft,))
+    assert period.start.status == period.end.status == SlotStatus.INVALID
+    assert period.start.evidence == period.end.evidence == (analysis.text.of_type(MentionType.PERIOD)[0].id,)
+
+
+def test_header_window_still_applies_to_two_registered_timed_requests() -> None:
+    header = workflow("header")
+    question = "11월 8일 오전 10시부터 11시까지 DEVICE-ALPHA의 통신 건수와 DLQ 항목을 알려 주세요."
+    analysis = _a1_analyze(question, header)
+    drafts = tuple(item.draft for item in analysis.candidates)
+    assert {draft.intent for draft in drafts} == {"communications", "dlq"}
+    for draft in drafts:
+        period = _a1_period(analysis, draft, drafts, header)
+        assert (period.start.value, period.end.value) == (at(8, 10), at(8, 11))
+        assert period.start.source == period.end.source == Source.EXPLICIT
+
+
 def test_a1_explicit_range_after_a_producer_is_not_an_offset() -> None:
     question = ("11월 11일 오전 8시부터 9시까지 LINE-NEON의 첫 통신 시각을 보여 주세요. "
                 "11월 11일 오전 10시부터 11시까지의 DLQ 항목도 확인해 주세요.")

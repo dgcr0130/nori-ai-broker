@@ -11,7 +11,8 @@ from .slot_period import resolve_period
 from .slot_refs import resolve_target
 from .types import (
     NONE_OPTION, Answers, ApprovedContext, Clause, DecidedBy, DecisionPoint, DecisionType,
-    DistributiveKind, DistributiveTerm, Draft, Independence, IntentTerm, Mention, MentionType, Need, NeedKind,
+    DistributiveKind, DistributiveTerm, DocMarker, DocTerm, Draft, Independence, IntentTerm, Mention, MentionType, Need,
+    NeedKind,
     NonRequestReason, Operand, OperandRole, Operation, OperationKind, OperationTerm, Option, Origin,
     OutputState, OutputTerm, ParseStatus, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, ReferenceKind, ReferenceTerm,
     Resolution, Selector,
@@ -57,11 +58,13 @@ _DERIVED_WINDOW = re.compile(
     r"(?=\s|$|(?:이랑|랑|와|과)(?![가-힣]))"
 )
 _DERIVED_COORDINATE = re.compile(rf",\s*(?=(?:{_DERIVED_WINDOW.pattern})\s*(?:과|와|이랑|랑|및))")
+_PRODUCER_CONNECTIVE = re.compile(r"(?:을|를)?\s+[가-힣]+(?:아서|어서|해서|아|어|해|고)\s*[,，]?\s*")
 _FRAGMENT_PARTICLES = re.compile(r"[\s,]*(?:(?:의|가|이|을|를|은|는|와|과|랑|에서|에도)[\s,]*)?")
 _OUTPUT_CONJUNCTION = re.compile(r"(?:이랑|랑|와|과|및|하고)(?=\s|$)")
 _PERIOD_PARTITION = re.compile(r"\s*(?:(?:구간|기간|시간대)\s*)?(?:으)?로\s+나(?:눠(?:서)?|누어(?:서)?|누고)(?=\s|[,.?!]|$)")
 _NOMINAL_ADJUNCT = re.compile(r"\s+[^\W\d_]+\s*")
 _TEMPORAL_MODIFIER = re.compile(r"\s*(?:지금|현재)\s+")
+_STATE_INTERROGATIVE = re.compile(r"\s+[가-힣]*(?:아|어|여|해|돼|되어|려|혀)\s+있(?:나요|습니까|어요|니|는가|는지요)\s*[?.。]?\s*")
 _ORDINAL_NUMBERS = {"첫": 1, "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
 _LOCAL_ORDINAL = re.compile(
     r"(?<![\w-])(?:(?P<number>첫|한|두|세|네|다섯|[1-9][0-9]*)\s*번\s*째|앞의\s*것)"
@@ -219,6 +222,25 @@ def _coordinate_reference(question: str, start: int, end: int, mentions: tuple[M
     )
 
 
+def _consumer_start(terms: tuple[Mention, ...], question: str, start: int, stop: int) -> int:
+    before_operation = tuple(item for item in terms if start <= item.span.start and item.span.end <= stop)
+    producer: Mention | None = None
+    for item in before_operation:
+        term = item.payload
+        if not isinstance(term, ValueTerm):
+            continue
+        if term.edge == ValueEdge.NONE and term.selector is not None and not term.anaphor:
+            producer = item
+        if producer is None or not term.anaphor or term.edge not in {ValueEdge.FROM, ValueEdge.BETWEEN}:
+            continue
+        if not _PRODUCER_CONNECTIVE.fullmatch(question[producer.span.end:item.span.start]):
+            continue
+        following = _distinct_targets(tuple(target for target in before_operation if item.span.end <= target.span.start))
+        if len(following) >= 2:
+            return item.span.start
+    return start
+
+
 def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scope:
     clause = text.clause(x.clause)
     prior_clauses = tuple(item for item in text.clauses if item.span.end <= clause.span.start)
@@ -229,6 +251,7 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
                      default=clause.span.start)
     derived_join = _DERIVED_COORDINATE.search(text.question, previous_x, x.span.start)
     local_start = derived_join.end() if derived_join is not None else previous_x
+    local_start = _consumer_start(siblings, text.question, local_start, x.span.start)
     next_x = min((item.span.start for item in siblings
                   if item.type == MentionType.OPERATION and item.span.start >= x.span.end),
                  default=clause.span.end)
@@ -262,7 +285,8 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
         isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.EACH for item in local
     )
     targets = _operand_targets(local, earlier)
-    if not any(item.type == MentionType.TARGET for item in local):
+    target_mentions = tuple(item for item in local if item.type == MentionType.TARGET)
+    if not target_mentions:
         targets = _group_targets(text, local_start, x.span.start, active)
         if not targets and coordinated:
             targets = _operand_targets(nearby, earlier)
@@ -280,6 +304,12 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
     if not windows and targets and any(item.clause != x.clause for item in targets):
         if len(previous_windows) == 1:
             windows = previous_windows
+    if (not targets and len(target_mentions) == 1 and len(windows) >= 2
+            and isinstance(target := target_mentions[0].payload, TargetTerm)
+            and target.kind == TargetKind.ANAPHOR and target.count in (None, 1)
+            and target_mentions[0].span.end <= windows[0][0].span.start):
+        # 기간별 피연산자의 공통 대상은 승인 참조를 확인할 때까지 언급으로 보존합니다.
+        targets = target_mentions
     return _Scope(local, targets, windows)
 
 
@@ -761,8 +791,38 @@ def _ordered_references(needs: tuple[Need, ...], text: TextAnalysis, mentions: t
     return protected
 
 
+def _same_doc_topic(left: Need, right: Need, mentions: tuple[Mention, ...], question: str) -> bool:
+    if left.span.text(question).casefold().split() == right.span.text(question).casefold().split():
+        return True
+    if left.clause is None or left.clause != right.clause or left.span.end > right.span.start:
+        return False
+    if not _OUTPUT_CONJUNCTION.fullmatch(question[left.span.end:right.span.start].strip()):
+        return False
+    # 문서 요청 표지가 뒤에만 붙은 등위 논항은 같은 주제 범위를 이룹니다.
+    return not any(left.span.covers(item.span) and (
+        isinstance(item.payload, DocTerm)
+        or (isinstance(item.payload, IntentTerm) and left.intent in item.payload.intents)
+    ) for item in mentions) and any(
+        item.id in right.anchors and isinstance(item.payload, IntentTerm) and right.intent in item.payload.intents
+        for item in mentions
+    )
+
+
+def _doc_repeats_read(need: Need, mentions: tuple[Mention, ...], question: str) -> bool:
+    markers = tuple(item for item in mentions if item.clause == need.clause and need.span.covers(item.span)
+                    and isinstance(item.payload, DocTerm))
+    if len(markers) != 1:
+        return False
+    (marker,) = markers
+    return (marker.payload == DocTerm(DocMarker.HOW) and marker.span.text(question) == "어떻게"
+            and any(item.id in need.anchors and item.span.covers(marker.span) for item in mentions)
+            and _STATE_INTERROGATIVE.fullmatch(question[marker.span.end:need.span.end]) is not None)
+
+
 def _can_merge(left: Need, right: Need, protected: set[str], mentions: tuple[Mention, ...], question: str) -> bool:
     if left.id in protected or right.id in protected:
+        return False
+    if left.kind == right.kind == NeedKind.DOC and not _same_doc_topic(left, right, mentions, question):
         return False
     if any(slot.status == SlotStatus.UNPARSED for item in (left, right)
            for period in (item.period, *(operand.period for operand in _operands(item)))
@@ -813,12 +873,22 @@ def merge_needs(needs: tuple[Need, ...], text: TextAnalysis) -> tuple[Need, ...]
                 references.setdefault(condition.producer, set())
     referenced = set(references)
     protected = referenced | _ordered_references(ordered, text, mentions)
+    targets = {item.id: item.span for item in mentions if isinstance(item.payload, TargetTerm)
+               and item.payload.kind == TargetKind.EXPLICIT}
+    read_scopes = {(need.clause, need.span) for need in ordered if need.kind == NeedKind.READ
+                   and need.target.source == Source.EXPLICIT and need.target.value is not None
+                   and any(identifier in targets and need.span.covers(targets[identifier])
+                           for identifier in need.target.evidence)}
     boundary_evidence = {item.id for item in mentions
                          if isinstance(item.payload, ValueTerm) and item.payload.edge != ValueEdge.NONE}
     boundary_evidence.intersection_update(identifier for evidence in references.values() for identifier in evidence)
     merged: list[Need] = []
     original_ids: dict[str, str] = {}
     for need in ordered:
+        # 동일 범위의 구체적 조회가 이미 상태 의문을 처리합니다.
+        if (need.kind == NeedKind.DOC and need.id not in protected and (need.clause, need.span) in read_scopes
+                and _doc_repeats_read(need, mentions, text.question)):
+            continue
         if (need.independence == Independence.INDEPENDENT and need.anchors
                 and set(need.anchors) <= boundary_evidence):
             if need.id not in protected:
