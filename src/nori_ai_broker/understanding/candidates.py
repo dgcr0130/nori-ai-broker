@@ -28,16 +28,28 @@ _DOCUMENT_ACTIONS = frozenset({"EXPLAIN", "HOW_TO"})
 _SPECIAL_ALTERNATIVES = ("OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY")
 _SELF_CHECK = re.compile(r"확인\s*(?:할\s*수\s*있나요|해\s*주(?:세요|실래요|시겠어요))")
 _SHARED_CHECK = re.compile(r"(?:같이|함께|아울러)\s*(?:알려|보여|확인해)\s*주(?:세요|실래요|시겠어요)")
-_ARGUMENT_SEPARATOR = re.compile(r"[,，·]|(?:이랑|랑|와|과|및)(?=\s)|(?<=[한은난])\s+(?:뒤|후|다음)(?:에)?[,，]?\s+")
+_ARGUMENT_SEPARATOR = re.compile(
+    r"[,，·]|(?:이랑|랑|와|과|및)(?=\s)|(?<!\S)그리고\s+|(?<=[한은난])\s+(?:뒤|후|다음)(?:에)?[,，]?\s+"
+)
 _COORDINATING_PARTICLE = re.compile(r"(?:이랑|랑|와|과)(?=\s)")
 _INDEPENDENT_LIST = re.compile(r"각각|따로|별도로|구분해서|한\s*번에|차례로|하나씩|한\s*줄씩")
 _SEPARATE_SOURCE = re.compile(r"(?:에서|에게서|로부터)\s+[가-힣]+(?:한|된|온|낸|는|은|을)(?=\s)")
 _COORDINATED_QUESTION = re.compile(r"(?:어떤|어느|무엇|뭐|몇|얼마|어떻게)\s+[^,.?!]{1,30}고$")
 _CONNECTIVE_PREDICATE = re.compile(r"(?:[가-힣]+(?:고|며)|[가-힣]+[한은]\s+뒤)\s")
+_TOPIC_COMPARISON = re.compile(r"차이가?\s*(?:뭐|뭔|무엇|어떻)|어떻게\s*다른(?:지|가)|구별하는\s*법")
+_PROCEDURE = re.compile(r"[가-힣]+는\s+법(?=\W|$|도\b|을\b)")
+_SHARED_ARGUMENT = re.compile(r"(?<!\S)(?:같이|함께|아울러|각각)\s+")
+_EVIDENCE_QUESTION = re.compile(
+    r"때문인지|[아어]서\s+그런|조사(?:해|할|하)|(?:원인|영향|불일치)[^,.?!]{0,35}(?:확인|알려)|"
+    r"(?:대조|비교)[^,.?!]{0,45}(?:확정|확인)"
+)
+_MATCH_EVIDENCE = re.compile(r"맞춰[^,.?!]{0,45}(?:확정|확인)")
 _DISCOURSE_POINTER = re.compile(
     r"(?<!\w)(?:두\s*항목|둘\s*다|각각|모두|그것|그\s*(?:값|결과))"
     r"(?:(?=$|\W)|(?=(?:이|가|은|는|을|를|도|만|의|과|와|에|에서|로|으로|부터|까지)(?!\w)))"
 )
+_PAIR_FIELDS = re.compile(r"(?<!\w)두\s*칸(?=$|\W|에|의|을|이)")
+_FIELD_LABELS = re.compile(r"[‘“'\"][^’”'\"\r\n]+[’”'\"]")
 _SENTENCE_END = re.compile(r"[.!?。！？；;\r\n]")
 _REPLACEMENT_FROM = re.compile(r"\s*에서\s*")
 _REPLACEMENT_TO = re.compile(r"\s*(?:으)?로(?=\s)")
@@ -92,12 +104,17 @@ def _argument_parts(text: TextAnalysis, clause: Clause, local: tuple[Mention, ..
     separators = tuple(
         match for match in _ARGUMENT_SEPARATOR.finditer(question, clause.span.start, clause.span.end)
         if not any(span.overlaps(Span(*match.span())) for span in protected)
-        and (match.group()[0].isspace() or match.group() in {",", "，", "·", "및"} or any(
+        and (match.group()[0].isspace() or match.group().strip() in {",", "，", "·", "및", "그리고"} or any(
             item.span.end == match.start() and item.type in {
                 MentionType.INTENT, MentionType.OUTPUT, MentionType.DOC,
             } for item in local
         ) or _INDEPENDENT_LIST.search(question, match.end(), clause.span.end) and any(
             0 <= match.start() - item.span.end <= 6 and item.type == MentionType.OUTPUT for item in local
+        ) or any(
+            0 <= match.start() - item.span.end <= 4 and item.type in {MentionType.INTENT, MentionType.OUTPUT}
+            for item in local
+        ) and any(
+            peer.type == MentionType.DOC and match.end() <= peer.span.start for peer in local
         ))
     )
     if not separators:
@@ -112,6 +129,9 @@ def _argument_parts(text: TextAnalysis, clause: Clause, local: tuple[Mention, ..
                    and item.payload.edge == ValueEdge.NONE and not item.payload.anaphor for item in left):
             continue
         right = tuple(item for item in local if marker.end() <= item.span.start < stop)
+        if any(isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.REGARDLESS
+               and not question[marker.end():item.span.start].strip() for item in right):
+            continue
         left_intents = {name for item in left if isinstance(item.payload, IntentTerm) for name in item.payload.intents}
         right_intents = {name for item in right if isinstance(item.payload, IntentTerm) for name in item.payload.intents}
         same_outputs = any(isinstance(item.payload, OutputTerm)
@@ -119,6 +139,10 @@ def _argument_parts(text: TextAnalysis, clause: Clause, local: tuple[Mention, ..
         distinct_slots = any(item.type in {MentionType.TARGET, MentionType.PERIOD, MentionType.WRITE}
                              or isinstance(item.payload, ValueTerm) and item.payload.edge != ValueEdge.NONE
                              for item in right)
+        if (not distinct_slots and marker.group() in {"이랑", "랑", "와", "과", "및"}
+                and not any(item.type in {MentionType.DOC, MentionType.TARGET, MentionType.PERIOD} for item in left)
+                and _TOPIC_COMPARISON.search(question, marker.end(), stop)):
+            continue
         if same_outputs and not right_intents and not any(
             item.type in {MentionType.TARGET, MentionType.WRITE, MentionType.DOC, MentionType.VALUE}
             for item in right
@@ -134,16 +158,25 @@ def _argument_parts(text: TextAnalysis, clause: Clause, local: tuple[Mention, ..
                              and not any(item.type == MentionType.DOC for item in right))
         serial = marker.group()[0].isspace()
         separate_source = _SEPARATE_SOURCE.search(question, marker.end(), stop) is not None
-        if (parts and not serial and marker.group() not in {",", "，"} and not distinct_slots
+        standalone = marker.group().strip() == "그리고"
+        if (parts and not serial and not standalone and marker.group() not in {",", "，"} and not distinct_slots
                 and any(isinstance(item.payload, DocTerm) and item.payload.marker == DocMarker.EXPLAIN
                         for item in right)):
             continue
-        if not (distinct_slots or parallel_docs or document_boundary or serial or separate_source) and (
+        if not (distinct_slots or parallel_docs or document_boundary or serial or standalone or separate_source) and (
             right_intents and right_intents <= left_intents or same_outputs and not right_intents
         ):
             continue
         if not right_intents and not distinct_slots and not any(item.type == MentionType.OPERATION for item in right):
-            if not (serial or separate_source or _INDEPENDENT_LIST.search(question, clause.span.start, clause.span.end)):
+            shared = _SHARED_ARGUMENT.search(question, marker.end(), stop)
+            separate_topic = (shared is not None and not same_outputs
+                              and len(question[marker.end():shared.start()].split()) >= 2
+                              and (_PROCEDURE.search(question, start, marker.start()) is not None
+                                   or any(item.type == MentionType.DOC for item in left)))
+            parallel_procedure = (any(item.type == MentionType.DOC for item in left)
+                                  and _PROCEDURE.search(question, marker.end(), clause.span.end) is not None)
+            if not (serial or standalone or separate_source or separate_topic or parallel_procedure
+                    or _INDEPENDENT_LIST.search(question, clause.span.start, clause.span.end)):
                 continue
             following_intents = {name for item in local if item.span.start >= stop
                                  and isinstance(item.payload, IntentTerm) for name in item.payload.intents}
@@ -202,7 +235,15 @@ def _term_drafts(text: TextAnalysis, active: tuple[Mention, ...],
                     drafts.remove(earlier)
                     pieces = tuple(joined if item == piece else item for item in pieces)
             drafts.extend(pieces)
-    return tuple(drafts)
+    parallel_documents = tuple(draft for draft in drafts if registration.intents.get(draft.intent) is not None
+                               and registration.intents[draft.intent].document is not None)
+    return tuple(draft for draft in drafts if draft in parallel_documents or not any(
+        peer.clause == draft.clause and peer.span == draft.span
+        and any(other.clause == peer.clause and other.span != peer.span for other in parallel_documents)
+        and not any(draft.span.covers(item.span) and item.type in {MentionType.TARGET, MentionType.PERIOD,
+                                                                  MentionType.WRITE} for item in active)
+        for peer in parallel_documents
+    ))
 
 
 def _argument_drafts(text: TextAnalysis, clause: Clause, span: Span, local: tuple[Mention, ...],
@@ -237,6 +278,20 @@ def _argument_drafts(text: TextAnalysis, clause: Clause, span: Span, local: tupl
     docs = {name for name in groups if registration.intents[name].action in _DOCUMENT_ACTIONS}
     explicit_explanation = next((item for item in local if isinstance(item.payload, DocTerm)
                                  and item.payload.marker == DocMarker.EXPLAIN), None)
+    topic = _TOPIC_COMPARISON.search(text.question, span.start, span.end)
+    procedure = _PROCEDURE.search(text.question, span.start, span.end)
+    if groups and (topic or procedure) and not docs and not any(
+        item.type in {MentionType.TARGET, MentionType.PERIOD, MentionType.WRITE} for item in local
+    ):
+        action = "HOW_TO" if procedure else "EXPLAIN"
+        names = tuple(name for name, rule in registration.intents.items() if rule.action == action and rule.document)
+        if procedure:
+            prior = tuple(dict.fromkeys(peer.intent for peer in earlier
+                                       if peer.clause == clause.id and peer.intent in names))
+            names = prior or names
+        if names:
+            anchors = tuple(dict.fromkeys(identifier for group in groups.values() for identifier in group))
+            return tuple(Draft("", name, anchors, clause.id, span, Origin.TERM) for name in names)
     if not docs and groups and span != clause.span and explicit_explanation is not None and not any(
         item.type in {MentionType.TARGET, MentionType.PERIOD, MentionType.WRITE} for item in local
     ):
@@ -350,9 +405,20 @@ def _discourse_drafts(text: TextAnalysis, resumes: tuple[Draft, ...], registrati
             item.id not in blocked for item in text.of_type(MentionType.INTENT, clause.id)
         ):
             continue
-        matched = (Span(*match.span()) for match in _DISCOURSE_POINTER.finditer(
+        matched = tuple(Span(*match.span()) for match in _DISCOURSE_POINTER.finditer(
             text.question, clause.span.start, clause.span.end,
         ))
+        field_pointer = _PAIR_FIELDS.search(text.question, clause.span.start, clause.span.end)
+        field_labels: tuple[Span, ...] = ()
+        if (index and field_pointer is not None and text.clauses[index - 1].mood == ClauseMood.BACKGROUND
+                and any(item.id not in blocked for item in text.of_type(MentionType.TARGET, clause.id))):
+            previous = text.clauses[index - 1]
+            labels = tuple(Span(*match.span()) for match in _FIELD_LABELS.finditer(
+                text.question, previous.span.start, previous.span.end,
+            ))
+            if len(labels) == 2 and _PAIR_FIELDS.search(text.question, labels[-1].end, previous.span.end):
+                field_labels = labels
+                matched = (*matched, Span(*field_pointer.span()))
         pointers = tuple(span for span in matched if not any(record.overlaps(span) for record in definite))
         if not pointers:
             continue
@@ -360,9 +426,15 @@ def _discourse_drafts(text: TextAnalysis, resumes: tuple[Draft, ...], registrati
         antecedents = tuple(item for item in text.mentions if item.clause in clauses
                             and item.type in {MentionType.INTENT, MentionType.OUTPUT, MentionType.TARGET}
                             and not any(record.covers(item.span) for record in definite))
+        if field_labels:
+            antecedents = tuple(item for item in text.mentions
+                                if item.type in {MentionType.INTENT, MentionType.OUTPUT}
+                                and any(label.covers(item.span) for label in field_labels)
+                                and not any(record.reason in _DEFINITE_NONREQUEST - {NonRequestReason.QUOTED}
+                                            and record.span.covers(item.span) for record in text.non_requests))
         intents = tuple(dict.fromkeys(intent for item in antecedents if isinstance(item.payload, IntentTerm)
                                      for intent in item.payload.intents if intent in registration.intents))
-        if not intents:
+        if not intents or field_labels and len(intents) != len(field_labels):
             continue
         cues: list[str] = []
         for span in pointers:
@@ -390,7 +462,9 @@ def _discourse_drafts(text: TextAnalysis, resumes: tuple[Draft, ...], registrati
                     or item.clause in term_clauses and item.payload.state == OutputState.UNMATCHED_COORDINATE
                 )
             ))
-            inherited.append(Draft("", intent, (*anchors, *cues), clause.id, clause.span, Origin.TERM))
+            own_targets = tuple(item.id for item in text.of_type(MentionType.TARGET, clause.id)
+                                if item.id not in blocked) if field_labels else ()
+            inherited.append(Draft("", intent, (*anchors, *cues, *own_targets), clause.id, clause.span, Origin.TERM))
     text, ids = _renumber_mentions(text, tuple(additions))
     return text, tuple(replace(draft, anchors=tuple(ids[anchor] for anchor in draft.anchors))
                        for draft in (*resumes, *inherited))
@@ -558,16 +632,33 @@ def _producer_drafts(text: TextAnalysis, active: tuple[Mention, ...], terms: tup
                      registration: WorkflowRegistration, operations: tuple[OperationDraft, ...]) -> tuple[Draft, ...]:
     drafts: list[Draft] = []
     claimed = {anchor for draft in terms for anchor in draft.anchors}
+    followers = {left.id: right for left, right in zip(text.clauses[:-1], text.clauses[1:], strict=True)}
     for value in active:
         term = value.payload
-        if not isinstance(term, ValueTerm) or term.anaphor or value.id in claimed:
+        if not isinstance(term, ValueTerm) or term.anaphor:
             continue
         choices = _instant_choices(term, registration)
         if len(choices) != 1:
             continue
         intent, _ = choices[0]
-        if any(operation.intent == intent and operation.operand_targets and operation.span.covers(value.span)
-               for operation in operations):
+        clause = text.clause(value.clause)
+        next_clause = followers.get(clause.id)
+        following = tuple(item for item in active if next_clause is not None and item.clause == next_clause.id
+                          and next_clause.mood == ClauseMood.REQUEST)
+        conditional = (clause.mood == ClauseMood.CONDITION and term.edge == ValueEdge.NONE
+                       and any(isinstance(item.payload, ValueTerm) and item.payload.edge != ValueEdge.NONE
+                               for item in following))
+        repeated_display = tuple(item for item in following if isinstance(item.payload, ValueTerm)
+                                 and item.payload.edge == ValueEdge.NONE and item.payload.selector == term.selector
+                                 and _instant_choices(item.payload, registration) == choices)
+        operand = any(operation.intent == intent and (operation.operand_targets or repeated_display)
+                      and operation.span.covers(value.span) for operation in operations)
+        if operand and (len(repeated_display) != 1 or any(
+            item.type in {MentionType.INTENT, MentionType.TARGET, MentionType.PERIOD, MentionType.WRITE}
+            for item in following
+        )):
+            continue
+        if value.id in claimed and not (conditional or operand and repeated_display):
             continue
         if term.edge != ValueEdge.NONE and any(
             item.clause == value.clause and item.span.end <= value.span.start
@@ -588,7 +679,8 @@ def _producer_drafts(text: TextAnalysis, active: tuple[Mention, ...], terms: tup
             continue
         start = min(item.span.start for item in (*targets, period, value) if item.clause == value.clause)
         span = Span(start, value.span.end)
-        drafts.append(Draft("", intent, (value.id, *(item.id for item in targets), period.id),
+        display = tuple(item.id for item in repeated_display) if operand else ()
+        drafts.append(Draft("", intent, (value.id, *(item.id for item in targets), period.id, *display),
                             value.clause, span, Origin.PRODUCER))
     return tuple(drafts)
 
@@ -744,7 +836,11 @@ def _judgement(draft: Draft, text: TextAnalysis, registration: WorkflowRegistrat
     key = f"{draft.id}/judgement"
     if write is not None and write.mood in {WriteMood.ABOUT_ACTION, WriteMood.AMBIGUOUS}:
         guides = tuple(name for name, rule in registration.intents.items() if rule.action == "HOW_TO")
-        choices = _options(("UNSUPPORTED", *guides, NOT_REQUEST, NONE_OPTION), registration)
+        grounded = any(isinstance(item.payload, IntentTerm) and draft.span.covers(item.span)
+                       and any(registration.intents[name].action not in _DOCUMENT_ACTIONS for name in item.payload.intents)
+                       for item in text.of_type(MentionType.INTENT, draft.clause))
+        outside = ("OUT_OF_SCOPE",) if not grounded and write.mood == WriteMood.AMBIGUOUS else ()
+        choices = _options(("UNSUPPORTED", *guides, *outside, NOT_REQUEST, NONE_OPTION), registration)
         return DecisionPoint(key, DecisionType.WRITE_MOOD, draft.id, "이 쓰기 표현은 어떤 요청인가요?",
                              choices, False)
     grounded = {name for item in text.of_type(MentionType.INTENT, draft.clause)
@@ -767,12 +863,82 @@ def _fully_covered(span: Span, records: tuple[Span, ...]) -> bool:
     return end >= span.end
 
 
+def _request_prefix(clause: Clause, previous: Clause | None, text: TextAnalysis) -> Clause | None:
+    if (previous is None or clause.mood != ClauseMood.REQUEST or previous.mood == ClauseMood.REQUEST
+            or _SENTENCE_END.search(text.question, previous.span.end, clause.span.start)
+            or any(record.clause == previous.id and record.reason in _DEFINITE_NONREQUEST
+                   for record in text.non_requests)):
+        return None
+    return previous
+
+
+def _scope_topic(draft: Draft, clauses: dict[str, Clause], text: TextAnalysis,
+                 registration: WorkflowRegistration) -> Draft:
+    clause = text.clause(draft.clause)
+    prefix = _request_prefix(clause, clauses.get(clause.id), text)
+    if prefix is None or draft.span.start != clause.span.start:
+        return draft
+    rule = registration.intents.get(draft.intent)
+    if (draft.intent == "UNSUPPORTED" and prefix.mood == ClauseMood.CONDITION
+            or rule is not None and rule.document is not None
+            and not any(item.type in {MentionType.TARGET, MentionType.PERIOD}
+                        for item in text.mentions if draft.span.covers(item.span))):
+        return replace(draft, span=Span(prefix.span.start, draft.span.end))
+    return draft
+
+
+def _investigation_drafts(text: TextAnalysis, active: tuple[Mention, ...], terms: tuple[Draft, ...],
+                          registration: WorkflowRegistration) -> tuple[Draft, ...]:
+    rules = tuple((name, rule) for name, rule in registration.intents.items() if rule.action == "INVESTIGATE")
+    if not rules:
+        return ()
+    drafts: list[Draft] = []
+    background: set[str] = set()
+    for clause in text.clauses:
+        if clause.mood == ClauseMood.BACKGROUND:
+            background.add(clause.id)
+            continue
+        context = background | {clause.id}
+        background.clear()
+        if clause.mood != ClauseMood.REQUEST:
+            continue
+        cue = _EVIDENCE_QUESTION.search(text.question, clause.span.start, clause.span.end)
+        if cue is None and context != {clause.id}:
+            cue = _MATCH_EVIDENCE.search(text.question, clause.span.start, clause.span.end)
+        if cue is None or any(record.reason in _DEFINITE_NONREQUEST and record.span.overlaps(Span(*cue.span()))
+                              for record in text.non_requests):
+            continue
+        local = tuple(item for item in active if item.clause == clause.id)
+        intents = tuple(item for item in local if item.type == MentionType.INTENT)
+        if not intents or any(isinstance(item.payload, DocTerm) and item.payload.marker == DocMarker.EXPLAIN
+                              for item in local) or any(
+            registration.intents[term.intent].action == "INVESTIGATE"
+            for term in terms if term.intent in registration.intents
+        ):
+            continue
+        slots = tuple(item for item in text.mentions if item.clause in context and not any(
+            record.reason in _DEFINITE_NONREQUEST and record.span.overlaps(item.span) for record in text.non_requests))
+        periods = tuple(item for item in slots if isinstance(item.payload, PeriodTerm)
+                        and item.payload.kind == PeriodKind.EXPLICIT and item.payload.edge == PeriodEdge.WINDOW
+                        and item.payload.relative_to is None)
+        for name, rule in rules:
+            targets = tuple(item for item in slots if isinstance(item.payload, TargetTerm)
+                            and item.payload.kind == TargetKind.EXPLICIT and item.payload.target_type == rule.target_type)
+            if len(targets) == len(periods) == 1:
+                target, = targets
+                period, = periods
+                drafts.append(Draft("", name, (target.id, period.id, *(item.id for item in intents)),
+                                    clause.id, clause.span, Origin.TERM))
+    return tuple(drafts)
+
+
 def _uncovered(text: TextAnalysis, drafts: tuple[Draft, ...], registration: WorkflowRegistration
                ) -> tuple[TextAnalysis, tuple[UncoveredClause, ...]]:
     covered = {draft.clause for draft in drafts}
     covered.update(text.mention(anchor).clause for draft in drafts for anchor in draft.anchors)
     requested: list[Clause] = []
     uncertain: list[Clause] = []
+    predecessors = {right.id: left for left, right in zip(text.clauses[:-1], text.clauses[1:], strict=True)}
     for clause in text.clauses:
         local = tuple(item for item in text.mentions if item.clause == clause.id)
         format_change = any(isinstance(item.payload, FormatTerm) for item in local) and any(
@@ -791,6 +957,12 @@ def _uncovered(text: TextAnalysis, drafts: tuple[Draft, ...], registration: Work
                                  and not _fully_covered(part, ordinary))
             continue
         if clause.mood == ClauseMood.REQUEST and not _fully_covered(clause.span, ordinary):
+            prefix = _request_prefix(clause, predecessors.get(clause.id), text)
+            if prefix is not None and (prefix.mood == ClauseMood.CONDITION or not drafts and not any(
+                item.type in {MentionType.TARGET, MentionType.PERIOD} for item in text.mentions
+                if item.clause == prefix.id
+            )):
+                clause = replace(clause, span=Span(prefix.span.start, clause.span.end))
             requested.append(clause)
         elif not drafts and not _fully_covered(clause.span, tuple(
             record.span for record in records if record.reason in _DEFINITE_NONREQUEST
@@ -857,11 +1029,17 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
     terms = _share_prefix_periods(terms, active, text, registration)
     operations = build_operations(text, registration)
     producers = _producer_drafts(text, active, terms, registration, operations)
+    terms = tuple(draft for draft in terms if not any(
+        draft.clause == producer.clause and draft.intent == producer.intent and producer.anchors[0] in draft.anchors
+        for producer in producers
+    ))
     terms = _bind_value_scopes(terms, producers, active, text, registration)
+    predecessors = {right.id: left for left, right in zip(text.clauses[:-1], text.clauses[1:], strict=True)}
     initial = _assign_ids((
-        *(_anchor_after_operation(draft, operations, active, text)
+        *(_scope_topic(_anchor_after_operation(draft, operations, active, text), predecessors, text, registration)
           for draft in terms if _keep_term(draft, operations, text)),
-        *contextual, *producers, *(_operation_draft(operation, active) for operation in operations),
+        *_investigation_drafts(text, active, terms, registration), *contextual, *producers,
+        *(_operation_draft(operation, active) for operation in operations),
     ), text)
     distribution = distribute(initial, operations, text, {})
     # 의미와 근거가 완전히 같은 초안은 칸 해석에서도 동일하게 취급합니다.

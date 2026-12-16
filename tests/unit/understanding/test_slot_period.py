@@ -1133,3 +1133,119 @@ def test_explicit_end_date_from_previous_clause_is_preserved() -> None:
     period = _a1_period(analysis, consumer, (producer, consumer))
     assert period.start.dependency == dep(producer, Selector.EARLIEST)
     assert (period.end.source, period.end.value) == (Source.EXPLICIT, at(2, 14))
+
+
+@pytest.mark.parametrize(("question", "intent", "focus", "start", "end"), [
+    # TC-0568
+    (_question_and_needs("TC-0568")[0], "investigate", "공통 배포 결과", at(11, 9, 16), at(11, 9, 45)),
+    # TC-0583
+    (_question_and_needs("TC-0583")[0], "investigate", "당시 상황", at(13, 12, 55), at(13, 13, 11)),
+    # TC-0596
+    (_question_and_needs("TC-0596")[0], "investigate", "같은 구간", at(14, 12, 55), at(14, 13, 20)),
+    # TC-0599
+    (_question_and_needs("TC-0599")[0], "investigate", "서로 다른 기록", at(14, 16), at(14, 16, 30)),
+    ("11월 10일 08:36부터 08:48까지 LINE-NEON에서 오류가 났고 잠시 뒤 정상이 됐습니다. "
+     "당시 현상의 원인을 조사해 주세요.", "investigate", "당시 현상", at(10, 8, 36), at(10, 8, 48)),
+    ("11월 9일 09:36부터 09:48까지 LINE-NEON이 멈췄고 곧 다시 시작했습니다. "
+     "LINE-CEDAR의 같은 구간 통신 기록도 확인해 주세요.",
+     "communications", "같은 구간", at(9, 9, 36), at(9, 9, 48)),
+    ("11월 10일 08:36부터 08:48까지 LINE-NEON이 멈췄고 다시 시작했습니다. "
+     "별도로 11월 11일 09:00부터 10:00까지 LINE-CEDAR의 통신 기록을 보여 주세요.",
+     "communications", "LINE-CEDAR", at(11, 9), at(11, 10)),
+])
+def test_a2_background_interval_keeps_the_original_window(
+    question: str, intent: str, focus: str, start: datetime, end: datetime,
+) -> None:
+    analysis = _a1_analyze(question)
+    draft = _a1_request(analysis, intent, focus)
+    peers = tuple(item.draft for item in analysis.candidates if item.draft.id != draft.id)
+    period = _a1_period(analysis, draft, (draft, *peers))
+    assert (period.start.source, period.end.source) == (Source.EXPLICIT, Source.EXPLICIT)
+    assert (period.start.value, period.end.value) == (start, end)
+
+
+@pytest.mark.parametrize(("question", "focus", "selector"), [
+    # TC-0202
+    (_question_and_needs("TC-0202")[0], "첫 발생 시각", Selector.EARLIEST),
+    ("LINE-NEON의 어제 통신 기록에 S2F41이 있다면 마지막 발생 시각을 알려 주세요.",
+     "마지막 발생 시각", Selector.LATEST),
+    ("어제 LINE-CEDAR의 통신 로그에 S1F1이 있다면 최초 발생 시각을 확인해 주세요.",
+     "최초 발생 시각", Selector.EARLIEST),
+])
+def test_a2_same_result_existence_preserves_query_and_selector(
+    question: str, focus: str, selector: Selector,
+) -> None:
+    analysis = _a1_analyze(question)
+    draft = _a1_request(analysis, "communications", focus)
+    peers = tuple(item.draft for item in analysis.candidates if item.draft.id != draft.id)
+    drafts = (draft, *peers)
+    period = _a1_period(analysis, draft, drafts)
+    assert (period.start.value, period.end.value) == (_december(13, 0), _december(14, 0))
+    assert tuple(item.value for item in resolve_selectors(draft, analysis.text, TC)) == (selector,)
+    assert resolve_conditions(draft, drafts, analysis.text, TC) == ()
+
+
+def test_a2_a_separate_registered_predicate_still_gates_an_instant_read() -> None:
+    question = "LINE-NEON이 연결됨으로 확인되면 어제 첫 통신 시각을 알려 주세요."
+    analysis = _a1_analyze(question)
+    producer = _a1_request(analysis, "connection", "연결됨으로 확인되면", "producer")
+    consumer = _a1_request(analysis, "communications", "첫 통신 시각")
+    (condition,) = resolve_conditions(consumer, (producer, consumer), analysis.text, TC)
+    assert (condition.producer, condition.equals, condition.status) == (producer.id, "ONLINE", SlotStatus.HELD)
+
+
+@pytest.mark.parametrize("question", [
+    # TC-0862
+    _question_and_needs("TC-0862")[0],
+    "LINE-NEON의 오늘 운영 상태와 통신 건수가 필요하지만 어느 기간으로 볼지는 아직 정하지 않았어요. 알려 주세요.",
+    "LINE-CEDAR의 오늘 작업 번호와 통신 기록이 필요하지만 조회 시간대는 아직 미정입니다. 먼저 확인해 주세요.",
+])
+def test_a2_today_snapshot_does_not_supply_an_undecided_window(question: str) -> None:
+    analysis = _a1_analyze(question)
+    drafts = tuple(item.draft for item in analysis.candidates)
+    (snapshot,) = (item for item in drafts if item.intent == "operational")
+    (read,) = (item for item in drafts if item.intent == "communications")
+    snapshot_period, read_period = (_a1_period(analysis, item, drafts) for item in (snapshot, read))
+    assert snapshot_period.start.status == snapshot_period.end.status == SlotStatus.ABSENT
+    assert read_period.start.status == read_period.end.status == SlotStatus.UNRESOLVED
+
+
+def test_a2_header_reads_share_a_genuine_explicit_time_window() -> None:
+    header = workflow("header")
+    question = "오늘 오전 7시부터 8시까지 DEVICE-ALPHA의 통신 기록과 DLQ 항목을 알려 주세요."
+    analysis = _a1_analyze(question, header)
+    drafts = tuple(item.draft for item in analysis.candidates)
+    assert {draft.intent for draft in drafts} == {"communications", "dlq"}
+    for draft in drafts:
+        period = _a1_period(analysis, draft, drafts, header)
+        assert (period.start.value, period.end.value) == (_december(14, 7), _december(14, 8))
+
+
+@pytest.mark.parametrize(("question", "selector"), [
+    # TC-0200
+    (_question_and_needs("TC-0200")[0], Selector.EARLIEST),
+    ("LINE-NEON의 어제 통신 기록이 없으면 없다고 표시하고, 있으면 첫 발생 시각을 알려 주세요.",
+     Selector.EARLIEST),
+    ("그제 LINE-CEDAR의 통신 로그가 없으면 비었다고 표시해 주고, 있으면 마지막 발생 시각을 적어 주세요.",
+     Selector.LATEST),
+])
+def test_a2_conditional_display_selector_follows_the_output_anchor(question: str, selector: Selector) -> None:
+    analysis = _a1_analyze(question)
+    text = analysis.text
+    (value,) = (item for item in text.of_type(MentionType.VALUE)
+                if isinstance(item.payload, ValueTerm) and item.payload.selector == selector)
+    condition = text.clauses[0]
+    draft = Draft("conditional-display", "communications", (value.id,), condition.id, condition.span, Origin.TERM)
+    (slot,) = resolve_selectors(draft, text, TC)
+    assert (slot.value, slot.evidence) == (selector, (value.id,))
+
+
+def test_a2_header_boundary_selector_is_not_a_display_output() -> None:
+    header = workflow("header")
+    question = "DEVICE-ALPHA의 첫 통신 시각부터 9시까지 통신 건수를 보여 주세요."
+    analysis = _a1_analyze(question, header)
+    text = analysis.text
+    (value,) = text.of_type(MentionType.VALUE)
+    assert isinstance(value.payload, ValueTerm) and value.payload.edge == ValueEdge.FROM
+    draft = Draft("count", "communications", (value.id,), value.clause, text.clause(value.clause).span, Origin.TERM)
+    assert resolve_selectors(draft, text, header) == ()

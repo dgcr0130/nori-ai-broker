@@ -75,6 +75,25 @@ def test_invalid_antecedent_does_not_reuse_older_date() -> None:
     assert relative.relative_to == 1
 
 
+@pytest.mark.parametrize(("query", "end"), [
+    # TC-0756
+    ("BOND-DAWN에서 2026년 11월 16일 오후 1시부터 2시까지 처음 통신한 시각을 찾아 주세요. "
+     "그 시각 5분 뒤부터 오후 2시까지 통신 건수를 보고, TC 화면에서 통신 기록 조회를 여는 방법도 같이 알려 주시겠어요?",
+     datetime(2026, 11, 16, 5, tzinfo=UTC)),
+    ("11월 17일 09시부터 10시까지 첫 발생 시각을 찾아 주세요. 그때부터 10시까지 기록을 보여 주세요.",
+     datetime(2026, 11, 17, 1, tzinfo=UTC)),
+    ("11월 17일 09시부터 10시까지 첫 발생 시각을 찾아 주세요. 오늘 10시까지 기록을 보여 주세요.",
+     datetime(2026, 12, 14, 1, tzinfo=UTC)),
+])
+def test_anaphoric_boundary_keeps_explicit_date(query: str, end: datetime) -> None:
+    assert find_periods(query, ZONE, REFERENCE)[-1].end == end
+
+
+# TC-0143
+def test_non_temporal_adnominal_does_not_supply_a_period() -> None:
+    assert not find_periods("당시 버전이 없으면 현재 버전과 구분해 주세요.", ZONE, REFERENCE)
+
+
 def test_iso_fraction_uses_exact_datetime_precision() -> None:
     first, last = find_periods("2026-12-09T00:00:00.100Z, 2026-12-09T00:00:00.000000001Z", ZONE, REFERENCE)
     assert first.start == datetime(2026, 12, 9, 0, 0, 0, 100000, tzinfo=UTC)

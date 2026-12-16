@@ -59,6 +59,7 @@ _DERIVED_WINDOW = re.compile(
 _DERIVED_COORDINATE = re.compile(rf",\s*(?=(?:{_DERIVED_WINDOW.pattern})\s*(?:과|와|이랑|랑|및))")
 _FRAGMENT_PARTICLES = re.compile(r"[\s,]*(?:(?:의|가|이|을|를|은|는|와|과|랑|에서|에도)[\s,]*)?")
 _OUTPUT_CONJUNCTION = re.compile(r"(?:이랑|랑|와|과|및|하고)(?=\s|$)")
+_PERIOD_PARTITION = re.compile(r"\s*(?:(?:구간|기간|시간대)\s*)?(?:으)?로\s+나(?:눠(?:서)?|누어(?:서)?|누고)(?=\s|[,.?!]|$)")
 _NOMINAL_ADJUNCT = re.compile(r"\s+[^\W\d_]+\s*")
 _TEMPORAL_MODIFIER = re.compile(r"\s*(?:지금|현재)\s+")
 _ORDINAL_NUMBERS = {"첫": 1, "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
@@ -548,6 +549,22 @@ def _distribution_scope(draft: Draft, drafts: tuple[Draft, ...],
     return tuple(sorted((*scoped, *trailing), key=lambda item: item.span))
 
 
+def _partitioned_periods(draft: Draft, scope: tuple[Mention, ...], question: str) -> tuple[tuple[Mention, ...], ...]:
+    periods = tuple(item for item in scope if item.clause == draft.clause and isinstance(item.payload, PeriodTerm)
+                    and item.payload.edge == PeriodEdge.WINDOW and draft.span.covers(item.span))
+    endings = tuple(index for index, item in enumerate(periods)
+                    if _PERIOD_PARTITION.match(question, item.span.end, draft.span.end))
+    if len(endings) != 1:
+        return ()
+    (end,) = endings
+    start = end
+    while start > 0 and _OUTPUT_CONJUNCTION.fullmatch(
+        question[periods[start - 1].span.end:periods[start].span.start].strip()
+    ):
+        start -= 1
+    return tuple((item,) for item in periods[start:end + 1]) if start < end else ()
+
+
 def _distribution_groups(scope: tuple[Mention, ...], markers: tuple[Mention, ...]) -> tuple[tuple[Mention, ...], ...]:
     periods = tuple(item for item in scope if isinstance(item.payload, PeriodTerm)
                     and item.payload.edge == PeriodEdge.WINDOW)
@@ -594,6 +611,12 @@ def distribute(drafts: tuple[Draft, ...], operations: tuple[OperationDraft, ...]
     points: list[DecisionPoint] = []
     for draft in drafts:
         scope = _distribution_scope(draft, drafts, active)
+        partitions = _partitioned_periods(draft, scope, text.question)
+        if partitions and draft.origin == Origin.TERM:
+            grounds = tuple(item.id for item in scope if item.type in {MentionType.TARGET, MentionType.OUTPUT})
+            anchors = tuple(dict.fromkeys((*draft.anchors, *grounds, *(group[0].id for group in partitions))))
+            result.extend(_split_draft(replace(draft, anchors=anchors), partitions))
+            continue
         markers = tuple(item for item in scope if isinstance(item.payload, DistributiveTerm)
                         and item.payload.kind != DistributiveKind.REGARDLESS)
         if not markers or draft.origin == Origin.OPERATION:

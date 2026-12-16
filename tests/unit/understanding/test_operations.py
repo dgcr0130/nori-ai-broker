@@ -3,22 +3,26 @@ import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import workflow
 
+from nori_ai_broker.understanding.candidates import analyze
+from nori_ai_broker.understanding.convert import to_plan
+from nori_ai_broker.understanding.decide import decide
 from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.operations import (
     apply_overflow, build_operations, distribute, merge_needs, resolve_operation,
 )
 from nori_ai_broker.understanding.types import (
-    NONE_OPTION, ApprovedContext, Clause, ClauseMood, Condition, ContextRef, DecidedBy,
+    KEEP, NONE_OPTION, ApprovedContext, CandidateVerdict, Clause, ClauseMood, Condition, ContextRef, CoverageVerdict, DecidedBy,
     DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft, Independence,
     IntentTerm, Mention, MentionType, Need, NeedKind, NonRequest, NonRequestReason, OffsetStatus, OperandRole,
     OperationKind, OperationTerm, Origin, OutputSlot, OutputState, OutputTerm, ParseStatus, Payload, PeriodEdge,
     PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag, ReferenceKind, ReferenceTerm, Selector, SlotStatus, SlotValue,
-    Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
+    Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm, Verdict,
 )
 
 
@@ -901,6 +905,59 @@ def test_overflow_from_question_corpus() -> None:
         for draft, (_, _, output) in zip(drafts, items, strict=True)
     )
     assert apply_overflow(merge_needs(needs, text), TC.max_needs) == ((), drafts[-1].span), record
+
+
+# TC-1114와 같은 분할 요청 및 합집합 조회 대조입니다.
+@pytest.mark.parametrize(("phrase", "windows", "split"), (
+    ("오전 7~8시와 9~10시로 나누어 보여 주세요", ("오전 7~8시", "9~10시"), True),
+    ("어제와 오늘로 나눠서 확인해 주세요", ("어제", "오늘"), True),
+    ("오전 7~8시와 9~10시를 한꺼번에 보여 주세요", ("오전 7~8시", "9~10시"), False),
+))
+def test_period_partition_respects_explicit_division_in_header(
+    phrase: str, windows: tuple[str, str], split: bool,
+) -> None:
+    header = workflow("header")
+    text = analyze_text(f"DEVICE-A의 통신 건수를 {phrase}", header, _ZONE, _REFERENCE)
+    periods = tuple(item.id for item in text.of_type(MentionType.PERIOD) if item.span.text(text.question) in windows)
+    assert len(periods) == 2
+    operation = build_operations(text, header)
+    assert not operation
+    term = next(item for item in text.of_type(MentionType.INTENT) if isinstance(item.payload, IntentTerm)
+                and COMM in item.payload.intents)
+    clause = text.clause(term.clause)
+    initial = Draft("S1", COMM, (term.id,), term.clause, clause.span, Origin.TERM)
+    outcome = distribute((initial,), operation, text, {})
+    assert not outcome.points
+    if not split:
+        assert outcome.slot == (initial,)
+        return
+    assert [item.id for item in outcome.slot] == ["S1.1", "S1.2"]
+    assert [tuple(anchor for anchor in item.anchors if anchor in periods) for item in outcome.slot] == [
+        (periods[0],), (periods[1],),
+    ]
+    assert all(item.intent in header.intents for item in outcome.slot)
+
+
+def test_partition_keeps_each_unparsed_period_in_the_plan() -> None:
+    # TC-1114
+    question, record = _read_question("TC-1114")
+    analysis = analyze(question, TC, _CORPUS_CONTEXT, frozenset(DecisionType))
+    (outside,) = analysis.uncovered
+    verdict = Verdict(
+        tuple(CandidateVerdict(item.draft.id, KEEP) for item in analysis.candidates),
+        (CoverageVerdict(outside.id, "OUT_OF_SCOPE", ()),), (), (),
+    )
+    graph = decide(analysis, verdict, TC)
+    plan = to_plan(graph, analysis.text, TC, {}, {}, {}, UUID(int=0), {})
+    assert [item.intent for item in graph.needs] == [COMM, COMM, "OUT_OF_SCOPE"], record
+    left, right = graph.needs[:2]
+    assert [need.period.start.evidence for need in (left, right)] == [
+        (analysis.text.of_type(MentionType.PERIOD)[index].id,) for index in range(2)
+    ]
+    assert [item["inputs"][0]["error"] for item in plan["requirements"][:2]] == [
+        "TIME_WINDOW_REQUIRED", "TIME_WINDOW_REQUIRED",
+    ]
+    assert [item["inputs"][0]["target"] for item in plan["requirements"][:2]] == ["CVD_063", "CVD_063"]
 
 
 # NP08B, TC-0229, TC-0230, TC-0242의 격조사와 빼기 서술형입니다.

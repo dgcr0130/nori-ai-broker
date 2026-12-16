@@ -907,3 +907,73 @@ def test_target_replacement_is_owned_by_the_approved_resume(original: str) -> No
     else:
         assert any(draft.intent == "UNSUPPORTED" for draft in drafts)
         assert original not in displaced
+
+
+# TC-1126, TC-1137, TC-1019
+@pytest.mark.parametrize(("question", "focused"), [
+    ("어제 DEVICE-R1의 통신 건수를 알려 주고, 잔액이 부족하면 송금을 보류해 줘.",
+     "잔액이 부족하면 송금을 보류해 줘"),
+    ("어제 DEVICE-R2의 DLQ 항목을 보여 주고, 냉장고 문이 열려 있으면 따로 알려 줘.",
+     "냉장고 문이 열려 있으면 따로 알려 줘"),
+    ("그 안내는 취소했어요. 오늘 식단을 짜 줘.", "오늘 식단을 짜 줘"),
+])
+def test_unmatched_request_retains_its_own_condition(question: str, focused: str) -> None:
+    result = analyze(question, workflow("header"), CONTEXT, ADMITTED)
+    assert any(item.span.text(question) == focused for item in result.uncovered)
+    assert all("취소했어요" not in item.span.text(question) for item in result.uncovered)
+
+
+# TC-0543, TC-0558, TC-0582
+@pytest.mark.parametrize(("question", "expected"), [
+    ("어제 EQP-A1에서 경고가 반복됐는데, 설정값과 통신 기록을 대조해 원인을 조사해 주세요.", True),
+    ("어제 EQP-A2의 통신 내역에서 기록이 비어 있는 게 변경 때문인지 조사해 주세요.", True),
+    ("어제 EQP-A3의 통신 기록을 보여 주고, 시험 문제가 틀린 이유도 알려 주세요.", False),
+])
+def test_evidence_request_exposes_registered_investigation(question: str, expected: bool) -> None:
+    for registration in (TC, workflow("header")):
+        result = analyze(question, registration, CONTEXT, ADMITTED)
+        assert any(registration.intents[draft.intent].action == "INVESTIGATE" for item in result.candidates
+                   if (draft := item.draft).intent in registration.intents) == (expected and registration is TC)
+
+
+# TC-0680, TC-0716, TC-1132
+@pytest.mark.parametrize(("question", "focus"), [
+    ("모델 메시지와 실제 통신 기록의 차이가 무엇인지 알려 주세요.", "모델 메시지와 실제 통신 기록"),
+    ("등록값과 관측된 연결이 어떻게 다른지 설명해 주세요.", "등록값과 관측된 연결"),
+    ("설비 등록 정보를 보는 법과 어깨 운동 자세를 같이 알려 줘.", "설비 등록 정보를 보는 법"),
+])
+def test_document_scope_keeps_its_comparison_and_stops_at_peer(question: str, focus: str) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    documents = [item.draft.span.text(question) for item in result.candidates
+                 if item.draft.intent in TC.intents and TC.intents[item.draft.intent].document is not None]
+    assert any(focus in span and "어깨" not in span for span in documents)
+    if "어깨" in question:
+        assert any(item.span.text(question).startswith("어깨 운동") for item in result.uncovered)
+
+
+# TC-0877
+@pytest.mark.parametrize(("separator", "edge", "expected"), [
+    ("잡히면", "그 뒤 10분 동안", True),
+    ("잡히면", "그 시각부터 오전 10시까지", True),
+    ("보여 주고", "그 뒤 10분 동안", False),
+])
+def test_condition_instant_has_its_own_producer(separator: str, edge: str, expected: bool) -> None:
+    question = f"어제 DEVICE-R1의 통신 기록에서 첫 시각이 {separator}, {edge} DLQ 항목을 보여 주세요."
+    result = analyze(question, workflow("header"), CONTEXT, ADMITTED)
+    assert any(item.draft.origin == Origin.PRODUCER and item.draft.intent == "communications"
+               for item in result.candidates) == expected
+
+
+# TC-1047
+def test_ungrounded_write_mood_offers_out_of_scope() -> None:
+    result = analyze("실내 조명을 끄려면 어디에서 바꿔요?", workflow("header"), CONTEXT, ADMITTED)
+    point, = (item.judgement for item in result.candidates if item.judgement.type == DecisionType.WRITE_MOOD)
+    assert {"OUT_OF_SCOPE", "UNSUPPORTED"} <= {option.value for option in point.options}
+
+
+# TC-0850
+@pytest.mark.parametrize(("label", "expected"), [("두 칸", {"registration", "connection"}), ("세 칸", set())])
+def test_report_fields_refer_to_the_numbered_labels(label: str, expected: set[str]) -> None:
+    question = f"점검표에 ‘설정 IP’와 ‘관측된 연결’ 두 칸이 있습니다. EQP-R1의 {label}에 들어갈 값을 보여 주세요."
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    assert {item.draft.intent for item in result.candidates} == expected

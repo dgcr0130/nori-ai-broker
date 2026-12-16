@@ -1199,3 +1199,98 @@ def test_empty_result_description_does_not_set_overall_format() -> None:
                Clause("c3", _span(question, "기록이 있으면 건수를 알려 주세요"), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=(replace(text.mentions[0], clause="c2"),))
     assert resolve_presentation(text, _context(), (), {}, registration=workflow("header")).slot.kind is None
+
+
+# TC-0606, TC-0721, TC-1138, TC-0642
+@pytest.mark.parametrize(("case_id", "intent"), [
+    ("TC-0606", "communications"), ("TC-0721", "demoScenario"),
+    ("TC-1138", "demoScenario"), ("TC-0642", "operational"),
+])
+def test_a2_original_output_attachment_and_scope(case_id: str, intent: str) -> None:
+    question, expected = _original_case(case_id)
+    registration = workflow("tc")
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft, = (item for item in drafts if item.intent == intent)
+    _, _, outputs = next(need for need in _read_needs(expected) if need[0] == intent)
+    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
+    assert not result.points
+    assert {slot.name for slot in result.slot} == set(outputs)
+
+
+@pytest.mark.parametrize(("phrase", "outputs"), [
+    ("시뮬레이터 실행 이력 전체를 보여 주세요", {"runId", "scenarioId", "mode", "runState", "createdAt"}),
+    ("모든 데모 실행 기록을 보여 주세요", {"runId", "scenarioId", "mode", "runState", "createdAt"}),
+    ("데모 실행 기록도 함께 보여 주세요", {"runId"}),
+    ("데모 실행 ID만 보여 주세요", {"runId"}),
+    ("데모 실행 기록에서 모드만 보여 주세요", {"mode"}),
+])
+def test_record_noun_requests_registered_row_fields(phrase: str, outputs: set[str]) -> None:
+    registration = workflow("tc")
+    analysis = analyze(f"EQP-13의 {phrase}", registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft, = (item for item in drafts if item.intent == "demoScenario")
+    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
+    assert not result.points
+    assert {slot.name for slot in result.slot} == outputs
+
+
+@pytest.mark.parametrize(("phrase", "outputs"), [
+    ("현재 작업 없이 운영 상태 값만 표시해 주세요", {"operationalState"}),
+    ("운영 상태 빼고 작업 번호만 보여 주세요", {"activeWorks"}),
+    ("운영 상태와 작업 번호를 함께 보여 주세요", {"activeWorks", "operationalState"}),
+])
+def test_output_exclusion_preserves_requested_coordinates(phrase: str, outputs: set[str]) -> None:
+    registration = workflow("tc")
+    text = analyze_text(f"EQP-21에서 {phrase}", registration, _SEOUL, _REFERENCE)
+    draft = _draft(text, "operational")
+    result = resolve_outputs(draft, (draft,), text, registration, {})
+    assert not result.points
+    assert {slot.name for slot in result.slot} == outputs
+
+
+@pytest.mark.parametrize(("phrase", "outputs"), [
+    ("처음 통신한 시각이랑 그 구간의 건수를 보여 주세요", {"occurredAt", "count"}),
+    ("처음 통신한 시각과 그 시간에 해당하는 로그를 보여 주세요", {"occurredAt", "communications"}),
+    ("처음 통신한 시각부터 오전 10시까지 통신 건수를 보여 주세요", {"count"}),
+    ("처음 통신한 시각과 DEVICE-7의 건수를 보여 주세요", {"count"}),
+])
+def test_header_selected_value_only_joins_a_requested_output(phrase: str, outputs: set[str]) -> None:
+    registration = workflow("header")
+    text = analyze_text(f"DEVICE-6의 어제 오전 8시부터 9시까지 {phrase}", registration, _SEOUL, _REFERENCE)
+    draft = _draft(text, "communications")
+    result = resolve_outputs(draft, (draft,), text, registration, {})
+    assert not result.points
+    assert {slot.name for slot in result.slot} == outputs
+
+
+# TC-0711, TC-0842, TC-0864
+@pytest.mark.parametrize(("case_id", "intent", "value"), [
+    ("TC-0711", "connection", "ETCH-VINE"), ("TC-0842", "registration", "PUNCH-GREEN"),
+    ("TC-0864", "connection", None),
+])
+def test_a2_original_target_scope(case_id: str, intent: str, value: str | None) -> None:
+    question, _ = _original_case(case_id)
+    registration = workflow("tc")
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft, = (item for item in drafts if item.intent == intent)
+    result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
+    assert result.slot.value == value
+    assert result.slot.source == (Source.EXPLICIT if value else Source.NONE)
+
+
+@pytest.mark.parametrize(("question", "value"), [
+    ("LINE-6의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.", "LINE-6"),
+    ("DLQ 말고 통신 기록을 보고 싶어요. LINE-6의 통신 기록을 펼쳐 주세요.", "LINE-6"),
+    ("DLQ 말고 통신 기록을 보고 싶어요. LINE-6의 DLQ를 펼쳐 주세요.", None),
+    ("LINE-6의 어제 DLQ를 보여 주세요. 장비를 아직 정하지 못했지만 통신 건수도 보여 주세요.", None),
+    ("LINE-6과 LINE-7의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.", None),
+])
+def test_header_target_carries_only_with_matching_scope(question: str, value: str | None) -> None:
+    registration = workflow("header")
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft = next(item for item in drafts if item.intent == "communications")
+    result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
+    assert result.slot.value == value

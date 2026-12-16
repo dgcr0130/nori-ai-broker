@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from ..registration import IntentRule, WorkflowRegistration
 from .types import (
     NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, Condition, ConditionTerm,
-    DecidedBy, DecisionPoint, DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft,
+    DecidedBy, DecisionPoint, DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft, IntentTerm,
     Mention, MentionType, NonRequestReason, OffsetStatus, Option, Origin, OutputState, OutputTerm, ParseStatus,
     PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag, Resolution, Selector, SlotStatus, SlotValue, Source,
     Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
@@ -41,6 +41,9 @@ _RESULT_CONDITION = re.compile(
 _CONCESSION_END = re.compile(r"(?:더라도|[아어]도|돼도|해도)$")
 _CONCESSION_LINK = re.compile(r"(?:더라도|[아어]도|돼도|해도)(?:\s|,)")
 _OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|후)\s*까지$")
+_PERIOD_NOUN = re.compile(r"(?:기간|시간대?|구간|범위)")
+_UNDECIDED = re.compile(r"미정|(?:안|못)\s*(?:정|결정|선택)|(?:정하|정해지|결정하|결정되|선택하)지\s*(?:않|못)")
+_EXISTENCE = re.compile(r"(?:있|없)(?:다면|으면)$")
 
 
 def _empty[T](status: SlotStatus, evidence: tuple[str, ...] = (), source: Source = Source.NONE,
@@ -207,6 +210,18 @@ def _coordination_gap(text: TextAnalysis, left: Span, right: Span, target_type: 
     return text.question[left.end:modifier.span.start] + text.question[modifier.span.end + 1:right.start]
 
 
+def _current_snapshot_day(period: Mention, draft: Draft, text: TextAnalysis, rule: IntentRule | None) -> bool:
+    if (rule is None or rule.action != "READ" or "period" in rule.fields
+            or period.span.text(text.question) != "오늘"):
+        return False
+    clause = text.clause(draft.clause)
+    following = next((item for item in text.clauses if item.span.start >= clause.span.end), None)
+    if following is None or following.mood == ClauseMood.REQUEST:
+        return False
+    tail = following.span.text(text.question)
+    return bool(_PERIOD_NOUN.search(tail) and _UNDECIDED.search(tail))
+
+
 def _local_period_owners(period: Mention, peers: tuple[Draft, ...], text: TextAnalysis,
                          registration: WorkflowRegistration) -> set[str]:
     topics = sorted(
@@ -226,10 +241,10 @@ def _local_period_owners(period: Mention, peers: tuple[Draft, ...], text: TextAn
         return set()
     first_scope, first = topics[after[0]]
     owners = {first.id}
-    if before:
+    first_rule = registration.intents.get(first.intent)
+    if before or _current_snapshot_day(period, first, text, first_rule):
         return owners
     # 문두의 구간은 별개의 수식 표지가 없는 등위 명사구까지만 공유합니다.
-    first_rule = registration.intents.get(first.intent)
     for scope, peer in topics[after[0] + 1:]:
         if any(
             first_scope.end <= item.span.start and item.span.end <= scope.start and _usable(item, text)
@@ -280,12 +295,11 @@ def _explicit_targets(mentions: tuple[Mention, ...]) -> set[tuple[str, str | Non
             if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT}
 
 
-def _background_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> Mention | None:
+def _background_clauses(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> tuple[Clause, ...]:
     clause = text.clause(draft.clause)
     if clause.mood != ClauseMood.REQUEST or _INDEPENDENT_PREFIX.match(clause.span.text(text.question)):
-        return None
-    targets = _explicit_targets(text.of_type(MentionType.TARGET, draft.clause))
-    windows: list[Mention] = []
+        return ()
+    clauses: list[Clause] = []
     next_clause = clause
     background_in_sentence = False
     claimed = {item.clause for item in drafts if item.id != draft.id}
@@ -303,12 +317,37 @@ def _background_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
             background_in_sentence = True
         else:
             continue
+        clauses.append(previous)
+    return tuple(clauses)
+
+
+def _background_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> Mention | None:
+    targets = _explicit_targets(text.of_type(MentionType.TARGET, draft.clause))
+    windows: list[Mention] = []
+    for previous in _background_clauses(draft, drafts, text):
         previous_targets = _explicit_targets(text.of_type(MentionType.TARGET, previous.id))
         if targets and previous_targets and targets.isdisjoint(previous_targets):
             break
         windows.extend(item for item in text.of_type(MentionType.PERIOD, previous.id)
                        if _complete_window(item, text))
     return windows[0] if len(windows) == 1 else None
+
+
+def _same_result_condition(mention: Mention, draft: Draft, text: TextAnalysis,
+                           registration: WorkflowRegistration) -> bool:
+    term = mention.payload
+    if (not isinstance(term, ConditionTerm) or term.output is not None or term.value is not None
+            or not _EXISTENCE.fullmatch(mention.span.text(text.question))):
+        return False
+    antecedent = text.of_type(MentionType.INTENT, mention.clause)
+    if not any(isinstance(item.payload, IntentTerm) and draft.intent in item.payload.intents and _usable(item, text)
+               for item in antecedent):
+        return False
+    prior_targets = _explicit_targets(text.of_type(MentionType.TARGET, mention.clause))
+    local_targets = _explicit_targets(text.of_type(MentionType.TARGET, draft.clause))
+    if local_targets and prior_targets and local_targets.isdisjoint(prior_targets):
+        return False
+    return bool(resolve_selectors(draft, text, registration))
 
 
 def _narrowed_windows(periods: tuple[Mention, ...], text: TextAnalysis,
@@ -340,7 +379,8 @@ def _attached_periods(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysi
     clause_ids = {draft.clause}
     preceding = _preceding_clause(draft, text)
     if preceding is not None and preceding.mood == ClauseMood.CONDITION and any(
-        isinstance(mention.payload, ConditionTerm) and mention.payload.self_condition
+        isinstance(mention.payload, ConditionTerm)
+        and (mention.payload.self_condition or _same_result_condition(mention, draft, text, registration))
         for mention in text.of_type(MentionType.CONDITION, preceding.id)
     ):
         clause_ids.add(preceding.id)
@@ -581,10 +621,19 @@ def _dependency_boundary(mention: Mention, edge: PeriodEdge, draft: Draft, draft
 def _referenced_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
                        registration: WorkflowRegistration, periods: tuple[Mention, ...],
                        values: tuple[Mention, ...]) -> Mention | None:
+    if any(_value_term(item).edge != ValueEdge.POINT for item in values):
+        return None
+    if len(periods) == 1:
+        (period,) = periods
+        term = _period_term(period)
+        if (term.kind == PeriodKind.EXPLICIT and term.relative_to is not None
+                and period.span.text(text.question) == "당시"):
+            base = text.mention(term.relative_to)
+            if base.span.end <= period.span.start and _complete_window(base, text):
+                # 사건을 가리키는 대용어가 날짜로도 파싱되면 원래 조회 구간을 유지합니다.
+                return base
     if any(_period_term(item).kind == PeriodKind.REQUEST
            or not _LOCAL_TIME.fullmatch(item.span.text(text.question)) for item in periods):
-        return None
-    if any(_value_term(item).edge != ValueEdge.POINT for item in values):
         return None
     clause = text.clause(draft.clause)
     topic = _topic(draft, text)
@@ -600,6 +649,10 @@ def _referenced_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
         windows = tuple(item for item in text.of_type(MentionType.PERIOD)
                         if item.clause in recent | {draft.clause} and item.span.end <= match.start()
                         and _complete_window(item, text))
+        if not windows:
+            background = {item.id for item in _background_clauses(draft, drafts, text)}
+            windows = tuple(item for item in text.of_type(MentionType.PERIOD)
+                            if item.clause in background and _complete_window(item, text))
         if len(windows) == 1:
             return windows[0]
     # 시각 등식은 결과에서 비교할 값을 가리키며, 조회에는 앞의 완결 구간이 필요합니다.
@@ -768,6 +821,7 @@ def resolve_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
         evidence = tuple(
             item.id for item in _attached_periods(draft, drafts, text, registration)
             if _period_term(item).kind == PeriodKind.EXPLICIT
+            and not _current_snapshot_day(item, draft, text, rule)
         )
         slot: SlotValue[datetime] = (
             _empty(SlotStatus.INVALID, evidence, Source.EXPLICIT, DecidedBy.SERVER_UNIQUE)
@@ -879,6 +933,7 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
         if not registered and predicate_output is None and (
             _RESULT_CONDITION.search(predicate_text)
             or _CONCESSION_LINK.search(text.clause(mention.clause).span.text(text.question))
+            or _same_result_condition(mention, draft, text, registration)
         ):
             continue
         if not registered:

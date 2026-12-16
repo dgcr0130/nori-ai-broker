@@ -52,6 +52,152 @@ def _analyze(question: str) -> TextAnalysis:
     return analyze_text(question, REGISTRATION, ZONE, REFERENCE)
 
 
+# TC-0141, TC-0248, TC-0264, TC-0790
+@pytest.mark.parametrize(("key", "expected"), [
+    ("TC-0141", ("demoScenario", "runId")),
+    ("TC-0248", ("communications", "occurredAt")),
+    ("TC-0264", ("communications", "occurredAt")),
+    ("TC-0790", ("communications", "count")),
+])
+def test_registered_query_paraphrases(cases: dict[str, str], key: str, expected: tuple[str, str]) -> None:
+    assert any(isinstance(m.payload, OutputTerm) and expected in m.payload.outputs
+               for m in _analyze(cases[key]).of_type(MentionType.OUTPUT))
+
+
+# TC-1131
+def test_connection_status_paraphrase_anchors_its_intent(cases: dict[str, str]) -> None:
+    result = _analyze(cases["TC-1131"])
+    assert any(isinstance(m.payload, IntentTerm) and m.payload.intents == ("connection",)
+               for m in result.of_type(MentionType.INTENT))
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("장비 RACK-31의 실제 통신 수를 알려 주세요.", ("communications", "count")),
+    ("장비 RACK-31이 나온 데모에서 어떤 실행의 식별 번호인지 알려 주세요.", ("demoScenario", "runId")),
+    ("장비 RACK-31에 저장된 접속 주소를 확인해 주세요.", None),
+])
+def test_new_registered_query_paraphrases(question: str, expected: tuple[str, str] | None) -> None:
+    result = _analyze(question)
+    outputs = {pair for m in result.of_type(MentionType.OUTPUT) if isinstance(m.payload, OutputTerm)
+               for pair in m.payload.outputs}
+    if expected:
+        assert expected in outputs
+    else:
+        assert ("connection", "connectionState") not in outputs
+
+
+# TC-0163, TC-0580
+@pytest.mark.parametrize(("key", "value"), [
+    ("TC-0163", "EQP-F617"), ("TC-0580", "EQP-OP94"),
+    ("RACK-71의 Grid-View가 목록을 표시했지만 화면이 멈췄습니다.", "RACK-71"),
+    ("RACK-72의 MES 메시지 정의에 EVT_RESET이 들어 있나요?", "RACK-72"),
+])
+def test_output_value_and_display_subject_are_not_targets(cases: dict[str, str], key: str, value: str) -> None:
+    assert [m.payload.value for m in _analyze(cases.get(key, key)).of_type(MentionType.TARGET)
+            if isinstance(m.payload, TargetTerm) and m.payload.kind == TargetKind.EXPLICIT] == [value]
+
+
+# TC-0649, TC-0699, TC-0856, TC-0860
+@pytest.mark.parametrize(("key", "kind", "ordinal"), [
+    ("TC-0649", ReferenceKind.ANSWER, None), ("TC-0699", ReferenceKind.RESUME, None),
+    ("TC-0856", ReferenceKind.RESUME, 2), ("TC-0860", ReferenceKind.RESUME, None),
+    ("아까 받은 장비 상태 답변만 다듬어 주세요.", ReferenceKind.ANSWER, None),
+    ("세 번째 요청의 기간을 어제로 변경해 주세요.", ReferenceKind.RESUME, 3),
+])
+def test_prior_reference_with_topic_or_slot_edit(cases: dict[str, str], key: str, kind: ReferenceKind,
+                                                 ordinal: int | None) -> None:
+    assert any(isinstance(m.payload, ReferenceTerm) and (m.payload.kind, m.payload.ordinal) == (kind, ordinal)
+               for m in _analyze(cases.get(key, key)).of_type(MentionType.REFERENCE))
+
+
+# TC-0652, TC-0691
+@pytest.mark.parametrize(("key", "kind"), [
+    ("TC-0652", None), ("TC-0691", FormatKind.RESTYLE),
+    ("장비 UNIT-11의 등록 IP와 연결 상태를 두 줄로 정리해 주세요.", None),
+    ("장비 UNIT-11의 등록 IP와 연결 상태를 두 줄 이내로 정리해 주세요.", FormatKind.BRIEF),
+    ("지금 결과를 회의록에 옮길 수 있도록 정리해 주세요.", FormatKind.RESTYLE),
+    ("내일 회의에서 참고할 수 있도록 결과를 보여 주세요.", None),
+])
+def test_output_layout_and_document_purpose(cases: dict[str, str], key: str, kind: FormatKind | None) -> None:
+    assert {m.payload.kind for m in _analyze(cases.get(key, key)).of_type(MentionType.FORMAT)
+            if isinstance(m.payload, FormatTerm)} == ({kind} if kind else set())
+
+
+# TC-0234, TC-1129, TC-0773
+@pytest.mark.parametrize("key", ["TC-0234", "TC-1129", "TC-0773",
+                                  "어제 기록을 비교하는데, 비어 있으면 그대로 표시해 주세요.",
+                                  "표의 구조를 설명하면서 오류 항목도 적어 주세요."])
+def test_requested_connective_predicate_stays_requested(cases: dict[str, str], key: str) -> None:
+    assert _analyze(cases.get(key, key)).clauses[0].mood == ClauseMood.REQUEST
+
+
+# TC-0860
+@pytest.mark.parametrize("key", [
+    "TC-0860",
+    "아까 읽어 달라고 요청하던 건 어제로 정할게요. 그 건만 확인해 주세요.",
+    "메시지를 묻던 건 지난주 금요일 오후 2시부터 3시까지로 정할게요. 이어서 확인해 주세요.",
+])
+def test_slot_commitment_keeps_resume_active(cases: dict[str, str], key: str) -> None:
+    result = _analyze(cases.get(key, key))
+    assert result.clauses[0].mood == ClauseMood.REQUEST
+    assert any(isinstance(m.payload, ReferenceTerm) and m.payload.kind == ReferenceKind.RESUME
+               for m in result.of_type(MentionType.REFERENCE))
+
+
+def test_past_report_does_not_resume_a_request() -> None:
+    result = _analyze("아까 요청하던 건 어제 이미 확인했어요. 오늘 기록을 보여 주세요.")
+    assert result.clauses[0].mood == ClauseMood.BACKGROUND
+    assert not result.of_type(MentionType.REFERENCE)
+
+
+# NP29B
+@pytest.mark.parametrize("question", [
+    "BLEND-7 포트 변경은 하지 말고 BLEND-7에 등록된 포트 번호만 알려줘.",
+    "DEVICE-76 갱신은 하지 말고 DEVICE-76에 저장된 통신 기록을 확인해 주세요.",
+])
+def test_repeated_target_stays_available_after_cancelled_action(question: str) -> None:
+    result = analyze_text(question, workflow("header"), ZONE, REFERENCE) if "DEVICE" in question else _analyze(question)
+    assert any(m.clause == result.clauses[-1].id for m in result.of_type(MentionType.TARGET))
+
+
+# TC-0843
+@pytest.mark.parametrize(("question", "linked"), [
+    ("오늘 기록이라고 적었는데 11월 7일 10시부터 11시까지가 맞아요. 그 구간의 건수를 알려 주세요.", True),
+    ("11월 7일 10시부터 11시까지로 정정합니다. 이 구간의 건수를 알려 주세요.", True),
+    ("11월 7일 10시부터 11시까지는 이미 확인했어요. 그 구간의 값을 비교해 주세요.", False),
+])
+def test_window_link_across_explicit_correction(question: str, linked: bool) -> None:
+    assert any(isinstance(m.payload, PeriodTerm) and m.payload.relative_to
+               for m in _analyze(question).of_type(MentionType.PERIOD)) == linked
+
+
+# TC-0781
+def test_demonstrative_offset_role_requires_a_time_antecedent(cases: dict[str, str]) -> None:
+    for question in (
+        cases["TC-0781"],
+        "첫 통신 시각과 그 8분 전을 시작으로 이후 기록을 확인해 주세요.",
+        "마지막 통신 시각과 그 4분 뒤를 종료로 삼아 건수를 알려 주세요.",
+    ):
+        assert any(isinstance(m.payload, ValueTerm) and m.payload.anaphor and m.payload.offset_minutes
+                   and m.payload.edge in {ValueEdge.FROM, ValueEdge.TO}
+                   for m in _analyze(question).of_type(MentionType.VALUE))
+    assert not _analyze("그 10분 전에 맡긴 물건을 찾아 주세요.").of_type(MentionType.VALUE)
+
+
+# TC-0773
+def test_side_by_side_comparison_requires_two_operands(cases: dict[str, str]) -> None:
+    registration = workflow("header")
+    assert _analyze(cases["TC-0773"]).of_type(MentionType.OPERATION)
+    for question in (
+        "DEVICE-301과 DEVICE-302의 통신 건수를 나란히 보여 주세요.",
+        "오늘 오전 3시부터 4시까지 통신 건수와 4시부터 5시까지 건수를 나란히 놓아 주세요.",
+    ):
+        assert any(isinstance(m.payload, OperationTerm) and m.payload.kind == OperationKind.COMPARE
+                   for m in analyze_text(question, registration, ZONE, REFERENCE).of_type(MentionType.OPERATION))
+    assert not analyze_text("DEVICE-301의 통신 건수를 등록 IP와 나란히 적어 주세요.", registration,
+                            ZONE, REFERENCE).of_type(MentionType.OPERATION)
+
+
 # TC-0082, TC-0117, TC-0125, TC-0170, TC-0243, TC-0620, TC-0684, TC-0747, TC-0833
 @pytest.mark.parametrize(("key", "expected"), [
     ("TC-0082", {"EQP-M410"}), ("TC-0117", {"EQP-D501"}), ("TC-0125", {"EQP-D509"}),
