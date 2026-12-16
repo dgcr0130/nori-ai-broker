@@ -29,6 +29,10 @@ _DOCUMENT_ACTIONS = frozenset({"EXPLAIN", "HOW_TO"})
 _SPECIAL_ALTERNATIVES = ("OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY")
 _SELF_CHECK = re.compile(r"확인\s*(?:할\s*수\s*있나요|해\s*주(?:세요|실래요|시겠어요))")
 _RESUME_EVIDENCE = frozenset({MentionType.REFERENCE, MentionType.TARGET, MentionType.PERIOD})
+_DEFINITE_NONREQUEST = frozenset({
+    NonRequestReason.EXCLUDED, NonRequestReason.QUOTED, NonRequestReason.NEGATED, NonRequestReason.CANCELLED,
+    NonRequestReason.COMPLETED, NonRequestReason.PARAMETER, NonRequestReason.PRESENTATION, NonRequestReason.SELECTOR,
+})
 _LABELS = {
     KEEP: "그대로 요청",
     NOT_REQUEST: "요청 아님",
@@ -430,28 +434,47 @@ def _fully_covered(span: Span, records: tuple[Span, ...]) -> bool:
 
 
 def _uncovered(text: TextAnalysis, drafts: tuple[Draft, ...], registration: WorkflowRegistration
-               ) -> tuple[UncoveredClause, ...]:
+               ) -> tuple[TextAnalysis, tuple[UncoveredClause, ...]]:
     covered = {draft.clause for draft in drafts}
     covered.update(text.mention(anchor).clause for draft in drafts for anchor in draft.anchors)
-    choices = _options((*registration.intents, *SPECIAL_INTENTS, NOT_REQUEST, NONE_OPTION), registration)
-    outputs = tuple((name, tuple(rule.outputs)) for name, rule in registration.intents.items())
-    uncovered: list[UncoveredClause] = []
+    requested: list[Clause] = []
+    uncertain: list[Clause] = []
     for clause in text.clauses:
-        if clause.mood != ClauseMood.REQUEST or clause.id in covered:
+        if clause.id in covered:
             continue
         local = tuple(item for item in text.mentions if item.clause == clause.id)
         format_change = any(isinstance(item.payload, FormatTerm) for item in local) and any(
             isinstance(item.payload, ReferenceTerm) and item.payload.kind == ReferenceKind.ANSWER for item in local
         )
-        records = tuple(record.span for record in text.non_requests if record.clause == clause.id
-                        and record.reason != NonRequestReason.SELF_CONDITION)
-        if format_change or _fully_covered(clause.span, records):
+        if format_change:
             continue
-        identifier = f"U{len(uncovered) + 1}"
+        records = tuple(record for record in text.non_requests if record.clause == clause.id)
+        ordinary = tuple(record.span for record in records if record.reason != NonRequestReason.SELF_CONDITION)
+        if clause.mood == ClauseMood.REQUEST and not _fully_covered(clause.span, ordinary):
+            requested.append(clause)
+        elif not drafts and not _fully_covered(clause.span, tuple(
+            record.span for record in records if record.reason in _DEFINITE_NONREQUEST
+        )):
+            uncertain.append(clause)
+
+    if not drafts and not requested:
+        requested = uncertain
+        reconsidered = {clause.id for clause in uncertain}
+        # 재판정하는 절의 배경 기록은 후속 판정에서 절 전체를 막지 않도록 제거합니다.
+        text = replace(text, non_requests=tuple(
+            record for record in text.non_requests if record.clause not in reconsidered
+            or record.reason not in {NonRequestReason.BACKGROUND, NonRequestReason.CONCESSIVE}
+        ))
+
+    choices = _options((*registration.intents, *SPECIAL_INTENTS, NOT_REQUEST, NONE_OPTION), registration)
+    outputs = tuple((name, tuple(rule.outputs)) for name, rule in registration.intents.items())
+    uncovered: list[UncoveredClause] = []
+    for index, clause in enumerate(requested, 1):
+        identifier = f"U{index}"
         judgement = DecisionPoint(f"{identifier}/judgement", DecisionType.UNCOVERED, identifier,
                                   "이 절에는 어떤 요청이 있나요?", choices, False)
         uncovered.append(UncoveredClause(identifier, clause.id, clause.span, judgement, outputs))
-    return tuple(uncovered)
+    return text, tuple(uncovered)
 
 
 def _registration_facts(draft: Draft, text: TextAnalysis, registration: WorkflowRegistration,
@@ -477,6 +500,8 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
             admitted: frozenset[DecisionType]) -> Analysis:
     """승인되지 않은 판단 종류는 묻지 않고 local_clarify에 넣습니다(5.4, 6.11)."""
     text = analyze_text(question, registration, ZoneInfo(context.zone), context.reference_time)
+    if question and not text.clauses:
+        text = replace(text, clauses=(Clause("c1", Span(0, len(question)), ClauseMood.BACKGROUND),))
     text, resumes = _resume_drafts(text, context)
     blocked = _blocked(text)
     active = tuple(item for item in text.mentions if item.id not in blocked)
@@ -495,7 +520,7 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
     for draft in distribution.slot:
         unique.setdefault(replace(draft, id=""), draft)
     drafts = tuple(unique.values())
-    uncovered = _uncovered(text, drafts, registration)
+    text, uncovered = _uncovered(text, drafts, registration)
     candidates: list[Candidate] = []
     points = list(distribution.points)
     local: list[str] = []

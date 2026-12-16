@@ -126,6 +126,66 @@ def test_uncovered_request(questions: dict[str, str], case: str, excerpt: str) -
     assert dict(item.outputs)["flows"] == tuple(TC.intents["flows"].outputs)
 
 
+# M1에서 후보와 미대응 절이 모두 비었던 원본 19문항입니다.
+@pytest.mark.parametrize("case, intent", [
+    ("TC-0904", "OUT_OF_SCOPE"), ("TC-0920", "OUT_OF_SCOPE"),
+    ("TC-0964", "OUT_OF_SCOPE"), ("TC-1027", "OUT_OF_SCOPE"),
+    ("TC-1152", "GENERAL_HELP"), ("TC-1153", "GENERAL_HELP"), ("TC-1161", "GENERAL_HELP"),
+    ("TC-1172", "CLARIFY"), ("TC-1173", "CLARIFY"), ("TC-1176", "CLARIFY"),
+    ("TC-1178", "CLARIFY"), ("TC-1181", "CLARIFY"), ("TC-1186", "CLARIFY"),
+    ("TC-1187", "CLARIFY"), ("TC-1188", "CLARIFY"), ("TC-1189", "CLARIFY"),
+    ("TC-1190", "CLARIFY"), ("TC-1194", "CLARIFY"), ("TC-1195", "CLARIFY"),
+])
+def test_no_candidate_still_offers_semantic_choices(questions: dict[str, str], case: str, intent: str) -> None:
+    question = questions[case]
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    assert not result.candidates
+    assert result.uncovered
+    for item in result.uncovered:
+        assert item.span == result.text.clause(item.clause).span
+        assert item.judgement.type == DecisionType.UNCOVERED
+        assert {intent, "GENERAL_HELP", "CLARIFY", "OUT_OF_SCOPE", "NOT_REQUEST", "NONE"} <= {
+            option.value for option in item.judgement.options
+        }
+        assert not any(record.clause == item.clause and record.reason == NonRequestReason.BACKGROUND
+                       for record in result.text.non_requests)
+    if case == "TC-1186":
+        item, = result.uncovered
+        assert (item.span.start, item.span.end) == (0, len(question))
+        assert item.clause == "c1"
+        local = analyze(question, TC, CONTEXT, ADMITTED - {DecisionType.UNCOVERED})
+        assert local.local_clarify == (item.judgement.key,)
+
+
+# 인용은 그대로 제외하고, 별개의 TC-1152·TC-1173 구절만 판정에 보냅니다.
+def test_uncovered_fallback_skips_proven_nonrequests(questions: dict[str, str]) -> None:
+    quote = "“재시작해”"
+    quoted = analyze(quote, TC, CONTEXT, ADMITTED)
+    assert not quoted.candidates and not quoted.uncovered
+    assert any(record.reason == NonRequestReason.QUOTED for record in quoted.text.non_requests)
+    question = f'{quote}. {questions["TC-1152"]}. {questions["TC-1173"]}'
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    assert [item.span.text(question) for item in result.uncovered] == ["도움말", "다시"]
+
+
+# TC-0001에 TC-1152의 배경 구절을 붙여도 기존 조회 후보만 유지합니다.
+def test_existing_candidate_does_not_promote_background(questions: dict[str, str]) -> None:
+    question = f'{questions["TC-1152"]}. {questions["TC-0001"]}'
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.intent == "connection"
+    assert not result.uncovered
+    assert any(record.reason == NonRequestReason.BACKGROUND for record in result.text.non_requests)
+
+
+# TC-0148에 TC-1152가 앞서도 기존 미대응 요청 절만 유지합니다.
+def test_existing_uncovered_does_not_promote_background(questions: dict[str, str]) -> None:
+    question = f'{questions["TC-1152"]}. {questions["TC-0148"]}'
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    item, = result.uncovered
+    assert "워크플로와 대응 메시지" in item.span.text(question)
+
+
 # TC-0022, TC-0387, TC-0416, NP28A
 @pytest.mark.parametrize("case", ["TC-0022", "TC-0387", "TC-0416", "NP28A"])
 def test_write_mood_choices(questions: dict[str, str], case: str) -> None:
@@ -167,10 +227,12 @@ def test_header_write_mood_has_no_document_intents() -> None:
     assert [option.value for option in candidate.judgement.options] == ["UNSUPPORTED", "NOT_REQUEST", "NONE"]
 
 
-def test_header_uncovered_offers_only_registered_outputs() -> None:
+# NP26A의 범위 밖 요청과 TC-1152의 짧은 구절을 header 등록으로 검증합니다.
+@pytest.mark.parametrize("question", ["이번 주말 부산 날씨를 알려 주세요.", "도움말"])
+def test_header_uncovered_offers_only_registered_outputs(question: str) -> None:
     header = workflow("header")
     context = replace(CONTEXT, zone=header.timezone)
-    result = analyze("이번 주말 부산 날씨를 알려 주세요.", header, context, ADMITTED)
+    result = analyze(question, header, context, ADMITTED)
     item, = result.uncovered
     assert [option.value for option in item.judgement.options] == [
         "communications", "dlq", "GENERAL_HELP", "UNSUPPORTED", "CLARIFY", "OUT_OF_SCOPE",
