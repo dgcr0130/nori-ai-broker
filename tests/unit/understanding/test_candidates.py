@@ -1,0 +1,551 @@
+"""v5 호출 전 선분석을 실제 질문과 고정 계약으로 확인합니다."""
+
+import csv
+import json
+import re
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TypedDict, cast
+
+import pytest
+from conftest import workflow
+
+from nori_ai_broker.understanding.candidates import analyze
+from nori_ai_broker.understanding.operations import build_operations, resolve_operation
+from nori_ai_broker.understanding.slot_period import resolve_conditions, resolve_period, resolve_selectors
+from nori_ai_broker.understanding.slot_refs import resolve_outputs, resolve_presentation, resolve_resume, resolve_target
+from nori_ai_broker.understanding.types import (
+    Analysis, ApprovedContext, ContextRef, DecisionType, FormatKind, MentionType, NonRequestReason,
+    OperandRole, Origin, PeriodKind, PeriodTerm, RefKind, RefTag, Selector, SlotStatus, ValueTerm, WriteTerm,
+)
+
+
+ROOT = Path(__file__).resolve().parents[3]
+QUESTIONS = ROOT / "docs/tc-classification-questions"
+SEALED = ROOT.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged/sealed-pairs-20261215/questions.tsv"
+EFFECTIVE_CONTEXTS = SEALED.parents[2] / "tc-1200-v5-full/effective_contexts.json"
+TC = workflow("tc")
+CONTEXT = ApprovedContext((), TC.timezone, datetime(2026, 12, 16, tzinfo=UTC))
+ADMITTED = frozenset(DecisionType)
+
+
+class ResumeFixture(TypedDict):
+    id: str
+    kind: str
+    tag: str
+    intent: str
+    outputs: list[str]
+    missing: list[str]
+    target: str | None
+    period: tuple[str, str] | None
+
+
+class ContextFixture(TypedDict):
+    refs: dict[str, ResumeFixture]
+
+
+def _resume_ref(item: ResumeFixture) -> ContextRef:
+    window = item["period"]
+    period = (datetime.fromisoformat(window[0]), datetime.fromisoformat(window[1])) if window else None
+    return ContextRef(item["id"], RefKind(item["kind"]), RefTag(item["tag"]),
+                      TC.intents[item["intent"]].target_type, item["target"], period, item["intent"],
+                      tuple(item["outputs"]), tuple(item["missing"]), (), 1)
+
+
+@pytest.fixture(scope="module")
+def resume_contexts() -> dict[str, ApprovedContext]:
+    fixtures = cast(dict[str, ContextFixture], json.loads(EFFECTIVE_CONTEXTS.read_text(encoding="utf-8-sig")))
+    return {case: replace(CONTEXT, refs=tuple(_resume_ref(item) for item in fixtures[case]["refs"].values()))
+            for case in (f"TC-{index:04}" for index in range(693, 699))}
+
+
+@pytest.fixture(scope="module")
+def questions() -> dict[str, str]:
+    cases: dict[str, str] = {}
+    for path in sorted(QUESTIONS.glob("0[1-4]-*.md")):
+        cases.update(re.findall(r"^- \*\*(TC-\d{4})\*\* (.+)$", path.read_text(encoding="utf-8-sig"), re.M))
+    with SEALED.open(encoding="utf-8-sig", newline="") as stream:
+        cases.update((row["id"], row["question"]) for row in csv.DictReader(stream, delimiter="\t"))
+    return cases
+
+
+def check_analysis(result: Analysis, question: str) -> None:
+    assert result.text.question == question
+    assert result.extra_limit == TC.max_needs + 1
+    subjects = [item.draft.id for item in result.candidates] + [item.id for item in result.uncovered]
+    assert len(subjects) == len(set(subjects))
+    decisions = (*[item.judgement for item in result.candidates],
+                 *[item.judgement for item in result.uncovered], *result.points)
+    assert len({item.key for item in decisions}) == len(decisions)
+    assert all(item.options[-1].value == "NONE" for item in decisions)
+    assert all(item.type in ADMITTED for item in decisions)
+    assert not result.local_clarify
+    for item in result.candidates:
+        assert item.judgement.key == f"{item.draft.id}/judgement"
+        assert item.judgement.subject == item.draft.id
+        assert item.draft.anchors
+        for anchor in item.draft.anchors:
+            result.text.mention(anchor)
+
+
+# 7장 반례의 질문 ID입니다. 실행·최종 모델 판정 이전의 구조를 확인합니다.
+@pytest.mark.parametrize("case", """
+    TC-0110 TC-0305 TC-0313 TC-0048 TC-0065 TC-0037 TC-0148 TC-0387 TC-0416 TC-0899 TC-0022
+    TC-0240 TC-0244 TC-0767 TC-0769 TC-0784 TC-0872 TC-0836 TC-0764 TC-0753 TC-0760 TC-0763
+    TC-0838 TC-0880 TC-0881 TC-0882 TC-0749 TC-0750 TC-0787 TC-0878 TC-0879 TC-0775 TC-0776
+    TC-0696 TC-0697 TC-0698 TC-0644 TC-0646 TC-0791 NP02A NP02B NP29A NP06A NP07A NP08A NP09B
+    NP06B NP07B NP18B NP20A NP20B NP27A NP27B NP26A NP28A NP30B
+""".split())
+def test_counterexamples_are_deterministic(questions: dict[str, str], case: str) -> None:
+    question = questions[case]
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    check_analysis(result, question)
+    assert result == analyze(question, TC, CONTEXT, ADMITTED)
+    local = analyze(question, TC, CONTEXT, frozenset())
+    assert local.candidates == result.candidates
+    assert local.uncovered == result.uncovered
+    assert not local.points
+    assert set(local.local_clarify) == {
+        *(item.judgement.key for item in result.candidates),
+        *(item.judgement.key for item in result.uncovered),
+        *(item.key for item in result.points),
+    }
+
+
+# TC-0148, TC-0776, NP26A
+@pytest.mark.parametrize("case, excerpt", [
+    ("TC-0148", "워크플로"), ("TC-0776", "실제로 오간 통신"), ("NP26A", "부산 날씨"),
+])
+def test_uncovered_request(questions: dict[str, str], case: str, excerpt: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    item, = result.uncovered
+    assert excerpt in item.span.text(result.text.question)
+    assert item.judgement.type == DecisionType.UNCOVERED
+    assert {"flows", "OUT_OF_SCOPE", "NOT_REQUEST", "NONE"} <= {o.value for o in item.judgement.options}
+    assert dict(item.outputs)["flows"] == tuple(TC.intents["flows"].outputs)
+
+
+# TC-0022, TC-0387, TC-0416, NP28A
+@pytest.mark.parametrize("case", ["TC-0022", "TC-0387", "TC-0416", "NP28A"])
+def test_write_mood_choices(questions: dict[str, str], case: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    write, = (item for item in result.candidates if item.draft.intent == "UNSUPPORTED")
+    if case == "NP28A":
+        assert write.judgement.type == DecisionType.CANDIDATE
+        assert [item.draft.intent for item in result.candidates] == ["registration", "UNSUPPORTED"]
+    else:
+        assert write.judgement.type == DecisionType.WRITE_MOOD
+        assert [option.value for option in write.judgement.options] == [
+            "UNSUPPORTED", "howTo", "adminHowTo", "NOT_REQUEST", "NONE",
+        ]
+        local = analyze(questions[case], TC, CONTEXT, ADMITTED - {DecisionType.WRITE_MOOD})
+        assert local.local_clarify == (write.judgement.key,)
+
+
+def test_header_read_uses_registered_intents_and_outputs() -> None:
+    header = workflow("header")
+    context = replace(CONTEXT, zone=header.timezone)
+    result = analyze("어제 EQP-A1의 통신 건수 알려줘", header, context, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.intent == "communications"
+    assert [option.value for option in candidate.judgement.options] == [
+        "KEEP", "NOT_REQUEST", "OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY", "NONE",
+    ]
+    assert not result.uncovered
+    draft = candidate.draft
+    outputs = resolve_outputs(draft, (draft,), result.text, header, {}).slot
+    assert [slot.name for slot in outputs] == ["count"]
+
+
+def test_header_write_mood_has_no_document_intents() -> None:
+    header = workflow("header")
+    context = replace(CONTEXT, zone=header.timezone)
+    result = analyze("이 값을 설정해야 하나요?", header, context, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.judgement.type == DecisionType.WRITE_MOOD
+    assert [option.value for option in candidate.judgement.options] == ["UNSUPPORTED", "NOT_REQUEST", "NONE"]
+
+
+def test_header_uncovered_offers_only_registered_outputs() -> None:
+    header = workflow("header")
+    context = replace(CONTEXT, zone=header.timezone)
+    result = analyze("이번 주말 부산 날씨를 알려 주세요.", header, context, ADMITTED)
+    item, = result.uncovered
+    assert [option.value for option in item.judgement.options] == [
+        "communications", "dlq", "GENERAL_HELP", "UNSUPPORTED", "CLARIFY", "OUT_OF_SCOPE",
+        "NOT_REQUEST", "NONE",
+    ]
+    assert dict(item.outputs) == {"communications": ("communications", "occurredAt", "count"), "dlq": ("entries",)}
+
+
+def test_document_choices_follow_registration_action() -> None:
+    header = workflow("header")
+    registration = replace(header, intents={
+        **header.intents,
+        "describeValue": TC.intents["explain"],
+        "guideValue": TC.intents["howTo"],
+    })
+    context = replace(CONTEXT, zone=registration.timezone)
+    read = analyze("어제 EQP-A1의 통신 건수 알려줘", registration, context, ADMITTED)
+    candidate, = read.candidates
+    assert [option.value for option in candidate.judgement.options] == [
+        "KEEP", "NOT_REQUEST", "describeValue", "guideValue", "OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY", "NONE",
+    ]
+    write = analyze("이 값을 설정해야 하나요?", registration, context, ADMITTED)
+    candidate, = write.candidates
+    assert [option.value for option in candidate.judgement.options] == [
+        "UNSUPPORTED", "guideValue", "NOT_REQUEST", "NONE",
+    ]
+
+
+# TC-0899, TC-0644, TC-0646, NP02A, NP02B, NP29A
+@pytest.mark.parametrize("case", ["TC-0899", "TC-0644", "TC-0646", "NP02A", "NP02B", "NP29A"])
+def test_nonrequest_is_not_a_write_candidate(questions: dict[str, str], case: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    assert all(item.draft.intent != "UNSUPPORTED" for item in result.candidates)
+    if case in {"TC-0644", "TC-0646"}:
+        assert not result.candidates and not result.uncovered
+
+
+# TC-0037, NP30B
+@pytest.mark.parametrize("case", ["TC-0037", "NP30B"])
+def test_output_points(questions: dict[str, str], case: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    point, = (point for point in result.points if point.type == DecisionType.OUTPUTS)
+    assert point.multiple
+    assert {"activeWorks", "NONE"} <= {option.value for option in point.options}
+    local = analyze(questions[case], TC, CONTEXT, ADMITTED - {DecisionType.OUTPUTS})
+    assert point not in local.points
+    assert local.local_clarify == (point.key,)
+
+
+# TC-0065, NP27A, NP27B
+@pytest.mark.parametrize("case, output", [("TC-0065", "port"), ("NP27A", "port"), ("NP27B", "ip")])
+def test_excluded_output(questions: dict[str, str], case: str, output: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    draft, = (item.draft for item in result.candidates)
+    slots = resolve_outputs(draft, (draft,), result.text, TC, {}).slot
+    assert tuple(slot.name for slot in slots) == (output,)
+
+
+# TC-0240, TC-0244, TC-0767, TC-0769, TC-0872, TC-0749, NP06A, NP07A, NP08A, NP09B
+@pytest.mark.parametrize("case, count", [
+        ("TC-0240", 1), ("TC-0244", 1), ("TC-0767", 2),
+        ("TC-0769", 2), ("TC-0872", 1), ("TC-0749", 1), ("NP06A", 1),
+        ("NP07A", 1), ("NP08A", 1), ("NP09B", 1),
+])
+def test_operation_absorbs_operand_requests(questions: dict[str, str], case: str, count: int) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    operations = build_operations(result.text, TC)
+    assert len(operations) == count
+    drafts = [item.draft for item in result.candidates if item.draft.origin == Origin.OPERATION]
+    assert len(drafts) == count
+    assert all(op.mention in draft.anchors for op, draft in zip(operations, drafts, strict=True))
+    assert all(item.draft.intent not in {op.intent for op in operations} for item in result.candidates
+               if item.draft.origin != Origin.OPERATION)
+    assert not result.uncovered
+
+
+# TC-0836, NP06B, NP07B
+@pytest.mark.parametrize("case", ["TC-0836", "NP06B", "NP07B"])
+def test_distribution_keeps_distinct_evidence(questions: dict[str, str], case: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    first, second = (item.draft for item in result.candidates)
+    assert first.intent == second.intent
+    assert first.span < second.span
+    assert first.anchors != second.anchors
+
+
+# NP06A/B의 비교와 분배를 별개의 절로 놓은 대조입니다.
+def test_distribution_approval() -> None:
+    question = "A-01과 A-02의 연결 상태를 비교해 주세요. A-01과 A-02의 연결 상태도 각각 보여 주세요."
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    point, = (item for item in result.points if item.type == DecisionType.DISTRIBUTION)
+    assert [item.value for item in point.options] == ["OPERAND", "SPLIT", "NONE"]
+    local = analyze(question, TC, CONTEXT, ADMITTED - {DecisionType.DISTRIBUTION})
+    assert local.local_clarify == (point.key,)
+    assert local.points == tuple(item for item in result.points if item != point)
+
+
+# TC-0228
+def test_period_attachment_approval(questions: dict[str, str]) -> None:
+    question = questions["TC-0228"]
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    point, = (item for item in result.points if item.type == DecisionType.PERIOD_ATTACHMENT)
+    local = analyze(question, TC, CONTEXT, ADMITTED - {DecisionType.PERIOD_ATTACHMENT})
+    assert local.local_clarify == (point.key,)
+    assert local.points == tuple(item for item in result.points if item != point)
+
+
+# NP20A, NP20B, TC-0750, TC-0760, TC-0880
+@pytest.mark.parametrize("case", ["NP20A", "NP20B", "TC-0750", "TC-0760", "TC-0880"])
+def test_producer_anchors(questions: dict[str, str], case: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    producer, = (item.draft for item in result.candidates if item.draft.origin == Origin.PRODUCER)
+    assert producer.intent == "communications"
+    anchors = [result.text.mention(anchor) for anchor in producer.anchors]
+    assert {item.type for item in anchors} == {MentionType.TARGET, MentionType.PERIOD, MentionType.VALUE}
+    if case.startswith("NP20"):
+        assert next(item for item in anchors if item.type == MentionType.PERIOD).span.text(result.text.question) == "어제"
+    if case == "TC-0750":
+        assert any(isinstance(item.payload, PeriodTerm) and item.payload.kind == PeriodKind.REQUEST for item in anchors)
+    assert [item.draft.intent for item in result.candidates].count("communications") == 1
+    assert any(item.draft.intent == "dlq" for item in result.candidates)
+
+
+# TC-0313, TC-0791
+def test_candidate_choice_scope_and_order(questions: dict[str, str]) -> None:
+    explanation = analyze(questions["TC-0313"], TC, CONTEXT, ADMITTED)
+    assert [item.draft.intent for item in explanation.candidates] == ["registration", "connection", "explain"]
+    for item in explanation.candidates:
+        values = [option.value for option in item.judgement.options]
+        assert values[:2] == ["KEEP", "NOT_REQUEST"]
+        assert item.draft.intent not in values
+        assert "permissions" not in values
+    overflow = analyze(questions["TC-0791"], TC, CONTEXT, ADMITTED)
+    assert [item.draft.intent for item in overflow.candidates] == [
+        "connection", "operational", "registration", "flows", "demoScenario",
+    ]
+
+
+# TC-0110의 기간 미지원 사실을 같은 등록 의도의 명시적 언급으로 검증합니다.
+def test_period_constraint_fact() -> None:
+    result = analyze("제 권한을 어제 기준으로 확인해 주세요.", TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.intent == "permissions"
+    assert candidate.facts == ("permissions는 기간을 받지 않아 '어제' 기준으로 조회할 수 없습니다",)
+    assert "OUT_OF_SCOPE" in {option.value for option in candidate.judgement.options}
+
+
+# TC-0110, TC-0698
+@pytest.mark.parametrize("case, intent", [
+    pytest.param("TC-0110", "permissions", marks=pytest.mark.xfail(
+        strict=True, reason="mentions.analyze_text가 COMM_LOG_READ 권한의 I를 만들지 않습니다",
+    )),
+    pytest.param("TC-0698", "permissions", marks=pytest.mark.xfail(
+        strict=True, reason="mentions.analyze_text가 새 권한 요청에 I를 만들지 않습니다",
+    )),
+])
+def test_registered_candidate_missing_from_mentions(questions: dict[str, str], case: str, intent: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.intent == intent
+    assert not result.uncovered
+
+
+# TC-0048, TC-0880
+@pytest.mark.parametrize("case, intent, output", [
+    ("TC-0048", "operational", "activeWorks"), ("TC-0880", "communications", "occurredAt"),
+])
+def test_self_condition_preserves_request(
+    questions: dict[str, str], case: str, intent: str, output: str,
+) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    assert any(record.reason == NonRequestReason.SELF_CONDITION for record in result.text.non_requests)
+    drafts = tuple(item.draft for item in result.candidates)
+    draft, = (item for item in drafts if item.intent == intent)
+    assert not result.uncovered
+    assert not resolve_conditions(draft, drafts, result.text, TC)
+    if case == "TC-0048":
+        outputs = resolve_outputs(draft, drafts, result.text, TC, {}).slot
+        assert [(slot.name, slot.status) for slot in outputs] == [(output, SlotStatus.FIXED)]
+        assert resolve_target(draft, drafts, result.text, CONTEXT, TC, {}).slot.value == "EQP-O222"
+    else:
+        value, = (term for anchor in draft.anchors if isinstance(term := result.text.mention(anchor).payload, ValueTerm))
+        assert value.outputs == ((intent, output),)
+        assert value.selector == Selector.LATEST
+
+
+# TC-0305
+def test_document_choice_with_no_equipment(questions: dict[str, str]) -> None:
+    result = analyze(questions["TC-0305"], TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.intent == "operational"
+    assert len(candidate.draft.anchors) == 2
+    assert candidate.facts == ("operational에 지정된 대상이 없습니다",)
+    assert "explain" in {option.value for option in candidate.judgement.options}
+
+
+# TC-0899, TC-0775, TC-0878, TC-0879
+@pytest.mark.parametrize("case, intents", [
+    ("TC-0899", {"connection", "adminHowTo"}),
+    ("TC-0775", {"operational", "registration"}),
+    ("TC-0878", {"connection", "operational", "registration"}),
+    ("TC-0879", {"dlq", "operational"}),
+])
+def test_independent_terms_remain_available(questions: dict[str, str], case: str, intents: set[str]) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    assert intents <= {item.draft.intent for item in result.candidates}
+    assert all(not isinstance(result.text.mention(anchor).payload, WriteTerm)
+               for item in result.candidates for anchor in item.draft.anchors)
+
+
+# TC-0764, TC-0753, TC-0763, TC-0838, NP18B, NP20A, NP20B
+@pytest.mark.parametrize("case, intent, offsets, selectors", [
+    ("TC-0764", "dlq", (0, None), (Selector.LATEST,)),
+    ("TC-0753", "dlq", (0, 0), (Selector.EARLIEST, Selector.LATEST)),
+    ("TC-0763", "communications", (0, 0), (Selector.EARLIEST, Selector.EARLIEST)),
+    ("TC-0838", "dlq", (-5, 5), (Selector.EARLIEST, Selector.LATEST)),
+    ("NP18B", "dlq", (0, None), (Selector.EARLIEST, Selector.LATEST)),
+        ("NP20A", "dlq", (0, None), (Selector.LATEST,)),
+        ("NP20B", "dlq", (0, None), (Selector.LATEST,)),
+])
+def test_production_and_consumption_remain_bound(
+    questions: dict[str, str], case: str, intent: str, offsets: tuple[int | None, int | None],
+    selectors: tuple[Selector, ...],
+) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    producer_selectors = tuple(slot.value for draft in drafts for slot in resolve_selectors(draft, result.text, TC))
+    assert producer_selectors == selectors
+    consumer = next(draft for draft in reversed(drafts) if draft.intent == intent)
+    slots = resolve_period(consumer, drafts, result.text, CONTEXT, TC, {}).slot
+    assert tuple(slot.dependency.offset_minutes if slot.dependency else None for slot in (slots.start, slots.end)) == offsets
+    if case.startswith("NP20"):
+        assert slots.start.dependency is not None
+        assert slots.start.dependency.selector == Selector.LATEST
+        target = resolve_target(consumer, drafts, result.text, CONTEXT, TC, {}).slot
+        assert target.value == ("YARN-8" if case == "NP20A" else "YARN-3")
+
+
+# TC-0880, TC-0881, TC-0882, TC-0787
+@pytest.mark.parametrize("case, statuses", [
+    ("TC-0880", (SlotStatus.INVALID, SlotStatus.FIXED)),
+    ("TC-0881", (SlotStatus.FIXED, SlotStatus.INVALID)),
+    ("TC-0882", (SlotStatus.FIXED, SlotStatus.INVALID)),
+    ("TC-0787", (SlotStatus.UNRESOLVED, SlotStatus.FIXED)),
+])
+def test_consumer_checks_do_not_remove_producer(
+    questions: dict[str, str], case: str, statuses: tuple[SlotStatus, SlotStatus],
+) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    producer = next(draft for draft in drafts if draft.intent == "communications")
+    consumer = next(draft for draft in drafts if draft.intent == "dlq")
+    produced = resolve_period(producer, drafts, result.text, CONTEXT, TC, {}).slot
+    consumed = resolve_period(consumer, drafts, result.text, CONTEXT, TC, {}).slot
+    assert (produced.start.status, produced.end.status) == (SlotStatus.FIXED, SlotStatus.FIXED)
+    assert (consumed.start.status, consumed.end.status) == statuses
+    assert all(draft.intent != "UNSUPPORTED" for draft in drafts)
+
+
+# TC-0784
+def test_difference_keeps_producer_and_derived_read(questions: dict[str, str]) -> None:
+    result = analyze(questions["TC-0784"], TC, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    producer, consumer, difference = drafts
+    assert difference.origin == Origin.OPERATION
+    period = resolve_period(consumer, drafts, result.text, CONTEXT, TC, {}).slot
+    assert period.end.dependency is not None
+    assert period.end.dependency.producer == producer.id
+    assert period.end.dependency.offset_minutes == 10
+
+
+# TC-0784
+def test_difference_has_two_operands_with_roles(questions: dict[str, str]) -> None:
+    result = analyze(questions["TC-0784"], TC, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    operation, = build_operations(result.text, TC)
+    resolved = resolve_operation(operation, drafts, result.text, CONTEXT, TC)
+    assert tuple(item.role for item in resolved.operands) == (OperandRole.BASELINE, OperandRole.COMPARAND)
+
+
+# TC-0872, TC-0749
+@pytest.mark.parametrize("case, intent", [("TC-0872", "modelDefinition"), ("TC-0749", "registration")])
+def test_operation_and_independent_read(questions: dict[str, str], case: str, intent: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    operation, = build_operations(result.text, TC)
+    resolved = resolve_operation(operation, drafts, result.text, CONTEXT, TC)
+    if case == "TC-0872":
+        assert resolved.status == SlotStatus.HELD
+    else:
+        assert resolved.operands[0].target.status == SlotStatus.UNRESOLVED
+    independent, = (draft for draft in drafts if draft.intent == intent)
+    target = resolve_target(independent, drafts, result.text, CONTEXT, TC, {}).slot
+    assert target.status == SlotStatus.FIXED
+
+
+# TC-0644, TC-0646, TC-0696, TC-0697
+@pytest.mark.parametrize("case", ["TC-0644", "TC-0646", "TC-0696", "TC-0697"])
+def test_reference_scopes(questions: dict[str, str], case: str) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    assert not result.candidates
+    if case in {"TC-0644", "TC-0646"}:
+        assert not result.uncovered
+        assert not result.points
+        assert result.text.of_type(MentionType.FORMAT)
+    else:
+        assert len(result.uncovered) == 1
+        assert not any(point.type == DecisionType.REFERENCE for point in result.points)
+
+
+# TC-0693, TC-0694, TC-0695, TC-0696, TC-0697
+@pytest.mark.parametrize("case, intent, reference_index, clues", [
+    ("TC-0693", "connection", 0, ("ETCH-BIRCH",)),
+    ("TC-0694", "communications", 0, ("2026년 11월 12일 14시부터 15시까지",)),
+    ("TC-0695", "dlq", 0, ("SORT-IBIS", "2026년 11월 15일 07시부터 08시까지")),
+    ("TC-0696", "registration", 1, ("앞에서 못 끝낸 두 가지 중 두 번째", "BAKE-CINNAMON")),
+    ("TC-0697", "CLARIFY", None, ("BAKE-HELIUM",)),
+])
+def test_resume_candidates(
+    questions: dict[str, str], resume_contexts: dict[str, ApprovedContext], case: str, intent: str,
+    reference_index: int | None, clues: tuple[str, ...],
+) -> None:
+    context = resume_contexts[case]
+    result = analyze(questions[case], TC, context, ADMITTED)
+    candidate, = result.candidates
+    draft = candidate.draft
+    assert draft.intent == intent
+    assert draft.span == result.text.clause(draft.clause).span
+    assert not result.uncovered
+    anchors = tuple(result.text.mention(anchor) for anchor in draft.anchors)
+    assert set(clues) <= {item.span.text(result.text.question) for item in anchors}
+    assert any(item.type == MentionType.REFERENCE for item in anchors)
+    assert all(item.type in {MentionType.REFERENCE, MentionType.TARGET, MentionType.PERIOD} for item in anchors)
+    resume = resolve_resume(draft, result.text, context, {})
+    assert resume.slot.ref == (context.refs[reference_index].id if reference_index is not None else None)
+    assert not resume.points
+    assert not any(point.type == DecisionType.REFERENCE for point in result.points)
+    if case in {"TC-0694", "TC-0695"}:
+        period = resolve_period(draft, (draft,), result.text, context, TC, {}).slot
+        assert period.start.status == period.end.status == SlotStatus.FIXED
+        assert [item.id for item in result.text.mentions] == [f"m{i}" for i in range(1, len(result.text.mentions) + 1)]
+    if case in {"TC-0693", "TC-0695", "TC-0696"}:
+        assert resolve_target(draft, (draft,), result.text, context, TC, {}).slot.value == clues[-1 if case == "TC-0696" else 0]
+
+
+# TC-0698
+def test_cancelled_reference_is_not_resumed(
+    questions: dict[str, str], resume_contexts: dict[str, ApprovedContext],
+) -> None:
+    result = analyze(questions["TC-0698"], TC, resume_contexts["TC-0698"], ADMITTED)
+    assert all(item.draft.intent == "permissions" for item in result.candidates)
+    assert not any(point.key.endswith("/resume") for point in result.points)
+
+
+# TC-0646의 주제와 일치하는 승인 답변이 두 개인 경우입니다.
+def test_presentation_reference_approval(questions: dict[str, str]) -> None:
+    refs = tuple(ContextRef(f"a{i}", RefKind.HISTORY, RefTag.ANSWER, None, None, None, None,
+                            (), (), ("dlq", "howTo"), i) for i in (1, 2))
+    context = ApprovedContext(refs, TC.timezone, CONTEXT.reference_time)
+    question = questions["TC-0646"]
+    result = analyze(question, TC, context, ADMITTED)
+    point, = result.points
+    assert point.type == DecisionType.REFERENCE
+    assert {item.value for item in point.options} == {"a1", "a2", "NONE"}
+    assert resolve_presentation(result.text, context, (), {}).slot.kind == FormatKind.BRIEF
+    local = analyze(question, TC, context, ADMITTED - {DecisionType.REFERENCE})
+    assert not local.points
+    assert local.local_clarify == (point.key,)
+
+
+def test_corpus_analysis(questions: dict[str, str]) -> None:
+    assert sum(key.startswith("TC-") for key in questions) == 1200
+    assert sum(key.startswith("NP") for key in questions) == 60
+    for case, question in questions.items():
+        try:
+            check_analysis(analyze(question, TC, CONTEXT, ADMITTED), question)
+        except AssertionError as error:
+            raise AssertionError(case) from error
