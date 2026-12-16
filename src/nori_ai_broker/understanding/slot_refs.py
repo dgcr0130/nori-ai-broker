@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from ..registration import WorkflowRegistration
 from .types import (
-    NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, ClauseMood, ContextRef, DecidedBy, DecisionPoint,
+    NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, ContextRef, DecidedBy, DecisionPoint,
     DecisionType, DocMarker, DocTerm, Draft, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason,
     Option, OutputSlot, OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind,
     ReferenceTerm, RefKind, RefTag, Resolution, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm,
@@ -20,6 +21,7 @@ _CLARIFICATION_REPLY = re.compile(
 _PLURAL_OUTPUTS = re.compile(r"두\s*항목|둘\s*다|각각|모두")
 _RECENT_TARGET = re.compile(r"직전|마지막|바로\s*전")
 _CONTINUATION = re.compile(r"마저|이어서|계속")
+_SENTENCE_END = re.compile(r"[.;?!。？！\r\n]")
 _TARGET_FROM_RESULT = re.compile(
     r"\s*(?:항목\s*)?(?:에(?:서)?\s*(?:적힌|담긴|포함된|나온|있는)\s*(?:상대\s*)?설비"
     r"|(?:상태\s*)?에서\s*(?:꺼내|뽑아|골라|가져와|얻어))[^,.!?;]*"
@@ -97,11 +99,21 @@ def _ordinal(refs: tuple[ContextRef, ...], ordinal: int | None) -> tuple[Context
     return tuple(chronological[ordinal - 1:ordinal])
 
 
-def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> tuple[Mention, ...]:
+def _preceding_clauses(clause: Clause, text: TextAnalysis) -> Iterator[Clause]:
+    boundary = clause.span.start
+    for previous in reversed(text.clauses):
+        if previous.span.end > boundary:
+            continue
+        if _SENTENCE_END.search(text.question[previous.span.end:boundary]):
+            break
+        yield previous
+        boundary = previous.span.start
+
+
+def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
+                     target_type: str | None) -> tuple[Mention, ...]:
     active = tuple(mention for mention in text.of_type(MentionType.TARGET) if _active(mention, text))
     anchored = tuple(mention for mention in active if mention.id in draft.anchors)
-    if anchored:
-        return anchored
     used_by_sibling = {
         anchor for sibling in drafts if sibling.id != draft.id and sibling.intent == draft.intent
         for anchor in sibling.anchors
@@ -109,12 +121,31 @@ def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis
     local = tuple(mention for mention in active if mention.id not in used_by_sibling)
     contained = tuple(mention for mention in local if draft.span.covers(mention.span))
     same_clause = tuple(mention for mention in local if mention.clause == draft.clause)
-    if contained or same_clause:
-        return contained or same_clause
-    if text.clause(draft.clause).mood == ClauseMood.REQUEST:
-        preceding = _preceding_background(draft, drafts, text)
-        return tuple(mention for mention in local if mention.clause in preceding)
-    return ()
+    direct = anchored or contained or same_clause
+    clause = text.clause(draft.clause)
+    if target_type is None or clause.mood != ClauseMood.REQUEST:
+        return direct
+
+    typed = tuple(mention for mention in active if isinstance(mention.payload, TargetTerm)
+                  and mention.payload.target_type == target_type)
+    for group in (anchored, contained, same_clause):
+        matching = tuple(mention for mention in group if mention in typed)
+        if matching:
+            return matching
+    if any(mention.clause == draft.clause for mention in typed):
+        return direct
+
+    # 생략된 대상은 같은 문장에서 명시 대상을 말한 가장 가까운 절에서 받습니다.
+    for previous in _preceding_clauses(clause, text):
+        explicit: dict[str, Mention] = {}
+        for mention in typed:
+            term = mention.payload
+            if (mention.clause == previous.id and isinstance(term, TargetTerm)
+                    and term.kind == TargetKind.EXPLICIT and term.value is not None):
+                explicit.setdefault(term.value, mention)
+        if explicit:
+            return tuple(explicit.values())
+    return direct
 
 
 def _producer_evidence(target: Mention, text: TextAnalysis,
@@ -180,7 +211,7 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
     """6.7. 원문 명시·이번 요청·이력·생산값의 근거에서 대상을 정합니다."""
     rule = registration.intents.get(draft.intent)
     target_type = rule.target_type if rule is not None else None
-    mentions = _target_mentions(draft, drafts, text)
+    mentions = _target_mentions(draft, drafts, text, target_type)
     if target_type is None:
         direct = tuple(item.id for item in mentions if item.id in draft.anchors or (
             draft.span.covers(item.span) and not any(
@@ -231,16 +262,11 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
 
 def _preceding_background(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> set[str]:
     owned_elsewhere = {other.clause for other in drafts if other.id != draft.id}
-    boundary = text.clause(draft.clause).span.start
     result: set[str] = set()
-    for clause in reversed(text.clauses):
-        if clause.span.end > boundary:
-            continue
-        if (clause.mood == ClauseMood.REQUEST or clause.id in owned_elsewhere
-                or re.search(r"[.;?!。\n]", text.question[clause.span.end:boundary])):
+    for clause in _preceding_clauses(text.clause(draft.clause), text):
+        if clause.mood == ClauseMood.REQUEST or clause.id in owned_elsewhere:
             break
         result.add(clause.id)
-        boundary = clause.span.start
     return result
 
 
@@ -263,10 +289,14 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
     plural = bool(_PLURAL_OUTPUTS.search(scope.text(text.question))
                   or _PLURAL_OUTPUTS.search(draft.span.text(text.question)))
     preceding = _preceding_background(draft, drafts, text)
+    background_clauses = {clause.id for clause in text.clauses
+                          if clause.id in preceding and clause.mood == ClauseMood.BACKGROUND}
     for mention in text.of_type(MentionType.OUTPUT):
         if not isinstance(mention.payload, OutputTerm):
             continue
         state = mention.payload.state
+        if state == OutputState.POSITIVE and mention.clause in background_clauses:
+            state = OutputState.CONCESSIVE
         from_background = mention.clause in preceding and state == OutputState.CONCESSIVE
         if not (_in_scope(mention, draft) or from_background):
             continue

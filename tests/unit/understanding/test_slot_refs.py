@@ -318,6 +318,92 @@ def test_concessive_background_supplies_equipment_to_work_request() -> None:
     assert (result.slot.value, result.slot.status) == ("EQP-O222", SlotStatus.FIXED)
 
 
+@pytest.mark.parametrize(("values", "separator", "expected"), [
+    (("NODE-2", "NODE-2"), ", ", "NODE-2"),
+    (("NODE-2", "NODE-3"), ", ", None),
+    (("NODE-2", "NODE-3"), ". ", None),
+])
+def test_header_omitted_target_uses_nearest_request_clause(
+    values: tuple[str, str], separator: str, expected: str | None,
+) -> None:
+    registration = workflow("header")
+    intent = "communications"
+    target_type = registration.intents[intent].target_type
+    assert target_type is not None
+    first = "NODE-1을 확인해 주시고"
+    nearest = f"{values[0]}와 {values[1]}의 현황을 봐 주시고"
+    request = "그때부터의 기록도 보여 주세요"
+    question = f"{first}, {nearest}{separator}{request}"
+    clauses = tuple(Clause(f"c{index}", _span(question, phrase), ClauseMood.REQUEST)
+                    for index, phrase in enumerate((first, nearest, request), 1))
+    mentions = (
+        Mention("m1", MentionType.TARGET, _span(question, "NODE-1"), "c1",
+                TargetTerm(TargetKind.EXPLICIT, target_type, "NODE-1", None)),
+        Mention("m2", MentionType.TARGET, _span(question, values[0]), "c2",
+                TargetTerm(TargetKind.EXPLICIT, target_type, values[0], None)),
+        Mention("m3", MentionType.TARGET, Span(question.rindex(values[1]), question.rindex(values[1]) + len(values[1])),
+                "c2", TargetTerm(TargetKind.EXPLICIT, target_type, values[1], None)),
+    )
+    text = TextAnalysis(question, clauses, mentions, ())
+    preceding = Draft("S1", intent, ("m2", "m3"), "c2", clauses[1].span, Origin.TERM)
+    current = Draft("S2", intent, (), "c3", clauses[2].span, Origin.TERM)
+    drafts = (preceding, current)
+    result = resolve_target(current, drafts, text, _context(), registration, {})
+    if expected is not None:
+        assert (result.slot.value, result.slot.source, result.slot.evidence) == (expected, Source.EXPLICIT, ("m2",))
+        assert not result.points
+    elif separator == ". ":
+        assert result.slot.status == SlotStatus.UNRESOLVED
+        assert not result.points
+    else:
+        point, = result.points
+        assert tuple(option.value for option in point.options) == ("m2", "m3", NONE_OPTION)
+        chosen = resolve_target(current, drafts, text, _context(), registration, {point.key: ("m3",)})
+        assert (chosen.slot.value, chosen.slot.source, chosen.slot.status) == ("NODE-3", Source.EXPLICIT, SlotStatus.CHOSEN)
+
+
+def test_target_owned_by_split_sibling_does_not_trigger_inheritance() -> None:
+    first = "EQP-1의 IP를 보여 주시고"
+    second = "EQP-2와 별도 대상을 조회해 주세요"
+    question = f"{first}, {second}"
+    text = _text(question, _target("EQP-1", TargetKind.EXPLICIT, "EQP-1"),
+                 _target("EQP-2", TargetKind.EXPLICIT, "EQP-2"))
+    clauses = (Clause("c1", _span(question, first), ClauseMood.REQUEST),
+               Clause("c2", _span(question, second), ClauseMood.REQUEST))
+    text = replace(text, clauses=clauses, mentions=(text.mentions[0], replace(text.mentions[1], clause="c2")))
+    current = Draft("S1", "registration", (), "c2", clauses[1].span, Origin.TERM)
+    sibling = replace(current, id="S2", anchors=("m2",))
+    result = resolve_target(current, (current, sibling), text, _context(), workflow("tc"), {})
+    assert result.slot.status == SlotStatus.UNRESOLVED
+    assert not result.points
+
+
+@pytest.mark.parametrize(("word", "name"), [("기록", "communications"), ("건수", "count")])
+def test_header_background_output_is_eligible_only_with_plural_reference(word: str, name: str) -> None:
+    registration = workflow("header")
+    intent = "communications"
+    first = f"{word}는 이미 나와 있는데"
+    for plural in (False, True):
+        request = "시각과 두 항목을 모두 알려 주세요" if plural else "시각을 알려 주세요"
+        question = f"{first}, {request}"
+        text = _text(question, _output(word, intent, name), _output("시각", intent, "occurredAt"))
+        clauses = (Clause("c1", _span(question, first), ClauseMood.BACKGROUND),
+                   Clause("c2", _span(question, request), ClauseMood.REQUEST))
+        text = replace(text, clauses=clauses, mentions=(text.mentions[0], replace(text.mentions[1], clause="c2")))
+        draft = Draft("S1", intent, ("m2",), "c2", clauses[1].span, Origin.TERM)
+        result = resolve_outputs(draft, (draft,), text, registration, {})
+        if plural:
+            point, = result.points
+            assert point.type == DecisionType.OUTPUTS
+            assert {option.value for option in point.options} == {*registration.intents[intent].outputs, NONE_OPTION}
+            chosen = resolve_outputs(draft, (draft,), text, registration, {point.key: (name, "occurredAt")})
+            assert {slot.name for slot in chosen.slot} == {name, "occurredAt"}
+            assert all(slot.status == SlotStatus.CHOSEN for slot in chosen.slot)
+        else:
+            assert not result.points
+            assert tuple(slot.name for slot in result.slot) == ("occurredAt",)
+
+
 def test_excluded_output_is_never_a_model_option() -> None:
     # NP27A
     text = _text("URN-60 등록 IP 말고 페어와 포트를 알려줘",
@@ -604,7 +690,7 @@ def _read_needs(expected: dict[str, str]) -> tuple[tuple[str, str, tuple[str, ..
 @pytest.mark.parametrize(("case_id", "scopes", "model_outputs"), [
     ("TC-0048", (("c3", ("EQP-O222", "진행 중인 작업 ID")),), False),
     ("TC-0065", (("c2", ("EQP-R313", "등록 포트")),), False),
-    ("TC-0037", (("c2", ("EQP-O213", "운영 상태", "진행 작업")),), True),
+    ("TC-0037", (("c3", ("EQP-O213", "운영 상태", "진행 작업")),), True),
     ("TC-0148", (("c1", ("EQP-F604", "워크플로와 대응 메시지")),), True),
     ("NP27A", (("c1", ("URN-60 등록 IP 말고 포트",)),), False),
     ("NP27B", (("c1", ("URN-60 등록 포트 말고 IP",)),), False),
@@ -636,6 +722,24 @@ def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tupl
         assert set(slot.name for slot in result.slot) == set(outputs)
         status = SlotStatus.CHOSEN if model_outputs else SlotStatus.FIXED
         assert all(slot.status == status for slot in result.slot)
+
+
+# TC-0760, TC-0882, NP18A, NP18B, NP19B
+@pytest.mark.parametrize("case_id", ["TC-0760", "TC-0882", "NP18A", "NP18B", "NP19B"])
+def test_original_omitted_target_uses_preceding_request(case_id: str) -> None:
+    question, expected = _original_case(case_id)
+    registration = workflow("tc")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    (first_intent, _, _), (second_intent, target, _) = _read_needs(expected)
+    first, second = text.clauses
+    mention, = text.of_type(MentionType.TARGET, first.id)
+    assert not text.of_type(MentionType.TARGET, second.id)
+    source = Draft("S1", first_intent, (mention.id,), first.id, first.span, Origin.TERM)
+    consumer = Draft("S2", second_intent, (), second.id, second.span, Origin.TERM)
+    result = resolve_target(consumer, (source, consumer), text, _context(), registration, {})
+    assert (result.slot.value, result.slot.source, result.slot.evidence) == (
+        target.removeprefix("EXPLICIT:"), Source.EXPLICIT, (mention.id,))
+    assert result.slot.status == SlotStatus.FIXED
 
 
 def test_original_approved_request_target() -> None:
