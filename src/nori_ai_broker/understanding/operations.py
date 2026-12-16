@@ -38,20 +38,25 @@ _SKIPPED = frozenset({
     NonRequestReason.QUOTED, NonRequestReason.NEGATED, NonRequestReason.CANCELLED,
     NonRequestReason.COMPLETED, NonRequestReason.PARAMETER, NonRequestReason.PRESENTATION,
 })
-_COORDINATE = re.compile(r"^[\s,]*(?:각각|(?:그|두|같은)\s*(?:건수|구간|(?:두\s*)?(?:장비|설비))|잇달아\s+생긴\s+구간)")
-_DERIVED_WINDOW = re.compile(r"잇달아\s+생긴\s+구간|(?:그|이|같은|후속)\s*구간")
+_COORDINATE = re.compile(r"^[\s,]*(?:각각|(?:그|이|두|같은)\s*(?:두\s*)?(?:장비|설비))")
+_OUTPUT_REFERENCE = re.compile(r"^[\s,]*(?:그|이|두|같은)\s*")
+_DERIVED_WINDOW = re.compile(
+    r"(?:(?:그|이|같은|후속|앞의)\s*|"
+    r"(?:(?:(?:[가-힣]+\s+)*?[가-힣]+(?:에서|으로|로|게|아|어)|방금)\s+)?"
+    r"(?:생긴|구한|만든|정한|나온)\s+)"
+    r"(?:구간|기간|시간대|동안|[0-9]+\s*(?:초|분|시간|일|주)(?:\s*동안)?)"
+    r"(?=\s|$|(?:이랑|랑|와|과)(?![가-힣]))"
+)
 _DERIVED_COORDINATE = re.compile(rf",\s*(?=(?:{_DERIVED_WINDOW.pattern})\s*(?:과|와|이랑|랑|및))")
 _FRAGMENT_PARTICLES = re.compile(r"[\s,]*(?:(?:의|가|이|을|를|은|는|와|과|랑|에서|에도)[\s,]*)?")
-_OUTPUT_COORDINATION = re.compile(
-    r"\s*(?:(?:번호|값|상태|이름|명칭|ID)\s*)?(?:이랑|랑|와|과|및|하고)\s*"
-    r"(?:(?:현재|등록(?:된)?|저장된|진행\s*중인)\s+)*"
-)
+_OUTPUT_CONJUNCTION = re.compile(r"(?:이랑|랑|와|과|및|하고)(?=\s|$)")
+_NOMINAL_ADJUNCT = re.compile(r"\s+[^\W\d_]+\s*")
+_TEMPORAL_MODIFIER = re.compile(r"\s*(?:지금|현재)\s+")
 _ORDINAL_NUMBERS = {"첫": 1, "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
 _LOCAL_ORDINAL = re.compile(
     r"(?<![\w-])(?:(?P<number>첫|한|두|세|네|다섯|[1-9][0-9]*)\s*번\s*째|앞의\s*것)"
     r"(?=\s|[.,;!?。]|$|(?:것|요구|조회|값|결과|부터|까지|에서|으로|만|와|과|을|를|은|는|이|가|의)(?![가-힣]))"
 )
-_ARITHMETIC_TYPES = frozenset({"integer", "number", "decimal"})
 _OPERAND_LIMIT = 4
 
 
@@ -173,6 +178,23 @@ def _coordinated_fragments(clause: Clause, previous: tuple[Clause, ...], mention
     return tuple(item for terms in reversed(fragments) for item in terms)
 
 
+def _coordinate_reference(question: str, start: int, end: int, mentions: tuple[Mention, ...]) -> bool:
+    phrase = question[start:end]
+    if _COORDINATE.match(phrase):
+        return True
+    prefix = _OUTPUT_REFERENCE.match(phrase)
+    if prefix is None:
+        return False
+    noun = start + prefix.end()
+    return any(
+        start <= item.span.start <= noun < item.span.end <= end and (
+            isinstance(item.payload, IntentTerm)
+            or (isinstance(item.payload, OutputTerm) and item.payload.state == OutputState.POSITIVE)
+        )
+        for item in mentions
+    )
+
+
 def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scope:
     clause = text.clause(x.clause)
     prior_clauses = tuple(item for item in text.clauses if item.span.end <= clause.span.start)
@@ -197,7 +219,8 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
     phrase = text.question[local_start:x.span.start].lstrip(" ,")
     if local_start == clause.span.start:
         local = (*_coordinated_fragments(clause, prior_clauses, earlier, text.question), *local)
-    coordinated = _COORDINATE.match(phrase) is not None or _DERIVED_WINDOW.match(phrase) is not None or any(
+    refers_to_window = _DERIVED_WINDOW.match(phrase) is not None
+    coordinated = refers_to_window or _coordinate_reference(text.question, local_start, x.span.start, local) or any(
         isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.EACH for item in local
     )
     targets = _operand_targets(local, earlier)
@@ -209,7 +232,7 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
     previous_windows = _windows(nearby)
     if not windows and coordinated and (len(previous_windows) == 1 or not targets):
         windows = previous_windows
-    if len(windows) == 1 and _DERIVED_WINDOW.search(phrase):
+    if len(windows) == 1 and refers_to_window:
         derived = tuple(window for window in previous_windows
                         if any(item.type == MentionType.VALUE for item in window))
         if len(derived) == 1:
@@ -296,7 +319,7 @@ def _operation_output(scope: _Scope, operation: OperationDraft, rule: IntentRule
     eligible = tuple(
         name for name in mentioned
         if (rule.outputs[name].cardinality == "single" or name in selected)
-        and (operation.kind == OperationKind.COMPARE or rule.outputs[name].kind in _ARITHMETIC_TYPES)
+        and (operation.kind == OperationKind.COMPARE or rule.outputs[name].kind == "integer")
     )
     if len(eligible) == 1:
         (name,) = eligible
@@ -462,7 +485,8 @@ def distribute(drafts: tuple[Draft, ...], operations: tuple[OperationDraft, ...]
         if any(target_keys == operands and (
             operation.clause == draft.clause or (
                 operation.span.overlaps(draft.span)
-                and _COORDINATE.match(text.clause(operation.clause).span.text(text.question)) is not None
+                and _coordinate_reference(text.question, text.clause(operation.clause).span.start,
+                                          text.mention(operation.mention).span.start, active)
             )
         ) for operation, operands in comparable):
             result.append(draft)
@@ -529,11 +553,29 @@ def _output_mentions(need: Need, mentions: tuple[Mention, ...]) -> tuple[Mention
 def _coordinated_outputs(left: Need, right: Need, mentions: tuple[Mention, ...], question: str) -> bool:
     if left.clause is None or left.clause != right.clause:
         return False
+    registered_phrases = tuple(
+        item.span for item in mentions if item.clause == left.clause
+        and isinstance(item.payload, IntentTerm) and left.intent in item.payload.intents
+    )
     for first in _output_mentions(left, mentions):
         for second in _output_mentions(right, mentions):
             before, after = sorted((first.span, second.span))
-            if before.end <= after.start and _OUTPUT_COORDINATION.fullmatch(question[before.end:after.start]):
-                return True
+            if before.end > after.start:
+                continue
+            for match in _OUTPUT_CONJUNCTION.finditer(question, before.end, after.start):
+                # O가 등록 구절의 일부인 경우 접속사 앞뒤의 수식 범위를 I 언급에서 확인합니다.
+                tail = question[before.end:match.start()]
+                head = question[match.end():after.start]
+                tail_licensed = (not tail.strip() or any(
+                    span.overlaps(before) and span.end >= before.end + len(tail.rstrip())
+                    for span in registered_phrases
+                ) or (match.group() in {"이랑", "랑", "와", "과"} and _NOMINAL_ADJUNCT.fullmatch(tail)))
+                head_licensed = (not head.strip() or _TEMPORAL_MODIFIER.fullmatch(head) or any(
+                    span.overlaps(after) and span.start <= match.end() + len(head) - len(head.lstrip())
+                    for span in registered_phrases
+                ))
+                if tail_licensed and head_licensed:
+                    return True
     return False
 
 

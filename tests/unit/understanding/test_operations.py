@@ -261,11 +261,21 @@ def test_compare_twice_and_period_does_not_leak_to_connection() -> None:
     ] * 2
 
 
-def test_dependent_comparand_uses_producer_plus_ten_minutes() -> None:
+@pytest.mark.parametrize(("reference", "separate_clause"), (
+    ("잇달아 생긴 구간", True),
+    ("앞에서 구한 구간", True),
+    ("그렇게 정한 10분", True),
+    ("방금 만든 시간대", False),
+    ("앞 단계에서 구한 기간", False),
+    ("앞의 기간", False),
+))
+def test_dependent_comparand_uses_producer_plus_ten_minutes(reference: str, separate_clause: bool) -> None:
     # TC-0784
     first = "14시부터 15시까지 ROLL-COMET에서 확인한 마지막 통신 시각으로 그 뒤 10분 동안 통신 건수를 세고"
-    second = "잇달아 생긴 구간과 같은 날 13시부터 13시 10분까지를 기준으로 몇 건 차이였는지 알려 주실래요?"
-    case = Case(f"{first}, {second}", first, second)
+    particle = "와" if reference.endswith("시간대") else "과"
+    second = f"{reference}{particle} 같은 날 13시부터 13시 10분까지를 기준으로 몇 건 차이였는지 알려 주실래요?"
+    clauses = (first, second) if separate_clause else ()
+    case = Case(f"{first}, {second}", *clauses)
     p = case.period("14시부터 15시까지")
     t = case.target("ROLL-COMET")
     v = case.value("마지막 통신 시각", Selector.LATEST)
@@ -511,6 +521,22 @@ def test_merge_coordinated_outputs(phrase: str, term1: str, term2: str, intent: 
     assert tuple(output.name for item in result for output in item.outputs) == (first, second)
 
 
+def test_merge_uses_registered_phrase_spans_around_the_conjunction() -> None:
+    case = Case("LINE-A 측정 한계 및 공개 예정인 비율을 알려 주세요")
+    first_phrase, second_phrase = "측정 한계", "공개 예정인 비율"
+    intent = "measurement"
+    left = case.mention(first_phrase, MentionType.INTENT, IntentTerm((intent,)))
+    right = case.mention(second_phrase, MentionType.INTENT, IntentTerm((intent,)))
+    low = case.mention("측정", MentionType.OUTPUT, OutputTerm(((intent, "limit"),), OutputState.POSITIVE))
+    rate = case.mention("비율", MentionType.OUTPUT, OutputTerm(((intent, "rate"),), OutputState.POSITIVE))
+    first_span = area(case.question, first_phrase)
+    second_span = area(case.question, second_phrase)
+    first = replace(need("S1", first_span.start, intent, "limit", "LINE-A"), span=first_span, anchors=(left, low))
+    second = replace(need("S2", second_span.start, intent, "rate", "LINE-A"), span=second_span, anchors=(right, rate))
+    (result,) = merge_needs((first, second), case.text)
+    assert tuple(item.name for item in result.outputs) == ("limit", "rate")
+
+
 @pytest.mark.parametrize("reference", ("첫 번째", "두 번째", "앞의 것", "그 시각", "두 번째를 이어서"))
 def test_merge_preserves_prior_occurrences_named_by_later_need(reference: str) -> None:
     # TC-0836의 반복 집계와 NP17B의 후속 참조를 같은 슬롯값으로 대조합니다.
@@ -622,6 +648,31 @@ _SEALED = (_REPOSITORY.parent / "_ai-broker-handoff/20261211/acceptance/tc-stage
 _ZONE = ZoneInfo("Asia/Seoul")
 _REFERENCE = datetime(2026, 12, 14, 3, tzinfo=timezone.utc)
 _CORPUS_CONTEXT = ApprovedContext((), _ZONE.key, _REFERENCE)
+
+
+def test_header_sum_resolves_a_registered_output_reference() -> None:
+    header = workflow("header")
+    first = "설비 DEVICE-A와 DEVICE-B의 어제 통신 로그에서 수신(RECV) 개수를 각각 보여 주고"
+    second = "두 개수의 합계도 알려 주실 수 있나요?"
+    text = analyze_text(f"{first}, {second}", header, _ZONE, _REFERENCE)
+    (operation,) = build_operations(text, header)
+    assert operation.intent in header.intents
+    assert operation.kind == OperationKind.SUM
+    assert operation.kind.value in header.intents[operation.intent].operations
+    resolved = resolve_operation(operation, (), text, _CORPUS_CONTEXT, header)
+    assert tuple(item.target.value for item in resolved.operands) == ("DEVICE-A", "DEVICE-B")
+    assert all(item.output.value == "count" and item.output.value in header.intents[operation.intent].outputs
+               for item in resolved.operands)
+    draft = _corpus_draft(text, "S1", operation.intent, first)
+    result = distribute((draft,), (operation,), text, {})
+    assert not result.points
+    assert result.slot == (draft,)
+
+
+def test_header_does_not_supply_unregistered_comparison() -> None:
+    header = workflow("header")
+    text = analyze_text("DEVICE-A와 DEVICE-B의 연결 상태를 비교해 주세요", header, _ZONE, _REFERENCE)
+    assert build_operations(text, header) == ()
 
 
 def _read_question(identifier: str) -> tuple[str, str]:
