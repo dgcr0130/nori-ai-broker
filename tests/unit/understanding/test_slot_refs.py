@@ -344,7 +344,7 @@ def test_resume_ordinal_is_chronological_and_stable_within_turn() -> None:
         first = _ref("n1", RefTag.RESUME, intent="connection", missing=("target",), order=order)
         second = _ref("n2", RefTag.RESUME, intent="registration", missing=("target",))
         refs = (first, second) if order == 1 else (second, first)
-        result = resolve_resume(draft, text, _context(*refs), {})
+        result = resolve_resume(draft, text, _context(*refs), {}, registration=workflow("tc"))
         assert (result.slot.value, result.slot.ref, result.slot.status) == ("n2", "n2", SlotStatus.FIXED)
     ambiguous_intent = replace(first, intent="registration")
     start, continuation = question.split(". ")
@@ -352,7 +352,7 @@ def test_resume_ordinal_is_chronological_and_stable_within_turn() -> None:
                Clause("c2", _span(question, continuation), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=(*text.mentions[:2], replace(text.mentions[2], clause="c2")))
     draft = replace(draft, clause="c2", span=clauses[1].span)
-    result = resolve_resume(draft, text, _context(ambiguous_intent, second), {})
+    result = resolve_resume(draft, text, _context(ambiguous_intent, second), {}, registration=workflow("tc"))
     assert (result.slot.value, result.slot.ref, result.slot.status) == ("n2", "n2", SlotStatus.FIXED)
 
 
@@ -363,10 +363,10 @@ def test_resume_missing_target_and_short_reply() -> None:
     question = "빠진 설비는 BAKE-HELIUM이에요. 그 설비로 마저 확인해 주시겠어요?"
     text = _text(question, _target("BAKE-HELIUM", TargetKind.EXPLICIT, "BAKE-HELIUM"),
                  ("마저 확인", MentionType.REFERENCE, ReferenceTerm(ReferenceKind.RESUME, None, None)))
-    result = resolve_resume(_draft(text, "CLARIFY"), text, _context(first, second), {})
+    result = resolve_resume(_draft(text, "CLARIFY"), text, _context(first, second), {}, registration=workflow("tc"))
     assert (result.slot.status, result.points) == (SlotStatus.UNRESOLVED, ())
     text = _text("EQP-1이요", _target("EQP-1", TargetKind.EXPLICIT, "EQP-1"))
-    result = resolve_resume(_draft(text, "connection"), text, _context(first), {})
+    result = resolve_resume(_draft(text, "connection"), text, _context(first), {}, registration=workflow("tc"))
     assert (result.slot.value, result.slot.decided_by) == ("n1", DecidedBy.SERVER_UNIQUE)
 
 
@@ -378,17 +378,17 @@ def test_resume_topic_choice_round_trip() -> None:
     context = _context(_ref("n1", RefTag.RESUME, intent="connection", missing=("target",)),
                        _ref("n2", RefTag.RESUME, intent="registration", missing=("target",)),
                        _ref("n3", RefTag.RESUME, intent="communications", missing=("period",)))
-    result = resolve_resume(draft, text, context, {})
+    result = resolve_resume(draft, text, context, {}, registration=workflow("tc"))
     point, = result.points
     assert (point.key, point.type) == ("S1/resume", DecisionType.REFERENCE)
     assert tuple(option.value for option in point.options) == ("n1", "n2", NONE_OPTION)
-    result = resolve_resume(draft, text, context, {point.key: ("n2",)})
+    result = resolve_resume(draft, text, context, {point.key: ("n2",)}, registration=workflow("tc"))
     assert (result.slot.value, result.slot.status, result.slot.decided_by) == (
         "n2", SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
     assert not result.points
-    result = resolve_resume(draft, text, context, {point.key: (NONE_OPTION,)})
+    result = resolve_resume(draft, text, context, {point.key: (NONE_OPTION,)}, registration=workflow("tc"))
     assert (result.slot.status, result.slot.decided_by) == (SlotStatus.UNRESOLVED, DecidedBy.MODEL_CHOICE)
-    result = resolve_resume(draft, text, _context(*context.refs[:2]), {})
+    result = resolve_resume(draft, text, _context(*context.refs[:2]), {}, registration=workflow("tc"))
     assert (result.slot.status, result.points) == (SlotStatus.UNRESOLVED, ())
 
 
@@ -402,7 +402,7 @@ def test_cancelled_resume_does_not_attach_to_new_request() -> None:
                                                   NonRequestReason.CANCELLED, "c1", ("m1", "m2")),))
     context = _context(_ref("n1", RefTag.RESUME, intent="operational"))
     assert cancelled_resumes(text, context) == ("n1",)
-    result = resolve_resume(_draft(text, "permissions"), text, context, {})
+    result = resolve_resume(_draft(text, "permissions"), text, context, {}, registration=workflow("tc"))
     assert (result.slot.source, result.slot.status) == (Source.NONE, SlotStatus.ABSENT)
     text = _text("두 번째는 건너뛰고 권한만 알려줘", ("두 번째는 건너뛰고", MentionType.REFERENCE,
                                                    ReferenceTerm(ReferenceKind.SKIP_RESUME, 2, None)))
@@ -417,11 +417,11 @@ def test_pure_format_change_selects_previous_answer() -> None:
                             ReferenceTerm(ReferenceKind.ANSWER, 1, None)),
                  ("글머리표 목록", MentionType.FORMAT, FormatTerm(FormatKind.LIST)))
     context = _context(_ref("a2", RefTag.ANSWER), _ref("a1", RefTag.ANSWER, order=2))
-    result = resolve_presentation(text, context, (), {})
+    result = resolve_presentation(text, context, (), {}, registration=workflow("tc"))
     assert result.slot.pure and result.slot.kind == FormatKind.LIST
     assert (result.slot.answer.value, result.slot.answer.source, result.slot.answer.status) == (
         "a1", Source.HISTORY, SlotStatus.FIXED)
-    result = resolve_presentation(_text("권한을 알려줘"), context, (), {})
+    result = resolve_presentation(_text("권한을 알려줘"), context, (), {}, registration=workflow("tc"))
     assert result.slot.kind is None and not result.slot.pure
     assert result.slot.answer.status == SlotStatus.ABSENT
 
@@ -439,20 +439,22 @@ def test_answer_topic_round_trip() -> None:
     how = _ref("a1", RefTag.ANSWER, answer_intents=("howTo",))
     unrelated = _ref("a2", RefTag.ANSWER, answer_intents=("registration",))
     explain = _ref("a3", RefTag.ANSWER, answer_intents=("explain",))
-    result = resolve_presentation(text, _context(how, unrelated), (), {})
+    result = resolve_presentation(text, _context(how, unrelated), (), {}, registration=workflow("tc"))
     assert result.slot.pure and result.slot.answer.value == "a1"
-    assert not resolve_presentation(text, _context(how), (_draft(text, "permissions"),), {}).slot.pure
-    assert resolve_presentation(text, _context(unrelated), (), {}).slot.answer.status == SlotStatus.UNRESOLVED
+    assert not resolve_presentation(text, _context(how), (_draft(text, "permissions"),), {},
+                                    registration=workflow("tc")).slot.pure
+    assert resolve_presentation(text, _context(unrelated), (), {},
+                                registration=workflow("tc")).slot.answer.status == SlotStatus.UNRESOLVED
     context = _context(how, unrelated, explain)
-    result = resolve_presentation(text, context, (), {})
+    result = resolve_presentation(text, context, (), {}, registration=workflow("tc"))
     point, = result.points
     assert (point.key, point.type, point.multiple) == ("presentation/answer", DecisionType.REFERENCE, False)
     assert tuple(option.value for option in point.options) == ("a1", "a3", NONE_OPTION)
-    result = resolve_presentation(text, context, (), {point.key: ("a3",)})
+    result = resolve_presentation(text, context, (), {point.key: ("a3",)}, registration=workflow("tc"))
     assert (result.slot.answer.value, result.slot.answer.status, result.slot.answer.decided_by) == (
         "a3", SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
     assert not result.points
-    result = resolve_presentation(text, context, (), {point.key: (NONE_OPTION,)})
+    result = resolve_presentation(text, context, (), {point.key: (NONE_OPTION,)}, registration=workflow("tc"))
     assert result.slot.answer.status == SlotStatus.UNRESOLVED
 
 
@@ -720,7 +722,7 @@ def test_original_resume(case_id: str, clause: str, anchors: tuple[str, ...], st
         refs = (_ref("n1", RefTag.RESUME, intent="connection", missing=("target",), order=2),
                 replace(_ref("n2", RefTag.RESUME, intent="registration", missing=("target",)), outputs=("port",)))
     context = ApprovedContext(refs, _SEOUL.key, _REFERENCE)
-    result = resolve_resume(draft, text, context, {})
+    result = resolve_resume(draft, text, context, {}, registration=registration)
     assert (result.slot.status, result.slot.ref, result.slot.value) == (status, retained, retained)
     assert not result.points
     assert cancelled_resumes(text, context) == cancelled

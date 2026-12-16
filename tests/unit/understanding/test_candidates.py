@@ -566,7 +566,7 @@ def test_resume_candidates(
     assert set(clues) <= {item.span.text(result.text.question) for item in anchors}
     assert any(item.type == MentionType.REFERENCE for item in anchors)
     assert all(item.type in {MentionType.REFERENCE, MentionType.TARGET, MentionType.PERIOD} for item in anchors)
-    resume = resolve_resume(draft, result.text, context, {})
+    resume = resolve_resume(draft, result.text, context, {}, registration=TC)
     assert resume.slot.ref == (context.refs[reference_index].id if reference_index is not None else None)
     assert not resume.points
     assert not any(point.type == DecisionType.REFERENCE for point in result.points)
@@ -597,7 +597,7 @@ def test_presentation_reference_approval(questions: dict[str, str]) -> None:
     point, = result.points
     assert point.type == DecisionType.REFERENCE
     assert {item.value for item in point.options} == {"a1", "a2", "NONE"}
-    assert resolve_presentation(result.text, context, (), {}).slot.kind == FormatKind.BRIEF
+    assert resolve_presentation(result.text, context, (), {}, registration=TC).slot.kind == FormatKind.BRIEF
     local = analyze(question, TC, context, ADMITTED - {DecisionType.REFERENCE})
     assert not local.points
     assert local.local_clarify == (point.key,)

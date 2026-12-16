@@ -145,7 +145,8 @@ def _redundant_resume_pointer(item: Mention, background: tuple[Mention, ...], su
     return False
 
 
-def _resume_drafts(text: TextAnalysis, context: ApprovedContext) -> tuple[TextAnalysis, tuple[Draft, ...]]:
+def _resume_drafts(text: TextAnalysis, context: ApprovedContext,
+                   registration: WorkflowRegistration) -> tuple[TextAnalysis, tuple[Draft, ...]]:
     cancelled = set(cancelled_resumes(text, context))
     refs = {ref.id: ref for ref in context.refs
             if ref.kind == RefKind.HISTORY and ref.tag == RefTag.RESUME and ref.id not in cancelled}
@@ -190,7 +191,7 @@ def _resume_drafts(text: TextAnalysis, context: ApprovedContext) -> tuple[TextAn
     for clause_id, evidence in evidence_by_clause.items():
         anchors = tuple(ids[anchor] for anchor in evidence)
         draft = Draft("", "CLARIFY", anchors, clause_id, text.clause(clause_id).span, Origin.TERM)
-        slot = resolve_resume(draft, text, context, {}).slot
+        slot = resolve_resume(draft, text, context, {}, registration=registration).slot
         ref = refs.get(slot.ref) if slot.ref is not None else None
         if ref is not None and ref.intent is not None:
             draft = replace(draft, intent=ref.intent)
@@ -502,7 +503,7 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
     text = analyze_text(question, registration, ZoneInfo(context.zone), context.reference_time)
     if question and not text.clauses:
         text = replace(text, clauses=(Clause("c1", Span(0, len(question)), ClauseMood.BACKGROUND),))
-    text, resumes = _resume_drafts(text, context)
+    text, resumes = _resume_drafts(text, context, registration)
     blocked = _blocked(text)
     active = tuple(item for item in text.mentions if item.id not in blocked)
     terms = _term_drafts(text, active, registration)
@@ -528,14 +529,14 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
         target = resolve_target(draft, drafts, text, context, registration, {})
         outputs = resolve_outputs(draft, drafts, text, registration, {})
         period = resolve_period(draft, drafts, text, context, registration, {})
-        resume = resolve_resume(draft, text, context, {})
+        resume = resolve_resume(draft, text, context, {}, registration=registration)
         points.extend((*target.points, *outputs.points, *period.points, *resume.points))
         facts = _registration_facts(draft, text, registration, target.slot, period.slot.start)
         judgement = _judgement(draft, text, registration)
         candidates.append(Candidate(draft, judgement, facts))
         if judgement.type not in admitted:
             local.append(judgement.key)
-    points.extend(resolve_presentation(text, context, drafts, {}).points)
+    points.extend(resolve_presentation(text, context, drafts, {}, registration=registration).points)
     local.extend(item.judgement.key for item in uncovered if item.judgement.type not in admitted)
     positions = {draft.id: _candidate_position(draft, text).start for draft in (*initial, *drafts)}
     positions.update((item.id, item.span.start) for item in text.mentions)

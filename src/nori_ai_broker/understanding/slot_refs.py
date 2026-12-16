@@ -324,8 +324,7 @@ def _reference_mentions(text: TextAnalysis, kind: ReferenceKind) -> tuple[tuple[
                  and not _marked(item, text).intersection(blocked))
 
 
-def _topic_intents(text: TextAnalysis, topic: Span, registration: WorkflowRegistration | None
-                   ) -> tuple[str, ...]:
+def _topic_intents(text: TextAnalysis, topic: Span, registration: WorkflowRegistration) -> tuple[str, ...]:
     # 선택 구절의 언급은 새 요구를 만들지 않지만 이전 요구를 고르는 근거가 됩니다.
     blocked = _BLOCKED - {NonRequestReason.SELECTOR}
     intents: dict[str, None] = {}
@@ -341,8 +340,6 @@ def _topic_intents(text: TextAnalysis, topic: Span, registration: WorkflowRegist
         elif isinstance(payload, DocTerm):
             action = "EXPLAIN" if payload.marker == DocMarker.EXPLAIN else "HOW_TO"
             actions[action] = None
-    if registration is None:
-        return tuple(intents)
     registered = {intent: None for intent in intents if intent in registration.intents}
     for action in actions:
         documents = tuple(name for name, rule in registration.intents.items()
@@ -382,7 +379,7 @@ def _short_reply(draft: Draft, text: TextAnalysis, refs: tuple[ContextRef, ...],
 
 
 def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
-                   answers: Answers, *, registration: WorkflowRegistration | None = None) -> Resolution[SlotValue[str]]:
+                   answers: Answers, *, registration: WorkflowRegistration) -> Resolution[SlotValue[str]]:
     """6.9. 순번·의도·누락 칸에서 이어받을 미해결 요구를 고릅니다."""
     refs = _refs(context, RefTag.RESUME)
     detected = _reference_mentions(text, ReferenceKind.RESUME)
@@ -431,7 +428,7 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
 
 
 def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: tuple[Draft, ...],
-                         answers: Answers, *, registration: WorkflowRegistration | None = None) -> Resolution[Presentation]:
+                         answers: Answers, *, registration: WorkflowRegistration) -> Resolution[Presentation]:
     """6.9. 형식 표지와 답변 참조로 형식 변경과 이전 답변을 정합니다."""
     kind = next((item.payload.kind for item in text.of_type(MentionType.FORMAT)
                  if isinstance(item.payload, FormatTerm) and _active(item, text)), None)

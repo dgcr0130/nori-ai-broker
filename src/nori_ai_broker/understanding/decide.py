@@ -225,7 +225,7 @@ def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, ans
     conditions = ()
     rule = registration.intents.get(draft.intent)
     selectors = resolve_selectors(draft, text, registration)
-    resume = resolve_resume(draft, text, context, answers).slot
+    resume = resolve_resume(draft, text, context, answers, registration=registration).slot
     if rule is not None:
         if operation is None:
             if rule.target_type is not None or rule.action in {"READ", "INVESTIGATE"}:
@@ -367,7 +367,8 @@ def decide(analysis: Analysis, verdict: Verdict | None, registration: WorkflowRe
     producers = tuple(item.draft for item in selected if not item.clarify)
     needs = tuple(_make_need(item, producers if not item.clarify else (*producers, item.draft), analysis, answers,
                              selected_operations.get(item.draft.id), registration) for item in selected)
-    presentation = resolve_presentation(text, context, tuple(item.draft for item in selected), answers).slot
+    presentation = resolve_presentation(text, context, tuple(item.draft for item in selected), answers,
+                                        registration=registration).slot
     if presentation.kind is not None and presentation.answer.status != SlotStatus.ABSENT:
         formatting = {mention.clause for mention in text.mentions if (
             isinstance(mention.payload, FormatTerm) and mention.payload.kind == presentation.kind
