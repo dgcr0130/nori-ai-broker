@@ -216,9 +216,7 @@ _CASES = (
 )
 
 _UPSTREAM = {
-    "TC-0750": "P2/P7: DLQ가 앞 절의 MILL-SORREL을 쓰지 못해 대상이 UNRESOLVED입니다",
     "TC-0775": "P1/P7: 조건절의 연결 선행 후보 대신 상관없이 절의 연결 후보가 나옵니다",
-    "TC-0776": "P2/P7: 조건 소비 절의 communications가 CURE-RESIN 대신 대상 UNRESOLVED입니다",
     "TC-0787": "P2/P7: DLQ가 앞 절의 SINTER-SPARK를 쓰지 못해 대상이 UNRESOLVED입니다",
     "TC-0838": "P2/P7: DLQ의 대상 ETCH-RILL이 UNRESOLVED입니다",
     "TC-0879": "P7: 소비 connection 후보와 미대응 절이 모두 빠졌습니다",

@@ -136,11 +136,11 @@ def test_uncovered_request(questions: dict[str, str], case: str, excerpt: str) -
     ("TC-1187", "CLARIFY"), ("TC-1188", "CLARIFY"), ("TC-1189", "CLARIFY"),
     ("TC-1190", "CLARIFY"), ("TC-1194", "CLARIFY"), ("TC-1195", "CLARIFY"),
 ])
-def test_no_candidate_still_offers_semantic_choices(questions: dict[str, str], case: str, intent: str) -> None:
+def test_semantic_choice_is_available(questions: dict[str, str], case: str, intent: str) -> None:
     question = questions[case]
     result = analyze(question, TC, CONTEXT, ADMITTED)
-    assert not result.candidates
-    assert result.uncovered
+    judgements = (*[item.judgement for item in result.candidates], *[item.judgement for item in result.uncovered])
+    assert any(intent in {option.value for option in point.options} for point in judgements)
     for item in result.uncovered:
         assert item.span == result.text.clause(item.clause).span
         assert item.judgement.type == DecisionType.UNCOVERED
@@ -270,16 +270,79 @@ def test_nonrequest_is_not_a_write_candidate(questions: dict[str, str], case: st
         assert not result.candidates and not result.uncovered
 
 
-# TC-0037, NP30B
-@pytest.mark.parametrize("case", ["TC-0037", "NP30B"])
-def test_output_points(questions: dict[str, str], case: str) -> None:
-    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+# NP30B
+def test_output_points(questions: dict[str, str]) -> None:
+    result = analyze(questions["NP30B"], TC, CONTEXT, ADMITTED)
     point, = (point for point in result.points if point.type == DecisionType.OUTPUTS)
     assert point.multiple
     assert {"activeWorks", "NONE"} <= {option.value for option in point.options}
-    local = analyze(questions[case], TC, CONTEXT, ADMITTED - {DecisionType.OUTPUTS})
+    local = analyze(questions["NP30B"], TC, CONTEXT, ADMITTED - {DecisionType.OUTPUTS})
     assert point not in local.points
     assert local.local_clarify == (point.key,)
+
+
+# TC-0037
+def test_request_with_plural_reference_inherits_preceding_terms(questions: dict[str, str]) -> None:
+    question = questions["TC-0037"]
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.intent == "operational"
+    assert candidate.draft.span.text(question) == "현재 두 항목이 각각 어떻게 나오나요"
+    assert not result.uncovered
+    anchors = tuple(result.text.mention(anchor) for anchor in candidate.draft.anchors)
+    assert {"운영 상태", "진행 작업", "EQP-O213", "두 항목", "각각"} <= {
+        item.span.text(question) for item in anchors
+    }
+    assert resolve_target(candidate.draft, (candidate.draft,), result.text, CONTEXT, TC, {}).slot.value == "EQP-O213"
+
+
+@pytest.mark.parametrize("system, question, intents, pointer", [
+    ("tc", "EQP-A1의 등록 포트가 비어 있더라도 그 값을 알려 주세요.", ("registration",), "그 값"),
+    ("header", "어제 EQP-A1의 통신 건수가 비어 있을 수 있는데, 그 결과를 알려 주세요.",
+     ("communications",), "그 결과"),
+    ("header", "어제 EQP-A1의 통신 건수가 비어 있더라도 DLQ도 비어 있을 수 있는데, 둘 다 어떻게 나오나요?",
+     ("communications", "dlq"), "둘 다"),
+])
+def test_discourse_reference_uses_registered_antecedents(
+    system: str, question: str, intents: tuple[str, ...], pointer: str,
+) -> None:
+    registration = workflow(system)
+    context = replace(CONTEXT, zone=registration.timezone)
+    result = analyze(question, registration, context, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    assert tuple(draft.intent for draft in drafts) == intents
+    assert not result.uncovered
+    for draft in drafts:
+        anchors = tuple(result.text.mention(anchor) for anchor in draft.anchors)
+        assert any(item.clause == draft.clause and item.span.text(question) == pointer for item in anchors)
+        assert any(item.clause != draft.clause and item.type == MentionType.INTENT for item in anchors)
+        outputs = resolve_outputs(draft, drafts, result.text, registration, {}).slot
+        assert {slot.name for slot in outputs} <= set(registration.intents[draft.intent].outputs)
+    assert all({option.value for option in item.judgement.options} <= {
+        *registration.intents, "KEEP", "NOT_REQUEST", "OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY", "NONE",
+    } for item in result.candidates)
+
+
+def test_discourse_intents_keep_their_own_antecedent_targets() -> None:
+    header = workflow("header")
+    context = replace(CONTEXT, zone=header.timezone)
+    question = "어제 EQP-A1의 통신 건수가 비어 있더라도 EQP-B2의 DLQ도 비어 있을 수 있는데, 둘 다 어떻게 나오나요?"
+    result = analyze(question, header, context, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    assert {draft.intent: resolve_target(draft, drafts, result.text, context, header, {}).slot.value
+            for draft in drafts} == {"communications": "EQP-A1", "dlq": "EQP-B2"}
+
+
+@pytest.mark.parametrize("question", [
+    "EQP-A1의 등록 포트가 비어 있을 수도 있습니다. 그 값을 알려 주세요.",
+    "EQP-A1의 등록 포트가 비어 있으면 그 값을 알려 주세요.",
+    "EQP-A1의 등록 포트가 비어 있더라도 바로 알려 주세요.",
+])
+def test_discourse_reference_requires_same_sentence_and_antecedent(question: str) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    last = result.text.clauses[-1]
+    assert all(item.draft.clause != last.id for item in result.candidates)
+    assert any(item.clause == last.id for item in result.uncovered)
 
 
 # TC-0065, NP27A, NP27B

@@ -18,7 +18,7 @@ from .slot_refs import (
 from .types import (
     KEEP, NONE_OPTION, NOT_REQUEST, SPECIAL_INTENTS, Analysis, ApprovedContext, Candidate, Clause, ClauseMood,
     DecisionPoint, DecisionType, DistributiveKind, DistributiveTerm, Draft, FormatTerm, IntentTerm,
-    Mention, MentionType, NonRequestReason, Option, Origin, OutputState, OutputTerm, ParseStatus, PeriodEdge,
+    Mention, MentionType, NonRequestReason, OffsetStatus, Option, Origin, OutputState, OutputTerm, ParseStatus, PeriodEdge,
     PeriodKind, PeriodTerm, RefKind, RefTag, ReferenceKind, ReferenceTerm, SlotStatus, SlotValue, Span,
     TargetKind, TargetTerm, TextAnalysis, UncoveredClause, ValueEdge, ValueTerm,
     WriteMood, WriteTerm,
@@ -28,6 +28,11 @@ from .types import (
 _DOCUMENT_ACTIONS = frozenset({"EXPLAIN", "HOW_TO"})
 _SPECIAL_ALTERNATIVES = ("OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY")
 _SELF_CHECK = re.compile(r"확인\s*(?:할\s*수\s*있나요|해\s*주(?:세요|실래요|시겠어요))")
+_DISCOURSE_POINTER = re.compile(
+    r"(?<!\w)(?:두\s*항목|둘\s*다|각각|모두|그것|그\s*(?:값|결과))"
+    r"(?:(?=$|\W)|(?=(?:이|가|은|는|을|를|도|만|의|과|와|에|에서|로|으로|부터|까지)(?!\w)))"
+)
+_SENTENCE_END = re.compile(r"[.!?。！？；;\r\n]")
 _RESUME_EVIDENCE = frozenset({MentionType.REFERENCE, MentionType.TARGET, MentionType.PERIOD})
 _DEFINITE_NONREQUEST = frozenset({
     NonRequestReason.EXCLUDED, NonRequestReason.QUOTED, NonRequestReason.NEGATED, NonRequestReason.CANCELLED,
@@ -103,10 +108,10 @@ def _term_drafts(text: TextAnalysis, active: tuple[Mention, ...],
     return tuple(drafts)
 
 
-def _renumber_mentions(text: TextAnalysis, references: tuple[Mention, ...]) -> tuple[TextAnalysis, dict[str, str]]:
-    if not references:
+def _renumber_mentions(text: TextAnalysis, additions: tuple[Mention, ...]) -> tuple[TextAnalysis, dict[str, str]]:
+    if not additions:
         return text, {item.id: item.id for item in text.mentions}
-    ordered = sorted((*text.mentions, *references), key=lambda item: item.span.start)
+    ordered = sorted((*text.mentions, *additions), key=lambda item: item.span.start)
     ids = {item.id: f"m{index}" for index, item in enumerate(ordered, 1)}
     mentions: list[Mention] = []
     for item in ordered:
@@ -119,6 +124,80 @@ def _renumber_mentions(text: TextAnalysis, references: tuple[Mention, ...]) -> t
     records = tuple(replace(record, mentions=tuple(ids[anchor] for anchor in record.mentions))
                     for record in text.non_requests)
     return replace(text, mentions=tuple(mentions), non_requests=records), ids
+
+
+def _discourse_antecedents(text: TextAnalysis, index: int) -> frozenset[str]:
+    boundary = text.clauses[index].span.start
+    concessions = {record.clause for record in text.non_requests if record.reason == NonRequestReason.CONCESSIVE}
+    antecedents: set[str] = set()
+    for clause in reversed(text.clauses[:index]):
+        if _SENTENCE_END.search(text.question, clause.span.end, boundary):
+            break
+        if clause.mood != ClauseMood.BACKGROUND and not (
+            clause.mood == ClauseMood.CONDITION and clause.id in concessions
+        ):
+            break
+        antecedents.add(clause.id)
+        boundary = clause.span.start
+    return frozenset(antecedents)
+
+
+def _discourse_drafts(text: TextAnalysis, resumes: tuple[Draft, ...], registration: WorkflowRegistration
+                      ) -> tuple[TextAnalysis, tuple[Draft, ...]]:
+    blocked = _blocked(text)
+    definite = tuple(record.span for record in text.non_requests if record.reason in _DEFINITE_NONREQUEST)
+    resumed = {draft.clause for draft in resumes}
+    additions: list[Mention] = []
+    inherited: list[Draft] = []
+    for index, clause in enumerate(text.clauses):
+        if clause.mood != ClauseMood.REQUEST or clause.id in resumed or any(
+            item.id not in blocked for item in text.of_type(MentionType.INTENT, clause.id)
+        ):
+            continue
+        matched = (Span(*match.span()) for match in _DISCOURSE_POINTER.finditer(
+            text.question, clause.span.start, clause.span.end,
+        ))
+        pointers = tuple(span for span in matched if not any(record.overlaps(span) for record in definite))
+        if not pointers:
+            continue
+        clauses = _discourse_antecedents(text, index)
+        antecedents = tuple(item for item in text.mentions if item.clause in clauses
+                            and item.type in {MentionType.INTENT, MentionType.OUTPUT, MentionType.TARGET}
+                            and not any(record.covers(item.span) for record in definite))
+        intents = tuple(dict.fromkeys(intent for item in antecedents if isinstance(item.payload, IntentTerm)
+                                     for intent in item.payload.intents if intent in registration.intents))
+        if not intents:
+            continue
+        cues: list[str] = []
+        for span in pointers:
+            existing = next((item for item in text.of_type(MentionType.DISTRIBUTIVE, clause.id)
+                             if item.span == span), None)
+            if existing is not None:
+                cues.append(existing.id)
+                continue
+            identifier = f"{clause.id}/{len(cues)}"
+            # 지시어는 앞말의 값을 가리키지만 기간 경계나 새 생산값은 만들지 않습니다.
+            term = ValueTerm((), None, OffsetStatus.NONE, None, ValueEdge.NONE, True, None)
+            additions.append(Mention(identifier, MentionType.VALUE, span, clause.id, term))
+            cues.append(identifier)
+        for intent in intents:
+            terms = tuple(item for item in antecedents if isinstance(item.payload, IntentTerm)
+                          and intent in item.payload.intents)
+            term_clauses = {item.clause for item in terms}
+            targets = tuple(item for item in antecedents if item.type == MentionType.TARGET)
+            scoped_targets = tuple(item for item in targets if item.clause in term_clauses)
+            # 각 절이 대상을 명시하면 다른 절의 대상이 같은 후보에 섞이지 않게 합니다.
+            selected_targets = scoped_targets or tuple(item for item in targets if item.span.end <= terms[0].span.start)
+            anchors = tuple(item.id for item in antecedents if (
+                item in selected_targets or item in terms or isinstance(item.payload, OutputTerm) and (
+                    any(name == intent for name, _ in item.payload.outputs)
+                    or item.clause in term_clauses and item.payload.state == OutputState.UNMATCHED_COORDINATE
+                )
+            ))
+            inherited.append(Draft("", intent, (*anchors, *cues), clause.id, clause.span, Origin.TERM))
+    text, ids = _renumber_mentions(text, tuple(additions))
+    return text, tuple(replace(draft, anchors=tuple(ids[anchor] for anchor in draft.anchors))
+                       for draft in (*resumes, *inherited))
 
 
 def _resume_background(text: TextAnalysis, previous: Clause | None) -> tuple[Mention, ...]:
@@ -504,6 +583,7 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
     if question and not text.clauses:
         text = replace(text, clauses=(Clause("c1", Span(0, len(question)), ClauseMood.BACKGROUND),))
     text, resumes = _resume_drafts(text, context, registration)
+    text, contextual = _discourse_drafts(text, resumes, registration)
     blocked = _blocked(text)
     active = tuple(item for item in text.mentions if item.id not in blocked)
     terms = _term_drafts(text, active, registration)
@@ -513,7 +593,7 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
     initial = _assign_ids((
         *(_anchor_after_operation(draft, operations, active, text)
           for draft in terms if _keep_term(draft, operations, text)),
-        *resumes, *producers, *(_operation_draft(operation, active) for operation in operations),
+        *contextual, *producers, *(_operation_draft(operation, active) for operation in operations),
     ), text)
     distribution = distribute(initial, operations, text, {})
     # 의미와 근거가 완전히 같은 초안은 칸 해석에서도 동일하게 취급합니다.
