@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -94,6 +95,8 @@ _TARGET_MODIFIER = re.compile(rf"{_ADNOMINAL}|[가-힣]+(?:의|고|는데|지만
                               r"해당|현재|같은|어느|어떤|이전|최근|직전|모든|당시|오늘|어제|그제|"
                               r"일부|여러|상대|전에|하루")
 _TARGET_NOUN = r"(?:설비|장비|대상)"
+_COMPARISON_PROPERTY = re.compile(r"(?:비)?정상")
+_COMPARISON_CONTEXT = re.compile(r"[^.!?。;\n]*(?:대조|비교)")
 _NUMBER = r"[1-9]\d*|첫(?:째)?|한|두|둘째|둘|세|셋째|셋|네|넷째|넷"
 _NUMBERS = {"첫": 1, "첫째": 1, "한": 1, "두": 2, "둘째": 2, "둘": 2,
             "세": 3, "셋째": 3, "셋": 3, "네": 4, "넷째": 4, "넷": 4}
@@ -116,12 +119,17 @@ _TEMPORAL_OUTPUT_CUE = re.compile(
     r"(?:같은|동일한|일치하는)\s*(?:시각|시점)(?=의|\s|$)"
 )
 _ANAPHOR_VALUE = re.compile(r"(?:그\s*)?두\s*시각\s*사이|그때|(?:그|이|해당)\s*(?:시각|시점|뒤|이후)")
+_BETWEEN_NAMED_OUTPUT = re.compile(
+    r"(?:그\s*)?두\s*시각\s*사이(?:의)?\s+(?P<term>(?P<domain>[가-힣]+?)(?:의)?\s+(?:이름|명칭))"
+    r"(?=[이가은는을를도와과]|[\s,.?!]|$)"
+)
 _OFFSET_DEMONSTRATIVE = re.compile(r"(?<!\w)(?:그|이|해당)[ \t]+(?=\d)")
 _VALUE_OFFSET = re.compile(r"(?:\s*(?:에서|의|으로|로|부터|기준으로))?\s*(?:정확히\s*)?"
                            r"(?P<minutes>\d+)\s*분\s*(?:(?P<seconds>\d+)\s*초\s*)?(?P<direction>동안|전|후|뒤|간|구간)")
 _VALUE_OFFSET_FRONT = re.compile(r"(?P<minutes>\d+)\s*분\s*(?:(?P<seconds>\d+)\s*초\s*)?(?P<direction>동안|전|후|뒤|간)\s*(?:의\s*)?$")
 _VALUE_EDGE = re.compile(r"\s*(?:에서)?\s*(부터|까지)")
 _VALUE_ROLE = re.compile(r"\s*(?:을|를)?\s*(시작|종료|끝)(?:\s*(?:시각|시점))?\s*(?:으로|로)")
+_FOLLOWING_DURATION = re.compile(r"[ \t]*(?P<anchor>이후|뒤)(?=\s+\d)")
 _IMPLICIT_SHIFT = re.compile(r"(?:뒤|다음)\s+(?P<left>(?P<left_minutes>\d+)\s*분\s*전부터)\s*"
                              r"(?P<right>(?P<right_minutes>\d+)\s*분\s*(?:후|뒤)까지)")
 _BETWEEN_SUFFIX = re.compile(r"\s*(?P<cue>사이)")
@@ -135,7 +143,7 @@ _COORDINATE = re.compile(r"(?:이랑|와|과|랑)\s+|\s+및\s+")
 _NOUN = re.compile(r"[가-힣A-Za-z][가-힣A-Za-z0-9_-]*")
 _ADJACENT_NOUN = re.compile(r"[ \t]+(?P<noun>[가-힣A-Za-z][가-힣A-Za-z0-9_-]*)")
 _POSTPOSITION = r"(?:[이가은는을를의]|으로|로)?"
-_TARGET_LABEL = re.compile(rf"\s*{_TARGET_NOUN}(?=\s|[이가은는을를에도의을]|$)")
+_TARGET_LABEL = re.compile(rf"\s*{_TARGET_NOUN}(?=\s|[이가은는을를에도의와과랑]|$)")
 _DISTRIBUTED_TARGET = re.compile(rf"\s*{_TARGET_NOUN}별(?:로)?(?=[\s,.?!]|$)")
 _FIELD_SUFFIX = re.compile(r"(?:번호|ID|식별자|코드|이름|명칭)$", re.I)
 _FIELD_GAP = re.compile(r"\s*(?:(?:[이가은는을를]|에|에서|의)\s*)?(?:(?:목록|집합)(?:에|에서|중)?\s*)?(?:중\s*)?$")
@@ -468,6 +476,11 @@ def _is_field_value(question: str, match: re.Match[str], candidates: tuple[re.Ma
     prefix = question[:match.start()]
     if re.fullmatch(r"[가-힣]+", match.group()) and _DISTRIBUTED_TARGET.match(suffix):
         return True
+    if (_COMPARISON_PROPERTY.fullmatch(match.group()) and _TARGET_LABEL.match(suffix)
+            and _COMPARISON_CONTEXT.match(suffix)
+            and any(other.end() <= match.start() and _IDENTIFIER_WORD.fullmatch(other.group())
+                    for other in candidates)):
+        return True
     if prefix.endswith("\x60") and suffix.startswith("\x60"):
         prefix, suffix = prefix[:-1], suffix[1:]
     if _TARGET_LABEL.match(suffix):
@@ -605,6 +618,19 @@ def _unmatched_outputs(question: str, clause: Span, outputs: list[_Hit], targets
             and not span.text(question).endswith(("해서", "하고", "되면", "이면"))]
 
 
+def _interval_output(question: str, clause: Span, active: set[str], registration: WorkflowRegistration
+                     ) -> Iterator[tuple[Span, _Output]]:
+    for match in _BETWEEN_NAMED_OUTPUT.finditer(question, clause.start, clause.end):
+        for name in sorted(active):
+            outputs = registration.intents[name].outputs
+            if not any(output.kind == "instant" and output.selectors for output in outputs.values()):
+                continue
+            fields = [key for key, output in outputs.items() if output.kind == "string"
+                      and {match["domain"], "이름"} <= set(_NOUN.findall(output.description))]
+            if len(fields) == 1:
+                yield Span(*match.span("term")), (name, fields[0])
+
+
 def _registered_mentions(question: str, semantic: str, registration: WorkflowRegistration, clause: Clause,
                          excluded: tuple[Span, ...], concessions: tuple[Span, ...], targets: list[_Hit]) -> list[_Hit]:
     intents: dict[Span, list[str]] = defaultdict(list)
@@ -623,6 +649,9 @@ def _registered_mentions(question: str, semantic: str, registration: WorkflowReg
                 outputs[span].append((name, output_name))
     active = {name for names in intents.values() for name in names}
     if clause.mood == ClauseMood.REQUEST and active:
+        for span, pair in _interval_output(question, clause.span, active, registration):
+            intents[span].append(pair[0])
+            outputs[span].append(pair)
         for match in _TEMPORAL_OUTPUT_CUE.finditer(question, clause.span.start, clause.span.end):
             for name in sorted(active):
                 moments = [(name, key) for key, rule in registration.intents[name].outputs.items()
@@ -690,6 +719,14 @@ def _writes(question: str, matches: tuple[re.Match[str], ...], quoted: tuple[Spa
     return hits, marks
 
 
+def _offset_minutes(offset: re.Match[str]) -> tuple[OffsetStatus, int | None]:
+    extra_minutes, remainder = divmod(int(offset["seconds"] or "0"), 60)
+    if remainder:
+        return OffsetStatus.NOT_INTEGER, None
+    sign = -1 if offset["direction"] == "전" else 1
+    return OffsetStatus.MINUTES, (int(offset["minutes"]) + extra_minutes) * sign
+
+
 def _value_at(question: str, clause: Span, anchor: Span, outputs: tuple[_Output, ...],
               selector: Selector | None, anaphor: bool) -> _Hit | None:
     edge = ValueEdge.POINT if anaphor else ValueEdge.NONE
@@ -702,12 +739,7 @@ def _value_at(question: str, clause: Span, anchor: Span, outputs: tuple[_Output,
     offset_status, minutes = OffsetStatus.NONE, None
     if offset:
         start, end = min(start, offset.start()), max(end, offset.end())
-        extra_minutes, remainder = divmod(int(offset["seconds"] or "0"), 60)
-        if remainder:
-            offset_status = OffsetStatus.NOT_INTEGER
-        else:
-            offset_status = OffsetStatus.MINUTES
-            minutes = (int(offset["minutes"]) + extra_minutes) * (-1 if offset["direction"] == "전" else 1)
+        offset_status, minutes = _offset_minutes(offset)
     starts_at_anchor = bool(offset and re.search(r"부터|(?:그|이|해당)\s*(?:뒤|이후)",
                                                 question[anchor.start:offset.start("minutes")]))
     if suffix := _VALUE_EDGE.match(question, end, clause.end):
@@ -736,7 +768,7 @@ def _selected_value_pattern(instants: dict[_Output, OutputRule]) -> re.Pattern[s
     return re.compile(
         rf"(?:(?P<demonstrative>그)[ \t]+)?(?:맨[ \t]*)?(?:{topic}(?:의)?[ \t]+)?(?:{_SELECTOR})[ \t]*"
         rf"(?:(?:(?:{topic}(?:한|된|의)?|{_ADNOMINAL})[ \t]+){{0,3}}(?:{_TIME_NOUN})"
-        rf"|{topic}(?:한|된)(?=[ \t])|{topic}(?=[ \t.,?!]|[이가은는와과랑의를을]|$))",
+        rf"|{topic}(?:한|된)(?=[ \t])|{topic}(?=[ \t.,?!]|[이가은는와과랑의를을도만]|$))",
         re.I,
     )
 
@@ -785,6 +817,13 @@ def _values(question: str, clause: Span, registered: list[_Hit], instants: dict[
                 hits.append(hit)
     producers = [item for item in hits if isinstance(item.payload, ValueTerm)
                  and item.payload.selector is not None and not item.payload.anaphor and item.payload.edge == ValueEdge.NONE]
+    for producer in producers:
+        following = _FOLLOWING_DURATION.match(question, producer.span.end, clause.end)
+        if following and (offset := _VALUE_OFFSET.match(question, following.end(), clause.end)):
+            if offset["direction"] in {"간", "구간", "동안"}:
+                status, minutes = _offset_minutes(offset)
+                hits.append(_Hit(MentionType.VALUE, Span(following.start("anchor"), offset.end()),
+                                 ValueTerm((), None, status, minutes, ValueEdge.BETWEEN, True, None)))
     for match in _OFFSET_DEMONSTRATIVE.finditer(question, clause.start, clause.end):
         if any(item.span.end <= match.start() for item in producers):
             hit = _value_at(question, clause, _span(match), (), None, True)

@@ -220,7 +220,6 @@ _CASES = (
 
 _UPSTREAM = {
     "TC-0775": "P1/P7: 조건절의 연결 선행 후보 대신 상관없이 절의 연결 후보가 나옵니다",
-    "TC-0838": "P2/P7: DLQ의 대상 ETCH-RILL이 UNRESOLVED입니다",
     "TC-0879": "P7: 소비 connection 후보와 미대응 절이 모두 빠졌습니다",
     "TC-0880": "P2: 생산자 출력은 occurredAt만 요청했으나 communications도 FIXED입니다",
 }

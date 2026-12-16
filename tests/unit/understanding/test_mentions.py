@@ -52,6 +52,105 @@ def _analyze(question: str) -> TextAnalysis:
     return analyze_text(question, REGISTRATION, ZONE, REFERENCE)
 
 
+# TC-0106, TC-0712
+@pytest.mark.parametrize(("key", "expected"), [
+    ("TC-0106", ["내 계정"]), ("TC-0712", ["제 현재 권한 코드"]),
+    ("제 계정과 다른 직원의 권한을 각각 읽어 주세요.", ["제 계정"]),
+    ("본인의 현재 권한을 확인해 주세요.", ["본인의 현재 권한"]),
+    ("팀장의 현재 권한 코드만 보여 주세요.", []),
+    ("제 계정과 동료의 화면 색상을 각각 읽어 주세요.", []),
+])
+def test_personal_entitlement_vocabulary_is_scoped(cases: dict[str, str], key: str, expected: list[str]) -> None:
+    question = cases.get(key, key)
+    assert [m.span.text(question) for m in _analyze(question).of_type(MentionType.INTENT)
+            if isinstance(m.payload, IntentTerm) and "permissions" in m.payload.intents] == expected
+
+
+# TC-0668, TC-0732, TC-1125
+@pytest.mark.parametrize(("key", "requested"), [
+    ("TC-0668", {"workflowName"}), ("TC-0732", {"workflowName"}), ("TC-1125", {"workflowName"}),
+    ("RACK-761의 등록 Flow 이름을 확인해 주세요.", {"workflowName"}),
+    ("RACK-762의 모델 Flow의 명칭을 읽어 주세요.", {"workflowName"}),
+    ("RACK-763의 모델 Flow를 조회해 주세요.", {"workflowName", "messageName"}),
+    ("RACK-764의 모델 Flow 이름과 메시지명을 각각 알려 주세요.", {"workflowName", "messageName"}),
+])
+def test_specific_flow_name_does_not_include_the_message_field(cases: dict[str, str], key: str,
+                                                                requested: set[str]) -> None:
+    result = _analyze(cases.get(key, key))
+    assert {output for m in result.of_type(MentionType.OUTPUT) if isinstance(m.payload, OutputTerm)
+            for name, output in m.payload.outputs if name == "flows"} == requested
+
+
+# TC-0596
+@pytest.mark.parametrize(("key", "expected"), [
+    ("TC-0596", {"EQP-AL11", "EQP-AL12"}),
+    ("DEVICE-41이 멈췄어요. 정상 장비와 대조해 주세요.", {"DEVICE-41"}),
+    ("DEVICE-42의 건수를 확인한 뒤 비정상 장비와 비교해 주세요.", {"DEVICE-42"}),
+    ("DEVICE-43과 “정상” 설비를 비교해 주세요.", {"DEVICE-43", "정상"}),
+    ("은하 장비와 DEVICE-44를 비교해 주세요.", {"은하", "DEVICE-44"}),
+])
+def test_comparison_property_is_not_an_identifier(cases: dict[str, str], key: str, expected: set[str]) -> None:
+    result = _analyze(cases.get(key, key))
+    assert {m.payload.value for m in result.of_type(MentionType.TARGET)
+            if isinstance(m.payload, TargetTerm) and m.payload.kind == TargetKind.EXPLICIT} == expected
+
+
+# TC-0778
+@pytest.mark.parametrize(("key", "offset"), [
+    ("TC-0778", 10),
+    ("DEVICE-77의 첫 통신 이후 7분 동안의 건수를 알려 주세요.", 7),
+    ("DEVICE-78의 마지막 통신 뒤 4분 구간의 건수를 알려 주세요.", 4),
+    ("DEVICE-79의 첫 통신과 별도로 오늘 7분 구간의 건수를 알려 주세요.", None),
+])
+def test_selected_time_and_its_following_interval_are_distinct(cases: dict[str, str], key: str,
+                                                               offset: int | None) -> None:
+    question = cases.get(key, key)
+    registration = REGISTRATION if key in cases else workflow("header")
+    result = analyze_text(question, registration, ZONE, REFERENCE)
+    values = [m.payload for m in result.of_type(MentionType.VALUE) if isinstance(m.payload, ValueTerm)]
+    assert any(v.selector is not None and v.edge == ValueEdge.NONE and not v.anaphor for v in values)
+    assert [v.offset_minutes for v in values if v.edge == ValueEdge.BETWEEN and v.anaphor] == (
+        [offset] if offset is not None else []
+    )
+
+
+# TC-0788
+@pytest.mark.parametrize("key", [
+    "TC-0788",
+    "DEVICE-77의 11월 7일 14시부터 15시까지 첫 통신도 확인해서 두 시각 사이의 통신 이름을 보여 주세요.",
+    "DEVICE-78의 11월 7일 15시부터 16시까지 마지막 통신도 확인해서 두 시각 사이의 통신 명칭을 보여 주세요.",
+])
+def test_selected_time_survives_additive_particle_and_following_named_rows(cases: dict[str, str], key: str) -> None:
+    question = cases.get(key, key)
+    result = _analyze(question)
+    names = [(m.span.text(question), m.payload) for m in result.of_type(MentionType.INTENT)
+             if isinstance(m.payload, IntentTerm) and "communications" in m.payload.intents]
+    assert any(name in {"통신 이름", "통신 명칭"} for name, _ in names)
+    assert any(isinstance(m.payload, ValueTerm) and m.payload.selector is not None and m.payload.edge == ValueEdge.NONE
+               and m.span.text(question).endswith("통신") and question[m.span.end:].startswith("도")
+               for m in result.of_type(MentionType.VALUE))
+    assert not _analyze("새 화면의 이름과 두 시각을 각각 표시해 주세요.").of_type(MentionType.INTENT)
+
+
+def test_header_retains_time_but_does_not_invent_a_named_output() -> None:
+    question = "DEVICE-18의 마지막 통신도 확인해서 두 시각 사이의 통신 이름을 보여 주세요."
+    result = analyze_text(question, workflow("header"), ZONE, REFERENCE)
+    assert any(isinstance(m.payload, ValueTerm) and m.payload.selector == Selector.LATEST
+               for m in result.of_type(MentionType.VALUE))
+    assert not any(m.span.text(question) == "통신 이름" for m in result.of_type(MentionType.OUTPUT))
+
+
+def test_header_keeps_registered_targets_and_omits_unavailable_read_intents() -> None:
+    question = "DEVICE-31의 기록을 정상 장비와 비교하고, 제 현재 권한 목록도 알려 주세요."
+    registration = workflow("header")
+    result = analyze_text(question, registration, ZONE, REFERENCE)
+    assert [m.payload.value for m in result.of_type(MentionType.TARGET)
+            if isinstance(m.payload, TargetTerm)] == ["DEVICE-31"]
+    assert all(set(m.payload.intents) <= registration.intents.keys() for m in result.of_type(MentionType.INTENT)
+               if isinstance(m.payload, IntentTerm))
+    assert not result.of_type(MentionType.INTENT)
+
+
 # TC-0141, TC-0248, TC-0264, TC-0790
 @pytest.mark.parametrize(("key", "expected"), [
     ("TC-0141", ("demoScenario", "runId")),

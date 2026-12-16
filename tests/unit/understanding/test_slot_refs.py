@@ -1280,6 +1280,63 @@ def test_a2_original_target_scope(case_id: str, intent: str, value: str | None) 
     assert result.slot.source == (Source.EXPLICIT if value else Source.NONE)
 
 
+# TC-0141, TC-0264, TC-0763, TC-0877
+@pytest.mark.parametrize(("case_id", "intent", "outputs"), [
+    ("TC-0141", "demoScenario", {"mode", "runState", "runId"}),
+    ("TC-0264", "communications", {"communications", "occurredAt"}),
+    ("TC-0763", "communications", {"occurredAt"}),
+    ("TC-0877", "communications", {"occurredAt"}),
+])
+def test_a3_original_outputs(case_id: str, intent: str, outputs: set[str]) -> None:
+    question, _ = _original_case(case_id)
+    registration = workflow("tc")
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    relevant = [draft for draft in drafts if draft.intent == intent and
+                (case_id not in {"TC-0763", "TC-0877"} or draft.origin == Origin.PRODUCER)]
+    assert len(relevant) == (2 if case_id == "TC-0763" else 1)
+    for draft in relevant:
+        result = resolve_outputs(draft, drafts, analysis.text, registration, {})
+        assert not result.points
+        assert {item.name for item in result.slot} == outputs
+
+
+# TC-0599, TC-0781, TC-0838, TC-0884
+@pytest.mark.parametrize(("case_id", "intent", "clause", "expected"), [
+    ("TC-0599", "investigate", "c3", "EQP-IM11"),
+    ("TC-0781", "communications", "c1", "LASER-GRANITE"),
+    ("TC-0838", "dlq", "c2", "ETCH-RILL"),
+    ("TC-0884", "communications", "c2", "DRY-EMBER"),
+    ("TC-0884", "modelDefinition", "c2", "DRY-EMBER"),
+])
+def test_a3_original_target(case_id: str, intent: str, clause: str, expected: str) -> None:
+    question, _ = _original_case(case_id)
+    registration = workflow("tc")
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft, = (item for item in drafts if item.intent == intent and item.clause == clause
+              and item.origin == Origin.TERM)
+    result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
+    assert result.slot.source == Source.EXPLICIT
+    assert result.slot.value == expected
+
+
+@pytest.mark.parametrize(("question", "answer"), [
+    ("DEVICE-61의 통신 건수를 묻던 건 어제로 정할게요.", "r1"),
+    ("DEVICE-62의 통신 건수를 묻던 건 그저께로 정할게요.", "r2"),
+    ("DEVICE-63의 통신 건수를 묻던 건 어제로 정할게요.", None),
+])
+def test_header_resume_topic_narrows_approved_target(question: str, answer: str | None) -> None:
+    registration = workflow("header")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    draft = _draft(text, "communications")
+    refs = tuple(_ref(f"r{index}", RefTag.RESUME, target=f"DEVICE-{60 + index}",
+                      intent="communications", missing=("period",)) for index in (1, 2))
+    result = resolve_resume(draft, text, _context(*refs), {}, registration=registration)
+    assert result.slot.ref == answer
+    assert result.slot.status == (SlotStatus.FIXED if answer else SlotStatus.UNRESOLVED)
+
+
 @pytest.mark.parametrize(("question", "value"), [
     ("LINE-6의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.", "LINE-6"),
     ("DLQ 말고 통신 기록을 보고 싶어요. LINE-6의 통신 기록을 펼쳐 주세요.", "LINE-6"),
@@ -1294,3 +1351,109 @@ def test_header_target_carries_only_with_matching_scope(question: str, value: st
     draft = next(item for item in drafts if item.intent == "communications")
     result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
     assert result.slot.value == value
+
+
+@pytest.mark.parametrize(("phrase", "token", "outputs"), [
+    ("어느 ID에 속하는지도 알려 주세요", "어느 ID", {"runId", "mode"}),
+    ("어떤 ID와 일치하는지 보여 주세요", "ID", {"runId", "mode"}),
+    ("실행 ID에서 확인한 모드만 보여 주세요", "실행 ID", {"mode"}),
+])
+def test_relational_request_preserves_the_queried_field(
+    phrase: str, token: str, outputs: set[str],
+) -> None:
+    if "모드" not in phrase:
+        phrase = f"모드가 {phrase}"
+    text = _text(phrase, _output(token, "demoScenario", "runId"), _output("모드", "demoScenario", "mode"))
+    draft = _draft(text, "demoScenario")
+    assert {item.name for item in resolve_outputs(draft, (draft,), text, workflow("tc"), {}).slot} == outputs
+
+
+@pytest.mark.parametrize(("phrase", "expected"), [
+    ("같은 시각의 이벤트를 볼 수 있나요", {"communications", "occurredAt"}),
+    ("동일한 시각의 이벤트를 보여 주세요", {"communications", "occurredAt"}),
+    ("같은 시각의 이벤트 건수만 보여 주세요", {"count"}),
+])
+def test_header_timestamp_equality_preserves_row_and_time_evidence(phrase: str, expected: set[str]) -> None:
+    question = f"DEVICE-11의 기간 끝과 {phrase}"
+    labels = [_output("시각", "communications", "occurredAt"), _output("이벤트", "communications", "communications")]
+    if "건수" in phrase:
+        labels.append(_output("건수", "communications", "count"))
+    text = _text(question, *labels)
+    draft = _draft(text, "communications")
+    result = resolve_outputs(draft, (draft,), text, workflow("header"), {})
+    assert not result.points
+    assert {item.name for item in result.slot} == expected
+
+
+@pytest.mark.parametrize(("lead", "suffix", "expected"), [
+    ("DEVICE-41의 어제 통신 내역에서", "처음 통신한 시각", {"occurredAt"}),
+    ("LINE-42의 그저께 통신 기록에서", "마지막으로 통신한 시각", {"occurredAt"}),
+])
+def test_header_producer_uses_registered_value_output(lead: str, suffix: str, expected: set[str]) -> None:
+    registration = workflow("header")
+    text = analyze_text(f"{lead} {suffix}을 알려 주세요.", registration, _SEOUL, _REFERENCE)
+    value, = text.of_type(MentionType.VALUE)
+    draft = replace(_draft(text, "communications", value.id), origin=Origin.PRODUCER)
+    result = resolve_outputs(draft, (draft,), text, registration, {})
+    assert not result.points
+    assert {item.name for item in result.slot} == expected
+
+
+@pytest.mark.parametrize(("query", "value"), [
+    ("그때부터 오전 11시까지 DLQ 항목을 보여 주세요.", "DEVICE-24"),
+    ("첫 시각의 3분 전부터 오전 11시까지 DLQ 항목을 보여 주세요.", "DEVICE-24"),
+    ("그때부터 오전 11시까지 DEVICE-25의 DLQ 항목을 보여 주세요.", "DEVICE-25"),
+    ("오전 10시부터 11시까지 DLQ 항목을 보여 주세요.", None),
+])
+def test_header_consumer_requires_a_link_to_share_the_producer_target(query: str, value: str | None) -> None:
+    registration = workflow("header")
+    question = f"DEVICE-24의 어제 오전 9시부터 10시 사이에 처음 통신한 시각을 알려 주세요. {query}"
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft, = (item for item in drafts if item.intent == "dlq")
+    assert resolve_target(draft, drafts, analysis.text, _context(), registration, {}).slot.value == value
+
+
+@pytest.mark.parametrize(("lead", "question", "expected"), [
+    ("EQP-F71에서 서로 다른 오류", "어디까지 같은 사건인지 조사해 주세요", "EQP-F71"),
+    ("EQP-F72에서 두 오류", "같은 원인인지 조사해 주세요", "EQP-F72"),
+    ("EQP-F72와 EQP-F73에서 두 오류", "같은 원인인지 조사해 주세요", None),
+])
+def test_investigation_inherits_only_a_unique_target_in_the_report(
+    lead: str, question: str, expected: str | None,
+) -> None:
+    report = "이어서 영향이 신고됐습니다"
+    text = analyze_text(f"{lead}, {report}. {question}", workflow("tc"), _SEOUL, _REFERENCE)
+    parts = (lead, report, question)
+    clauses = tuple(Clause(f"c{index}", _span(text.question, part),
+                           ClauseMood.BACKGROUND if index == 2 else ClauseMood.REQUEST)
+                    for index, part in enumerate(parts, 1))
+    mentions = tuple(replace(item, clause=next(clause.id for clause in clauses if clause.span.covers(item.span)))
+                     for item in text.of_type(MentionType.TARGET))
+    text = replace(text, clauses=clauses, mentions=mentions, non_requests=())
+    draft = Draft("S1", "investigate", (), "c3", clauses[2].span, Origin.TERM)
+    assert resolve_target(draft, (draft,), text, _context(), workflow("tc"), {}).slot.value == expected
+
+
+# TC-0860
+def test_original_resume_targets_the_named_open_requirement() -> None:
+    question, _ = _original_case("TC-0860")
+    registration = workflow("tc")
+    refs = tuple(_ref(id_, RefTag.RESUME, target=value, intent="communications", missing=("period",))
+                 for id_, value in (("r1", "VENT-ASH"), ("r2", "VENT-COPPER")))
+    context = _context(*refs)
+    analysis = analyze(question, registration, context, frozenset(DecisionType))
+    draft, = (item.draft for item in analysis.candidates if item.draft.intent == "communications")
+    assert resolve_resume(draft, analysis.text, context, {}, registration=registration).slot.ref == "r1"
+
+
+# TC-0196
+def test_selected_value_can_modify_an_event_instead_of_replacing_its_outputs() -> None:
+    question, _ = _original_case("TC-0196")
+    registration = workflow("tc")
+    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
+    drafts = tuple(item.draft for item in analysis.candidates)
+    draft, = (item for item in drafts if item.intent == "communications")
+    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
+    assert not result.points
+    assert {item.name for item in result.slot} == {"communications", "occurredAt"}

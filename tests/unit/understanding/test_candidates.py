@@ -17,7 +17,7 @@ from nori_ai_broker.understanding.operations import build_operations, resolve_op
 from nori_ai_broker.understanding.slot_period import resolve_conditions, resolve_period, resolve_selectors
 from nori_ai_broker.understanding.slot_refs import resolve_outputs, resolve_presentation, resolve_resume, resolve_target
 from nori_ai_broker.understanding.types import (
-    Analysis, ApprovedContext, ContextRef, DecisionType, FormatKind, MentionType, NonRequestReason,
+    Analysis, ApprovedContext, ContextRef, DecisionType, FormatKind, MentionType, NonRequestReason, OutputTerm,
     OperandRole, Origin, PeriodKind, PeriodTerm, RefKind, RefTag, Selector, SlotStatus, ValueTerm, WriteTerm,
 )
 
@@ -977,3 +977,92 @@ def test_report_fields_refer_to_the_numbered_labels(label: str, expected: set[st
     question = f"점검표에 ‘설정 IP’와 ‘관측된 연결’ 두 칸이 있습니다. EQP-R1의 {label}에 들어갈 값을 보여 주세요."
     result = analyze(question, TC, CONTEXT, ADMITTED)
     assert {item.draft.intent for item in result.candidates} == expected
+
+
+# TC-0041, TC-0166, TC-0200, TC-0207, TC-0224
+@pytest.mark.parametrize(("system", "question", "outputs", "instant"), [
+    ("tc", "EQP-R1의 작업 번호가 없으면 빈 목록으로 표시하고, 운영 상태는 따로 적어 줘.",
+     {"activeWorks", "operationalState"}, False),
+    ("tc", "EQP-R2의 모델 Flow가 조회되지 않은 건가요, 조회는 됐지만 업무 목록이 비어 있는 건가요?",
+     {"workflowName"}, False),
+    ("header", "어제 DEVICE-R1의 통신 기록이 없으면 따로 표시하고, 있으면 최초 발생 시각을 알려 줘.",
+     {"occurredAt"}, True),
+    ("header", "어제 DEVICE-R2의 통신 기록이 일부만 보인다면 마지막 통신 시각을 확정할 수 있나요?",
+     {"occurredAt"}, True),
+    ("header", "어제 DEVICE-R3의 통신 로그를 보고 출처 없는 행을 포함한 통신 건수를 알려 줘.",
+     {"count"}, False),
+])
+def test_shared_observation_keeps_the_requested_outputs(
+    system: str, question: str, outputs: set[str], instant: bool,
+) -> None:
+    registration = workflow(system)
+    result = analyze(question, registration, CONTEXT, ADMITTED)
+    draft, = (item.draft for item in result.candidates)
+    assert not result.uncovered
+    anchored_outputs = {name for anchor in draft.anchors
+                        if isinstance(term := result.text.mention(anchor).payload, OutputTerm)
+                        for intent, name in term.outputs if intent == draft.intent}
+    assert anchored_outputs == outputs
+    if len(outputs) == 1:
+        assert {item.name for item in resolve_outputs(draft, (draft,), result.text, registration, {}).slot} == outputs
+    assert not resolve_conditions(draft, (draft,), result.text, registration)
+    assert bool(resolve_selectors(draft, result.text, registration)) == instant
+    if system == "header":
+        assert resolve_period(draft, (draft,), result.text, CONTEXT, registration, {}).slot.start.status == SlotStatus.FIXED
+
+
+def test_separate_observation_windows_are_retained() -> None:
+    question = "어제 DEVICE-R1의 통신 기록을 보여 주고 오늘 DEVICE-R2의 마지막 통신 시각을 알려 줘."
+    result = analyze(question, workflow("header"), CONTEXT, ADMITTED)
+    assert len(result.candidates) == 2
+
+
+# TC-0568
+@pytest.mark.parametrize(("question", "expected"), [
+    ("어제 EQP-A1과 EQP-A2 중 EQP-A2에만 지연이 있었는데, 설비별 기록을 대조해 원인을 확인해 줘.", True),
+    ("어제 EQP-B1과 EQP-B2에서 차이가 났는데, 각 장비별 로그를 대조해 영향을 확인해 줘.", True),
+    ("어제 EQP-A1과 EQP-A2가 지연됐는데, 새 접수 건의 원인을 조사해 줘.", False),
+])
+def test_explicit_per_entity_investigation_retains_background_targets(question: str, expected: bool) -> None:
+    for registration in (TC, workflow("header")):
+        result = analyze(question, registration, CONTEXT, ADMITTED)
+        drafts = tuple(item.draft for item in result.candidates if item.draft.intent in registration.intents
+                       and registration.intents[item.draft.intent].action == "INVESTIGATE")
+        assert len(drafts) == (2 if expected and registration is TC else 0)
+        if drafts:
+            targets = tuple(resolve_target(draft, drafts, result.text, CONTEXT, registration, {}).slot.value
+                            for draft in drafts)
+            assert targets[0] != targets[1] and all(targets)
+
+
+# TC-0843
+@pytest.mark.parametrize("question", [
+    "EQP-R1의 오늘 통신 로그라고 적었는데 어제가 맞아요. 그 구간의 건수와 지금 작업 번호를 보여 줘.",
+    "EQP-R2의 그제 통신 기록이라고 했는데 어제가 맞습니다. 그 기간의 건수와 현재 운영 상태를 알려 줘.",
+])
+def test_corrected_window_only_binds_to_the_referenced_observation(question: str) -> None:
+    result = analyze(question, TC, CONTEXT, ADMITTED)
+    lookup, current = (item.draft for item in result.candidates)
+    assert (lookup.intent, current.intent) == ("communications", "operational")
+    assert not result.uncovered
+    assert resolve_period(lookup, (lookup, current), result.text, CONTEXT, TC, {}).slot.start.status == SlotStatus.FIXED
+    assert resolve_period(current, (lookup, current), result.text, CONTEXT, TC, {}).slot.start.status == SlotStatus.ABSENT
+
+
+def test_uncorrected_output_without_an_intent_does_not_open_a_lookup() -> None:
+    result = analyze("그 구간의 건수와 지금 작업 번호를 볼 수 있나요?", TC, CONTEXT, ADMITTED)
+    assert all(item.draft.intent != "communications" for item in result.candidates)
+
+
+def test_header_correction_preserves_another_explicit_target_and_window() -> None:
+    registration = workflow("header")
+    question = ("DEVICE-R1의 오늘 통신 기록이라고 적었는데 어제가 맞아요. "
+                "그 구간의 건수와 오늘 DEVICE-R2의 DLQ 항목을 보여 줘.")
+    result = analyze(question, registration, CONTEXT, ADMITTED)
+    drafts = tuple(item.draft for item in result.candidates)
+    assert tuple(draft.intent for draft in drafts) == ("communications", "dlq")
+    assert tuple(resolve_target(draft, drafts, result.text, CONTEXT, registration, {}).slot.value
+                 for draft in drafts) == ("DEVICE-R1", "DEVICE-R2")
+    starts = tuple(resolve_period(draft, drafts, result.text, CONTEXT, registration, {}).slot.start.value
+                   for draft in drafts)
+    assert all(starts) and starts[0] != starts[1]

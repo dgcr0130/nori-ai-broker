@@ -15,7 +15,7 @@ from .slot_refs import (
     resolve_target,
 )
 from .types import (
-    KEEP, NONE_OPTION, NOT_REQUEST, SPECIAL_INTENTS, Analysis, ApprovedContext, Candidate, Clause, ClauseMood, ContextRef,
+    KEEP, NONE_OPTION, NOT_REQUEST, SPECIAL_INTENTS, Analysis, ApprovedContext, Candidate, Clause, ClauseMood, ConditionTerm, ContextRef,
     DecisionPoint, DecisionType, DistributiveKind, DistributiveTerm, DocMarker, DocTerm, Draft, FormatTerm, IntentTerm,
     Mention, MentionType, NonRequest, NonRequestReason, OffsetStatus, Option, Origin, OutputState, OutputTerm, ParseStatus, PeriodEdge,
     PeriodKind, PeriodTerm, RefKind, RefTag, ReferenceKind, ReferenceTerm, SlotStatus, SlotValue, Span,
@@ -44,6 +44,17 @@ _EVIDENCE_QUESTION = re.compile(
     r"(?:대조|비교)[^,.?!]{0,45}(?:확정|확인)"
 )
 _MATCH_EVIDENCE = re.compile(r"맞춰[^,.?!]{0,45}(?:확정|확인)")
+_PER_ENTITY = re.compile(r"(?:[가-힣]+별\s+|(?<!\S)각각\s+)")
+_ABSENCE = re.compile(r"(?:없|비어\s*있)(?:으)?면\s*$")
+_PRESENCE = re.compile(r"있으면")
+_DISPLAY_ONLY = re.compile(r"(?:그렇게|별도로|따로|빈\s*[가-힣]+(?:으)?로)\s+표시(?:해|하)(?:\s*주)?[가-힣]*$")
+_PARTIAL_OBSERVATION = re.compile(r"(?:일부|부분)(?:적으로)?(?:만)?\s+[^,!?]{0,20}(?:다면|으면)$")
+_SOURCE_LOOKUP = re.compile(r"(?:을|를)\s+보고$")
+_INCLUSIVE_OUTPUT = re.compile(r"포함(?:한|해(?:서)?)\s*")
+_LOOKUP_FAILURE = re.compile(r"(?:조회|검색)(?:이|가)?\s*(?:되(?:지|질)\s*않|안\s*되|실패)")
+_LOOKUP_SUCCESS = re.compile(r"(?:조회|검색)(?:는|가)?\s*(?:됐|되었)(?:지만|는데)$")
+_EMPTY_CHECK = re.compile(r"비어\s*있[^,!?]*$")
+_CORRECTED_WINDOW = re.compile(r"(?:맞(?:아요|습니다)|(?:으)?로\s*정정(?:해\s*주세요|합니다))$")
 _DISCOURSE_POINTER = re.compile(
     r"(?<!\w)(?:두\s*항목|둘\s*다|각각|모두|그것|그\s*(?:값|결과))"
     r"(?:(?=$|\W)|(?=(?:이|가|은|는|을|를|도|만|의|과|와|에|에서|로|으로|부터|까지)(?!\w)))"
@@ -95,6 +106,23 @@ def _trimmed_span(question: str, start: int, end: int) -> Span | None:
     return Span(left, left + len(trimmed))
 
 
+def _corrected_window(items: tuple[Mention, ...], text: TextAnalysis) -> Mention | None:
+    references = tuple(item for item in items if isinstance(item.payload, PeriodTerm)
+                       and item.payload.edge == PeriodEdge.WINDOW and item.payload.relative_to is not None)
+    if len(references) != 1:
+        return None
+    reference, = references
+    assert isinstance(reference.payload, PeriodTerm) and reference.payload.relative_to is not None
+    period = text.mention(reference.payload.relative_to)
+    clause = text.clause(period.clause)
+    if (clause.mood == ClauseMood.BACKGROUND and clause.span.end <= reference.span.start
+            and isinstance(period.payload, PeriodTerm) and period.payload.status == ParseStatus.VALUE
+            and period.payload.edge == PeriodEdge.WINDOW and period.payload.relative_to is None
+            and _CORRECTED_WINDOW.search(clause.span.text(text.question))):
+        return period
+    return None
+
+
 def _argument_parts(text: TextAnalysis, clause: Clause, local: tuple[Mention, ...]) -> tuple[Span, ...]:
     question = text.question
     protected = tuple(item.span for item in local if item.type in {
@@ -124,11 +152,16 @@ def _argument_parts(text: TextAnalysis, clause: Clause, local: tuple[Mention, ..
     next_starts = (*(marker.start() for marker in separators[1:]), clause.span.end)
     for marker, stop in zip(separators, next_starts, strict=True):
         left = tuple(item for item in local if start <= item.span.start and item.span.end <= marker.start())
-        if not any(item.type in {MentionType.INTENT, MentionType.WRITE}
+        right = tuple(item for item in local if marker.end() <= item.span.start < stop)
+        output_intents = {name for item in left if isinstance(item.payload, OutputTerm)
+                          and item.payload.state == OutputState.POSITIVE for name, _ in item.payload.outputs}
+        corrected_argument = bool(output_intents and _corrected_window(left, text) is not None and any(
+            isinstance(item.payload, IntentTerm) and output_intents.isdisjoint(item.payload.intents) for item in right
+        ))
+        if not corrected_argument and not any(item.type in {MentionType.INTENT, MentionType.WRITE}
                    or isinstance(item.payload, ValueTerm) and item.payload.selector is not None
                    and item.payload.edge == ValueEdge.NONE and not item.payload.anaphor for item in left):
             continue
-        right = tuple(item for item in local if marker.end() <= item.span.start < stop)
         if any(isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.REGARDLESS
                and not question[marker.end():item.span.start].strip() for item in right):
             continue
@@ -244,6 +277,135 @@ def _term_drafts(text: TextAnalysis, active: tuple[Mention, ...],
                                                                   MentionType.WRITE} for item in active)
         for peer in parallel_documents
     ))
+
+
+def _observation_end(source: Clause, following: tuple[Clause, ...], text: TextAnalysis,
+                     local: dict[str, tuple[Mention, ...]]) -> tuple[Clause, Clause | None, bool] | None:
+    if not following:
+        return None
+    first, *rest = following
+    question = text.question
+    phrase, reply = source.span.text(question), first.span.text(question)
+    if first.mood == ClauseMood.REQUEST and source.mood == ClauseMood.CONDITION:
+        if _PARTIAL_OBSERVATION.search(phrase):
+            return first, None, False
+        if (_ABSENCE.search(phrase) and _DISPLAY_ONLY.fullmatch(reply) and all(
+            item.type in {MentionType.DISTRIBUTIVE, MentionType.FORMAT} for item in local[first.id]
+        )):
+            if (len(rest) >= 2 and rest[0].mood == ClauseMood.CONDITION
+                    and _PRESENCE.fullmatch(rest[0].span.text(question))):
+                return rest[1], first, False
+            if rest and any(isinstance(item.payload, ConditionTerm) and item.payload.self_condition
+                            for item in local[source.id]):
+                return rest[0], first, True
+    if source.mood == ClauseMood.REQUEST:
+        if first.mood == ClauseMood.REQUEST and _SOURCE_LOOKUP.search(phrase) and _INCLUSIVE_OUTPUT.search(reply):
+            return first, None, False
+        if (rest and first.mood == ClauseMood.BACKGROUND and _LOOKUP_FAILURE.search(phrase)
+                and _LOOKUP_SUCCESS.fullmatch(reply) and _EMPTY_CHECK.search(rest[0].span.text(question))):
+            return rest[0], None, False
+    return None
+
+
+def _join_observations(text: TextAnalysis, active: tuple[Mention, ...], drafts: tuple[Draft, ...],
+                       registration: WorkflowRegistration) -> tuple[TextAnalysis, tuple[Draft, ...]]:
+    local = {clause.id: tuple(item for item in active if item.clause == clause.id) for clause in text.clauses}
+    result = list(drafts)
+    records: list[NonRequest] = []
+    self_conditions: set[str] = set()
+    for index, source in enumerate(text.clauses):
+        start_drafts = tuple(draft for draft in result if draft.clause == source.id and draft.span == source.span)
+        if len(start_drafts) != 1:
+            continue
+        bridge = _observation_end(source, text.clauses[index + 1:index + 4], text, local)
+        if bridge is None:
+            continue
+        end, display, include_source = bridge
+        crossed = tuple(clause for clause in text.clauses[index:] if clause.span.end <= end.span.end)
+        if end.mood != ClauseMood.REQUEST or any(_SENTENCE_END.search(text.question, left.span.end, right.span.start)
+                                               for left, right in zip(crossed, crossed[1:])):
+            continue
+        if any(record.reason in _DEFINITE_NONREQUEST and record.clause in {item.id for item in crossed}
+               for record in text.non_requests):
+            continue
+        first, = start_drafts
+        rule = registration.intents.get(first.intent)
+        peers = tuple(draft for draft in result if draft.clause == end.id)
+        if (rule is None or rule.action != "READ" or len(peers) > 1
+                or any(peer.intent != first.intent or peer.span != end.span for peer in peers)
+                or any(item.type in {MentionType.TARGET, MentionType.PERIOD, MentionType.WRITE,
+                                     MentionType.OPERATION, MentionType.REFERENCE} for item in local[end.id])):
+            continue
+        outputs = tuple(item for item in local[end.id] if isinstance(item.payload, OutputTerm)
+                        and item.payload.state == OutputState.POSITIVE
+                        and any(intent == first.intent for intent, _ in item.payload.outputs))
+        values = tuple(item for item in local[end.id] if isinstance(item.payload, ValueTerm)
+                       and item.payload.edge == ValueEdge.NONE and not item.payload.anaphor
+                       and any(intent == first.intent for intent, _ in _instant_choices(item.payload, registration)))
+        if not outputs or source.mood == ClauseMood.CONDITION and not (include_source or values):
+            continue
+        evidence = tuple(item.id for item in local[source.id] if item.type in {MentionType.TARGET, MentionType.PERIOD}
+                         or include_source and isinstance(item.payload, OutputTerm)
+                         and item.payload.state == OutputState.POSITIVE)
+        anchors = tuple(dict.fromkeys((*first.anchors, *evidence, *(item.id for item in (*outputs, *values)),
+                                       *(anchor for peer in peers for anchor in peer.anchors))))
+        result.remove(first)
+        for peer in peers:
+            result.remove(peer)
+        result.append(replace(first, clause=end.id, anchors=anchors, span=end.span))
+        if display is not None:
+            records.append(NonRequest(display.span, NonRequestReason.PRESENTATION, display.id,
+                                      tuple(item.id for item in local[display.id])))
+        for clause in crossed[:-1]:
+            for item in local[clause.id]:
+                term = item.payload
+                if (isinstance(term, ConditionTerm) and not term.self_condition
+                        and term.output is None and term.value is None):
+                    self_conditions.add(item.id)
+                    records.append(NonRequest(item.span, NonRequestReason.SELF_CONDITION, item.clause, (item.id,)))
+    mentions = tuple(replace(item, payload=replace(item.payload, self_condition=True))
+                     if item.id in self_conditions and isinstance(item.payload, ConditionTerm) else item
+                     for item in text.mentions)
+    return replace(text, mentions=mentions, non_requests=(*text.non_requests, *records)), tuple(result)
+
+
+def _restore_corrected_requests(text: TextAnalysis, active: tuple[Mention, ...], drafts: tuple[Draft, ...],
+                                registration: WorkflowRegistration) -> tuple[Draft, ...]:
+    result = list(drafts)
+    for source, correction, clause in zip(text.clauses[:-2], text.clauses[1:-1], text.clauses[2:], strict=True):
+        if source.mood != ClauseMood.BACKGROUND or clause.mood != ClauseMood.REQUEST:
+            continue
+        prior = tuple(item for item in text.mentions if item.clause == source.id and not any(
+            record.reason in _DEFINITE_NONREQUEST and record.span.overlaps(item.span) for record in text.non_requests
+        ))
+        named = {name for item in prior if isinstance(item.payload, IntentTerm) for name in item.payload.intents}
+        if len(named) != 1:
+            continue
+        intent, = named
+        rule = registration.intents[intent]
+        targets = tuple(item for item in prior if isinstance(item.payload, TargetTerm)
+                        and item.payload.kind == TargetKind.EXPLICIT and item.payload.target_type == rule.target_type)
+        if "period" not in rule.fields or len(targets) != 1:
+            continue
+        target, = targets
+        local = tuple(item for item in active if item.clause == clause.id)
+        for span in _argument_parts(text, clause, local):
+            if any(draft.clause == clause.id and draft.span.overlaps(span) for draft in drafts):
+                continue
+            scoped = tuple(item for item in local if span.covers(item.span))
+            period = _corrected_window(scoped, text)
+            outputs = tuple(item.id for item in scoped if isinstance(item.payload, OutputTerm)
+                            and item.payload.state == OutputState.POSITIVE
+                            and any(name == intent for name, _ in item.payload.outputs))
+            if period is None or period.clause != correction.id or not outputs:
+                continue
+            result.append(Draft("", intent, (target.id, period.id, *outputs), clause.id, span, Origin.TERM))
+            if not any(item.type == MentionType.TARGET for item in local):
+                result = [replace(draft, anchors=(*draft.anchors, target.id))
+                          if draft.clause == clause.id and not draft.span.overlaps(span)
+                          and (peer := registration.intents.get(draft.intent)) is not None
+                          and peer.target_type == rule.target_type else draft for draft in result]
+    return tuple(result)
 
 
 def _argument_drafts(text: TextAnalysis, clause: Clause, span: Span, local: tuple[Mention, ...],
@@ -910,8 +1072,11 @@ def _investigation_drafts(text: TextAnalysis, active: tuple[Mention, ...], terms
             continue
         local = tuple(item for item in active if item.clause == clause.id)
         intents = tuple(item for item in local if item.type == MentionType.INTENT)
-        if not intents or any(isinstance(item.payload, DocTerm) and item.payload.marker == DocMarker.EXPLAIN
-                              for item in local) or any(
+        per_entity = _PER_ENTITY.search(text.question, clause.span.start, clause.span.end) is not None
+        evidence = intents or tuple(item for item in local if per_entity and isinstance(item.payload, OutputTerm)
+                                    and item.payload.state == OutputState.POSITIVE and item.payload.outputs)
+        if not evidence or any(isinstance(item.payload, DocTerm) and item.payload.marker == DocMarker.EXPLAIN
+                                for item in local) or any(
             registration.intents[term.intent].action == "INVESTIGATE"
             for term in terms if term.intent in registration.intents
         ):
@@ -922,13 +1087,18 @@ def _investigation_drafts(text: TextAnalysis, active: tuple[Mention, ...], terms
                         and item.payload.kind == PeriodKind.EXPLICIT and item.payload.edge == PeriodEdge.WINDOW
                         and item.payload.relative_to is None)
         for name, rule in rules:
-            targets = tuple(item for item in slots if isinstance(item.payload, TargetTerm)
-                            and item.payload.kind == TargetKind.EXPLICIT and item.payload.target_type == rule.target_type)
-            if len(targets) == len(periods) == 1:
-                target, = targets
+            targets: dict[str, Mention] = {}
+            for item in slots:
+                term = item.payload
+                if (isinstance(term, TargetTerm) and term.kind == TargetKind.EXPLICIT and term.value is not None
+                        and term.target_type == rule.target_type):
+                    targets.setdefault(term.value, item)
+            distributed = per_entity and len(targets) > 1 and not text.of_type(MentionType.TARGET, clause.id)
+            if len(periods) == 1 and (len(targets) == 1 and intents or distributed):
                 period, = periods
-                drafts.append(Draft("", name, (target.id, period.id, *(item.id for item in intents)),
-                                    clause.id, clause.span, Origin.TERM))
+                for target in targets.values():
+                    drafts.append(Draft("", name, (target.id, period.id, *(item.id for item in evidence)),
+                                        clause.id, clause.span, Origin.TERM))
     return tuple(drafts)
 
 
@@ -1026,6 +1196,8 @@ def analyze(question: str, registration: WorkflowRegistration, context: Approved
                           or draft.clause == renewal.clause and draft.intent == "UNSUPPORTED")
                       for renewal in replacements
                   ))
+    text, terms = _join_observations(text, active, terms, registration)
+    terms = _restore_corrected_requests(text, active, terms, registration)
     terms = _share_prefix_periods(terms, active, text, registration)
     operations = build_operations(text, registration)
     producers = _producer_drafts(text, active, terms, registration, operations)
