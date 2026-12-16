@@ -91,11 +91,36 @@ def _instant_outputs(draft: Draft, value: ValueTerm, registration: WorkflowRegis
     ))
 
 
+def _requested_value_outputs(draft: Draft, value: Mention, text: TextAnalysis,
+                             outputs: tuple[str, ...]) -> tuple[str, ...]:
+    requested = {
+        output for mention in text.of_type(MentionType.OUTPUT, value.clause)
+        if mention.id in draft.anchors and mention.span.overlaps(value.span) and _usable(mention, text)
+        and isinstance(mention.payload, OutputTerm) and mention.payload.state == OutputState.POSITIVE
+        for intent, output in mention.payload.outputs if intent == draft.intent
+    }
+    return tuple(output for output in outputs if output in requested)
+
+
+def _value_is_produced(draft: Draft, mention: Mention, text: TextAnalysis,
+                       registration: WorkflowRegistration) -> bool:
+    term = _value_term(mention)
+    outputs = _instant_outputs(draft, term, registration)
+    if term.anaphor or not outputs:
+        return False
+    if term.edge == ValueEdge.NONE or draft.origin == Origin.PRODUCER:
+        return True
+    if draft.span.end == mention.span.end and term.target_modifier in draft.anchors:
+        return True
+    # 등록 의도가 같아도 후속 건수 요구에 붙은 경계 시각은 그 요구의 출력이 아닙니다.
+    return bool(_requested_value_outputs(draft, mention, text, outputs))
+
+
 def _produced_values(draft: Draft, text: TextAnalysis, registration: WorkflowRegistration) -> tuple[Mention, ...]:
     return tuple(
         mention for mention in text.of_type(MentionType.VALUE)
         if mention.id in draft.anchors and _usable(mention, text)
-        and not _value_term(mention).anaphor and _instant_outputs(draft, _value_term(mention), registration)
+        and _value_is_produced(draft, mention, text, registration)
     )
 
 
@@ -536,10 +561,10 @@ def resolve_selectors(draft: Draft, text: TextAnalysis,
     rule = registration.intents.get(draft.intent)
     if rule is None:
         return ()
-    requested_outputs = tuple(
-        mention for mention in text.of_type(MentionType.OUTPUT)
-        if mention.id in draft.anchors and _usable(mention, text)
-        and isinstance(mention.payload, OutputTerm) and mention.payload.state == OutputState.POSITIVE
+    production_windows = tuple(
+        mention for mention in text.of_type(MentionType.PERIOD)
+        if draft.origin == Origin.PRODUCER and mention.id in draft.anchors
+        and _period_term(mention).edge == PeriodEdge.WINDOW and _usable(mention, text)
     )
     choices: dict[Selector, list[str]] = {}
     for mention in sorted(text.of_type(MentionType.VALUE), key=lambda item: item.span):
@@ -550,16 +575,14 @@ def resolve_selectors(draft: Draft, text: TextAnalysis,
             continue
         outputs = _instant_outputs(draft, term, registration)
         if term.edge != ValueEdge.NONE or term.anaphor:
-            # 경계와 겹치는 출력이 이 요구에 요청된 근거일 때 표시에도 사용합니다.
-            if draft.origin == Origin.PRODUCER:
-                continue
-            outputs = tuple(
-                output for output in outputs if any(
-                    mention.span.overlaps(item.span) and isinstance(item.payload, OutputTerm)
-                    and (draft.intent, output) in item.payload.outputs
-                    for item in requested_outputs
-                )
+            own_window = (
+                not term.anaphor and mention.id in draft.anchors
+                and any(window.span.end <= mention.span.start for window in production_windows)
             )
+            if not own_window:
+                outputs = (
+                    () if draft.origin == Origin.PRODUCER else _requested_value_outputs(draft, mention, text, outputs)
+                )
         if any(term.selector in rule.outputs[output].selectors for output in outputs):
             choices.setdefault(term.selector, []).append(mention.id)
     return tuple(

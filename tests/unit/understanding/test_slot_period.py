@@ -1,11 +1,14 @@
-from dataclasses import replace
-from datetime import datetime, timedelta
+import csv
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import workflow
 
 from nori_ai_broker.registration import ConditionRule
+from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.slot_period import (
     resolve_conditions, resolve_period, resolve_selectors, window_valid,
 )
@@ -577,3 +580,260 @@ def test_independence_marker_on_the_consumer_suppresses_dependency():
     assert slots.start.status == SlotStatus.UNRESOLVED
     assert slots.start.source == Source.NONE
     assert slots.end.value == at(20, 13)
+
+
+_ROOT = Path(__file__).resolve().parents[3]
+_DOCS = _ROOT / "docs/tc-classification-questions"
+_SEALED = (
+    _ROOT.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged/sealed-pairs-20261215/questions.tsv"
+)
+_REFERENCE = datetime(2026, 12, 14, 3, 0, tzinfo=UTC)
+_DRAFT_MENTIONS = frozenset({
+    MentionType.INTENT, MentionType.OUTPUT, MentionType.VALUE, MentionType.TARGET, MentionType.PERIOD,
+})
+
+
+def _question_and_needs(identifier: str) -> tuple[str, str]:
+    if identifier.startswith("NP"):
+        with _SEALED.open(encoding="utf-8-sig", newline="") as source:
+            return next((row["question"], row["needs"]) for row in csv.DictReader(source, delimiter="\t")
+                        if row["id"] == identifier)
+    prefix = f"- **{identifier}** "
+    for path in sorted((_DOCS / "expected").glob("0*.tsv")):
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            needs = next((row["needs"] for row in csv.DictReader(source, delimiter="\t")
+                          if row["id"] == identifier), None)
+        if needs is not None:
+            lines = (_DOCS / f"{path.stem}.md").read_text(encoding="utf-8-sig").splitlines()
+            return next(line.removeprefix(prefix) for line in lines if line.startswith(prefix)), needs
+    raise KeyError(identifier)
+
+
+type ExpectedBoundary = datetime | Dependency | tuple[Source, SlotStatus, datetime | Dependency | None] | None
+
+
+@dataclass(frozen=True)
+class CorpusNeed:
+    intent: str
+    excerpt: str
+    boundaries: tuple[ExpectedBoundary, ExpectedBoundary]
+    selectors: tuple[Selector, ...] = ()
+    additional: tuple[str, ...] = ()
+    origin: Origin = Origin.TERM
+    condition: tuple[str, str, str] | None = None
+
+
+def _corpus_draft(text: TextAnalysis, index: int, need: CorpusNeed) -> Draft:
+    scope = area(text.question, need.excerpt)
+    clause = next(item for item in text.clauses if item.span.covers(scope))
+    regions = (scope, *(area(text.question, phrase) for phrase in need.additional))
+    anchors = tuple(
+        mention.id for mention in text.mentions if mention.type in _DRAFT_MENTIONS
+        and any(region.covers(mention.span) for region in regions)
+        and (not isinstance(mention.payload, OutputTerm)
+             or any(intent == need.intent for intent, _ in mention.payload.outputs))
+    )
+    assert anchors, need
+    return Draft(f"R{index}", need.intent, anchors, clause.id, scope, need.origin)
+
+
+def _earliest(producer: int = 1, offset: int = 0) -> Dependency:
+    return Dependency(f"R{producer}", "occurredAt", Selector.EARLIEST, offset)
+
+
+def _latest(producer: int = 1, offset: int = 0) -> Dependency:
+    return Dependency(f"R{producer}", "occurredAt", Selector.LATEST, offset)
+
+
+def _december(day: int, hour: int) -> datetime:
+    return datetime(2026, 12, day, hour, tzinfo=ZONE).astimezone(UTC)
+
+
+def _period_ref(kind: RefKind, start: datetime, end: datetime) -> ContextRef:
+    return ContextRef("approved-period", kind, RefTag.PERIOD, None, None, (start, end), None, (), (), (), 1)
+
+
+def _expected_edge(edge: ExpectedBoundary) -> tuple[Source, SlotStatus, datetime | Dependency | None]:
+    if edge is None:
+        return Source.NONE, SlotStatus.ABSENT, None
+    if isinstance(edge, Dependency):
+        return Source.DEPENDENCY, SlotStatus.FIXED, edge
+    if isinstance(edge, datetime):
+        return Source.EXPLICIT, SlotStatus.FIXED, edge
+    return edge
+
+
+# 정답 TSV의 기간·극값·조건을 P2 경계 단위로 옮깁니다. 연산 기간은 피연산자별로 검사합니다.
+_CORPUS_NEEDS = {
+    "TC-0753": (
+        CorpusNeed("communications", "PICK-HONEY의 첫 통신 시각과 마지막 통신 시각",
+                   (at(9, 6), at(9, 8)), (Selector.EARLIEST, Selector.LATEST)),
+        CorpusNeed("dlq", "두 시각 사이 DLQ", (_earliest(), _latest())),
+    ),
+    "TC-0760": (
+        CorpusNeed("communications", "LIFT-CREEK에서 유일하게 발생한 통신의 시각",
+                   (at(21, 7), at(21, 8)), (Selector.ONLY,), origin=Origin.PRODUCER),
+        CorpusNeed("dlq", "그때부터 08시까지 데드레터 큐",
+                   (Dependency("R1", "occurredAt", Selector.ONLY, 0), at(21, 8))),
+    ),
+    "TC-0763": (
+        CorpusNeed("communications", "가장 먼저 통신한 시각", (at(25, 9), at(25, 10)),
+                   (Selector.EARLIEST,), ("PACK-ORANGE",)),
+        CorpusNeed("communications", "가장 먼저 통신한 시각", (at(25, 9), at(25, 10)),
+                   (Selector.EARLIEST,), ("PACK-PEACH",)),
+        CorpusNeed("communications", "PACK-ORANGE의 첫 시각부터 PACK-PEACH의 첫 시각까지 PACK-PEACH에서 발생한 통신 건수",
+                   (_earliest(), _earliest(2))),
+    ),
+    "TC-0764": (
+        CorpusNeed("communications", "DIE-LEMON의 2026년 11월 27일 14시부터 15시까지 마지막 통신 시각",
+                   (at(27, 14), at(27, 15)), (Selector.LATEST,)),
+        CorpusNeed("dlq", "그때부터 15시까지 DLQ", (_latest(), at(27, 15))),
+        CorpusNeed("operational", "BOND-LIME의 현재 작업 번호도 따로", (None, None)),
+    ),
+    "TC-0784": (
+        CorpusNeed("communications", "ROLL-COMET에서 확인한 마지막 통신 시각",
+                   (at(20, 14), at(20, 15)), (Selector.LATEST,)),
+        CorpusNeed("communications", "그 뒤 10분 동안 통신 건수", (_latest(), _latest(offset=10))),
+        CorpusNeed("communications", "같은 날 13시부터 13시 10분까지",
+                   (at(20, 13), at(20, 13, 10)), origin=Origin.OPERATION),
+        CorpusNeed("communications", "그 뒤 10분 동안 통신 건수", (_latest(), _latest(offset=10)),
+                   origin=Origin.OPERATION),
+    ),
+    "TC-0838": (
+        CorpusNeed("communications", "ETCH-RILL이 2026년 11월 20일 오전 9시부터 10시 사이에 처음 통신한 시각",
+                   (at(20, 9), at(20, 10)), (Selector.EARLIEST,)),
+        CorpusNeed("communications", "오전 11시부터 정오 사이에 마지막으로 통신한 시각",
+                   (at(20, 11), at(20, 12)), (Selector.LATEST,), ("ETCH-RILL",)),
+        CorpusNeed("dlq", "첫 시각의 5분 전부터 마지막 시각의 5분 후까지 DLQ",
+                   (_earliest(offset=-5), _latest(2, 5))),
+    ),
+    "TC-0880": (
+        CorpusNeed("communications", "마지막으로 기록된 시각", (at(5, 9), at(5, 10)),
+                   (Selector.LATEST,), ("CURE-RUBBLE",), Origin.PRODUCER),
+        CorpusNeed("dlq", "그 시각에서 정확히 2분 30초 전부터 그 시각까지의 DLQ",
+                   ((Source.DEPENDENCY, SlotStatus.INVALID, None), _latest())),
+        CorpusNeed("registration", "등록 IP", (None, None)),
+    ),
+    "TC-0881": (
+        CorpusNeed("communications", "LOAD-DUSK에서 제일 먼저 기록된 통신 시각",
+                   (at(5, 10), at(5, 11)), (Selector.EARLIEST,)),
+        CorpusNeed("dlq", "그 시점부터 2000분 동안의 DLQ",
+                   (_earliest(), (Source.DEPENDENCY, SlotStatus.INVALID, None))),
+        CorpusNeed("operational", "현재 운영 상태", (None, None)),
+    ),
+    "TC-0882": (
+        CorpusNeed("communications", "MIX-SPINDLE의 통신 첫 시각", (at(7, 9), at(7, 10)),
+                   (Selector.EARLIEST,)),
+        CorpusNeed("dlq", "그 시각을 종료로 같은 날 10시를 시작으로 설정해 DLQ",
+                   (at(7, 10), (Source.DEPENDENCY, SlotStatus.INVALID, _earliest()))),
+    ),
+    "TC-0750": (
+        CorpusNeed("communications", "MILL-SORREL이 이 기간에 마지막으로 통신한 시각",
+                   ((Source.REQUEST, SlotStatus.FIXED, at(10, 6)), (Source.REQUEST, SlotStatus.FIXED, at(10, 9))),
+                   (Selector.LATEST,)),
+        CorpusNeed("dlq", "이 기간 시작부터 그 시각까지 기록된 DLQ",
+                   ((Source.REQUEST, SlotStatus.FIXED, at(10, 6)), _latest())),
+    ),
+    "TC-0787": (
+        CorpusNeed("communications", "SINTER-SPARK가 2026년 11월 11일 오전 8시부터 9시까지 마지막으로 통신한 시각",
+                   (at(11, 8), at(11, 9)), (Selector.LATEST,)),
+        CorpusNeed("dlq", "직전 조회 기간의 시작 시각부터 그 마지막 통신 시각까지의 DLQ",
+                   ((Source.HISTORY, SlotStatus.FIXED, at(11, 7)), _latest())),
+    ),
+    "TC-0775": (
+        CorpusNeed("connection", "장비 TEST-KITE가 마지막 관측에서 연결됨으로 확인되면", (None, None)),
+        CorpusNeed("operational", "현재 작업 번호를 이어서 확인해 주시고", (None, None),
+                   condition=("R1", "ONLINE", "연결됨으로 확인되면")),
+        CorpusNeed("registration", "등록 포트는 연결 상태와 상관없이", (None, None)),
+    ),
+    "TC-0776": (
+        CorpusNeed("connection", "CURE-RESIN의 마지막 연결 상태를 확인해 연결이 끊겨 있으면", (None, None)),
+        CorpusNeed("communications", "2026년 11월 18일 08시부터 09시까지 실제로 오간 통신",
+                   (at(18, 8), at(18, 9)), condition=("R1", "OFFLINE", "연결이 끊겨 있으면")),
+        CorpusNeed("permissions", "제 권한도 별도로", (None, None)),
+    ),
+    "TC-0767": (
+        CorpusNeed("communications", "WASH-BRICK", (at(12, 7), at(12, 8)),
+                   additional=("통신 건수",), origin=Origin.OPERATION),
+        CorpusNeed("communications", "WASH-STONE", (at(12, 7), at(12, 8)),
+                   additional=("통신 건수",), origin=Origin.OPERATION),
+        CorpusNeed("connection", "같은 두 장비의 마지막 연결 상태", (None, None),
+                   additional=("WASH-BRICK",), origin=Origin.OPERATION),
+        CorpusNeed("connection", "같은 두 장비의 마지막 연결 상태", (None, None),
+                   additional=("WASH-STONE",), origin=Origin.OPERATION),
+    ),
+    "TC-0769": (
+        CorpusNeed("communications", "LABEL-POND의 마지막 발생 시각", (at(20, 8), at(20, 9)),
+                   (Selector.LATEST,), origin=Origin.OPERATION),
+        CorpusNeed("communications", "LABEL-LAGOON의 마지막 발생 시각", (at(20, 8), at(20, 9)),
+                   (Selector.LATEST,), origin=Origin.OPERATION),
+        CorpusNeed("connection", "현재 연결 상태", (None, None),
+                   additional=("LABEL-POND",), origin=Origin.OPERATION),
+        CorpusNeed("connection", "현재 연결 상태", (None, None),
+                   additional=("LABEL-LAGOON",), origin=Origin.OPERATION),
+    ),
+    "NP20A": (
+        CorpusNeed("communications", "어제 YARN-3의 마지막 통신 시각부터",
+                   (_december(13, 0), _december(14, 0)), (Selector.LATEST,), origin=Origin.PRODUCER),
+        CorpusNeed("dlq", "오늘 오전 10시까지 YARN-8의 DLQ", (_latest(), _december(14, 10)),
+                   additional=("마지막 통신 시각부터",)),
+    ),
+    "NP20B": (
+        CorpusNeed("communications", "어제 YARN-3의 마지막 통신 시각부터",
+                   (_december(13, 0), _december(14, 0)), (Selector.LATEST,), origin=Origin.PRODUCER),
+        CorpusNeed("dlq", "오늘 오전 10시까지 YARN-3의 DLQ", (_latest(), _december(14, 10)),
+                   additional=("마지막 통신 시각부터",)),
+    ),
+    "NP18B": (
+        CorpusNeed("communications", "12월 1일 아침 6시~9시 구간에서 맨 처음 통신이랑 맨 마지막 통신",
+                   (_december(1, 6), _december(1, 9)), (Selector.EARLIEST, Selector.LATEST),
+                   additional=("RIVET-2",)),
+        CorpusNeed("dlq", "맨 처음 통신 시각부터 9시까지 들어온 DLQ", (_earliest(), _december(1, 9))),
+    ),
+}
+
+
+@pytest.mark.parametrize("identifier", _CORPUS_NEEDS)
+def test_corpus_period_selectors_and_conditions(identifier: str) -> None:
+    question, needs = _question_and_needs(identifier)
+    text = analyze_text(question, TC, ZONE, _REFERENCE)
+    fixtures = {
+        "TC-0750": (_period_ref(RefKind.REQUEST, at(10, 6), at(10, 9)),),
+        "TC-0787": (_period_ref(RefKind.HISTORY, at(11, 7), at(11, 10)),),
+    }
+    context = ApprovedContext(fixtures.get(identifier, ()), ZONE.key, _REFERENCE)
+    expected = _CORPUS_NEEDS[identifier]
+    drafts = tuple(_corpus_draft(text, index, need) for index, need in enumerate(expected, 1))
+    differences: list[tuple[str, str, object, object]] = []
+    for draft, need in zip(drafts, expected, strict=True):
+        assert f"{draft.intent}(" in needs
+        period = resolve_period(draft, drafts, text, context, TC, {})
+        edges = tuple(
+            (slot.source, slot.status, slot.dependency if slot.dependency is not None else slot.value)
+            for slot in (period.slot.start, period.slot.end)
+        )
+        expected_edges = tuple(_expected_edge(item) for item in need.boundaries)
+        if edges != expected_edges:
+            differences.append((draft.id, "period", expected_edges, (edges, period.points)))
+        selectors = tuple((slot.value, slot.source, slot.status) for slot in resolve_selectors(draft, text, TC))
+        expected_selectors = tuple((value, Source.EXPLICIT, SlotStatus.FIXED) for value in need.selectors)
+        if selectors != expected_selectors:
+            differences.append((draft.id, "selectors", expected_selectors, selectors))
+        conditions = resolve_conditions(draft, drafts, text, TC)
+        expected_conditions = ()
+        if need.condition is not None:
+            producer, value, phrase = need.condition
+            evidence = tuple(item.id for item in text.of_type(MentionType.CONDITION)
+                             if item.span.text(question) == phrase)
+            assert len(evidence) == 1
+            expected_conditions = (Condition(producer, "connectionState", value, False, SlotStatus.HELD, evidence),)
+        if conditions != expected_conditions:
+            differences.append((draft.id, "conditions", expected_conditions, conditions))
+        if context.refs:
+            no_ref = resolve_period(draft, drafts, text, replace(context, refs=()), TC, {}).slot
+            for original, missing in zip((period.slot.start, period.slot.end), (no_ref.start, no_ref.end), strict=True):
+                if original.source in (Source.REQUEST, Source.HISTORY):
+                    assert original.ref == context.refs[0].id and missing.status == SlotStatus.UNRESOLVED
+                else:
+                    assert missing == original
+    assert not differences, (needs, differences)

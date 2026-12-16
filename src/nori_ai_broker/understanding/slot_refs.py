@@ -21,7 +21,7 @@ _RECENT_TARGET = re.compile(r"직전|마지막|바로\s*전")
 _CONTINUATION = re.compile(r"마저|이어서|계속")
 _TARGET_FROM_RESULT = re.compile(
     r"\s*(?:항목\s*)?(?:에(?:서)?\s*(?:적힌|담긴|포함된|나온|있는)\s*(?:상대\s*)?설비"
-    r"|에서\s*(?:꺼내|뽑아|골라|가져와|얻어))[^,.!?;]*"
+    r"|(?:상태\s*)?에서\s*(?:꺼내|뽑아|골라|가져와|얻어))[^,.!?;]*"
 )
 _BLOCKED = frozenset({
     NonRequestReason.EXCLUDED, NonRequestReason.QUOTED, NonRequestReason.NEGATED,
@@ -127,8 +127,9 @@ def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis
 
 
 def _producer_evidence(target: Mention, text: TextAnalysis,
-                       registration: WorkflowRegistration) -> tuple[str, ...]:
+                       registration: WorkflowRegistration, producer_intents: set[str]) -> tuple[str, ...]:
     # T가 생산값을 표시할 수 없어 산출물 언급에서 지시어까지 결속 구문을 확인합니다.
+    candidates: list[tuple[bool, Mention]] = []
     for mention in reversed(text.mentions):
         if mention.span.end > target.span.start or not _active(mention, text):
             continue
@@ -141,14 +142,18 @@ def _producer_evidence(target: Mention, text: TextAnalysis,
         if _TARGET_FROM_RESULT.fullmatch(between) is None:
             continue
         if isinstance(payload, IntentTerm):
-            registered = any(intent in registration.intents and len(registration.intents[intent].outputs) == 1
-                             for intent in payload.intents)
+            registered = {intent for intent in payload.intents
+                          if intent in registration.intents and len(registration.intents[intent].outputs) == 1}
         else:
-            registered = any(intent in registration.intents and output in registration.intents[intent].outputs
-                             for intent, output in payload.outputs)
+            registered = {intent for intent, output in payload.outputs
+                          if intent in registration.intents and output in registration.intents[intent].outputs}
         if registered:
-            return (mention.id, target.id)
-    return ()
+            candidates.append((bool(producer_intents.intersection(registered)), mention))
+    if not candidates:
+        return ()
+    # 겹친 용어 중 실제 생산 요구에 속하는 원문 근거를 우선합니다.
+    _, producer = max(candidates, key=lambda item: (item[0], -item[1].span.start))
+    return (producer.id, target.id)
 
 
 def _target_refs(context: ApprovedContext, target_type: str, kind: RefKind) -> tuple[ContextRef, ...]:
@@ -218,7 +223,8 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
                 refs = ()
             choices.update((ref.id, _context_target(ref, Source.HISTORY, anchor)) for ref in refs)
         elif term.kind == TargetKind.ANAPHOR:
-            dependency = _producer_evidence(mention, text, registration)
+            producer_intents = {other.intent for other in drafts if other.id != draft.id}
+            dependency = _producer_evidence(mention, text, registration, producer_intents)
             if dependency:
                 return Resolution(_empty(SlotStatus.INVALID, dependency, Source.DEPENDENCY), ())
             resolved = _anaphor(mention, term, text, context)

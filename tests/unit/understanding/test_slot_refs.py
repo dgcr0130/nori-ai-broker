@@ -1,9 +1,14 @@
+import csv
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import workflow
 
+from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.slot_refs import (
     cancelled_resumes,
     resolve_outputs,
@@ -445,3 +450,203 @@ def test_answer_topic_round_trip() -> None:
     assert not result.points
     result = resolve_presentation(text, context, (), {point.key: (NONE_OPTION,)})
     assert result.slot.answer.status == SlotStatus.UNRESOLVED
+
+
+_REPO = Path(__file__).resolve().parents[3]
+_QUESTIONS = _REPO / "docs" / "tc-classification-questions"
+_SEALED = (_REPO.parent / "_ai-broker-handoff" / "20261211" / "acceptance" / "tc-staged"
+           / "sealed-pairs-20261215" / "questions.tsv")
+_SEOUL = ZoneInfo("Asia/Seoul")
+_REFERENCE = datetime(2026, 12, 14, 3, 0, tzinfo=UTC)
+
+
+def _case_row(path: Path, case_id: str) -> dict[str, str] | None:
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        return next((row for row in csv.DictReader(source, delimiter="\t") if row["id"] == case_id), None)
+
+
+def _original_case(case_id: str) -> tuple[str, dict[str, str]]:
+    if case_id.startswith("NP"):
+        sealed = _case_row(_SEALED, case_id)
+        assert sealed is not None, case_id
+        return sealed["question"], sealed
+    prefix = f"- **{case_id}** "
+    for path in sorted(_QUESTIONS.glob("0[1-4]-*.md")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith(prefix):
+                expected = _case_row(_QUESTIONS / "expected" / path.with_suffix(".tsv").name, case_id)
+                assert expected is not None, case_id
+                return line.removeprefix(prefix), expected
+    raise AssertionError(f"문항 원문을 찾을 수 없습니다. {case_id}")
+
+
+def _original_draft(text: TextAnalysis, id_: str, intent: str, clause_id: str,
+                    anchors: tuple[str, ...]) -> Draft:
+    scope = text.clause(clause_id).span
+    mentions = tuple(text.mention(id_) for id_ in anchors)
+    assert all(m.type in {MentionType.INTENT, MentionType.OUTPUT, MentionType.VALUE,
+                          MentionType.TARGET, MentionType.PERIOD} for m in mentions)
+    span = (Span(min(m.span.start for m in mentions), max(m.span.end for m in mentions))
+            if mentions else scope)
+    origin = (Origin.TERM if any(isinstance(m.payload, IntentTerm) and intent in m.payload.intents for m in mentions)
+              else Origin.UNCOVERED)
+    return Draft(id_, intent, anchors, clause_id, span, origin)
+
+
+def _read_needs(expected: dict[str, str]) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    return tuple((intent, target, tuple(outputs.split(",")) if outputs != "-" else ())
+                 for intent, target, outputs in re.findall(r"(?:^| \|\| )(\w+)\(([^;]+);[^;]+;([^;]+);",
+                                                           expected["needs"]))
+
+
+# TC-0048, TC-0065, TC-0037, TC-0148, NP27A, NP27B, NP30B, NP21A, NP22A, NP23A
+@pytest.mark.parametrize(("case_id", "scopes", "model_outputs"), [
+    ("TC-0048", (("c3", ("m1", "m6", "m7")),), False),
+    ("TC-0065", (("c2", ("m1", "m5", "m6")),), False),
+    ("TC-0037", (("c2", ("m1", "m3", "m6", "m7")),), True),
+    ("TC-0148", (("c1", ("m1", "m2", "m3")),), True),
+    ("NP27A", (("c1", ("m1", "m2", "m3", "m4", "m5")),), False),
+    ("NP27B", (("c1", ("m1", "m2", "m3", "m4", "m5")),), False),
+    ("NP30B", (("c1", ("m1", "m2", "m3")),), True),
+    ("NP21A", (("c1", ("m1", "m2", "m3", "m4", "m5")),), False),
+    ("NP22A", (("c1", ("m1", "m2", "m3", "m5", "m6")),), False),
+    ("NP23A", (("c1", ("m1", "m2")), ("c1", ("m1", "m4", "m5"))), False),
+])
+def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tuple[str, ...]], ...],
+                                     model_outputs: bool) -> None:
+    question, expected = _original_case(case_id)
+    registration = workflow("tc")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    needs = _read_needs(expected)
+    drafts = tuple(_original_draft(text, f"S{number}", intent, clause, anchors)
+                   for number, ((intent, _, _), (clause, anchors)) in enumerate(zip(needs, scopes, strict=True), 1))
+    context = ApprovedContext((), _SEOUL.key, _REFERENCE)
+    for draft, (_, target, outputs) in zip(drafts, needs, strict=True):
+        target_slot = resolve_target(draft, drafts, text, context, registration, {}).slot
+        assert (target_slot.status, target_slot.source, target_slot.value) == (
+            SlotStatus.FIXED, Source.EXPLICIT, target.removeprefix("EXPLICIT:"))
+        result = resolve_outputs(draft, drafts, text, registration, {})
+        if model_outputs:
+            point, = result.points
+            assert (point.key, point.type, point.multiple) == (f"{draft.id}/outputs", DecisionType.OUTPUTS, True)
+            assert {option.value for option in point.options} == {*registration.intents[draft.intent].outputs, NONE_OPTION}
+            result = resolve_outputs(draft, drafts, text, registration, {point.key: outputs})
+        assert not result.points
+        assert set(slot.name for slot in result.slot) == set(outputs)
+        status = SlotStatus.CHOSEN if model_outputs else SlotStatus.FIXED
+        assert all(slot.status == status for slot in result.slot)
+
+
+def test_original_approved_request_target() -> None:
+    # TC-0749
+    question, expected = _original_case("TC-0749")
+    registration = workflow("tc")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    pairs = tuple(re.findall(r"VALUE\d\((?:대상 )?(\w+)(?::([\w-]+))?, 기간 REQUEST, 산출물 (\w+)\)",
+                            expected["needs"]))
+    needs = _read_needs(expected)
+    assert pairs == (("REQUEST", "", "count"), ("EXPLICIT", "STAMP-POLAR", "count"))
+    operands = (_original_draft(text, "S1a", needs[0][0], "c1", ("m1", "m3", "m4")),
+                _original_draft(text, "S1b", needs[0][0], "c1", ("m2", "m3", "m4")))
+    target = _ref("r1", RefTag.TARGET, kind=RefKind.REQUEST, target="SCREEN-SELECT", target_type="EQP")
+    period = replace(_ref("t1", RefTag.PERIOD, kind=RefKind.REQUEST),
+                     period=(datetime(2026, 12, 14, 1, tzinfo=UTC), datetime(2026, 12, 14, 2, tzinfo=UTC)))
+    port = _original_draft(text, "S2", needs[1][0], "c1", ("m6", "m7", "m8"))
+    drafts = (*operands, port)
+    for context, first_status in ((ApprovedContext((target, period), _SEOUL.key, _REFERENCE), SlotStatus.FIXED),
+                                  (ApprovedContext((period,), _SEOUL.key, _REFERENCE), SlotStatus.UNRESOLVED)):
+        first = resolve_target(operands[0], drafts, text, context, registration, {}).slot
+        assert (first.status, first.value, first.ref) == (
+            first_status, target.target if first_status == SlotStatus.FIXED else None,
+            target.id if first_status == SlotStatus.FIXED else None)
+        if first_status == SlotStatus.FIXED:
+            assert first.source == Source(pairs[0][0])
+        second = resolve_target(operands[1], drafts, text, context, registration, {}).slot
+        assert (second.status, second.source, second.value) == (SlotStatus.FIXED, Source(pairs[1][0]), pairs[1][1])
+        for draft, (_, _, output) in zip(operands, pairs, strict=True):
+            assert tuple(slot.name for slot in resolve_outputs(draft, drafts, text, registration, {}).slot) == (output,)
+        independent = resolve_target(port, drafts, text, context, registration, {}).slot
+        assert (independent.status, independent.value) == (SlotStatus.FIXED, needs[1][1].removeprefix("EXPLICIT:"))
+        assert tuple(slot.name for slot in resolve_outputs(port, drafts, text, registration, {}).slot) == needs[1][2]
+
+
+# TC-0878, TC-0879
+@pytest.mark.parametrize(("case_id", "scopes"), [
+    ("TC-0878", (("c1", ("m1", "m2")), ("c2", ("m7", "m8", "m9")), ("c3", ("m10", "m11", "m12")))),
+    ("TC-0879", (("c1", ("m1", "m2", "m3")), ("c1", ("m5",)), ("c2", ("m6", "m7", "m8")))),
+])
+def test_original_produced_target_is_invalid(case_id: str, scopes: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+    question, expected = _original_case(case_id)
+    registration = workflow("tc")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    needs = _read_needs(expected)
+    drafts = tuple(_original_draft(text, f"S{number}", intent, clause, anchors)
+                   for number, ((intent, _, _), (clause, anchors)) in enumerate(zip(needs, scopes, strict=True), 1))
+    context = ApprovedContext((), _SEOUL.key, _REFERENCE)
+    for draft, (_, target, outputs) in zip(drafts, needs, strict=True):
+        resolved = resolve_target(draft, drafts, text, context, registration, {})
+        if target == "DEPENDENCY":
+            assert (resolved.slot.status, resolved.slot.source, resolved.slot.value) == (
+                SlotStatus.INVALID, Source.DEPENDENCY, None)
+            produced, consumer = (text.mention(id_) for id_ in resolved.slot.evidence)
+            assert isinstance(produced.payload, IntentTerm)
+            assert drafts[0].intent in produced.payload.intents
+            assert consumer.id in draft.anchors and consumer.type == MentionType.TARGET
+        else:
+            assert (resolved.slot.status, resolved.slot.source, resolved.slot.value) == (
+                SlotStatus.FIXED, Source.EXPLICIT, target.removeprefix("EXPLICIT:"))
+        assert tuple(slot.name for slot in resolve_outputs(draft, drafts, text, registration, {}).slot) == outputs
+
+
+# TC-0696, TC-0697, TC-0698
+@pytest.mark.parametrize(("case_id", "clause", "anchors", "status", "retained", "cancelled"), [
+    ("TC-0696", "c2", ("m2",), SlotStatus.FIXED, "n2", ()),
+    ("TC-0697", "c2", ("m2",), SlotStatus.UNRESOLVED, None, ()),
+    ("TC-0698", "c1", (), SlotStatus.ABSENT, None, ("n1",)),
+])
+def test_original_resume(case_id: str, clause: str, anchors: tuple[str, ...], status: SlotStatus,
+                         retained: str | None, cancelled: tuple[str, ...]) -> None:
+    question, expected = _original_case(case_id)
+    registration = workflow("tc")
+    text = analyze_text(question, registration, _SEOUL, _REFERENCE)
+    (intent, target, outputs), = _read_needs(expected)
+    draft = _original_draft(text, "S1", intent, clause, anchors)
+    if cancelled:
+        refs = (replace(_ref("n1", RefTag.RESUME, intent="operational", missing=("target",)), outputs=("lotStatus",)),)
+    else:
+        refs = (_ref("n1", RefTag.RESUME, intent="connection", missing=("target",), order=2),
+                replace(_ref("n2", RefTag.RESUME, intent="registration", missing=("target",)), outputs=("port",)))
+    context = ApprovedContext(refs, _SEOUL.key, _REFERENCE)
+    result = resolve_resume(draft, text, context, {})
+    assert (result.slot.status, result.slot.ref, result.slot.value) == (status, retained, retained)
+    assert not result.points
+    assert cancelled_resumes(text, context) == cancelled
+    if retained:
+        assert result.slot.source == Source.HISTORY
+        resumed = next(ref for ref in refs if ref.id == retained)
+        assert (resumed.intent, resumed.outputs) == (intent, outputs)
+        resolved = resolve_target(draft, (draft,), text, context, registration, {}).slot
+        assert (resolved.status, resolved.value) == (SlotStatus.FIXED, target.removeprefix("EXPLICIT:"))
+    if cancelled:
+        assert resolve_target(draft, (draft,), text, context, registration, {}).slot.status == SlotStatus.ABSENT
+        assert tuple(slot.name for slot in resolve_outputs(draft, (draft,), text, registration, {}).slot) == outputs
+
+
+# TC-0644, TC-0646
+@pytest.mark.parametrize("case_id", ["TC-0644", "TC-0646"])
+def test_original_pure_presentation(case_id: str) -> None:
+    question, expected = _original_case(case_id)
+    text = analyze_text(question, workflow("tc"), _SEOUL, _REFERENCE)
+    assert expected["needs"] == "-"
+    older = _ref("a1", RefTag.ANSWER, order=2, answer_intents=("howTo",))
+    newer = _ref("a2", RefTag.ANSWER, order=1, answer_intents=("registration",))
+    context = ApprovedContext((newer, older), _SEOUL.key, _REFERENCE)
+    if case_id == "TC-0646":
+        intent_ids = {item.id for item in text.of_type(MentionType.INTENT)}
+        assert intent_ids and intent_ids <= {id_ for record in text.non_requests
+                                            if record.reason == NonRequestReason.SELECTOR for id_ in record.mentions}
+    result = resolve_presentation(text, context, (), {})
+    assert result.slot.pure and result.slot.kind == FormatKind(expected["presentation"])
+    assert (result.slot.answer.status, result.slot.answer.source, result.slot.answer.ref) == (
+        SlotStatus.FIXED, Source.HISTORY, older.id)
+    assert not result.points
