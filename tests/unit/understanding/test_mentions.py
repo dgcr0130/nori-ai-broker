@@ -1,5 +1,6 @@
 import csv
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -256,3 +257,121 @@ def test_explicit_period_regression(corpora: tuple[list[tuple[str, str, str]], l
             missed.extend((key, excerpt) for excerpt in excerpts if excerpt not in periods)
     assert count == 426
     assert not missed, missed
+
+
+# TC-0879, TC-0110
+@pytest.mark.parametrize(("key", "expected"), [("TC-0879", ["BOND-MARSH", "BOND-MARSH"]), ("TC-0110", [])])
+def test_registered_target_disambiguation(cases: dict[str, str], key: str, expected: list[str]) -> None:
+    assert [item.payload.value for item in _analyze(cases[key]).of_type(MentionType.TARGET)
+            if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT] == expected
+
+
+def test_korean_explicit_targets_regression(corpora: tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]) -> None:
+    checked = 0
+    missing: list[tuple[str, str]] = []
+    for key, question, needs in corpora[0]:
+        expected = [value for value in re.findall(r"(?:^| \|\| )\w+\(EXPLICIT:([^;]+);", needs)
+                    if re.search(r"[가-힣]", value)]
+        if expected:
+            found = {item.payload.value for item in _analyze(question).of_type(MentionType.TARGET)
+                     if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT}
+            missing.extend((key, value) for value in expected if value not in found)
+            checked += len(expected)
+    assert checked == 19
+    assert not missing, missing
+
+
+def test_screen_selection_targets_and_periods(cases: dict[str, str]) -> None:
+    # TC-0749, TC-0743, TC-0750
+    result = _analyze(cases["TC-0749"])
+    assert any(isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.REQUEST
+               and item.span.text(result.question) == "이 화면에서 고른 설비" for item in result.of_type(MentionType.TARGET))
+    for key, expression in [("TC-0749", "화면에 지정한 기간"), ("TC-0743", "이 기간"), ("TC-0750", "이 기간")]:
+        assert any(isinstance(item.payload, PeriodTerm) and (item.payload.kind, item.payload.edge)
+                   == (PeriodKind.REQUEST, PeriodEdge.WINDOW) and item.span.text(cases[key]) == expression
+                   for item in _analyze(cases[key]).of_type(MentionType.PERIOD))
+    result = _analyze("화면에 지정한 장비를 보여 주세요.")
+    assert any(isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.REQUEST
+               and item.span.text(result.question) == "화면에 지정한 장비" for item in result.of_type(MentionType.TARGET))
+
+
+def test_nested_output_uses_longest_registered_term(cases: dict[str, str]) -> None:
+    # TC-0878
+    result = _analyze(cases["TC-0878"])
+    assert any(isinstance(item.payload, IntentTerm) and "connection" in item.payload.intents
+               and item.span.text(result.question) == "연결 상태" for item in result.of_type(MentionType.INTENT))
+    assert all(not isinstance(item.payload, OutputTerm) or ("demoScenario", "runState") not in item.payload.outputs
+               for item in result.of_type(MentionType.OUTPUT))
+    same_span = _analyze("등록 값을 알려 주세요.")
+    assert any(isinstance(item.payload, OutputTerm)
+               and set(item.payload.outputs) == {("registration", "ip"), ("registration", "port")}
+               for item in same_span.of_type(MentionType.OUTPUT))
+
+
+def test_missing_permission_lexemes_stay_unmatched(cases: dict[str, str]) -> None:
+    # TC-0110, TC-0698
+    for key in ("TC-0110", "TC-0698"):
+        assert all(not isinstance(item.payload, IntentTerm) or "permissions" not in item.payload.intents
+                   for item in _analyze(cases[key]).of_type(MentionType.INTENT))
+
+
+def test_header_uses_registered_intents_outputs_and_target_type() -> None:
+    registration = workflow("header")
+    result = analyze_text("DEVICE-01의 첫 통신 시각과 DLQ 항목을 알려 주세요.", registration, ZONE, REFERENCE)
+    assert any(item.payload == TargetTerm(TargetKind.EXPLICIT, "resource", "DEVICE-01", None)
+               for item in result.of_type(MentionType.TARGET))
+    assert {name for item in result.of_type(MentionType.INTENT) if isinstance(item.payload, IntentTerm)
+            for name in item.payload.intents} == set(registration.intents)
+    available = {(name, output) for name, rule in registration.intents.items() for output in rule.outputs}
+    assert any(isinstance(item.payload, ValueTerm) and item.payload.selector == Selector.EARLIEST
+               and item.payload.outputs == (("communications", "occurredAt"),)
+               for item in result.of_type(MentionType.VALUE))
+    assert all(set(item.payload.outputs) <= available for item in result.mentions
+               if isinstance(item.payload, (OutputTerm, ValueTerm)))
+
+
+def test_equal_length_intent_terms_keep_both_owners() -> None:
+    registration = workflow("header")
+    registration = replace(registration, intents={
+        name: replace(rule, matches=("발송 기록",)) for name, rule in registration.intents.items()
+    })
+    result = analyze_text("DEVICE-01의 발송 기록을 알려 주세요.", registration, ZONE, REFERENCE)
+    assert any(isinstance(item.payload, IntentTerm) and set(item.payload.intents) == set(registration.intents)
+               and item.span.text(result.question) == "발송 기록" for item in result.of_type(MentionType.INTENT))
+
+
+def test_inflection_comes_from_display_label() -> None:
+    registration = workflow("header")
+    rule = registration.intents["communications"]
+    key = "occurredAt"
+    output = replace(rule.outputs[key], display_values={"READY": "동기화됨", "FAULT": "배선 꺾임"})
+    registration = replace(registration, intents={**registration.intents, "communications": replace(
+        rule, outputs={**rule.outputs, key: output},
+    )})
+    for predicate, value in [("동기화가 되어 있으면", "READY"), ("배선이 꺾여 있으면", "FAULT"),
+                             ("배선은 꺾인 상태라면", "FAULT")]:
+        result = analyze_text(f"{predicate} 알려 주세요.", registration, ZONE, REFERENCE)
+        assert any(item.payload == ConditionTerm(False, ("communications", key), value)
+                   for item in result.of_type(MentionType.CONDITION))
+
+
+def test_existence_predicate_uses_registered_instant(cases: dict[str, str]) -> None:
+    # TC-0880
+    tc = _analyze(cases["TC-0880"])
+    assert any(isinstance(item.payload, ConditionTerm) and item.payload.self_condition
+               and item.span.text(tc.question) == "통신이 있었다면" for item in tc.of_type(MentionType.CONDITION))
+    assert any(isinstance(item.payload, ValueTerm) and item.payload.selector == Selector.LATEST
+               and item.payload.outputs == (("communications", "occurredAt"),) for item in tc.of_type(MentionType.VALUE))
+
+    registration = workflow("header")
+    rule = registration.intents["communications"]
+    key = "occurredAt"
+    output = replace(rule.outputs[key], description="발송 시각", matches=("발송 시각",))
+    registration = replace(registration, intents={"notifications": replace(
+        rule, matches=("발송 기록",), outputs={key: output},
+    )})
+    result = analyze_text("DEVICE-01에서 발송이 있었다면 마지막 발송 시각을 알려 주세요.", registration, ZONE, REFERENCE)
+    assert any(isinstance(item.payload, ConditionTerm) and item.payload.self_condition
+               for item in result.of_type(MentionType.CONDITION))
+    assert any(isinstance(item.payload, ValueTerm) and item.payload.selector == Selector.LATEST
+               and item.payload.outputs == (("notifications", key),) for item in result.of_type(MentionType.VALUE))

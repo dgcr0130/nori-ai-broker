@@ -80,3 +80,13 @@ def test_iso_fraction_uses_exact_datetime_precision() -> None:
     first, last = find_periods("2026-12-09T00:00:00.100Z, 2026-12-09T00:00:00.000000001Z", ZONE, REFERENCE)
     assert first.start == datetime(2026, 12, 9, 0, 0, 0, 100000, tzinfo=UTC)
     assert last.status == ParseStatus.UNPARSED
+
+
+@pytest.mark.parametrize("expression", ["화면에 지정한 기간", "이 화면에서 고른 기간", "화면에서 선택한 기간", "현재 화면에 설정한 기간"])
+def test_screen_selected_period(expression: str) -> None:
+    # TC-0749와 동일한 화면 선택 문법을 씁니다.
+    question = f"{expression}으로 비교해 주세요."
+    period, = find_periods(question, ZONE, REFERENCE)
+    assert period.span.text(question) == expression
+    assert (period.kind, period.edge, period.status) == (PeriodKind.REQUEST, PeriodEdge.WINDOW, ParseStatus.VALUE)
+    assert period.start is period.end is None

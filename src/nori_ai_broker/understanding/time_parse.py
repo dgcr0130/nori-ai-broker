@@ -28,8 +28,11 @@ _RELATIVE_DAY = re.compile(_RELATIVE)
 _RANGE = re.compile(r"[ \t]*(?P<join>부터|에서|[~～∼]|-|to)[ \t]*")
 _EDGE = re.compile(r"[ \t]*(부터|까지|사이)")
 _SENTENCE_END = re.compile(r"[.!?。;\n]")
+_SELECTION = r"(?:고른|지정한|선택한|설정한|선택된)"
+_SCREEN_SELECTION = rf"(?:(?:이|현재)[ \t]*)?화면(?:에서|에)[ \t]*{_SELECTION}"
 _REFERENCE = re.compile(
-    r"(?<![가-힣A-Za-z0-9])(?:(?P<request>이[ \t]*(?:화면의[ \t]*)?기간)|"
+    rf"(?<![가-힣A-Za-z0-9])(?:(?P<request>(?:{_SCREEN_SELECTION}|이[ \t]*(?:화면의)?)"
+    r"[ \t]*기간)|"
     r"(?P<history>(?:같은|그|이전|아까(?:[ \t]*그)?|직전(?:[ \t]*조회)?)[ \t]*(?:기간|시간|구간)"
     r"|\b(?:same|previous)[ \t]+(?:range|period|time)\b))", re.I,
 )
