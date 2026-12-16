@@ -11,7 +11,7 @@ from nori_ai_broker.execution import _classification_input, _classification_requ
 from nori_ai_broker.json_codec import canonical_json
 from nori_ai_broker.model_contract import ModelProfile
 from nori_ai_broker.understanding.candidates import analyze
-from nori_ai_broker.understanding.model_io import VerdictError, build_request, parse_verdict
+from nori_ai_broker.understanding.model_io import VerdictError, _enum, build_request, parse_verdict
 from nori_ai_broker.wire import mask_text
 from nori_ai_broker.understanding.types import (
     KEEP,
@@ -132,6 +132,16 @@ def _array(value: JsonValue) -> list[JsonValue]:
     return value
 
 
+def _assert_supported_schema(schema: JsonValue) -> None:
+    node = _object(schema)
+    if "enum" in node:
+        assert _array(node["enum"])
+    for child in _object(node.get("properties", {})).values():
+        _assert_supported_schema(child)
+    if "items" in node:
+        _assert_supported_schema(node["items"])
+
+
 def _decision(document: dict[str, JsonValue], item: dict[str, JsonValue]) -> dict[str, JsonValue]:
     ref = item["decision"]
     assert isinstance(ref, str)
@@ -221,6 +231,7 @@ def test_header_request_fits_and_uses_only_registered_intents_and_outputs() -> N
     header = analyze(base.text.question, registration, base.context, frozenset(DecisionType))
     request = _classification_request(header, registration, (profile,))
     profile.prepare(_classification_input(request))
+    _assert_supported_schema(request.schema)
     intents = _object(request.document["intents"])
     assert intents
     for name, value in intents.items():
@@ -318,33 +329,62 @@ def test_local_clarify_omits_candidate_and_coverage_from_the_model(analysis: Ana
             parse_verdict(invalid, analysis, registration)
 
 
-def test_empty_objects_and_unavailable_extra_anchors() -> None:
+@pytest.mark.parametrize("system", ["tc", "header"])
+def test_empty_objects_and_unavailable_extra_anchors(system: str) -> None:
+    registration = workflow(system)
     analysis = _empty()
-    request = build_request(analysis, workflow("tc"), _fits)
+    request = build_request(analysis, registration, _fits)
+    _assert_supported_schema(request.schema)
     Draft202012Validator.check_schema(request.schema)
+    properties = _object(request.schema["properties"])
     for field in ("a_verdicts", "b_coverage", "c_points"):
-        assert _object(request.schema["properties"])[field] == {
+        assert properties[field] == {
             "additionalProperties": False, "properties": {}, "required": [], "type": "object",
         }
+    assert properties["d_extra"] == {"maxItems": 0, "type": "array"}
     raw = {"a_verdicts": {}, "b_coverage": {}, "c_points": {}, "d_extra": []}
     Draft202012Validator(request.schema).validate(raw)
-    assert parse_verdict(raw, analysis, workflow("tc")) == Verdict((), (), (), ())
-    extra = {"a_anchor": "m1", "b_kind": "READ", "c_intent": "flows"}
+    assert parse_verdict(raw, analysis, registration) == Verdict((), (), (), ())
+    extra = {"a_anchor": "m1", "b_kind": "READ", "c_intent": next(iter(registration.intents))}
     assert not Draft202012Validator(request.schema).is_valid(raw | {"d_extra": [extra]})
     with pytest.raises(VerdictError):
-        parse_verdict(raw | {"d_extra": [extra]}, analysis, workflow("tc"))
+        parse_verdict(raw | {"d_extra": [extra]}, analysis, registration)
+
+
+def test_zero_extra_limit_omits_items_even_with_available_anchors(analysis: Analysis) -> None:
+    registration = workflow("tc")
+    raw = _raw()
+    assert parse_verdict(raw, analysis, registration).extra
+    disabled = replace(analysis, extra_limit=0)
+    schema = build_request(disabled, registration, _fits).schema
+    _assert_supported_schema(schema)
+    assert _object(schema["properties"])["d_extra"] == {"maxItems": 0, "type": "array"}
+    empty_extra = raw | {"d_extra": []}
+    Draft202012Validator(schema).validate(empty_extra)
+    assert parse_verdict(empty_extra, disabled, registration).extra == ()
+    with pytest.raises(VerdictError):
+        parse_verdict(raw, disabled, registration)
 
 
 def test_uncovered_clause_with_no_registration_outputs_has_valid_schema(analysis: Analysis) -> None:
     no_outputs = replace(analysis.uncovered[0], outputs=())
     analysis = replace(analysis, uncovered=(no_outputs,))
     schema = build_request(analysis, workflow("tc"), _fits).schema
+    _assert_supported_schema(schema)
     Draft202012Validator.check_schema(schema)
+    coverage = _object(_object(schema["properties"])["b_coverage"])
+    decision = _object(_object(coverage["properties"])["U01"])
+    assert _object(decision["properties"])["c_outputs"] == {"maxItems": 0, "type": "array"}
     raw = _raw() | {"b_coverage": {"U01": {"b_choice": NONE_OPTION, "c_outputs": []}}}
     Draft202012Validator(schema).validate(raw)
     assert parse_verdict(raw, analysis, workflow("tc")).coverage == (CoverageVerdict("U1", NONE_OPTION, ()),)
     with pytest.raises(VerdictError):
         parse_verdict(_raw(), analysis, workflow("tc"))
+
+
+def test_empty_enum_reports_its_context() -> None:
+    with pytest.raises(ValueError, match="S01.b_choice"):
+        _enum(iter(()), context="S01.b_choice")
 
 
 def test_multiple_choices_and_internal_ids_round_trip(analysis: Analysis) -> None:

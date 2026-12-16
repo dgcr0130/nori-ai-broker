@@ -154,25 +154,41 @@ def _object_schema(properties: dict[str, JsonValue]) -> dict[str, JsonValue]:
     }
 
 
-def _enum(values: Iterable[str]) -> JsonValue:
+def _enum(values: Iterable[str], *, context: str) -> dict[str, JsonValue]:
     choices: list[JsonValue] = [value for value in dict.fromkeys(values)]
-    return {"enum": choices} if choices else False
+    if not choices:
+        raise ValueError(f"{context}의 선택지가 비어 있습니다")
+    return {"enum": choices}
 
 
-def _choice_enum(point: DecisionPoint) -> JsonValue:
-    return _enum(option.value for option in point.options)
+def _choice_enum(point: DecisionPoint) -> dict[str, JsonValue]:
+    return _enum((option.value for option in point.options), context=f"{point.key}.b_choice")
 
 
 def _coverage_schema(uncovered: UncoveredClause) -> dict[str, JsonValue]:
     outputs = dict.fromkeys(output for _, choices in uncovered.outputs for output in choices)
+    output_schema: dict[str, JsonValue] = {"maxItems": len(outputs), "type": "array"}
+    if outputs:
+        output_schema = {"items": _enum(outputs, context=f"{uncovered.id}.c_outputs"), **output_schema}
     return _object_schema({
         "b_choice": _choice_enum(uncovered.judgement),
-        "c_outputs": {
-            "items": _enum(outputs),
-            "maxItems": len(outputs),
-            "type": "array",
-        },
+        "c_outputs": output_schema,
     })
+
+
+def _extra_schema(analysis: Analysis, registration: WorkflowRegistration) -> dict[str, JsonValue]:
+    anchors = _extra_anchors(analysis)
+    if not anchors or analysis.extra_limit == 0:
+        return {"maxItems": 0, "type": "array"}
+    return {
+        "items": _object_schema({
+            "a_anchor": _enum(anchors, context="d_extra.a_anchor"),
+            "b_kind": _enum((kind.value for kind in NeedKind), context="d_extra.b_kind"),
+            "c_intent": _enum(sorted(set(registration.intents) | set(SPECIAL_INTENTS)), context="d_extra.c_intent"),
+        }),
+        "maxItems": analysis.extra_limit,
+        "type": "array",
+    }
 
 
 def _verdict_schema(
@@ -192,15 +208,6 @@ def _verdict_schema(
         })
         for ref, point in zip(_display_ids("D", len(analysis.points)), analysis.points, strict=True)
     })
-    extra: dict[str, JsonValue] = {
-        "items": _object_schema({
-            "a_anchor": _enum(_extra_anchors(analysis)),
-            "b_kind": _enum(kind.value for kind in NeedKind),
-            "c_intent": _enum(sorted(set(registration.intents) | set(SPECIAL_INTENTS))),
-        }),
-        "maxItems": analysis.extra_limit,
-        "type": "array",
-    }
     return _object_schema({
         "a_verdicts": _object_schema({
             ref: _object_schema({"b_choice": _choice_enum(candidate.judgement)})
@@ -208,7 +215,7 @@ def _verdict_schema(
         }),
         "b_coverage": _object_schema({ref: _coverage_schema(item) for ref, item in coverage.items()}),
         "c_points": points,
-        "d_extra": extra,
+        "d_extra": _extra_schema(analysis, registration),
     })
 
 
