@@ -751,6 +751,37 @@ def test_document_comparison_does_not_repeat_an_operational_read(questions: dict
     assert any(item.draft.intent == "explain" for item in result.candidates)
 
 
+@pytest.mark.parametrize(("case", "intents"), [
+    ("TC-0662", ("registration", "operational", "explain")),
+    ("TC-0681", ("permissions", "connection", "howTo")),
+    ("TC-0682", ("operational", "demoScenario", "howTo")),
+    ("TC-0709", ("modelDefinition", "connection", "operational", "howTo")),
+    ("TC-0846", ("connection", "howTo")),
+])
+def test_document_complement_does_not_create_a_read(
+    questions: dict[str, str], case: str, intents: tuple[str, ...],
+) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    assert tuple(candidate.draft.intent for candidate in result.candidates) == intents
+
+
+@pytest.mark.parametrize("case", ["TC-0043", "TC-0219"])
+def test_lookup_scope_and_failure_explanation_reuse_the_requested_read(
+    questions: dict[str, str], case: str,
+) -> None:
+    result = analyze(questions[case], TC, CONTEXT, ADMITTED)
+    candidate, = result.candidates
+    assert candidate.draft.clause == result.text.clauses[0].id
+    assert result.uncovered == ()
+
+
+def test_conditional_observation_is_evidence_for_cause_question(questions: dict[str, str]) -> None:
+    # TC-1150
+    result = analyze(questions["TC-1150"], TC, CONTEXT, ADMITTED)
+    assert tuple(candidate.draft.intent for candidate in result.candidates) == ("investigate", "UNSUPPORTED")
+    assert result.uncovered == ()
+
+
 # TC-0095의 공통 요청과 TC-0752의 다른 의도 산출물 대조입니다.
 @pytest.mark.parametrize(("question", "name"), [
     ("EQP-M421의 MES 메시지 이름은 어떤 것들이고, SOCKET 정의는 무엇인가요?", "MES"),

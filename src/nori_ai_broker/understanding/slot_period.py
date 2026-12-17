@@ -44,6 +44,12 @@ _OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|�
 _PERIOD_NOUN = re.compile(r"(?:기간|시간대?|구간|범위)")
 _UNDECIDED = re.compile(r"미정|(?:안|못)\s*(?:정|결정|선택)|(?:정하|정해지|결정하|결정되|선택하)지\s*(?:않|못)")
 _EXISTENCE = re.compile(r"(?:있|없)(?:다면|으면)$")
+_AVAILABLE_VALUE = re.compile(r"(?:있|존재하|확인되|나오|잡히|기록되|발견되)(?:다면|으면|면)$")
+_SUBJECT_PARTICLE = re.compile(r"\s*(?:이|가|은|는)?\s*")
+_MULTIPLE_SUBJECT = re.compile(r"\s*(?:이|가|은|는)?\s*(?:여러|복수의)\s*$")
+_COUNT_CONDITION = re.compile(r"(?:개|건|항목)(?:이)?라면$")
+_COMPLETE_LIST = re.compile(r"빠짐없이|누락\s*없이|모두|전부")
+_TWO_INSTANTS = re.compile(r"(?:두|2\s*개의)\s*(?:시각|시점|시간)\s*사이")
 
 
 def _empty[T](status: SlotStatus, evidence: tuple[str, ...] = (), source: Source = Source.NONE,
@@ -539,6 +545,22 @@ def _target_values(mention: Mention, text: TextAnalysis) -> frozenset[tuple[str,
     return frozenset()
 
 
+def _chronological_pair(first: Draft, second: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
+                        registration: WorkflowRegistration) -> tuple[str, ...]:
+    windows: list[tuple[datetime, datetime, str]] = []
+    for producer in (first, second):
+        periods = _attached_periods(producer, drafts, text, registration)
+        if len(periods) != 1:
+            return ()
+        term = _period_term(periods[0])
+        if (term.kind != PeriodKind.EXPLICIT or term.status != ParseStatus.VALUE
+                or term.start is None or term.end is None or term.start >= term.end):
+            return ()
+        windows.append((term.start, term.end, producer.id))
+    earlier, later = sorted(windows)
+    return (earlier[2], later[2]) if earlier[1] <= later[0] else ()
+
+
 def _producer_options(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: tuple[Draft, ...],
                       text: TextAnalysis, registration: WorkflowRegistration) -> dict[str, tuple[str, Dependency]]:
     term = _value_term(mention)
@@ -580,6 +602,12 @@ def _producer_options(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: 
         } == {Selector.EARLIEST, Selector.LATEST}:
             selector = Selector.EARLIEST if edge == PeriodEdge.FROM else Selector.LATEST
             candidates = [item for item in candidates if item[2].selector == selector]
+        elif (len(candidates) == 2 and len({dep.producer for _, _, dep in candidates}) == 2
+              and _TWO_INSTANTS.fullmatch(mention.span.text(text.question))):
+            ordered = _chronological_pair(candidates[0][0], candidates[1][0], drafts, text, registration)
+            if ordered:
+                producer = ordered[0 if edge == PeriodEdge.FROM else 1]
+                candidates = [item for item in candidates if item[2].producer == producer]
 
     options = list(dict.fromkeys(dependency for _, _, dependency in candidates))
     if len(options) > 1 and term.target_modifier is None and term.selector is None:
@@ -884,8 +912,45 @@ def _condition_producer(draft: Draft, output: tuple[str, str], text: TextAnalysi
     return not anchored or output in anchored
 
 
+def _describes_requested_list(mention: Mention, draft: Draft, text: TextAnalysis, rule: IntentRule) -> bool:
+    if not (_COUNT_CONDITION.fullmatch(mention.span.text(text.question))
+            and _COMPLETE_LIST.search(draft.span.text(text.question))):
+        return False
+    requested = {
+        name for item in text.of_type(MentionType.OUTPUT, draft.clause)
+        if _in_scope(item, draft) and _usable(item, text) and isinstance(item.payload, OutputTerm)
+        and item.payload.state == OutputState.POSITIVE
+        for intent, name in item.payload.outputs
+        if intent == draft.intent and name in rule.outputs and rule.outputs[name].cardinality == "multiple"
+    }
+    return any(
+        item.span.end <= mention.span.start and _usable(item, text)
+        and _MULTIPLE_SUBJECT.fullmatch(text.question[item.span.end:mention.span.start])
+        and isinstance(item.payload, OutputTerm) and item.payload.state == OutputState.POSITIVE
+        and any(intent == draft.intent and name in requested for intent, name in item.payload.outputs)
+        for item in text.of_type(MentionType.OUTPUT, mention.clause)
+    )
+
+
+def _availability_is_bound(mention: Mention, drafts: tuple[Draft, ...], text: TextAnalysis,
+                           registration: WorkflowRegistration, periods: tuple[PeriodSlots, ...]) -> bool:
+    if not _AVAILABLE_VALUE.fullmatch(mention.span.text(text.question)):
+        return False
+    bindings = {slot.dependency for period in periods for slot in (period.start, period.end)
+                if slot.dependency is not None and slot.status in {SlotStatus.FIXED, SlotStatus.CHOSEN}}
+    return any(
+        item.clause == mention.clause and item.span.end <= mention.span.start
+        and _SUBJECT_PARTICLE.fullmatch(text.question[item.span.end:mention.span.start])
+        and binding.output in _instant_outputs(producer, _value_term(item), registration)
+        and binding.selector == _value_term(item).selector
+        for binding in bindings for producer in drafts if binding.producer == producer.id
+        for item in _produced_values(producer, text, registration)
+    )
+
+
 def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
-                       registration: WorkflowRegistration) -> tuple[Condition, ...]:
+                       registration: WorkflowRegistration, *, periods: tuple[PeriodSlots, ...] = ()
+                       ) -> tuple[Condition, ...]:
     """6.8. 조건 언급을 선행 요구·술어·등록 여부의 관계로 남깁니다."""
     if _independent(draft, drafts, text):
         return ()
@@ -935,6 +1000,8 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
             _RESULT_CONDITION.search(predicate_text)
             or _CONCESSION_LINK.search(text.clause(mention.clause).span.text(text.question))
             or _same_result_condition(mention, draft, text, registration)
+            or _describes_requested_list(mention, draft, text, rule)
+            or _availability_is_bound(mention, drafts, text, registration, periods)
         ):
             continue
         if not registered:

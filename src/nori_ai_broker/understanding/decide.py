@@ -271,7 +271,9 @@ def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, ans
             period = resolve_period(draft, drafts, text, context, registration, answers).slot
         else:
             resolved_operation = resolve_operation(operation, drafts, text, context, registration)
-        conditions = resolve_conditions(draft, drafts, text, registration)
+        periods = ((period,) if resolved_operation is None
+                   else tuple(operand.period for operand in resolved_operation.operands))
+        conditions = resolve_conditions(draft, drafts, text, registration, periods=periods)
         if item.outputs is not None:
             outputs = tuple(OutputSlot(name, SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE) for name in item.outputs)
         else:

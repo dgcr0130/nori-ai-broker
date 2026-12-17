@@ -53,6 +53,113 @@ def _keep(analysis: Analysis) -> Verdict:
                                                   for item in analysis.candidates))
 
 
+def test_conditional_empty_output_is_still_requested() -> None:
+    # TC-0041
+    registration = workflow("tc")
+    question = "장비 EQP-O217의 운영 스냅샷에서 작업 번호가 없으면 빈 목록으로 표시하고, 운영 상태는 따로 적어 주실래요?"
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    graph = decision.decide(analysis, _keep(analysis), registration)
+    need, = graph.needs
+    assert {output.name for output in need.outputs if output.status == SlotStatus.FIXED} == {
+        "activeWorks", "operationalState",
+    }
+
+
+def test_header_approved_target_carries_through_same_sentence() -> None:
+    # TC-0773의 등록 교체 변형
+    registration = workflow("header")
+    context = replace(CONTEXT, refs=(
+        ContextRef("request-target", RefKind.REQUEST, RefTag.TARGET, "resource", "LINE-4", None, None, (), (), (), 0),
+    ))
+    question = "그 설비에서 어제 통신 건수를 보여 주고, 그제 DLQ도 확인해 주세요."
+    analysis = analyze(question, registration, context, frozenset(DecisionType))
+    graph = decision.decide(analysis, _keep(analysis), registration)
+    assert [(need.intent, need.target.source, need.target.value) for need in graph.needs] == [
+        ("communications", Source.REQUEST, "LINE-4"), ("dlq", Source.REQUEST, "LINE-4"),
+    ]
+    assert [tuple(output.name for output in need.outputs) for need in graph.needs] == [("count",), ("entries",)]
+
+
+def test_compound_output_qualifier_does_not_create_missing_field() -> None:
+    # TC-0839
+    registration = workflow("tc")
+    question = "ROLL-CHIVE의 등록 IP와 모델 Flow 작업명을 각각 확인해서 보고서 첫 줄에는 등록 IP를, 둘째 줄에는 Flow 작업명을 적어 주시겠어요?"
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    assert tuple(candidate.draft.intent for candidate in analysis.candidates) == ("registration", "flows")
+    graph = decision.decide(analysis, _keep(analysis), registration)
+    flow, = (need for need in graph.needs if need.intent == "flows")
+    assert [(output.name, output.status) for output in flow.outputs] == [("workflowName", SlotStatus.FIXED)]
+
+
+def test_list_cardinality_describes_the_same_read() -> None:
+    # TC-0029
+    registration = workflow("tc")
+    question = "설비 EQP-O205에서 진행 중인 작업이 여러 개라면 작업 ID를 빠짐없이 확인할 수 있나요?"
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    verdict = Verdict(tuple(CandidateVerdict(candidate.draft.id,
+                                             KEEP if candidate.draft.clause == "c2" else NOT_REQUEST)
+                            for candidate in analysis.candidates), (), (), ())
+    need, = decision.decide(analysis, verdict, registration).needs
+    assert need.conditions == ()
+    assert need.target.value == "EQP-O205"
+
+
+def test_available_timestamp_does_not_require_an_extra_execution_condition() -> None:
+    # TC-0877
+    registration = workflow("tc")
+    question = ("2026년 11월 27일 07시부터 08시까지 RINSE-WREN의 통신 기록에 첫 시각이 잡히면 "
+                "그 뒤 20분 동안 DLQ에 들어간 항목을 알려 주고, 첫 시각과 상관없이 지금 등록 IP도 볼 수 있나요?")
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    graph = decision.decide(analysis, _keep(analysis), registration)
+    producer, consumer, independent = graph.needs
+    assert consumer.conditions == independent.conditions == ()
+    assert consumer.period.start.dependency is not None
+    assert consumer.period.start.dependency.producer == producer.id
+
+
+def test_two_timestamps_bind_to_chronological_windows() -> None:
+    # TC-0788
+    registration = workflow("tc")
+    question = ("2026년 11월 7일 14시부터 15시까지 DUST-MIRROR의 마지막 통신을 확인하고, "
+                "15시부터 16시까지 나온 마지막 통신도 확인해서 두 시각 사이의 통신 이름을 보여 주시겠어요?")
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    early, late, consumer = decision.decide(analysis, _keep(analysis), registration).needs
+    first = consumer.period.start.dependency
+    last = consumer.period.end.dependency
+    assert first is not None and last is not None
+    assert (first.producer, last.producer) == (early.id, late.id)
+    assert first.selector == last.selector == Selector.LATEST
+
+
+def test_comparison_uses_derived_window_and_independent_window() -> None:
+    # TC-0778
+    registration = workflow("tc")
+    question = ("2026년 11월 23일 06시부터 07시까지 CHILL-MIST의 첫 통신 이후 10분 구간과 "
+                "그날 오전 08시부터 08시 10분까지의 통신 건수를 비교하고, 처음 잡힌 시각도 같이 알려 주시겠어요?")
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    producer, consumer = decision.decide(analysis, _keep(analysis), registration).needs
+    assert consumer.operation is not None
+    derived, explicit = consumer.operation.operands
+    assert derived.output.value == explicit.output.value == "count"
+    assert derived.period.start.dependency is not None
+    assert derived.period.start.dependency.producer == producer.id
+    assert explicit.period.start.value == datetime(2026, 11, 22, 23, tzinfo=UTC)
+
+
+def test_derived_difference_has_no_duplicate_read() -> None:
+    # TC-0837
+    registration = workflow("tc")
+    question = ("2026년 11월 18일 오전 9시부터 10시까지 SEAL-PUMICE의 첫 통신 시각을 찾아 알려 주시고, "
+                "그 시각부터 오전 10시까지의 통신 건수가 같은 날 오전 8시부터 9시까지를 기준으로 몇 건 늘거나 줄었는지 계산해 주시겠어요?")
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    producer, consumer = decision.decide(analysis, _keep(analysis), registration).needs
+    assert consumer.operation is not None
+    base, compared = consumer.operation.operands
+    assert base.period.start.value == datetime(2026, 11, 17, 23, tzinfo=UTC)
+    assert compared.period.start.dependency is not None
+    assert compared.period.start.dependency.producer == producer.id
+
+
 @pytest.mark.parametrize("verdict", [None, replace(EMPTY_VERDICT, candidates=(CandidateVerdict("S1", NONE_OPTION),))])
 def test_unanswered_candidate_keeps_server_fixed_slots(verdict: Verdict | None) -> None:
     graph = decision.decide(_analysis(), verdict, workflow("tc"))

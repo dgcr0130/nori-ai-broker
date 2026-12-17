@@ -192,13 +192,16 @@ def _target_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis
     if any(mention.clause == draft.clause for mention in typed):
         return direct
 
-    # 생략된 대상은 같은 문장에서 명시 대상을 말한 가장 가까운 절에서 받습니다.
+    # 생략된 대상은 같은 문장의 가장 가까운 대상 언급에서 받습니다.
     for previous in preceding:
         explicit = _explicit_targets(typed, {previous.id})
         if explicit:
             return tuple(explicit.values())
         if _UNSELECTED_TARGET.search(previous.span.text(text.question)):
             return direct
+        inherited = tuple(item for item in typed if item.clause == previous.id)
+        if inherited:
+            return inherited
     if clause.mood == ClauseMood.REQUEST:
         investigation_clauses = {item.clause for item in drafts if item.intent in registration.intents
                                  and registration.intents[item.intent].action == "INVESTIGATE"}
@@ -672,6 +675,23 @@ def _condition_output_clause(draft: Draft, drafts: tuple[Draft, ...], text: Text
     return following.id
 
 
+def _displayed_absence(draft: Draft, text: TextAnalysis) -> set[tuple[str, str]]:
+    outputs: set[tuple[str, str]] = set()
+    preceding = tuple(_preceding_clauses(text.clause(draft.clause), text))
+    for display, antecedent in zip(preceding, preceding[1:]):
+        if not any(record.clause == display.id and record.reason == NonRequestReason.PRESENTATION
+                   for record in text.non_requests):
+            continue
+        if not _ABSENCE_END.search(antecedent.span.text(text.question)):
+            continue
+        for item in text.of_type(MentionType.CONDITION, antecedent.id):
+            term = item.payload
+            if isinstance(term, ConditionTerm) and term.self_condition and term.output is not None:
+                if any(text.mention(anchor).clause == antecedent.id for anchor in draft.anchors):
+                    outputs.add(term.output)
+    return outputs
+
+
 def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration,
                     answers: Answers) -> Resolution[tuple[OutputSlot, ...]]:
     """6.3. 산출물 상태에서 집합을 정하고 모호하면 OUTPUTS 판단 지점을 냅니다."""
@@ -730,7 +750,17 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
             continue
         if state == OutputState.UNMATCHED_COORDINATE and any(
             item.span.overlaps(mention.span) and isinstance(item.payload, IntentTerm)
-            and draft.intent not in item.payload.intents
+            and (draft.intent not in item.payload.intents or (
+                item.id in draft.anchors and item.span.covers(mention.span) and item.span != mention.span
+                and any(
+                    item.span.overlaps(output.span) and isinstance(output.payload, OutputTerm)
+                    and output.payload.state == OutputState.POSITIVE
+                    and mention.span.end < output.span.start
+                    and text.question[mention.span.end:output.span.start].isspace()
+                    and any(owner == draft.intent for owner, _ in output.payload.outputs)
+                    for output in text.of_type(MentionType.OUTPUT, mention.clause)
+                )
+            ))
             for item in text.of_type(MentionType.INTENT, mention.clause)
         ):
             continue
@@ -749,6 +779,7 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
                     if condition_request is not None else scope)
     positive_terms.extend(_coordinated_values(draft, text, rule, positive_terms))
     states[OutputState.POSITIVE] = _requested_outputs(positive_terms, text, rule, output_scope)
+    states[OutputState.POSITIVE].update(name for owner, name in _displayed_absence(draft, text) if owner == draft.intent)
     if not positive_terms and not unmatched_terms:
         states[OutputState.POSITIVE].update(selected_values)
     full_record = states[OutputState.POSITIVE] == _whole_row(rule) and any(

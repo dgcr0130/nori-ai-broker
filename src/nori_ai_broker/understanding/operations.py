@@ -13,7 +13,7 @@ from .types import (
     NONE_OPTION, Answers, ApprovedContext, Clause, DecidedBy, DecisionPoint, DecisionType,
     DistributiveKind, DistributiveTerm, DocMarker, DocTerm, Draft, Independence, IntentTerm, Mention, MentionType, Need,
     NeedKind,
-    NonRequestReason, Operand, OperandRole, Operation, OperationKind, OperationTerm, Option, Origin,
+    NonRequestReason, OffsetStatus, Operand, OperandRole, Operation, OperationKind, OperationTerm, Option, Origin,
     OutputState, OutputTerm, ParseStatus, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, ReferenceKind, ReferenceTerm,
     Resolution, Selector,
     SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
@@ -293,6 +293,25 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
     if not _intent_names(local) and coordinated:
         local = (*tuple(item for item in nearby if item.type in {MentionType.INTENT, MentionType.OUTPUT}), *local)
     windows = _windows(local)
+    if len(windows) >= 3 and len(windows[0]) == len(windows[1]) == 1:
+        source_window, = windows[0]
+        boundary, = windows[1]
+        term = boundary.payload
+        if (isinstance(source_window.payload, PeriodTerm) and isinstance(term, ValueTerm)
+                and term.anaphor and term.edge == ValueEdge.BETWEEN and term.offset_status == OffsetStatus.MINUTES):
+            values = tuple(item for item in local if isinstance(item.payload, ValueTerm)
+                           and item.clause == source_window.clause == boundary.clause
+                           and item.payload.edge == ValueEdge.NONE and not item.payload.anaphor
+                           and item.payload.selector is not None
+                           and source_window.span.end <= item.span.start < item.span.end <= boundary.span.start
+                           and not text.question[item.span.end:boundary.span.start].strip())
+            if len(values) == 1 and isinstance(value_term := values[0].payload, ValueTerm):
+                # 기준값이 관측되는 기간은 해당 값에서 시작하는 피연산자의 기간과 다릅니다.
+                windows = windows[1:]
+                local = tuple(item for item in local if not (
+                    isinstance(item.payload, OutputTerm) and values[0].span.covers(item.span)
+                    and set(item.payload.outputs) <= set(value_term.outputs)
+                ))
     previous_windows = _windows(nearby)
     if not windows and coordinated:
         windows = previous_windows
