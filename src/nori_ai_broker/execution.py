@@ -11,7 +11,6 @@ from .authorization import (
 )
 from .host import QueryResult
 from .jobs import CommitResult, Outcome, PARTIAL_PERMISSION_TEXT, access_failure
-from .json_codec import canonical_json
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
 from .model_contract import ModelInputError, ModelProfile, fingerprint
@@ -245,7 +244,7 @@ async def _prompt_history(store, job, registration, history, verdicts):
 
 
 def _classification_input(request: ModelRequest) -> dict[str, JsonValue]:
-    return {"text": canonical_json(request.document).decode("utf-8"), "classification": True, "schema": request.schema}
+    return {"text": request.text, "classification": True, "schema": request.schema}
 
 
 def _classification_request(
@@ -329,7 +328,7 @@ async def prepare_classification(store, job, registration):
         await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
         await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked,
                                           "blockedUnknown": blocked_unknown, "referenceOrder": list(references),
-                                          "analysisDigest": fingerprint(request.document),
+                                          "analysisDigest": fingerprint(request.text),
                                           "modelScopes": [scope.stored() for scope in model_scopes],
                                           **({"modelDocuments": history_documents} if history_documents else {})})
     return True
@@ -418,7 +417,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
             raise
         raise ContractError("분류에 송신한 입력을 같은 예산에서 재현할 수 없습니다") from error
     if (stage is None or _classification_input(request) != stage["input"]
-            or fingerprint(request.document) != preparation.get("analysisDigest")):
+            or fingerprint(request.text) != preparation.get("analysisDigest")):
         raise ContractError("분류에 송신한 입력과 재구성한 입력이 다릅니다")
     try:
         verdict = parse_verdict(raw, analysis, registration)

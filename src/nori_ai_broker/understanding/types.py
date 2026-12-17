@@ -482,7 +482,7 @@ class Verdict:
 
 @dataclass(frozen=True)
 class ModelRequest:
-    document: dict[str, JsonValue]  # 모델에 보낼 분류 입력(정렬 직렬화됩니다)
+    text: str                     # 모델에 그대로 보낼 분류 항목표
     schema: dict[str, JsonValue]    # 구조화 출력 JSON Schema(배열 길이·선택지를 enum·minItems·maxItems로 고정)
 
 

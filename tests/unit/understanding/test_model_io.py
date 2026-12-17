@@ -142,76 +142,35 @@ def _assert_supported_schema(schema: JsonValue) -> None:
         _assert_supported_schema(node["items"])
 
 
-def _decision(document: dict[str, JsonValue], item: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    ref = item["decision"]
-    assert isinstance(ref, str)
-    return _object(_object(document["decisions"])[ref])
-
-
-def test_document_keeps_masked_question_coordinates_and_choices(analysis: Analysis) -> None:
+def test_document_quotes_evidence_and_lists_choices_in_schema_order(analysis: Analysis) -> None:
     registration = workflow("tc")
-    document = build_request(analysis, registration, _fits).document
-    mention = analysis.text.mentions[0]
-    assert document["question"] == analysis.text.question
-    mentions = _object(document["mentions"])
-    assert mentions["m1"] == ["I", mention.span.start, mention.span.end]
-    assert "m3" in mentions and "m4" not in mentions
-    assert mention.span.text(analysis.text.question) == "권한"
-    candidate = _object(_object(document["candidates"])["S01"])
-    assert candidate["anchors"] == ["m1"]
-    assert candidate["clause"] == "c1"
-    assert candidate["facts"] == list(analysis.candidates[0].facts)
-    assert candidate["span"] == [analysis.candidates[0].draft.span.start, analysis.candidates[0].draft.span.end]
-    decision = _decision(document, candidate)
-    assert _array(decision["options"])[0] == KEEP
-    assert _object(document["labels"])[KEEP] == "KEEP 설명"
-    uncovered = _object(_object(document["uncovered"])["U01"])
-    assert "outputs" not in uncovered
-    points = _object(document["points"])
-    question_ref = _decision(document, _object(points["D01"]))["question"]
-    assert isinstance(question_ref, str)
-    assert _object(document["questions"])[question_ref] == analysis.points[0].question
-    assert _array(_decision(document, _object(points["D02"]))["options"])[0] == "h1"
-    intents = _object(document["intents"])
-    flows = _object(intents["flows"])
-    assert _object(intents["permissions"])["description"] == registration.intents["permissions"].description
-    assert _object(flows["outputs"])["workflowName"] == registration.intents["flows"].outputs["workflowName"].description
-    assert document["extra_limit"] == 1
-    encoded = canonical_json(document).decode()
-    assert "이력 비공개 값" not in encoded
-    assert "S7/미승인" not in encoded
-
-
-def test_repeated_decisions_and_output_sets_are_sent_once(analysis: Analysis) -> None:
-    registration = workflow("tc")
-    item = analysis.uncovered[0]
-    point = replace(item.judgement, options=tuple(
-        replace(option, label=registration.intents[option.value].description)
-        if option.value in registration.intents else option for option in item.judgement.options
-    ))
-    coverage = tuple(replace(item, id=f"U{index}", judgement=replace(point, subject=f"U{index}"))
-                     for index in range(1, 12))
-    request = build_request(replace(analysis, uncovered=coverage), registration, _fits)
-    entries = [_object(value) for value in _object(request.document["uncovered"]).values()]
-    assert all(entry["decision"] == entries[0]["decision"] and entry.get("outputs") == entries[0].get("outputs")
-               for entry in entries)
-    assert canonical_json(request.document).count(registration.intents["flows"].description.encode()) == 1
-    schema = _object(_object(request.schema["properties"])["b_coverage"])
-    rule = _object(_object(schema["properties"])["U01"])
-    choices = _object(_object(rule["properties"])["b_choice"])
-    assert [_object(option)["value"] for option in _array(entries[0]["options"])] == choices["enum"]
-
-
-def test_intent_descriptions_cover_choices_and_possible_extra_requests(analysis: Analysis) -> None:
-    registration = workflow("tc")
+    request = build_request(analysis, registration, _fits)
     candidate = analysis.candidates[0]
-    text = replace(analysis.text, clauses=analysis.text.clauses[:1], mentions=analysis.text.mentions[:1],
-                   non_requests=())
-    single = replace(analysis, text=text, candidates=(candidate,), uncovered=(), points=())
-    request = build_request(single, registration, _fits)
-    assert set(_object(request.document["intents"])) == {candidate.draft.intent}
-    with_extra = replace(single, text=analysis.text)
-    assert set(_object(build_request(with_extra, registration, _fits).document["intents"])) == set(registration.intents)
+    covered = analysis.uncovered[0]
+    assert request.text.startswith(f"질문: «{analysis.text.question}»\n\n[시스템 기능]")
+    assert (f"- S01 「{candidate.draft.span.text(analysis.text.question)}」: 후보 permissions. "
+            "참고: 본인 권한은 현재 활성 목록만 조회합니다. 선택지: "
+            "KEEP(permissions 그대로), NOT_REQUEST, OUT_OF_SCOPE, NONE") in request.text
+    assert (f"- U01 「{covered.span.text(analysis.text.question)}」: 선택지: "
+            "flows, explain, NONE") in request.text
+    assert "m3「통신 기록」" in request.text
+    assert "m4「" not in request.text
+    assert "이력 비공개 값" not in request.text
+    assert "S7/미승인" not in request.text
+    output = registration.intents["flows"].outputs["workflowName"]
+    assert f"workflowName({output.description})" in request.text
+    assert _classification_input(request)["text"] == request.text
+
+
+def test_overlapping_candidate_and_coverage_both_show_the_peer(analysis: Analysis) -> None:
+    first = analysis.candidates[0]
+    second = replace(first, draft=replace(first.draft, id="S8"))
+    clause = replace(analysis.uncovered[0], span=first.draft.span)
+    source = replace(analysis, candidates=(first, second), uncovered=(clause,))
+    text = build_request(source, workflow("tc"), _fits).text
+    assert "(S02와 겹침): 후보" in text
+    assert "(S01와 겹침): 후보" in text
+    assert "(S01·S02와 겹침): 선택지" in text
 
 
 def _profile() -> ModelProfile:
@@ -232,38 +191,32 @@ def test_header_request_fits_and_uses_only_registered_intents_and_outputs() -> N
     request = _classification_request(header, registration, (profile,))
     profile.prepare(_classification_input(request))
     _assert_supported_schema(request.schema)
-    intents = _object(request.document["intents"])
-    assert intents
-    for name, value in intents.items():
-        assert name in registration.intents
-        assert set(_object(_object(value).get("outputs", {}))) <= registration.intents[name].outputs.keys()
+    assert request.text.startswith(f"질문: «{base.text.question}»")
+    assert "[시스템 기능]" in request.text
+    assert "방법·절차·뜻을 묻는 것은 )" not in request.text
+    definitions = request.text.split("[공통 선택지 뜻]")[0].splitlines()
+    names = {line.split()[1] for line in definitions if line.startswith("- ")}
+    assert names and names <= registration.intents.keys()
+    for name in names:
+        assert registration.intents[name].description in request.text
 
 
-def test_many_judgements_share_their_labels_within_the_profile_budget() -> None:
-    # TC-0832
+def test_large_request_fits_after_shortening_fixed_instructions() -> None:
+    # TC-0803
     question = (
-        "🔌 인수 메모 연락처는 test@example.invalid예요. PACK-VELVET의 현재 LOT, Flow 업무 이름, "
-        "등록 IP, 데모 시나리오 ID, 2026년 11월 24일 06시부터 07시까지 실제 수신한 메시지 이름, "
-        "로그인한 제 권한 코드, TC 화면에서 연결 상태를 확인하는 방법을 이 순서로 알려 주세요."
+        "BAKE-MANGROVE의 마지막 연결 상태와 참조로 등록된 포트, TC 사용자 화면에서 모델을 확인하는 방법, "
+        "현재 LOT, 그 설비 모델에 정의된 MES 메시지 종류가 궁금한데 같이 정리할 수 있나요?"
     )
     registration = workflow("tc")
-    profile = _profile()
-    base = _empty()
-    analysis = analyze(mask_text(question), registration, base.context, frozenset(DecisionType))
-    request = _classification_request(analysis, registration, (profile,))
-    assert len(_object(request.document["candidates"])) > 5
-    assert len(canonical_json(request.document)) < 6200
-    options = _array(request.document["common_candidate_options"])
-    assert options
-    schemas = _object(_object(_object(request.schema["properties"])["a_verdicts"])["properties"])
-    for ref, item in _object(request.document["candidates"]).items():
-        decision = _decision(request.document, _object(item))
-        enum = _array(_object(_object(_object(schemas[ref])["properties"])["b_choice"])["enum"])
-        shared = options if "type" not in decision else []
-        assert sorted(map(str, shared + _array(decision["options"]))) == sorted(map(str, enum))
-    keep_label = next(option.label for candidate in analysis.candidates
-                      for option in candidate.judgement.options if option.value == KEEP)
-    assert canonical_json(request.document).count(keep_label.encode()) == 1
+    source = analyze(question, registration, _empty().context, frozenset(DecisionType))
+    full = build_request(source, registration, _fits)
+    compact = _classification_request(source, registration, (_profile(),))
+    assert compact.schema == full.schema
+    assert len(compact.text.encode()) < len(full.text.encode())
+    assert compact.text.startswith(f"질문: «{question}»")
+    assert [line for line in compact.text.splitlines() if line.startswith("- ")] == [
+        line for line in full.text.splitlines() if line.startswith("- ")
+    ]
 
 
 def test_schema_order_matches_canonical_bytes_for_double_digit_ids(analysis: Analysis) -> None:
@@ -311,8 +264,8 @@ def test_local_clarify_omits_candidate_and_coverage_from_the_model(analysis: Ana
         local_clarify=("S7/judgement", analysis.uncovered[0].judgement.key),
     )
     request = build_request(analysis, registration, _fits)
-    assert list(_object(request.document["candidates"])) == ["S01"]
-    assert list(_object(request.document["uncovered"])) == ["U01"]
+    assert "- S01 「" in request.text and "- U01 「" in request.text
+    assert "- S02 「" not in request.text and "- U02 「" not in request.text
     validator = Draft202012Validator(request.schema)
     raw = _raw()
     validator.validate(raw)
@@ -489,81 +442,9 @@ def test_duplicates_are_preserved_for_per_judgement_validation(analysis: Analysi
     assert verdict.extra == (ExtraVerdict("m3", "READ", "flows"),) * 2
 
 
-def test_enabled_contrast_uses_ranked_complete_registered_pairs() -> None:
-    registration = workflow("tc")
-    pair = registration.contrast_pairs["connectionOperational"]
-    question = "선택한 장비의 연결 상태를 알려 주세요."
-    assert "examples" not in build_request(_empty(question), registration, _fits).document
-    enabled = replace(registration, contrast_enabled=True)
-    examples = _array(build_request(_empty(question), enabled, _fits).document["examples"])
-    assert examples[:2] == list(pair)
-    assert len(examples) == 4
-    assert examples[2:] in [list(pair) for pair in registration.contrast_pairs.values()]
-    assert "examples" not in build_request(_empty("🦊"), enabled, _fits).document
-
-
-def test_contrast_normalizes_registered_identifiers_and_breaks_ties_by_id() -> None:
-    registration = workflow("tc")
-    pair = registration.contrast_pairs["connectionOperational"]
-    pairs = {
-        name: (pair[0] | {"text": f"EQP-{name} {day} 연결 상태"}, pair[1])
-        for name, day in (("ZULU", "2026-01-01"), ("ALPHA", "2025-01-01"), ("BRAVO", "2024-01-01"))
-    }
-    enabled = replace(registration, contrast_enabled=True, contrast_pairs=pairs)
-    request = build_request(_empty("eqp-query 2026-12-16   연결 상태"), enabled, _fits)
-    assert request.document["examples"] == [*pairs["ALPHA"], *pairs["BRAVO"]]
-
-
-def test_base_request_over_budget_is_rejected_before_trying_examples() -> None:
-    registration = replace(workflow("tc"), contrast_enabled=True)
-    requests: list[ModelRequest] = []
-
-    def fits(request: ModelRequest) -> bool:
-        requests.append(request)
-        return False
-
+def test_base_request_over_budget_is_rejected() -> None:
     with pytest.raises(ValueError, match="^INPUT_BUDGET_EXCEEDED$"):
-        build_request(_empty("선택한 장비의 연결 상태를 알려 주세요."), registration, fits)
-    assert len(requests) == 1
-    assert "examples" not in requests[0].document
-
-
-def test_examples_are_tried_in_order_as_whole_pairs_with_the_current_request() -> None:
-    registration = workflow("tc")
-    pair = registration.contrast_pairs["connectionOperational"]
-    pairs = {
-        name: (pair[0] | {"text": f"EQP-{name} 연결 상태"}, pair[1])
-        for name in ("ZULU", "ALPHA", "BRAVO")
-    }
-    registration = replace(registration, contrast_enabled=True, contrast_pairs=pairs)
-    requests: list[ModelRequest] = []
-
-    def fits(request: ModelRequest) -> bool:
-        requests.append(request)
-        return request.document.get("examples") != list(pairs["ALPHA"])
-
-    result = build_request(_empty("EQP-QUERY 연결 상태"), registration, fits)
-    assert [request.document.get("examples") for request in requests] == [
-        None, list(pairs["ALPHA"]), list(pairs["BRAVO"]), [*pairs["BRAVO"], *pairs["ZULU"]],
-    ]
-    assert result == requests[-1]
-    for request in requests:
-        assert request.schema == requests[0].schema
-        assert {key: value for key, value in request.document.items() if key != "examples"} == requests[0].document
-
-
-@pytest.mark.parametrize("selection_error", [False, True])
-def test_unavailable_contrast_returns_base_request(selection_error: bool) -> None:
-    registration = workflow("tc")
-    if selection_error:
-        registration = replace(registration, identifier_patterns={"EQP": "["})
-    registration = replace(registration, contrast_enabled=True)
-
-    def fits(request: ModelRequest) -> bool:
-        return "examples" not in request.document
-
-    result = build_request(_empty("선택한 장비의 연결 상태를 알려 주세요."), registration, fits)
-    assert "examples" not in result.document
+        build_request(_empty("요청합니다."), workflow("tc"), lambda _: False)
 
 
 def test_document_and_schema_bytes_are_deterministic(analysis: Analysis) -> None:
@@ -571,5 +452,5 @@ def test_document_and_schema_bytes_are_deterministic(analysis: Analysis) -> None
     reordered = replace(registration, intents=dict(reversed(tuple(registration.intents.items()))))
     first = build_request(analysis, registration, _fits)
     for candidate in (build_request(analysis, registration, _fits), build_request(analysis, reordered, _fits)):
-        assert canonical_json(first.document) == canonical_json(candidate.document)
+        assert first.text.encode() == candidate.text.encode()
         assert canonical_json(first.schema) == canonical_json(candidate.schema)

@@ -96,10 +96,12 @@ def test_context_request_schema_is_sent_and_used_to_parse_the_verdict():
     context = approved_context({}, UTC, datetime(2026, 1, 1, tzinfo=UTC))
     analysis = analyze("안녕하세요", registration, context, frozenset(DecisionType))
     request = build_request(analysis, registration, lambda _: True)
-    data = {"text": canonical_json(request.document).decode(), "classification": True, "schema": request.schema}
+    data = execution._classification_input(request)
     profile = _classification_profile()
     _, body, _ = LangChainChatModel.prepare(profile, data)
     assert body["messages"][0]["content"] == f"분류합니다.\n\n{POLICY}"
+    assert body["messages"][1]["content"] == request.text
+    assert body["messages"][1]["content"].startswith("질문: «안녕하세요»\n")
     schema = body["response_format"]["json_schema"]["schema"]
     assert schema == request.schema
     with pytest.raises(ModelInputError):
@@ -149,7 +151,7 @@ def test_plan_rejects_changed_stage_bytes_and_old_verdict(monkeypatch):
     request = build_request(analysis, registration, fits)
     stage_input = execution._classification_input(request)
     prepared = {"question": question, "references": {}, "referenceOrder": [],
-                "analysisDigest": fingerprint(request.document)}
+                "analysisDigest": fingerprint(request.text)}
     pinned = SimpleNamespace(profiles={"profile": profile},
                              systems={"system": SimpleNamespace(routes={"classification": ["profile"]})})
 
@@ -172,6 +174,11 @@ def test_plan_rejects_changed_stage_bytes_and_old_verdict(monkeypatch):
     stage_input["text"] += " "
     with pytest.raises(ContractError, match="재구성한 입력이 다릅니다"):
         asyncio.run(execution.plan_requirements(store, job, registration, prepared, {"needs": []}))
+    old_document = {"question": question, "candidates": {}, "uncovered": {}}
+    stage_input["text"] = canonical_json(old_document).decode()
+    old_preparation = prepared | {"analysisDigest": fingerprint(old_document)}
+    with pytest.raises(ContractError, match="재구성한 입력이 다릅니다"):
+        asyncio.run(execution.plan_requirements(store, job, registration, old_preparation, {"needs": []}))
 
 
 @pytest.mark.parametrize(("minutes", "expected"), [
