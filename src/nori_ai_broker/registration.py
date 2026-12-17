@@ -105,6 +105,7 @@ class WorkflowRegistration:
     intents: Mapping[str, IntentRule]
     contrast_enabled: bool
     contrast_pairs: Mapping[str, tuple[dict, dict]]
+    documents: Mapping[str, tuple[str, ...]]  # 문서 도구별 주제 제목. documents 절이 없으면 비어 있습니다
 
 
 def _keys(value, required):
@@ -156,7 +157,10 @@ def _workflow(path: Path | bytes, host: HostRegistration | None):
     if len(data) > MAX_WORKFLOW_BYTES:
         raise ValueError
     raw = yaml.load(data.decode("utf-8"), Loader=_UniqueYaml)
-    _keys(raw, "timezone limits comparison identifiers intents contrasts")
+    if not isinstance(raw, dict):
+        raise ValueError
+    _keys({name: value for name, value in raw.items() if name != "documents"},
+          "timezone limits comparison identifiers intents contrasts")
     _timezone(raw["timezone"])
     limits = _keys(raw["limits"], "needs tools perTool supplements searchRounds")
     if raw["comparison"] not in {"parallel", "serial"}:
@@ -292,6 +296,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None):
             if ("ONLY" not in output.selectors or output.cardinality != "single"
                     or type(condition.equals) is not expected_type):
                 raise ValueError
+    documents = _documents(raw.get("documents", {}), intents)
     contrast = _keys(raw["contrasts"], "enabled pairs")
     pairs = {}
     if type(contrast["enabled"]) is not bool:
@@ -320,8 +325,22 @@ def _workflow(path: Path | bytes, host: HostRegistration | None):
         raw["timezone"], _limit(limits["needs"], 4), _limit(limits["tools"], 12),
         _limit(limits["perTool"], 3), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
-        MappingProxyType(pairs),
+        MappingProxyType(pairs), documents,
     ), sha256(data).hexdigest()
+
+
+def _documents(value, intents):
+    # 주제는 문서 의도가 쓰는 문서마다 하나씩 등록합니다.
+    used = {rule.document for rule in intents.values() if rule.document is not None}
+    if not isinstance(value, dict) or value and value.keys() != used:
+        raise ValueError
+    documents = {}
+    for name, entry in value.items():
+        topics = _strings(_keys(entry, "topics")["topics"])
+        if not topics:
+            raise ValueError
+        documents[name] = topics
+    return MappingProxyType(documents)
 
 
 @dataclass(frozen=True)

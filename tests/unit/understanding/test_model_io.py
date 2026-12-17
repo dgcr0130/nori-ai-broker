@@ -40,6 +40,8 @@ from nori_ai_broker.understanding.types import (
     NonRequestReason,
     Option,
     Origin,
+    OutputState,
+    OutputTerm,
     PointVerdict,
     RefKind,
     RefTag,
@@ -214,9 +216,11 @@ def test_large_request_fits_after_shortening_fixed_instructions() -> None:
     assert compact.schema == full.schema
     assert len(compact.text.encode()) < len(full.text.encode())
     assert compact.text.startswith(f"질문: «{question}»")
-    assert [line for line in compact.text.splitlines() if line.startswith("- ")] == [
-        line for line in full.text.splitlines() if line.startswith("- ")
+    # 압축은 머리말·뜻·기능 한계 문구와 문서 주제만 줄이고 판정 항목 줄은 그대로 둡니다.
+    assert [line for line in compact.text.splitlines() if line.startswith(("- S", "- U", "- D"))] == [
+        line for line in full.text.splitlines() if line.startswith(("- S", "- U", "- D"))
     ]
+    assert "기간 지정 불가." in compact.text
 
 
 def test_schema_order_matches_canonical_bytes_for_double_digit_ids(analysis: Analysis) -> None:
@@ -454,3 +458,154 @@ def test_document_and_schema_bytes_are_deterministic(analysis: Analysis) -> None
     for candidate in (build_request(analysis, registration, _fits), build_request(analysis, reordered, _fits)):
         assert first.text.encode() == candidate.text.encode()
         assert canonical_json(first.schema) == canonical_json(candidate.schema)
+
+
+def _feature_line(text: str, name: str) -> str:
+    return next(line for line in text.splitlines() if line.startswith(f"- {name} ("))
+
+
+def _topics_of(line: str) -> list[str]:
+    _, marker, tail = line.partition(" 문서 주제: ")
+    assert marker
+    return tail.split(", ")
+
+
+def _whole_clause(question: str) -> Analysis:
+    # 남은 절이 추가 요청 근거가 되어 모든 등록 기능이 기능 목록에 나옵니다.
+    empty = _empty(question)
+    clause = Clause("c1", Span(0, len(question)), ClauseMood.REQUEST)
+    return replace(empty, text=TextAnalysis(question, (clause,), (), ()), extra_limit=1)
+
+
+def test_document_topics_are_listed_once_per_shared_document(analysis: Analysis) -> None:
+    registration = workflow("tc")
+    text = build_request(analysis, registration, _fits).text
+    explain = _feature_line(text, "explain")
+    assert sorted(_topics_of(explain)) == sorted(registration.documents["document.user"])
+    assert sorted(_topics_of(_feature_line(text, "adminHowTo"))) == sorted(registration.documents["document.admin"])
+    assert _feature_line(text, "howTo").endswith(" 문서 주제: 위 explain 줄과 같음")
+    assert "문서 주제" not in _feature_line(text, "investigate")
+    assert "문서 주제" not in _feature_line(text, "connection")
+    assert text.count("공통 FAQ·오해 정정") == 1
+
+
+def test_document_topics_are_ordered_by_shared_words_with_the_question() -> None:
+    # TC-0512
+    question = "메트릭 대시보드에서 알람 정책을 일상 점검하려면 어떻게 하나요?"
+    registration = workflow("tc")
+    text = build_request(_whole_clause(question), registration, _fits).text
+    admin = _topics_of(_feature_line(text, "adminHowTo"))
+    assert admin[:2] == ["메트릭·대시보드·알람", "일상 점검과 운영 로그 조회"]
+    rest = [topic for topic in registration.documents["document.admin"] if topic not in admin[:2]]
+    assert admin[2:] == rest
+
+
+def test_topics_are_cut_by_rank_before_shortening_instructions() -> None:
+    # TC-0512
+    question = "메트릭 대시보드에서 알람 정책을 일상 점검하려면 어떻게 하나요?"
+    registration = workflow("tc")
+    source = _whole_clause(question)
+    full = build_request(source, registration, _fits).text
+    user = _topics_of(_feature_line(full, "explain"))
+    admin = _topics_of(_feature_line(full, "adminHowTo"))
+    limit = len(full.encode()) - 1
+    cut = build_request(source, registration, lambda request: len(request.text.encode()) <= limit).text
+    # 주제 전부에만 모자라면 전체 문구를 그대로 두고 남길 순서의 뒤에서부터 주제를 뺍니다.
+    assert "기간 지정 불가." not in cut
+    assert "기간이나 과거 시점을 지정해 읽을 수 없습니다." in cut
+    # 겹침이 없는 주제는 문서마다 같은 순위끼리 번갈아 남기므로 문서가 긴 쪽의 마지막 주제부터 뺍니다.
+    assert _topics_of(_feature_line(cut, "explain")) == user[:-1]
+    assert _topics_of(_feature_line(cut, "adminHowTo")) == admin
+    bare = build_request(source, registration, lambda request: "문서 주제" not in request.text
+                         and "기간이나 과거 시점을 지정해 읽을 수 없습니다." in request.text).text
+    assert bare.splitlines() == [line.split(" 문서 주제: ")[0] for line in full.splitlines()]
+
+
+def test_instructions_are_shortened_only_when_full_wording_without_topics_overflows() -> None:
+    # TC-0512
+    question = "메트릭 대시보드에서 알람 정책을 일상 점검하려면 어떻게 하나요?"
+    registration = workflow("tc")
+    source = _whole_clause(question)
+    full = build_request(source, registration, _fits).text
+    bare = build_request(source, registration, lambda request: "문서 주제" not in request.text
+                         and "기간이나 과거 시점을 지정해 읽을 수 없습니다." in request.text).text
+    limit = len(bare.encode()) - 1
+    compact = build_request(source, registration, lambda request: len(request.text.encode()) <= limit).text
+    assert "기간 지정 불가." in compact
+    assert "기간이나 과거 시점을 지정해 읽을 수 없습니다." not in compact
+    assert len(compact.encode()) <= limit
+    listed = [line.split(" 문서 주제: ")[1] for line in compact.splitlines()
+              if " 문서 주제: " in line and not line.endswith("줄과 같음")]
+    full_topics = set(_topics_of(_feature_line(full, "explain")) + _topics_of(_feature_line(full, "adminHowTo")))
+    assert {topic for tail in listed for topic in tail.split(", ")} <= full_topics
+
+
+def test_output_point_shows_the_question_words_for_its_candidate_outputs() -> None:
+    # TC-0732, TC-0824
+    question = "EQP-A01의 작업 번호와 EQP-B02의 운영 상태를 알려 주시고, LOT은 빼 주세요. 통신 기록도 보여 주세요."
+    first = question.index("통신") - 1
+    clauses = (Clause("c1", Span(0, first), ClauseMood.REQUEST),
+               Clause("c2", Span(first + 1, len(question)), ClauseMood.REQUEST))
+    work = question.index("작업 번호")
+    state = question.index("운영 상태")
+    lot = question.index("LOT")
+    record = question.index("기록")
+    mentions = (
+        Mention("m1", MentionType.OUTPUT, Span(work, work + 5), "c1",
+                OutputTerm((("operational", "activeWorks"),), OutputState.POSITIVE)),
+        Mention("m2", MentionType.OUTPUT, Span(lot, lot + 3), "c1",
+                OutputTerm((("operational", "lotStatus"),), OutputState.EXCLUDED)),
+        Mention("m3", MentionType.OUTPUT, Span(record, record + 2), "c2",
+                OutputTerm((("operational", "operationalState"), ("communications", "communications")),
+                           OutputState.POSITIVE)),
+        # 같은 절의 다른 후보 구간에만 든 표현은 그 후보의 근거입니다.
+        Mention("m4", MentionType.OUTPUT, Span(state, state + 5), "c1",
+                OutputTerm((("operational", "operationalState"),), OutputState.POSITIVE)),
+    )
+    draft = Draft("S1", "operational", ("m1",), "c1", Span(0, work + 5), Origin.TERM)
+    other = Draft("S2", "operational", ("m4",), "c1", Span(question.index("EQP-B02"), state + 5), Origin.TERM)
+    judgement = _point("S1/judgement", DecisionType.CANDIDATE, "S1", (KEEP, NOT_REQUEST))
+    candidates = (Candidate(draft, judgement, ()), Candidate(other, replace(judgement, key="S2/judgement"), ()))
+    point = _point("S1/outputs", DecisionType.OUTPUTS, "S1", ("operationalState", "lotStatus", "activeWorks"),
+                   multiple=True)
+    source = replace(_empty(question), text=TextAnalysis(question, clauses, mentions, ()),
+                     candidates=candidates, points=(point,), extra_limit=0)
+    text = build_request(source, workflow("tc"), _fits).text
+    line = next(line for line in text.splitlines() if line.startswith("- D01 "))
+    assert line.endswith(", NONE 질문 속 표현: 「작업 번호」→activeWorks")
+    assert ("c_points: 조회할 산출물입니다. 질문 속 표현이 가리키는 산출물만 고르고, 질문이 따로 묻지 않은 산출물은 "
+            "고르지 않습니다. 묻는 산출물이 없으면 NONE입니다.") in text
+
+
+def test_read_feature_without_period_field_states_its_limit(analysis: Analysis) -> None:
+    registration = workflow("tc")
+    text = build_request(analysis, registration, _fits).text
+    limit = " 기간이나 과거 시점을 지정해 읽을 수 없습니다."
+    for name, rule in registration.intents.items():
+        line = _feature_line(text, name)
+        assert line.endswith(limit) == (rule.action == "READ" and "period" not in rule.fields)
+    assert _feature_line(text, "permissions").endswith(limit)
+    assert not _feature_line(text, "communications").endswith(limit)
+
+
+def test_meanings_of_out_of_scope_and_non_request(analysis: Analysis) -> None:
+    text = build_request(analysis, workflow("tc"), _fits).text
+    assert ("- OUT_OF_SCOPE: 이 시스템과 관계없는 대상·분야의 요청, 또는 조회 기능이 제공하지 않는 정보(예: 기간을 지정할 수 "
+            "없는 기능에 과거 시점을 묻는 경우)를 묻는 요청. 이 시스템의 화면·절차·용어·규칙·운영에 관한 질문은 문서 기능입니다.") in text
+    assert ("- NOT_REQUEST: 별도의 요청이 아님(조건·전제·배경·인용·예시·제외·취소, 또는 앞 요청의 표시 방식·조건만 덧붙인 부분). "
+            "앞 결과를 이용해 새로 조회해 달라는 부분은 별도 요청입니다.") in text
+
+
+@pytest.mark.parametrize("question", ["어제 DEVICE-15의 통신 기록과 DLQ 건수를 보여 주세요.", "설정 방법을 알려 주세요."])
+def test_header_registration_without_documents_lists_only_its_features(question: str) -> None:
+    registration = workflow("header")
+    for source in (_whole_clause(question), analyze(question, registration, _empty().context, frozenset(DecisionType))):
+        request = _classification_request(source, registration, (_profile(),))
+        Draft202012Validator.check_schema(request.schema)
+        assert "문서 주제" not in request.text
+        assert "기간이나 과거 시점" not in request.text
+        features = request.text.split("[공통 선택지 뜻]")[0].splitlines()
+        names = {line.split()[1] for line in features if line.startswith("- ")}
+        assert names <= registration.intents.keys()
+    assert {line.split()[1] for line in build_request(_whole_clause(question), registration, _fits).text.split(
+        "[공통 선택지 뜻]")[0].splitlines() if line.startswith("- ")} == set(registration.intents)

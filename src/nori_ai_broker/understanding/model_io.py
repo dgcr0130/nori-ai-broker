@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+import re
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TypedDict, cast
 
 from jsonschema import Draft202012Validator
@@ -18,12 +19,17 @@ from .types import (
     CoverageVerdict,
     DecisionPoint,
     DecisionType,
+    Draft,
     ExtraVerdict,
     JsonValue,
+    MentionType,
     ModelRequest,
     NeedKind,
+    OutputState,
+    OutputTerm,
     PointVerdict,
     Span,
+    TextAnalysis,
     UncoveredClause,
     Verdict,
 )
@@ -37,8 +43,14 @@ POLICY: str = (
 _ACTIONS = {"READ": "조회", "HOW_TO": "사용 방법 안내", "EXPLAIN": "설명", "INVESTIGATE": "원인 조사"}
 _MEANINGS = {
     KEEP: "표시한 후보 기능이 질문의 실제 요청과 맞음",
-    "NOT_REQUEST": "별도의 요청이 아님(조건·전제·배경·인용·예시·제외·취소, 또는 다른 항목의 요청을 이어 말한 부분)",
-    "OUT_OF_SCOPE": "이 시스템과 관계없는 요청이거나, 위 시스템 기능 설명으로는 제공할 수 없는 정보를 묻는 요청",
+    "NOT_REQUEST": (
+        "별도의 요청이 아님(조건·전제·배경·인용·예시·제외·취소, 또는 앞 요청의 표시 방식·조건만 덧붙인 부분). "
+        "앞 결과를 이용해 새로 조회해 달라는 부분은 별도 요청입니다."
+    ),
+    "OUT_OF_SCOPE": (
+        "이 시스템과 관계없는 대상·분야의 요청, 또는 조회 기능이 제공하지 않는 정보(예: 기간을 지정할 수 없는 기능에 "
+        "과거 시점을 묻는 경우)를 묻는 요청. 이 시스템의 화면·절차·용어·규칙·운영에 관한 질문은 문서 기능입니다."
+    ),
     "UNSUPPORTED": "이 시스템에게 직접 변경·실행·조치를 해 달라는 요청",
     "CLARIFY": "질문이 너무 짧거나 가리키는 대상이 없어 무엇을 원하는지 알 수 없음",
     "GENERAL_HELP": "도우미에게 건네는 인사·감사, 또는 도우미 사용법을 묻는 말",
@@ -63,13 +75,16 @@ _COVERAGE_OUTPUTS = (
     "(다른 기능의 산출물은 쓰지 않음), 기능이 아닌 선택이면 c_outputs는 []입니다."
 )
 _POINTS = (
-    "c_points: 조회할 산출물입니다. 질문의 말이 직접 가리키는 산출물만 고릅니다. 관련 있어 보여도 질문이 묻지 않은 "
-    "산출물은 고르지 않습니다. 묻는 산출물이 없으면 NONE입니다."
+    "c_points: 조회할 산출물입니다. 질문 속 표현이 가리키는 산출물만 고르고, 질문이 따로 묻지 않은 산출물은 "
+    "고르지 않습니다. 묻는 산출물이 없으면 NONE입니다."
 )
+_NO_PERIOD = "기간이나 과거 시점을 지정해 읽을 수 없습니다."
+_SHORT_NO_PERIOD = "기간 지정 불가."
 _EXTRA = (
     "d_extra: 위 항목이 다루지 않은 별도 요청이 질문에 분명히 있을 때만 a_anchor(근거 위치)·b_kind·c_intent로 "
     "적고, 없으면 []입니다. 근거 위치: "
 )
+_SHORT_EXTRA = "d_extra: 위 항목 밖의 분명한 별도 요청만 적고, 없으면 []. 근거 위치: "
 _SHORT_INSTRUCTIONS = {
     _FEATURES: "[시스템 기능] 시스템 밖의 대상에 관한 요청은 OUT_OF_SCOPE입니다.",
     _CANDIDATES: (
@@ -83,8 +98,25 @@ _SHORT_INSTRUCTIONS = {
     "b_coverage: " + _NEW_COVERAGE + _COVERAGE_OUTPUTS: (
         "b_coverage: 이 부분의 요청을 고릅니다. c_outputs는 고른 기능에서 직접 물은 산출물만, 기능 선택이 아니면 []."
     ),
-    _POINTS: "c_points: 직접 물은 산출물만 고르고, 없으면 NONE입니다.",
+    _POINTS: "c_points: 질문 속 표현이 가리키는 산출물만 고르고, 없으면 NONE.",
+    f"- NOT_REQUEST: {_MEANINGS['NOT_REQUEST']}": (
+        "- NOT_REQUEST: 별도 요청 아님(조건·전제·배경·인용·예시·제외·취소, 앞 요청에 덧붙인 표시 방식·조건). "
+        "앞 결과로 새로 조회하면 별도 요청."
+    ),
+    f"- OUT_OF_SCOPE: {_MEANINGS['OUT_OF_SCOPE']}": (
+        "- OUT_OF_SCOPE: 시스템과 무관한 요청, 또는 조회 기능에 없는 정보(기간 지정 불가 기능의 과거 시점 등). "
+        "시스템의 화면·절차·용어·규칙·운영 질문은 문서 기능."
+    ),
 }
+# 주제 제목과 질문의 낱말을 맞출 때 떼는 일반 조사·어미입니다. 긴 것부터 맞춥니다.
+_ENDINGS = tuple(sorted({
+    "은", "는", "이", "가", "을", "를", "의", "에", "와", "과", "도", "만", "로", "랑", "나",
+    "에서", "에게", "한테", "으로", "부터", "까지", "처럼", "보다", "마다", "이나", "이랑", "에는", "에도", "로는",
+    "로도", "와의", "과의", "라고", "라는", "에서는", "에서도", "으로는", "으로도", "이라고", "이라는",
+    "하고", "하는", "하면", "하기", "하여", "해서", "해야", "하려면", "하려고", "하는지", "합니다", "했던",
+    "한", "할", "해", "했", "되는", "되면", "된", "될", "돼", "됩니다",
+}, key=len, reverse=True))
+_WORD_BREAK = re.compile(r"\W+")
 
 
 class VerdictError(ValueError):
@@ -243,26 +275,100 @@ def _output_names(
     return names
 
 
-def _feature_lines(registration: WorkflowRegistration, names: list[str], outputs: dict[str, set[str]]) -> list[str]:
+def _stem(word: str) -> str:
+    for ending in _ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 2:
+            return word[:-len(ending)]
+    return word
+
+
+def _words(text: str) -> frozenset[str]:
+    """공백·문장부호로 자르고 끝의 일반 조사·어미를 뗀 낱말 집합입니다."""
+    return frozenset(_stem(word.casefold()) for word in _WORD_BREAK.split(text) if word)
+
+
+def _ranked_topics(
+    question: str, registration: WorkflowRegistration, features: list[str],
+) -> tuple[tuple[str, str], ...]:
+    """기능 목록에 나오는 문서의 (문서, 주제)를 예산에서 남길 순서로 반환합니다.
+
+    문서마다 질문과 겹치는 낱말이 많은 순서(동점이면 등록 순서)로 정렬하고, 문서 사이에서는 겹침이 같으면
+    문서 안 순위가 앞선 주제를 먼저 남겨 한 문서의 주제만 남지 않게 합니다.
+    """
+    words = _words(question)
+    shown = {registration.intents[name].document for name in features}
+    entries: list[tuple[tuple[int, int, int], str, str]] = []
+    for position, document in enumerate(name for name in registration.documents if name in shown):
+        topics = registration.documents[document]
+        overlaps = [len(_words(topic) & words) for topic in topics]
+        ordered = sorted(range(len(topics)), key=lambda index: (-overlaps[index], index))
+        entries.extend(((-overlaps[index], rank, position), document, topics[index])
+                       for rank, index in enumerate(ordered))
+    return tuple((document, topic) for _, document, topic in sorted(entries))
+
+
+def _kept_topics(ranked: tuple[tuple[str, str], ...], count: int) -> dict[str, tuple[str, ...]]:
+    kept: dict[str, list[str]] = {}
+    for document, topic in ranked[:count]:
+        kept.setdefault(document, []).append(topic)
+    return {document: tuple(topics) for document, topics in kept.items()}
+
+
+def _feature_lines(
+    registration: WorkflowRegistration,
+    names: list[str],
+    outputs: dict[str, set[str]],
+    topics: Mapping[str, tuple[str, ...]],
+    no_period: str,
+) -> list[str]:
     lines = [_FEATURES]
+    listed: dict[str, str] = {}
     for name in names:
         rule = registration.intents[name]
         details = ", ".join(f"{key}({rule.outputs[key].description})"
                             for key in sorted(outputs.get(name, set()) & rule.outputs.keys()))
         tail = f" 산출물: {details}" if details else ""
+        if rule.action == "READ" and "period" not in rule.fields:
+            tail += f" {no_period}"
+        if rule.document is not None and topics.get(rule.document):
+            if rule.document in listed:
+                tail += f" 문서 주제: 위 {listed[rule.document]} 줄과 같음"
+            else:
+                tail += " 문서 주제: " + ", ".join(topics[rule.document])
+                listed[rule.document] = name
         lines.append(f"- {name} ({_ACTIONS.get(rule.action, rule.action)}): {rule.description}{tail}")
     return lines
+
+
+def _output_words(text: TextAnalysis, draft: Draft, others: tuple[Span, ...], choices: set[str]) -> str:
+    """후보 절 안에서 서버가 찾은 산출물 표현과 그 표현이 가리키는 후보 의도의 산출물입니다.
+
+    others는 같은 절의 다른 후보 구간입니다. 그 구간에만 든 표현은 그 후보의 근거이므로 보이지 않습니다.
+    """
+    pairs = []
+    for mention in text.of_type(MentionType.OUTPUT, draft.clause):
+        payload = mention.payload
+        # 제외·양보·미대응 표현은 묻는 산출물을 가리키지 않으므로 근거로 보이지 않습니다.
+        if not isinstance(payload, OutputTerm) or payload.state != OutputState.POSITIVE:
+            continue
+        if not draft.span.covers(mention.span) and any(span.covers(mention.span) for span in others):
+            continue
+        names = dict.fromkeys(name for intent, name in payload.outputs if intent == draft.intent and name in choices)
+        if names:
+            pairs.append(f"{_quote(text.question, mention.span)}→{'·'.join(names)}")
+    return f" 질문 속 표현: {', '.join(dict.fromkeys(pairs))}" if pairs else ""
 
 
 def _point_lines(
     points: tuple[DecisionPoint, ...],
     candidates: dict[str, Candidate],
-    question: str,
+    text: TextAnalysis,
     registration: WorkflowRegistration,
     shown_outputs: dict[str, set[str]],
 ) -> list[str]:
     if not points:
         return []
+    question = text.question
     lines = [_POINTS]
     owners = {item.draft.id: (ref, item.draft) for ref, item in candidates.items()}
     for ref, point in zip(_display_ids("D", len(points)), points, strict=True):
@@ -280,8 +386,27 @@ def _point_lines(
         options = ", ".join(option.value if option.value == NONE_OPTION
                             else f"{option.value}({descriptions.get(option.value, option.value)})"
                             for option in point.options)
-        lines.append(f"- {ref} {owner} {_quote(question, draft.span)}({draft.intent})의 산출물: {options}")
+        others = tuple(item.draft.span for item in candidates.values()
+                       if item.draft.id != draft.id and item.draft.clause == draft.clause)
+        evidence = (_output_words(text, draft, others, {option.value for option in point.options})
+                    if point.type == DecisionType.OUTPUTS else "")
+        lines.append(f"- {ref} {owner} {_quote(question, draft.span)}({draft.intent})의 산출물: {options}{evidence}")
     return lines
+
+
+def _feature_names(
+    analysis: Analysis,
+    registration: WorkflowRegistration,
+    candidates: dict[str, Candidate],
+    coverage: dict[str, UncoveredClause],
+) -> list[str]:
+    options_used = {option.value for item in (*candidates.values(), *coverage.values())
+                    for option in item.judgement.options}
+    names = options_used | {item.draft.intent for item in candidates.values()}
+    names.update(_output_names(analysis, registration, coverage))
+    if analysis.extra_limit and _extra_anchors(analysis):
+        names.update(registration.intents)
+    return sorted(names & registration.intents.keys())
 
 
 def _request_lines(
@@ -289,6 +414,9 @@ def _request_lines(
     registration: WorkflowRegistration,
     candidates: dict[str, Candidate],
     coverage: dict[str, UncoveredClause],
+    topics: Mapping[str, tuple[str, ...]],
+    no_period: str,
+    extra: str,
 ) -> list[str]:
     question = analysis.text.question
     anchors = _extra_anchors(analysis) if analysis.extra_limit else []
@@ -296,10 +424,7 @@ def _request_lines(
                     for option in item.judgement.options}
     candidate_intents = {item.draft.intent for item in candidates.values()}
     outputs = _output_names(analysis, registration, coverage)
-    names = options_used | candidate_intents | outputs.keys()
-    if anchors:
-        names.update(registration.intents)
-    features = sorted(names & registration.intents.keys())
+    features = _feature_names(analysis, registration, candidates, coverage)
     docs = "·".join(name for name in features
                     if registration.intents[name].action in {"HOW_TO", "EXPLAIN"}
                     and registration.intents[name].document is not None)
@@ -307,7 +432,7 @@ def _request_lines(
         "UNSUPPORTED": _MEANINGS["UNSUPPORTED"] + (f"(방법·절차·뜻을 묻는 것은 {docs})" if docs else ""),
     }
     used = options_used | (candidate_intents - registration.intents.keys())
-    lines = [f"질문: «{question}»", "", *_feature_lines(registration, features, outputs), "", "[공통 선택지 뜻]"]
+    lines = [f"질문: «{question}»", "", *_feature_lines(registration, features, outputs, topics, no_period), "", "[공통 선택지 뜻]"]
     lines.extend(f"- {value}: {label}" for value, label in meanings.items() if value in used)
     lines.extend(("", "[판정 항목]"))
     spans = {ref: item.draft.span for ref, item in candidates.items()}
@@ -327,10 +452,10 @@ def _request_lines(
     for ref, item in coverage.items():
         options = ", ".join(option.value for option in item.judgement.options)
         lines.append(f"- {ref} {_quote(question, item.span)}{_peers(ref, item.span, spans)}: 선택지: {options}")
-    lines.extend(_point_lines(analysis.points, candidates, question, registration, outputs))
+    lines.extend(_point_lines(analysis.points, candidates, analysis.text, registration, outputs))
     anchor_spans = {item.id: item.span for item in (*analysis.text.clauses, *analysis.text.mentions)}
     places = ", ".join(f"{anchor}{_quote(question, anchor_spans[anchor])}" for anchor in anchors)
-    lines.append(_EXTRA + places if places else "d_extra: []")
+    lines.append(extra + places if places else "d_extra: []")
     return lines
 
 
@@ -339,18 +464,50 @@ def build_request(
     registration: WorkflowRegistration,
     fits: Callable[[ModelRequest], bool],
 ) -> ModelRequest:
-    """입력 예산에 맞는 자연어 판정 항목표와 응답 스키마를 만듭니다."""
+    """입력 예산에 맞는 자연어 판정 항목표와 응답 스키마를 만듭니다.
+
+    예산을 넘으면 실측한 전체 문구를 지킨 채 문서 주제를 남길 순서의 뒤에서부터 먼저 뺍니다. 주제를 모두 빼도 넘을 때만
+    머리말·뜻·기능 한계 문구를 짧은 문구로 바꾸고 같은 방식으로 주제를 남깁니다.
+    """
     candidates, coverage = _model_judgements(analysis)
     schema = _verdict_schema(analysis, registration, candidates, coverage)
-    lines = _request_lines(analysis, registration, candidates, coverage)
-    request = ModelRequest("\n".join(lines), schema)
-    if fits(request):
-        return request
-    # 실측 문구를 우선하며 예산 초과 시 판정 항목의 머리말만 줄입니다.
-    compact = ModelRequest("\n".join(_SHORT_INSTRUCTIONS.get(line, line) for line in lines), schema)
-    if fits(compact):
-        return compact
+    features = _feature_names(analysis, registration, candidates, coverage)
+    ranked = _ranked_topics(analysis.text.question, registration, features)
+
+    def lines(count: int, no_period: str, extra: str) -> list[str]:
+        return _request_lines(analysis, registration, candidates, coverage, _kept_topics(ranked, count), no_period, extra)
+
+    def full(count: int) -> ModelRequest:
+        return ModelRequest("\n".join(lines(count, _NO_PERIOD, _EXTRA)), schema)
+
+    def compact(count: int) -> ModelRequest:
+        shortened = (_SHORT_INSTRUCTIONS.get(line, line) for line in lines(count, _SHORT_NO_PERIOD, _SHORT_EXTRA))
+        return ModelRequest("\n".join(shortened), schema)
+
+    for render in (full, compact):
+        request = render(len(ranked))
+        if fits(request):
+            return request
+        if fits(render(0)):
+            return render(_most_topics(render, fits, len(ranked)))
     raise ValueError("INPUT_BUDGET_EXCEEDED")
+
+
+def _most_topics(
+    render: Callable[[int], ModelRequest], fits: Callable[[ModelRequest], bool], total: int,
+) -> int:
+    """주제 0개는 맞고 total개는 넘을 때 남길 수 있는 가장 많은 주제 수입니다.
+
+    주제를 뺄수록 입력이 짧아지므로 이분 탐색합니다.
+    """
+    fitting, failing = 0, total
+    while failing - fitting > 1:
+        middle = (fitting + failing) // 2
+        if fits(render(middle)):
+            fitting = middle
+        else:
+            failing = middle
+    return fitting
 
 
 def parse_verdict(raw: JsonValue, analysis: Analysis, registration: WorkflowRegistration) -> Verdict:
