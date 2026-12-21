@@ -1,0 +1,61 @@
+id	question	needs	presentation
+NP01A	TORQ-21 지금 연결돼 있나요?	connection(EXPLICIT:TORQ-21;-;connectionState;-)	NONE
+NP01B	TORQ-21 장비의 마지막으로 관측된 연결 상태 좀 알려줘	connection(EXPLICIT:TORQ-21;-;connectionState;-)	NONE
+NP02A	KNIT_07에 등록해 둔 IP가 뭐였지?	registration(EXPLICIT:KNIT_07;-;ip;-)	NONE
+NP02B	KNIT_07에 등록해 둔 포트가 뭐였지?	registration(EXPLICIT:KNIT_07;-;port;-)	NONE
+NP03A	FORGE-3A 운영 상태 확인 부탁드립니다.	operational(EXPLICIT:FORGE-3A;-;operationalState;-)	NONE
+NP03B	FORGE-3A 연결 상태 확인 부탁드립니다.	connection(EXPLICIT:FORGE-3A;-;connectionState;-)	NONE
+NP04A	제 계정에 실제로 부여된 권한, 간단히 알려 주세요	permissions(-;-;permissionCodes;-)	BRIEF
+NP04B	내가 TC에서 실제로 가진 권한 짧게 말해줘	permissions(-;-;permissionCodes;-)	BRIEF
+NP05A	LATHE-12 모델에 어떤 SECS 메시지가 정의돼 있는지 알려줄래?	modelDefinition(EXPLICIT:LATHE-12;-;secsMessage;-)	NONE
+NP05B	LATHE-12 모델에 어떤 MES 메시지가 정의돼 있는지 알려줄래?	modelDefinition(EXPLICIT:LATHE-12;-;mesMessage;-)	NONE
+NP06A	ANVIL-01이랑 ANVIL-02 마지막 연결 상태가 서로 같은지 비교해 줘	connection(-;-;connectionState;COMPARE VALUE1(대상 EXPLICIT:ANVIL-01, 기간 -, 산출물 connectionState), VALUE2(대상 EXPLICIT:ANVIL-02, 기간 -, 산출물 connectionState), 동등 표시 순서 허용)	NONE
+NP06B	ANVIL-01이랑 ANVIL-02 마지막 연결 상태를 각각 알려 줘	connection(EXPLICIT:ANVIL-01;-;connectionState;-) || connection(EXPLICIT:ANVIL-02;-;connectionState;-)	NONE
+NP07A	12월 9일 오후 1시부터 3시까지 HELIX-5와 HELIX-9 중 통신 건수가 더 많은 쪽이 어디야?	communications(-;-;count;COMPARE VALUE1(대상 EXPLICIT:HELIX-5, 기간 EXPLICIT:12월 9일 오후 1시부터 3시까지, 산출물 count), VALUE2(대상 EXPLICIT:HELIX-9, 기간 EXPLICIT:12월 9일 오후 1시부터 3시까지, 산출물 count), 동등 표시 순서 허용)	NONE
+NP07B	12월 9일 오후 1시부터 3시까지 HELIX-5와 HELIX-9의 통신 건수를 따로따로 알려줘	communications(EXPLICIT:HELIX-5;EXPLICIT:12월 9일 오후 1시부터 3시까지;count;-) || communications(EXPLICIT:HELIX-9;EXPLICIT:12월 9일 오후 1시부터 3시까지;count;-)	NONE
+NP08A	QUILL-4 통신 건수, 어제 오전 8시부터 10시까지에 비해 오늘 오전 8시부터 10시까지 몇 건 늘었어?	communications(-;-;count;DIFFERENCE BASELINE(대상 EXPLICIT:QUILL-4, 기간 EXPLICIT:어제 오전 8시부터 10시까지, 산출물 count), COMPARAND(대상 EXPLICIT:QUILL-4, 기간 EXPLICIT:오늘 오전 8시부터 10시까지, 산출물 count))	NONE
+NP08B	QUILL-4의 어제 오전 8시부터 10시까지 통신 건수를 오늘 오전 8시부터 10시까지 건수에서 빼면 몇 건이야?	communications(-;-;count;DIFFERENCE BASELINE(대상 EXPLICIT:QUILL-4, 기간 EXPLICIT:어제 오전 8시부터 10시까지, 산출물 count), COMPARAND(대상 EXPLICIT:QUILL-4, 기간 EXPLICIT:오늘 오전 8시부터 10시까지, 산출물 count))	NONE
+NP09A	11월 28일 ORBIT-A1하고 ORBIT-A2 통신 건수 합치면 총 몇 건인가요?	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:ORBIT-A1, 기간 EXPLICIT:11월 28일, 산출물 count), VALUE2(대상 EXPLICIT:ORBIT-A2, 기간 EXPLICIT:11월 28일, 산출물 count), 동등 표시 순서 허용)	NONE
+NP09B	ORBIT-A1, ORBIT-A2 두 장비의 11월 28일 통신 건수 합계 좀 내줘	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:ORBIT-A1, 기간 EXPLICIT:11월 28일, 산출물 count), VALUE2(대상 EXPLICIT:ORBIT-A2, 기간 EXPLICIT:11월 28일, 산출물 count), 동등 표시 순서 허용)	NONE
+NP10A	TIDE-11의 등록 IP와 TIDE-12의 등록 포트 알려줘	registration(EXPLICIT:TIDE-11;-;ip;-) || registration(EXPLICIT:TIDE-12;-;port;-)	NONE
+NP10B	TIDE-11의 등록 IP와 TIDE-12의 등록 IP 알려줘	registration(EXPLICIT:TIDE-11;-;ip;-) || registration(EXPLICIT:TIDE-12;-;ip;-)	NONE
+NP11A	VORTEX-8 통신 기록 12월 2일 오전 10시부터 정오까지 보여줘	communications(EXPLICIT:VORTEX-8;EXPLICIT:12월 2일 오전 10시부터 정오까지;communications;-)	NONE
+NP11B	VORTEX-8 통신 기록 보여줘	communications(EXPLICIT:VORTEX-8;MISSING;communications;-)	NONE
+NP12A	어제 BRINE-02에 쌓인 DLQ 항목 목록으로 뽑아줄래?	dlq(EXPLICIT:BRINE-02;EXPLICIT:어제;entries;-)	LIST
+NP12B	BRINE-02 데드레터 큐에 어제 들어간 항목들 리스트로 보여 주세요	dlq(EXPLICIT:BRINE-02;EXPLICIT:어제;entries;-)	LIST
+NP13A	12월 5일 오후 2시부터 12월 5일 오후 5시까지 CRANE-7 통신 건수 몇 건이에요?	communications(EXPLICIT:CRANE-7;EXPLICIT:12월 5일 오후 2시부터 12월 5일 오후 5시까지;count;-)	NONE
+NP13B	12월 5일 오후 5시부터 12월 5일 오후 2시까지 CRANE-7 통신 건수 몇 건이에요?	communications(EXPLICIT:CRANE-7;INVALID:12월 5일 오후 5시부터 12월 5일 오후 2시까지;count;역순)	NONE
+NP14A	2026-12-07T09:00:00+09:00부터 2026-12-07T11:30:00+09:00까지 FROST-4 DLQ 확인해 줘	dlq(EXPLICIT:FROST-4;EXPLICIT:2026-12-07T09:00:00+09:00부터 2026-12-07T11:30:00+09:00까지;entries;-)	NONE
+NP14B	FROST-4의 DLQ를 2026년 12월 7일 오전 9시부터 11시 30분까지 확인해 줘	dlq(EXPLICIT:FROST-4;EXPLICIT:2026년 12월 7일 오전 9시부터 11시 30분까지;entries;-)	NONE
+NP15A	GEAR-15에서 오늘 오전 3시부터 5시까지 통신 장애가 있었다는데 원인 조사 부탁해요	investigate(EXPLICIT:GEAR-15;EXPLICIT:오늘 오전 3시부터 5시까지;observations;-)	NONE
+NP15B	12월 14일 오전 3시~5시 GEAR-15 통신이 왜 끊겼는지 조사해 줄 수 있어?	investigate(EXPLICIT:GEAR-15;EXPLICIT:12월 14일 오전 3시~5시;observations;-)	NONE
+NP16A	12월 8일 오전 9시부터 11시까지 DRUM-30의 마지막 통신 시각을 확인하고, 그 시각부터 오후 1시까지 DLQ 항목도 보여줘	communications(EXPLICIT:DRUM-30;EXPLICIT:12월 8일 오전 9시부터 11시까지;occurredAt;LATEST) || dlq(EXPLICIT:DRUM-30;DEPENDENCY;entries;시작 #1.occurredAt.LATEST, 끝 오후 1시까지)	NONE
+NP16B	12월 8일 오전 9시부터 11시까지 DRUM-30의 마지막 통신 시각을 확인하고, 오전 11시부터 오후 1시까지 DLQ 항목도 보여줘	communications(EXPLICIT:DRUM-30;EXPLICIT:12월 8일 오전 9시부터 11시까지;occurredAt;LATEST) || dlq(EXPLICIT:DRUM-30;EXPLICIT:오전 11시부터 오후 1시까지;entries;-)	NONE
+NP17A	11월 30일 오후 2시부터 4시까지 SPOOL-6에서 처음 통신한 시각 찾아서, 그때부터 20분 동안 통신 몇 건이었는지 세 줘	communications(EXPLICIT:SPOOL-6;EXPLICIT:11월 30일 오후 2시부터 4시까지;occurredAt;EARLIEST) || communications(EXPLICIT:SPOOL-6;DEPENDENCY;count;시작 #1.occurredAt.EARLIEST, 끝 같은 값 +20분)	NONE
+NP17B	SPOOL-6의 11월 30일 오후 2시~4시 첫 통신 시각을 구한 다음 그 시각부터 20분간 통신 건수도 알려주세요	communications(EXPLICIT:SPOOL-6;EXPLICIT:11월 30일 오후 2시~4시;occurredAt;EARLIEST) || communications(EXPLICIT:SPOOL-6;DEPENDENCY;count;시작 #1.occurredAt.EARLIEST, 끝 같은 값 +20분)	NONE
+NP18A	RIVET-2, 12월 1일 아침 6시~9시 구간에서 맨 처음 통신이랑 맨 마지막 통신이 각각 언제였는지 찾고, 그 두 시각 사이에 들어온 DLQ 항목도 같이 봐 줘	communications(EXPLICIT:RIVET-2;EXPLICIT:12월 1일 아침 6시~9시;occurredAt;EARLIEST와 LATEST) || dlq(EXPLICIT:RIVET-2;DEPENDENCY;entries;시작 #1.occurredAt.EARLIEST, 끝 #1.occurredAt.LATEST)	NONE
+NP18B	RIVET-2, 12월 1일 아침 6시~9시 구간에서 맨 처음 통신이랑 맨 마지막 통신이 각각 언제였는지 찾고, 맨 처음 통신 시각부터 9시까지 들어온 DLQ 항목도 같이 봐 줘	communications(EXPLICIT:RIVET-2;EXPLICIT:12월 1일 아침 6시~9시;occurredAt;EARLIEST와 LATEST) || dlq(EXPLICIT:RIVET-2;DEPENDENCY;entries;시작 #1.occurredAt.EARLIEST, 끝 9시까지)	NONE
+NP19A	ZINC_40 어제 마지막 통신 시각이랑, 오늘 오전 9시부터 11시까지 DLQ 따로 알려줘	communications(EXPLICIT:ZINC_40;EXPLICIT:어제;occurredAt;LATEST) || dlq(EXPLICIT:ZINC_40;EXPLICIT:오늘 오전 9시부터 11시까지;entries;-)	NONE
+NP19B	ZINC_40 장비 어제 마지막 통신이 몇 시였는지 알려 주시고요, 그거랑 별개로 오늘 오전 9시~11시 DLQ도 조회 부탁드려요	communications(EXPLICIT:ZINC_40;EXPLICIT:어제;occurredAt;LATEST) || dlq(EXPLICIT:ZINC_40;EXPLICIT:오늘 오전 9시~11시;entries;-)	NONE
+NP20A	어제 YARN-3의 마지막 통신 시각부터 오늘 오전 10시까지 YARN-8의 DLQ 보여줘	communications(EXPLICIT:YARN-3;EXPLICIT:어제;occurredAt;LATEST) || dlq(EXPLICIT:YARN-8;DEPENDENCY;entries;시작 #1.occurredAt.LATEST, 끝 오늘 오전 10시까지)	NONE
+NP20B	어제 YARN-3의 마지막 통신 시각부터 오늘 오전 10시까지 YARN-3의 DLQ 보여줘	communications(EXPLICIT:YARN-3;EXPLICIT:어제;occurredAt;LATEST) || dlq(EXPLICIT:YARN-3;DEPENDENCY;entries;시작 #1.occurredAt.LATEST, 끝 오늘 오전 10시까지)	NONE
+NP21A	PRISM-9 등록 IP랑 포트 둘 다 알려줘	registration(EXPLICIT:PRISM-9;-;ip,port;-)	NONE
+NP21B	PRISM-9 설비에 저장된 IP와 포트 번호를 함께 확인해 주세요	registration(EXPLICIT:PRISM-9;-;ip,port;-)	NONE
+NP22A	NOZZLE-14 운영 상태하고 현재 LOT 알려줘	operational(EXPLICIT:NOZZLE-14;-;operationalState,lotStatus;-)	NONE
+NP22B	NOZZLE-14 운영 상태하고 진행 중인 작업 알려줘	operational(EXPLICIT:NOZZLE-14;-;operationalState,activeWorks;-)	NONE
+NP23A	JIG-05 연결 상태랑 등록 포트 같이 봐줄래?	connection(EXPLICIT:JIG-05;-;connectionState;-) || registration(EXPLICIT:JIG-05;-;port;-)	NONE
+NP23B	JIG-05 연결 상태랑 운영 상태 같이 봐줄래?	connection(EXPLICIT:JIG-05;-;connectionState;-) || operational(EXPLICIT:JIG-05;-;operationalState;-)	NONE
+NP24A	12월 11일 오후 3시부터 4시까지 HONE_22 통신 내역에서 메시지 이름이랑 발생 시각, 그리고 총 건수까지 보여줘	communications(EXPLICIT:HONE_22;EXPLICIT:12월 11일 오후 3시부터 4시까지;communications,occurredAt,count;행별 메시지 이름과 발생 시각, 전체 건수)	NONE
+NP24B	HONE_22가 12월 11일 15시~16시에 주고받은 메시지 이름과 각 발생 시각, 전체 몇 건인지 알려 주세요	communications(EXPLICIT:HONE_22;EXPLICIT:12월 11일 15시~16시;communications,occurredAt,count;행별 메시지 이름과 발생 시각, 전체 건수)	NONE
+NP25A	KETTLE-3 모델 Flow의 작업 이름만 뽑아줘	flows(EXPLICIT:KETTLE-3;-;workflowName;-)	NONE
+NP25B	KETTLE-3 모델 Flow의 작업 이름과 메시지 이름 뽑아줘	flows(EXPLICIT:KETTLE-3;-;workflowName,messageName;-)	NONE
+NP26A	이번 주말 부산 날씨 좀 알려 주고, QUARTZ-1 접속 여부도 확인해 줘	OUT_OF_SCOPE(-;-;-;이번 주말 부산 날씨) || connection(EXPLICIT:QUARTZ-1;-;connectionState;-)	NONE
+NP26B	QUARTZ-1 등록 IP 좀 알려 주고, QUARTZ-1 접속 여부도 확인해 줘	registration(EXPLICIT:QUARTZ-1;-;ip;-) || connection(EXPLICIT:QUARTZ-1;-;connectionState;-)	NONE
+NP27A	URN-60 등록 IP 말고 포트만 알려줘	registration(EXPLICIT:URN-60;-;port;-)	NONE
+NP27B	URN-60 등록 포트 말고 IP만 알려줘	registration(EXPLICIT:URN-60;-;ip;-)	NONE
+NP28A	WINCH-2 등록 포트 확인하고, 포트를 5000으로 바꿔 줘	registration(EXPLICIT:WINCH-2;-;port;-) || UNSUPPORTED(-;-;-;포트를 5000으로 바꿔)	NONE
+NP28B	WINCH-2에 저장된 등록 포트 번호부터 읽어 주고, 이어서 포트를 5000으로 바꿔 놔	registration(EXPLICIT:WINCH-2;-;port;-) || UNSUPPORTED(-;-;-;포트를 5000으로 바꿔)	NONE
+NP29A	"BLEND-7 포트를 바꿔 달라"는 요청은 취소할게요. BLEND-7 등록 포트만 확인해 주세요.	registration(EXPLICIT:BLEND-7;-;port;-)	NONE
+NP29B	"BLEND-7 포트 변경"은 하지 말고 BLEND-7에 등록된 포트 번호만 알려줘.	registration(EXPLICIT:BLEND-7;-;port;-)	NONE
+NP30A	LATCH-88 설비 지금 재시작해 줘	UNSUPPORTED(-;-;-;-)	NONE
+NP30B	LATCH-88 설비 지금 가동 중이야?	operational(EXPLICIT:LATCH-88;-;operationalState;-)	NONE

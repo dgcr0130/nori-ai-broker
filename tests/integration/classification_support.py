@@ -9,6 +9,17 @@ _CANDIDATE_LINE = re.compile(
 )
 
 
+# 질문은 항목표의 첫 구획에 원문 그대로 들어갑니다.
+_QUESTION = re.compile(r"\A질문: «(.*?)»\n\n", re.DOTALL)
+
+
+def classification_question(payload: dict) -> str:
+    text = payload["messages"][1]["content"]
+    match = _QUESTION.match(text)
+    assert match is not None, "분류 항목표에 질문이 없습니다"
+    return match[1]
+
+
 def verdict(payload: dict, **requested: tuple[str, ...]) -> dict[str, JsonValue]:
     """시험에 지정한 의도와 산출물에 해당하는 닫힌 판단을 반환합니다.
 

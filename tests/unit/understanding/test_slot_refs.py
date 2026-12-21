@@ -638,8 +638,7 @@ def test_resume_doc_topic_uses_registration_action() -> None:
 
 _REPO = Path(__file__).resolve().parents[3]
 _QUESTIONS = _REPO / "docs" / "tc-classification-questions"
-_SEALED = (_REPO.parent / "_ai-broker-handoff" / "20261211" / "acceptance" / "tc-staged"
-           / "sealed-pairs-20261215" / "questions.tsv")
+_SEALED = _REPO / "tests/fixtures/understanding/sealed_questions.tsv"
 _SEOUL = ZoneInfo("Asia/Seoul")
 _REFERENCE = datetime(2026, 12, 14, 3, 0, tzinfo=UTC)
 

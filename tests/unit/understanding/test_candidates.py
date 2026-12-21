@@ -24,8 +24,8 @@ from nori_ai_broker.understanding.types import (
 
 ROOT = Path(__file__).resolve().parents[3]
 QUESTIONS = ROOT / "docs/tc-classification-questions"
-SEALED = ROOT.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged/sealed-pairs-20261215/questions.tsv"
-EFFECTIVE_CONTEXTS = SEALED.parents[2] / "tc-1200-v5-full/effective_contexts.json"
+SEALED = ROOT / "tests/fixtures/understanding/sealed_questions.tsv"
+EFFECTIVE_CONTEXTS = SEALED.with_name("effective_contexts.json")
 TC = workflow("tc")
 CONTEXT = ApprovedContext((), ZoneInfo(TC.timezone), datetime(2026, 12, 16, tzinfo=UTC))
 ADMITTED = frozenset(DecisionType)

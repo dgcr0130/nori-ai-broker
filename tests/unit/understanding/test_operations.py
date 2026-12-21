@@ -671,8 +671,7 @@ def test_fifth_independent_need_causes_no_calls() -> None:
 
 _REPOSITORY = Path(__file__).resolve().parents[3]
 _QUESTIONS = _REPOSITORY / "docs/tc-classification-questions"
-_SEALED = (_REPOSITORY.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged"
-           / "sealed-pairs-20261215/questions.tsv")
+_SEALED = _REPOSITORY / "tests/fixtures/understanding/sealed_questions.tsv"
 _ZONE = ZoneInfo("Asia/Seoul")
 _REFERENCE = datetime(2026, 12, 14, 3, tzinfo=timezone.utc)
 _CORPUS_CONTEXT = ApprovedContext((), _ZONE, _REFERENCE)

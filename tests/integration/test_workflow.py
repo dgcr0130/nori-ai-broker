@@ -18,7 +18,7 @@ from nori_ai_broker.runtime import activate_runtime
 from nori_ai_broker.worker import claim_job
 from nori_ai_broker.workflow import build_graph
 
-from classification_support import verdict
+from classification_support import classification_question, verdict
 from conftest import CONFIG_ROOT, HEADER_TOOLS, TC_TOOLS, workflow as registered_workflow
 from test_host_protocol1 import current_headers, run_host
 from test_job_capacity import execution
@@ -127,7 +127,7 @@ def test_pending_clarification_is_retained_without_sending_history_text(
             store = api.app.state.jobs
 
             def respond(payload):
-                question = json.loads(payload["messages"][1]["content"])["question"]
+                question = classification_question(payload)
                 if question in (unresolved, reply):
                     return verdict(payload, connection=("connectionState",))
                 return verdict(payload, GENERAL_HELP=())
@@ -146,7 +146,7 @@ def test_pending_clarification_is_retained_without_sending_history_text(
             assert api.run(classify_only(store, egress, row))["continue_execution"]
             received = receiver.accepted[-1]
             payload = received["data"]
-            wire = json.loads(payload["messages"][1]["content"])
+            wire = payload["messages"][1]["content"]
             assert "history" not in wire and general not in payload["messages"][1]["content"]
             prepared = stage(database, accepted["jobId"], "workflow.prepare")["result"]
             assert prepared["references"][requirement["id"]]["order"] == 2
@@ -203,8 +203,8 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             assert submit(api, signer, body, permissions, key=key) == first
 
             def respond(payload):
-                prompt = json.loads(payload["messages"][1]["content"])
-                masked = prompt["question"]
+                prompt = payload["messages"][1]["content"]
+                masked = classification_question(payload)
                 assert "비밀" not in masked
                 if masked == "이전 답변을 목록으로":
                     assert "history" not in prompt
@@ -254,7 +254,7 @@ def test_model_contract_failure_and_incomplete_response_do_not_send_tools(
             followup = submit(api, signer, {"query": "안녕하세요"}, ["EQP_READ"], conversation=row["conversationId"])
             api.run(run_job(api.app.state.jobs, egress))
             assert len(receiver.accepted) == 2
-            assert "history" not in json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])
+            assert "history" not in receiver.accepted[-1]["data"]["messages"][1]["content"]
             assert stage(database, followup["jobId"], "workflow.gather")["result"]["requirements"][0]["intent"] == "GENERAL_HELP"
 
 
@@ -322,7 +322,7 @@ def test_history_with_one_revoked_requirement_keeps_only_authorized_reference(
             payload = next(call["data"] for call in reversed(receiver.accepted)
                            if call["data"]["response_format"]["json_schema"]["name"] == "classification")
             prompt = payload["messages"][1]["content"]
-            assert "CLN_001" not in prompt and "history" not in json.loads(prompt)
+            assert "CLN_001" not in prompt and "history" not in prompt
             references = stage(database, followup["jobId"], "workflow.prepare")["result"]["references"]
             assert set(references) == ({"a1", "h1"} if revoke_before_commit else {"h1"})
             assert references["h1"]["value"] == "ETC_001" and references["h1"]["order"] == 1

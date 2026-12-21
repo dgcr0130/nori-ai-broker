@@ -422,7 +422,7 @@ def test_object_free_followup_requires_selected_assume_clause(prefix, tail, choi
 
 
 _DOCS = Path(__file__).resolve().parents[3] / "docs/tc-classification-questions"
-_HANDOFF = _DOCS.parents[2] / "_ai-broker-handoff/20261211/acceptance"
+_FIXTURES = _DOCS.parents[1] / "tests/fixtures/understanding"
 # 7장 반례와 추가 지정 문항입니다. pytest 사례 ID에 원문 번호를 표시합니다.
 _CASES = (
     *tuple(f"TC-{number}" for number in (
@@ -479,7 +479,7 @@ def original_cases() -> dict[str, tuple[str, str, str]]:
                  re.finditer(r"^- \*\*(TC-\d+)\*\* (.*)$", path.read_text(encoding="utf-8"), re.MULTILINE)}
     cases: dict[str, tuple[str, str, str]] = {}
     for path in (*(_DOCS / "expected").glob("0*.tsv"),
-                 _HANDOFF / "tc-staged/sealed-pairs-20261215/questions.tsv"):
+                 _FIXTURES / "sealed_questions.tsv"):
         with path.open(encoding="utf-8", newline="") as stream:
             for row in csv.DictReader(stream, delimiter="\t"):
                 identifier = row["id"]
@@ -490,7 +490,7 @@ def original_cases() -> dict[str, tuple[str, str, str]]:
 
 @pytest.fixture(scope="module")
 def contexts() -> dict[str, ApprovedContext]:
-    path = _HANDOFF / "tc-1200-v5-full/effective_contexts.json"
+    path = _FIXTURES / "effective_contexts.json"
     entries = json.loads(path.read_text(encoding="utf-8"))
     # TC-0644/0646의 ANSWER 주제는 refs 행에 없으며, 같은 fixture의 history에서 옮깁니다.
     topics = {"TC-0644": {"a1": ("communications",), "a2": ("registration",)},

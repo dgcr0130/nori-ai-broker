@@ -19,8 +19,7 @@ from nori_ai_broker.understanding.types import (
 
 ROOT = Path(__file__).resolve().parents[3]
 QUESTIONS = ROOT / "docs/tc-classification-questions"
-SEALED = (ROOT.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged"
-          / "sealed-pairs-20261215/questions.tsv")
+SEALED = ROOT / "tests/fixtures/understanding/sealed_questions.tsv"
 ZONE = ZoneInfo("Asia/Seoul")
 REFERENCE = datetime(2026, 12, 14, 1, tzinfo=UTC)
 REGISTRATION = workflow("tc")

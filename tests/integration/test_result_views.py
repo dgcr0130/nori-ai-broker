@@ -5,7 +5,7 @@ import pytest
 
 from nori_ai_broker.registration import RegistrationRevision
 
-from classification_support import verdict
+from classification_support import classification_question, verdict
 from conftest import CONFIG_ROOT, TC_TOOLS
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
@@ -18,11 +18,11 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
     signer = signers[0]
     rights = ["EQP_READ"]
     def respond(data):
-        prompt = json.loads(data["messages"][1]["content"])
-        question = prompt["question"]
+        prompt = data["messages"][1]["content"]
+        question = classification_question(data)
         if question == "두 답 중 첫 번째를 목록으로":
             assert "history" not in prompt
-            assert "192.0.2.41" not in json.dumps(prompt)
+            assert "192.0.2.41" not in prompt
             return verdict(data)
         if question == "ETC_001 등록 포트":
             return verdict(data, registration=("port",))
@@ -93,7 +93,7 @@ def test_resume_ordinals_use_saved_turn_positions_after_jsonb_round_trip(launch,
     followup = "ETC_001의 연결 상태를 첫 번째만 이어서 확인해 주세요"
     expected_ids = []
     def respond(data):
-        assert "history" not in json.loads(data["messages"][1]["content"])
+        assert "history" not in data["messages"][1]["content"]
         return verdict(data, connection=("connectionState",))
 
     receiver.structured = respond

@@ -1,4 +1,3 @@
-import json
 import os
 from uuid import uuid4
 
@@ -7,7 +6,7 @@ import pytest
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.knowledge.index import revoke_document
 
-from classification_support import verdict
+from classification_support import classification_question, verdict
 from rag_support import BUCKET, DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_workflow import activate_workflow, submit
@@ -21,9 +20,8 @@ def test_independent_host_and_document_revocations_close_result_and_history(
     signer = signers[0]
     question = "설비 사용법과 작동 방법을 알려 주세요"
     def respond(payload):
-        context = json.loads(payload["messages"][1]["content"])
-        assert "history" not in context
-        if context["question"] == "이전 답변을 짧게":
+        assert "history" not in payload["messages"][1]["content"]
+        if classification_question(payload) == "이전 답변을 짧게":
             return verdict(payload)
         return verdict(payload, howTo=("guidance",))
 
@@ -75,8 +73,8 @@ def test_independent_host_and_document_revocations_close_result_and_history(
             api.run(process_job(api, egress), timeout=30)
             blocked = api.client.get("/v1/analyses/" + stale["jobId"], headers=current_headers(signer, "reader", DOC_READ)).json()
             assert blocked["result"]["errorCode"] == "PLAN_INVALID"
-            input_data = json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])
-            assert not input_data.get("history")
+            input_data = receiver.accepted[-1]["data"]["messages"][1]["content"]
+            assert "history" not in input_data
 
             before = len([call for call in receiver.accepted if call["path"].endswith("embeddings")])
             denied = submit(api, signer, {"query": question}, DOC_READ, key=str(uuid4()))

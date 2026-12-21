@@ -585,9 +585,7 @@ def test_independence_marker_on_the_consumer_suppresses_dependency():
 
 _ROOT = Path(__file__).resolve().parents[3]
 _DOCS = _ROOT / "docs/tc-classification-questions"
-_SEALED = (
-    _ROOT.parent / "_ai-broker-handoff/20261211/acceptance/tc-staged/sealed-pairs-20261215/questions.tsv"
-)
+_SEALED = _ROOT / "tests/fixtures/understanding/sealed_questions.tsv"
 _REFERENCE = datetime(2026, 12, 14, 3, 0, tzinfo=UTC)
 _DRAFT_MENTIONS = frozenset({
     MentionType.INTENT, MentionType.OUTPUT, MentionType.VALUE, MentionType.TARGET, MentionType.PERIOD,

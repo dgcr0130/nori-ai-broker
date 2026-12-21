@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 
-from classification_support import verdict
+from classification_support import classification_question, verdict
 from rag_support import DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_workflow import activate_workflow, submit
@@ -21,7 +21,7 @@ def test_real_worker_searches_at_most_two_rounds_and_distinguishes_unavailable(
     mixed = ["설비 사용법", "ZXQ_981231 사용법", "설비 작동 사용법", "ZXQ_971231 사용법"]
 
     def respond(payload):
-        question = json.loads(payload["messages"][1]["content"])["question"]
+        question = classification_question(payload)
         if question == general:
             return verdict(payload, GENERAL_HELP=())
         return verdict(payload, howTo=('guidance',))
@@ -264,7 +264,7 @@ def test_tc_document_requests_only_use_the_registered_area_and_admin_requires_bo
     admin_body = "관리자 운영법은 등록 사용자 사용법과 구획을 확인합니다."
 
     def respond(payload):
-        question = json.loads(payload["messages"][1]["content"])["question"]
+        question = classification_question(payload)
         intent = "howTo" if question == user_question else "adminHowTo"
         return verdict(payload, **{intent: ('guidance',)})
 
