@@ -7,12 +7,12 @@ import os
 import re
 import sqlite3
 import ssl
-from collections import defaultdict
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -202,6 +202,9 @@ class ModelReceiver:
         # 프로세스 메모리의 관측 상태입니다. 재기동하면 원장의 미종결 호출은 모두 분리 상태가 됩니다.
         self.active = {}
         self.detached = {}
+        self.admission_locks = {group: asyncio.Lock() for group in config.groups}
+        self.observation_lock = Lock()
+        self.loss_epochs = dict.fromkeys(config.groups, 0)
 
     def sign(self, body):
         return {"body": body, "signature": encode_base64url(self._signer.sign(canonical(body)))}
@@ -210,11 +213,8 @@ class ModelReceiver:
         runtime = RuntimeConfig.model_validate(raw)
         config = self.config
         # 관측을 잃은 호출의 격리·배출 복구(D21)를 입증할 수 있는 구성만 운영 등록에 서명합니다.
-        if (
-            any(endpoint.drain_probe is None for endpoint in config.endpoints.values())
-            or any(group.limit != 1 for group in config.groups.values())
-        ):
-            raise ValueError("모든 endpoint의 배출 조회와 수신기 물리 그룹 한도 1이 필요합니다")
+        if any(endpoint.drain_probe is None for endpoint in config.endpoints.values()):
+            raise ValueError("모든 endpoint의 배출 조회가 필요합니다")
         if set(runtime.groups) != set(config.groups) or set(runtime.endpoints) != set(config.endpoints):
             raise ValueError("등록할 물리 그룹 및 endpoint가 수신기 구성과 다릅니다")
         for name, group in runtime.groups.items():
@@ -320,47 +320,69 @@ class ModelReceiver:
         first_idle = {}
         while True:
             await asyncio.sleep(self.config.drain_interval_seconds)
+            detached = self.detached.copy()
             try:
                 pending = await asyncio.to_thread(self.ledger.unterminated)
             except sqlite3.Error as error:
                 LOGGER.warning("drain_ledger_failed error_type=%s", type(error).__name__)
+                first_idle.clear()
                 continue
-            self.detached = {key: since for key, since in self.detached.items() if key in pending}
-            targets = defaultdict(list)
-            for key, endpoint_id in pending.items():
-                if key not in self.active and self.config.endpoints[endpoint_id].drain_probe is not None:
-                    targets[endpoint_id].append(key)
-            first_idle = {endpoint_id: at for endpoint_id, at in first_idle.items() if endpoint_id in targets}
-            for endpoint_id, calls in targets.items():
+            for key, since in detached.items():
+                if key not in pending and self.detached.get(key) == since:
+                    del self.detached[key]
+            targets = {
+                endpoint_id for key, endpoint_id in pending.items()
+                if key not in self.active and self.config.endpoints[endpoint_id].drain_probe is not None
+            }
+            first_idle = {endpoint_id: sample for endpoint_id, sample in first_idle.items() if endpoint_id in targets}
+            for endpoint_id in targets:
                 group = self.config.endpoints[endpoint_id].group
-                since = max(self.detached.get(key, started) for key in calls)
-                t1 = first_idle.pop(endpoint_id, None)
-                if self._group_active(group):
-                    continue
+                previous = first_idle.pop(endpoint_id, None)
+                lock = self.admission_locks[group]
                 try:
+                    async with lock:
+                        if self._group_active(group):
+                            continue
+                        epoch, group_pending = await asyncio.to_thread(self.ledger.drain_snapshot, group)
+                        calls = [key for key, name in group_pending.items() if name == endpoint_id]
+                        if not calls:
+                            continue
+                        since = max(self.detached.get(key, started) for key in group_pending)
+                        if epoch.last_accept_at is not None:
+                            since = max(since, proof_time(epoch.last_accept_at))
+                        probe_started = datetime.now(UTC)
                     load = await drain_load(client, self.config.endpoints[endpoint_id], self._upstream[endpoint_id])
+                    now = datetime.now(UTC)
+                    async with lock:
+                        if load != 0 or self._group_active(group):
+                            continue
+                        current, _ = await asyncio.to_thread(self.ledger.drain_snapshot, group)
+                        if current != epoch:
+                            continue
+                        if previous is None or previous[0] != epoch or previous[1] < since + interval:
+                            if probe_started >= since + interval:
+                                first_idle[endpoint_id] = epoch, now
+                            continue
+                        if probe_started < previous[1] + interval:
+                            first_idle[endpoint_id] = previous
+                            continue
+                        # 수락과 경쟁할 수 없는 구간에서 원장 세대·수락 이력을 다시 검사해 종료를 기록합니다.
+                        count = await asyncio.to_thread(
+                            self.ledger.settle_drained, group, calls, epoch, now.isoformat(), self.sign,
+                        )
+                    LOGGER.info("drain_settled endpoint=%s calls=%s", endpoint_id, count)
                 except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError) as failure:
                     LOGGER.warning("drain_probe_failed endpoint=%s error_type=%s", endpoint_id, type(failure).__name__)
-                    continue
-                now = datetime.now(UTC)
-                if load != 0 or self._group_active(group):
-                    continue
-                if t1 is None or t1 < since + interval:
-                    if now >= since + interval:
-                        first_idle[endpoint_id] = now
-                    continue
-                if now < t1 + interval:
-                    first_idle[endpoint_id] = t1
-                    continue
-                try:
-                    count = await asyncio.to_thread(self.ledger.settle_drained, group, calls, now.isoformat(), self.sign)
                 except sqlite3.Error as error:
                     LOGGER.warning("drain_ledger_failed error_type=%s", type(error).__name__)
-                    continue
-                LOGGER.info("drain_settled endpoint=%s calls=%s", endpoint_id, count)
 
     def _group_active(self, group):
         return any(self.config.endpoints[endpoint_id].group == group for endpoint_id in self.active.values())
+
+    def observes(self, pending):
+        # SQLite 작업 스레드는 관측 상실 처리와 같은 잠금 안에서 현재 상태를 판단합니다.
+        with self.observation_lock:
+            return pending.issubset(self.active)
 
 
 async def drain_load(client, endpoint, token):
@@ -564,14 +586,24 @@ def create_app(receiver):
             return Response(status_code=400)
         limit = receiver.config.groups[binding.group].limit
         key = (binding.call_id, binding.attempt)
-        if key in receiver.active:
-            return Response(status_code=409)
-        # 수락 전에 관측 중으로 표시해 배출 루프가 수락 직후의 호출을 분리 호출로 보지 않게 합니다.
-        receiver.active[key] = endpoint_id
-        accepted = observed = False
+        tracked = observed = False
+        accepted = None
         try:
-            accepted = await asyncio.to_thread(receiver.ledger.accept, binding, deadline, limit, endpoint_id)
-            if not accepted:
+            async with receiver.admission_locks[binding.group]:
+                if key in receiver.active:
+                    return Response(status_code=409)
+                loss_epoch = receiver.loss_epochs[binding.group]
+                tracked = True
+                accepted = await asyncio.to_thread(
+                    receiver.ledger.accept, binding, deadline, limit, endpoint_id, receiver.observes,
+                )
+                if not accepted:
+                    return Response(status_code=409)
+                # 원장 수락이 끝난 호출만 관측 중으로 표시해 대기·중복 시도가 격리를 풀지 않게 합니다.
+                with receiver.observation_lock:
+                    receiver.active[key] = endpoint_id
+            # 수락이 먼저 확정되었어도 상류 송신 전에 그룹 관측을 잃었다면 배출 확인까지 보류합니다.
+            if receiver.loss_epochs[binding.group] != loss_epoch:
                 return Response(status_code=409)
             try:
                 result, proof = await receiver.observe(app.state.client, endpoint_id, operation, binding, raw, data)
@@ -580,9 +612,14 @@ def create_app(receiver):
                 return Response(status_code=502)
             observed = True
         finally:
-            del receiver.active[key]
-            if accepted and not observed:
-                receiver.detached[key] = datetime.now(UTC)
+            if tracked:
+                with receiver.observation_lock:
+                    if accepted:
+                        del receiver.active[key]
+                    # 수락 트랜잭션을 기다리다 취소되어도 늦은 커밋은 분리 호출로 처리합니다.
+                    if accepted is not False and not observed:
+                        receiver.detached[key] = datetime.now(UTC)
+                        receiver.loss_epochs[binding.group] += 1
         terminal = {"X-Nori-Terminal": encode_base64url(canonical(proof))}
         if result is None:
             return Response(status_code=502, headers=terminal)

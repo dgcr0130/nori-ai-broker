@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from .json_codec import read_json
 from .model_contract import canonical
@@ -38,6 +39,12 @@ CREATE TABLE receiver_call (
 );
 CREATE INDEX receiver_pending ON receiver_call (group_id, generation) WHERE terminal IS NULL;
 """
+
+
+class DrainEpoch(NamedTuple):
+    generation: int
+    last_accept_at: str | None
+    last_call_rowid: int | None
 
 
 class ReceiverLedger:
@@ -119,18 +126,25 @@ class ReceiverLedger:
             "SELECT count(*) FROM receiver_call WHERE group_id = ? AND terminal IS NULL", (group,),
         ).fetchone()[0]
 
-    def accept(self, binding, deadline, limit, endpoint_id):
+    def accept(self, binding, deadline, limit, endpoint_id, observes):
         with self._transaction() as db:
             group, now = self._group(db, binding.group)
             current = group["generation"]
             if now >= deadline or self._call(db, binding) is not None:
                 return False
-            pending = self._pending(db, binding.group)
+            pending = {
+                (row["call_id"], row["attempt"]) for row in db.execute(
+                    "SELECT call_id, attempt FROM receiver_call WHERE group_id = ? AND terminal IS NULL",
+                    (binding.group,),
+                )
+            }
             fenced = self._fence(db, binding.group, current) is not None
-            valid_generation = binding.generation == current + 1 if fenced and pending == 0 else (
+            valid_generation = binding.generation == current + 1 if fenced and not pending else (
                 binding.generation == current and not fenced
             )
-            if not valid_generation or pending >= limit:
+            # 재기동 또는 관측 상실로 분리된 호출이 하나라도 있으면 그룹 전체를 격리합니다.
+            # 수락 트랜잭션에서 미종결 집합을 읽은 시점의 실제 관측 상태로 판단합니다.
+            if not valid_generation or len(pending) >= limit or not observes(pending):
                 return False
             db.execute(
                 """INSERT INTO receiver_call (group_id, call_id, attempt, generation, endpoint_id, binding, received_at)
@@ -165,15 +179,36 @@ class ReceiverLedger:
             rows = db.execute("SELECT call_id, attempt, endpoint_id FROM receiver_call WHERE terminal IS NULL")
             return {(row["call_id"], row["attempt"]): row["endpoint_id"] for row in rows}
 
-    def settle_drained(self, group_id, calls, observed_at, sign):
+    @staticmethod
+    def _drain_epoch(db, group_id, group):
+        # 종료된 호출도 원장에 보존하므로 같은 시각에 수락·종결된 호출까지 구별합니다.
+        last_rowid = db.execute(
+            "SELECT max(rowid) FROM receiver_call WHERE group_id = ?", (group_id,),
+        ).fetchone()[0]
+        return DrainEpoch(group["generation"], group["last_accept_at"], last_rowid)
+
+    def drain_snapshot(self, group_id):
+        with self._transaction() as db:
+            group, _ = self._group(db, group_id)
+            epoch = self._drain_epoch(db, group_id, group)
+            rows = db.execute(
+                "SELECT call_id, attempt, endpoint_id FROM receiver_call WHERE group_id = ? AND terminal IS NULL",
+                (group_id,),
+            )
+            return epoch, {(row["call_id"], row["attempt"]): row["endpoint_id"] for row in rows}
+
+    def settle_drained(self, group_id, calls, epoch, observed_at, sign):
         # 그룹 격리와 엔진 배출을 확인한 분리 호출만 저장된 결속으로 종결합니다.
         settled = 0
         with self._transaction() as db:
-            _, now = self._group(db, group_id)
+            group, now = self._group(db, group_id)
+            if self._drain_epoch(db, group_id, group) != epoch:
+                return 0
             for call_id, attempt in calls:
                 call = db.execute(
-                    "SELECT * FROM receiver_call WHERE call_id = ? AND attempt = ? AND group_id = ? AND terminal IS NULL",
-                    (call_id, attempt, group_id),
+                    """SELECT * FROM receiver_call WHERE call_id = ? AND attempt = ? AND group_id = ?
+                       AND generation = ? AND terminal IS NULL""",
+                    (call_id, attempt, group_id, epoch.generation),
                 ).fetchone()
                 if call is None:
                     continue

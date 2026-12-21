@@ -98,6 +98,56 @@ def approve(api, job_id):
     return api.run(next_step(store, execution(job)))["approval"]
 
 
+@pytest.mark.parametrize("limit", [2, 3])
+def test_real_receiver_dispatches_configured_capacity_and_releases_each_call(
+    receiver_chain, real_receiver_egress, registration, launch, activate, signers, database, eventually, limit,
+):
+    receiver, upstream, sock = receiver_chain
+    receiver.capacity(limit)
+    receiver.reconfigure({"timeout_seconds": 15})
+    config = runtime_config(receiver, registration)
+    config["running"] = limit + 1
+    for system in config["systems"].values():
+        system["running"] = limit + 1
+    config["groups"][GROUP]["limit"] = limit
+    config["pools"]["pool"]["limit"] = limit
+    config["endpoints"]["qwen"]["limit"] = limit
+    config["profiles"]["qwen"]["timeout_seconds"] = 15
+    instance = receiver.new_receiver()
+    db = database.admin
+    with launch(phase_one_admission=False) as api, real_receiver_egress(receiver) as egress:
+        with receiver.run(instance, listener=sock) as (client, _), ThreadPoolExecutor(max_workers=limit) as executor:
+            assert api.run(activate(config, instance.registration(config)))
+            upstream.allow.clear()
+            jobs = []
+            try:
+                for _ in range(limit):
+                    job = submit(api, signers[0])["jobId"]
+                    approval = approve(api, job)
+                    jobs.append((job, executor.submit(send, egress, approval)))
+                eventually(lambda: len(upstream.requests) == limit)
+                assert all(not request.done() for _, request in jobs)
+                for job, _ in jobs:
+                    row = model_call(db, job)
+                    assert row["state"] == "CONSUMED" and row["released_at"] is None
+                    assert receiver.terminal(client, model_egress._binding(row)).status_code == 409
+                following = submit(api, signers[0])["jobId"]
+                assert api.run(claim_job(api.app.state.jobs, uuid4())) is None
+                assert model_call(db, following)["consumed_at"] is None
+            finally:
+                upstream.allow.set()
+            for job, request in jobs:
+                assert request.result(timeout=8).status_code == 204
+                row = model_call(db, job)
+                assert row["state"] == "COMPLETED" and row["released_at"] is not None
+                assert row["receipt"] == receiver.terminal(client, model_egress._binding(row)).json()
+            assert reconcile(egress, receiver)["released"] == 0
+            assert api.run(run_job(api.app.state.jobs, egress))["id"] == following
+            assert model_call(db, following)["state"] == "COMPLETED"
+            assert len(upstream.requests) == limit + 1
+            assert all(row[2] is not None for row in ledger(receiver)[1])
+
+
 def test_real_receiver_drained_hold_releases_once_and_unblocks_other_job(
     receiver_chain, real_receiver_egress, registration, launch, activate, signers, database,
 ):

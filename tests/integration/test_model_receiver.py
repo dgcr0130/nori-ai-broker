@@ -27,10 +27,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from cryptography.x509.oid import NameOID
 
+from nori_ai_broker import model_receiver
 from nori_ai_broker.json_codec import decode_base64url, read_json
 from nori_ai_broker.model_contract import canonical, fingerprint, proof_time, verify_proof
 from nori_ai_broker.model_egress import _terminal
-from nori_ai_broker.model_receiver import ModelReceiver, ReceiverConfig, create_app
+from nori_ai_broker.model_receiver import CallBinding, ModelReceiver, ReceiverConfig, create_app
 
 GROUP = "gpu-test"
 MODEL = "isolated-model"
@@ -91,6 +92,7 @@ class Upstream:
         self.probe_body = None
         self.probe_bearer = False
         self.probes = []
+        self.call_gates = {}
         upstream = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -115,7 +117,7 @@ class Upstream:
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 upstream.requests.append((self.path, self.headers["X-Request-Id"], raw))
                 upstream.arrived.set()
-                upstream.allow.wait(10)
+                upstream.call_gates.get(self.headers["X-Request-Id"], upstream.allow).wait(10)
                 data = read_json(raw)
                 if self.path.endswith("/embeddings"):
                     value = {"model": data["model"], "data": [
@@ -185,7 +187,7 @@ class Upstream:
 
 
 class ReceiverTest:
-    def __init__(self, path, upstream, *, base_url="https://receiver.test:8443"):
+    def __init__(self, path, upstream, *, base_url="https://receiver.test:8443", secondary=None):
         self.state = path / "ledger.sqlite3"
         self.config = ReceiverConfig.model_validate({
             "base_url": base_url,
@@ -204,6 +206,18 @@ class ReceiverTest:
         self.sender = {generation: secrets.token_urlsafe(32) for generation in (1, 2, 3)}
         for generation, token in self.sender.items():
             (self.send_dir / f"qwen.{generation}").write_text(token, encoding="ascii")
+        self.secondary_sender = {}
+        if secondary is not None:
+            raw = self.config.model_dump()
+            raw["endpoints"]["bge"] = {
+                **raw["endpoints"]["qwen"], "server_identity": "server-bge", "credential": "bge",
+                "upstream_url": secondary.url, "upstream_credential": "provider.2", "drain_probe": "vllm-metrics",
+            }
+            self.config = ReceiverConfig.model_validate(raw)
+            (self.upstream_dir / "provider.2").write_text(secondary.token, encoding="ascii")
+            self.secondary_sender = {generation: secrets.token_urlsafe(32) for generation in (1, 2, 3)}
+            for generation, token in self.secondary_sender.items():
+                (self.send_dir / f"bge.{generation}").write_text(token, encoding="ascii")
         self.controller = secrets.token_urlsafe(32)
         (self.control_dir / "controller").write_text(self.controller, encoding="ascii")
         self.signing_key = Ed25519PrivateKey.generate()
@@ -239,15 +253,16 @@ class ReceiverTest:
             ) as client:
                 yield client, port
 
-    def call(self, generation=1):
+    def call(self, generation=1, *, endpoint="qwen"):
         body = {"model": MODEL, "stream": False, "n": 1, "messages": [{"role": "user", "content": "시험"}]}
         binding = {
             "group": GROUP, "generation": generation, "sender": f"{GROUP}:{generation}", "call_id": str(uuid4()),
             "attempt": 1, "ownership": 1, "digest": fingerprint({"path": "/chat/completions", "body": body}),
             "deadline": (datetime.now(UTC) + timedelta(seconds=20)).isoformat(),
         }
+        sender = self.sender if endpoint == "qwen" else self.secondary_sender
         headers = {
-            "Content-Type": "application/json", "Authorization": f"Bearer {self.sender[generation]}",
+            "Content-Type": "application/json", "Authorization": f"Bearer {sender[generation]}",
             "X-Nori-Group": GROUP, "X-Nori-Generation": str(generation), "X-Nori-Call": binding["call_id"],
             "X-Nori-Attempt": "1", "X-Nori-Ownership": "1", "X-Nori-Digest": binding["digest"],
             "X-Nori-Deadline": binding["deadline"],
@@ -272,6 +287,11 @@ class ReceiverTest:
 
     def drain(self, probe):
         self.reconfigure({"drain_probe": probe}, drain_interval_seconds=INTERVAL)
+
+    def capacity(self, limit):
+        raw = self.config.model_dump()
+        raw["groups"][GROUP]["limit"] = limit
+        self.config = ReceiverConfig.model_validate(raw)
 
 
 @pytest.fixture
@@ -708,24 +728,400 @@ def test_drain_probe_config_keeps_ledger_identity(receivers):
         assert client.get("/health/ready").status_code == 204
 
 
-def test_registration_requires_drain_probe_and_unit_group_limit(receivers):
+@pytest.mark.parametrize("limit", [1, 2, 3, 7, 100_000])
+def test_registration_requires_drain_probe_and_respects_group_limit(receivers, limit):
     receiver, _ = receivers
+    receiver.capacity(limit)
     runtime = runtime_for(receiver)
     with pytest.raises(ValueError):
         receiver.new_receiver().registration(runtime)
     receiver.drain("vllm-metrics")
-    raw = receiver.config.model_dump()
-    raw["groups"][GROUP]["limit"] = 2
-    wide = ModelReceiver(
-        ReceiverConfig.model_validate(raw), receiver.state, receiver.send_dir, receiver.control_dir,
-        receiver.upstream_dir, receiver.signing_key,
-    )
-    with pytest.raises(ValueError):
-        wide.registration(runtime)
+    runtime["groups"][GROUP]["limit"] = limit
+    runtime["pools"]["pool"]["limit"] = limit
+    runtime["endpoints"]["qwen"]["limit"] = limit
     registration = receiver.new_receiver().registration(runtime)
     verify_proof(receiver.key, registration[GROUP], {
         "kind": "registration", "group": GROUP, "fingerprint": fingerprint(runtime),
     })
+    runtime["groups"][GROUP]["limit"] += 1
+    with pytest.raises(ValueError):
+        receiver.new_receiver().registration(runtime)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 7])
+def test_concurrent_capacity_duplicate_fence_and_individual_proofs(receivers, limit):
+    receiver, upstream = receivers
+    receiver.capacity(limit)
+    receiver.drain("vllm-metrics")
+    calls = [receiver.call() for _ in range(limit)]
+    extra = receiver.call()
+    following = receiver.call(2)
+    upstream.allow.clear()
+    started = datetime.now(UTC)
+    with receiver.run() as (client, _), ThreadPoolExecutor(max_workers=limit) as executor:
+        futures = [executor.submit(client.post, PATH, headers=headers, content=body) for _, headers, body in calls]
+        try:
+            deadline = monotonic() + 4
+            while len(upstream.requests) < limit and monotonic() < deadline:
+                sleep(0.01)
+            assert len(upstream.requests) == limit
+            assert all(not future.done() for future in futures)
+            for call, headers, body in calls:
+                assert receiver.terminal(client, call).status_code == 409
+                assert client.post(PATH, headers=headers, content=body).status_code == 409
+            assert client.post(PATH, headers=extra[1], content=extra[2]).status_code == 409
+            assert receiver.control(client, "fence", {"generation": 1}).status_code == 200
+            assert client.post(PATH, headers=following[1], content=following[2]).status_code == 409
+        finally:
+            upstream.allow.set()
+        proofs = []
+        for (call, _, _), future in zip(calls, futures):
+            result = future.result(timeout=5)
+            assert result.status_code == 200
+            proof = _proof(result)
+            terminal = _terminal(proof, receiver.key, _approval(call, started), datetime.now(UTC))
+            assert terminal["response_sha256"] == sha256(result.content).hexdigest()
+            assert receiver.terminal(client, call).json() == proof
+            proofs.append(proof)
+        assert client.post(PATH, headers=extra[1], content=extra[2]).status_code == 409
+        assert client.post(PATH, headers=following[1], content=following[2]).status_code == 200
+    with receiver.run() as (client, _):
+        for (call, headers, body), proof in zip(calls, proofs):
+            assert receiver.terminal(client, call).json() == proof
+            assert client.post(PATH, headers=headers, content=body).status_code == 409
+    assert sorted(row[1] for row in upstream.requests) == sorted(
+        [call["call_id"] for call, _, _ in calls] + [following[0]["call_id"]]
+    )
+
+
+@pytest.mark.parametrize("limit", [2, 3])
+@pytest.mark.parametrize("failure", ["error", "timeout"])
+def test_detached_group_isolates_remaining_capacity_across_restart(receivers, limit, failure):
+    receiver, upstream = receivers
+    receiver.capacity(limit)
+    receiver.drain("vllm-metrics")
+    upstream.mode = "error"
+    if failure == "timeout":
+        receiver.reconfigure({"timeout_seconds": 1})
+        upstream.allow.clear()
+    call, headers, body = receiver.call()
+    sibling = receiver.call()
+    started = datetime.now(UTC)
+    with receiver.run() as (client, _):
+        try:
+            assert client.post(PATH, headers=headers, content=body).status_code == 502
+            assert client.post(PATH, headers=sibling[1], content=sibling[2]).status_code == 409
+        finally:
+            upstream.allow.set()
+        deadline = monotonic() + 2
+        while not upstream.written and monotonic() < deadline:
+            sleep(0.01)
+        assert upstream.written
+    instance = receiver.new_receiver()
+    clock = DrainClock(instance)
+    with receiver.run(instance) as (client, _):
+        clock.synchronize()
+        first = clock.booted_at + clock.interval
+        clock.tick(first)
+        assert receiver.terminal(client, call).status_code == 409
+        assert client.post(PATH, headers=sibling[1], content=sibling[2]).status_code == 409
+        assert len(upstream.requests) == 1
+        clock.tick(first + clock.interval)
+        proof = _drained(receiver, receiver.terminal(client, call), call, started,
+                         since=clock.booted_at, first_idle=first, second_idle=clock.now)
+        assert receiver.terminal(client, call).json()["body"] == proof
+        upstream.mode = "complete"
+        assert client.post(PATH, headers=sibling[1], content=sibling[2]).status_code == 200
+        assert client.post(PATH, headers=headers, content=body).status_code == 409
+    assert [row[1] for row in upstream.requests] == [call["call_id"], sibling[0]["call_id"]]
+
+
+def test_drain_commit_rejects_stale_acceptance_even_after_sibling_completed(receivers):
+    receiver, _ = receivers
+    receiver.capacity(2)
+    instance = receiver.new_receiver()
+    ledger = instance.ledger
+    original, sibling = [
+        CallBinding.model_validate({key: value for key, value in receiver.call()[0].items() if key != "sender"})
+        for _ in range(2)
+    ]
+    # 같은 시각의 수락이라도 별도 호출이 끼어들었음을 원장 이력으로 확인합니다.
+    clock = DrainClock(instance)
+    assert ledger.accept(original, original.deadline, 2, "qwen", lambda pending: not pending)
+    epoch, pending = ledger.drain_snapshot(GROUP)
+    assert pending == {(original.call_id, original.attempt): "qwen"}
+    assert ledger.accept(sibling, sibling.deadline, 2, "qwen", lambda calls: calls.issubset(pending))
+    ledger.complete(sibling, clock.now.isoformat(), instance.sign, outcome="completed",
+                    upstream_status=200, response_digest="a" * 64)
+    assert ledger.settle_drained(GROUP, list(pending), epoch, clock.now.isoformat(), instance.sign) == 0
+    assert ledger.terminal(original, instance.sign) == ("pending", None)
+    current, remaining = ledger.drain_snapshot(GROUP)
+    assert current.generation == epoch.generation and current.last_accept_at == epoch.last_accept_at
+    assert current != epoch and remaining == pending
+    assert ledger.settle_drained(GROUP, list(remaining), current, clock.now.isoformat(), instance.sign) == 1
+    assert ledger.settle_drained(GROUP, list(remaining), current, clock.now.isoformat(), instance.sign) == 0
+
+
+def test_drain_restarts_idle_window_if_late_acceptance_commits_during_probe(receivers, monkeypatch):
+    receiver, upstream = receivers
+    receiver.capacity(2)
+    receiver.drain("vllm-metrics")
+    upstream.mode = "error"
+    instance = receiver.new_receiver()
+    call, headers, body = receiver.call()
+    sibling = CallBinding.model_validate({
+        key: value for key, value in receiver.call()[0].items() if key != "sender"
+    })
+    probe = model_receiver.drain_load
+    samples = []
+
+    async def late_probe(*args):
+        load = await probe(*args)
+        samples.append(load)
+        if len(samples) == 2:
+            # 이전 수락 대기 취소로 남은 트랜잭션이 두 번째 표본 도중 커밋되는 경쟁을 재현합니다.
+            assert instance.ledger.accept(
+                sibling, sibling.deadline, 2, "qwen",
+                lambda pending: pending.issubset({(call["call_id"], call["attempt"])}),
+            )
+            instance.ledger.complete(sibling, clock.now.isoformat(), instance.sign, outcome="completed",
+                                     upstream_status=200, response_digest="a" * 64)
+        return load
+
+    monkeypatch.setattr(model_receiver, "drain_load", late_probe)
+    clock = DrainClock(instance)
+    started = datetime.now(UTC)
+    with receiver.run(instance) as (client, _):
+        clock.synchronize()
+        assert client.post(PATH, headers=headers, content=body).status_code == 502
+        first = instance.detached[call["call_id"], call["attempt"]] + clock.interval
+        clock.tick(first)
+        assert receiver.terminal(client, call).status_code == 409
+        clock.tick(first + clock.interval)
+        assert samples == [0, 0]
+        assert receiver.terminal(client, call).status_code == 409
+        _drain_at_boundary(receiver, clock, client, call, started, clock.now)
+
+
+@pytest.mark.parametrize("endpoint", ["qwen", "bge"])
+def test_active_sibling_blocks_drain_with_shared_capacity(tmp_path, endpoint):
+    with Upstream(0) as upstream, Upstream(0) as secondary:
+        receiver = ReceiverTest(tmp_path, upstream, secondary=secondary)
+        receiver.capacity(3)
+        receiver.drain("vllm-metrics")
+        instance = receiver.new_receiver()
+        clock = DrainClock(instance)
+        call, headers, body = receiver.call()
+        sibling, sibling_headers, sibling_body = receiver.call(endpoint=endpoint)
+        sibling_upstream = upstream if endpoint == "qwen" else secondary
+        gate = Event()
+        sibling_upstream.call_gates[sibling["call_id"]] = gate
+        upstream.mode = "error"
+        started = datetime.now(UTC)
+        with receiver.run(instance) as (client, _), ThreadPoolExecutor() as executor:
+            clock.synchronize()
+            future = executor.submit(client.post, PATH.replace("qwen", endpoint),
+                                     headers=sibling_headers, content=sibling_body)
+            try:
+                assert sibling_upstream.arrived.wait(2)
+                assert client.post(PATH, headers=headers, content=body).status_code == 502
+                detached = instance.detached[call["call_id"], call["attempt"]]
+                _, extra_headers, extra_body = receiver.call(endpoint="bge")
+                assert client.post("/bge/v1/chat/completions", headers=extra_headers, content=extra_body).status_code == 409
+                clock.tick(detached + clock.interval)
+                clock.tick(detached + 2 * clock.interval)
+                assert not upstream.probes and not secondary.probes
+                assert receiver.terminal(client, call).status_code == 409
+                assert receiver.terminal(client, sibling).status_code == 409
+            finally:
+                upstream.mode = "complete"
+                gate.set()
+            assert future.result(timeout=5).status_code == 200
+            _drain_at_boundary(receiver, clock, client, call, started, clock.now)
+            assert receiver.terminal(client, sibling).json()["body"]["outcome"] == "completed"
+            assert client.post("/bge/v1/chat/completions", headers=extra_headers, content=extra_body).status_code == 200
+
+
+def test_concurrent_detached_calls_have_individual_proofs_and_shared_group_isolation(tmp_path):
+    with Upstream(0) as upstream, Upstream(0) as secondary:
+        receiver = ReceiverTest(tmp_path, upstream, secondary=secondary)
+        receiver.capacity(3)
+        receiver.drain("vllm-metrics")
+        instance = receiver.new_receiver()
+        clock = DrainClock(instance)
+        calls = [(name, *receiver.call(endpoint=name)) for name in ("qwen", "qwen", "bge")]
+        upstream.mode = secondary.mode = "error"
+        upstream.allow.clear()
+        secondary.allow.clear()
+        secondary.running = 1
+        started = datetime.now(UTC)
+        with receiver.run(instance) as (client, _), ThreadPoolExecutor(max_workers=3) as executor:
+            clock.synchronize()
+            futures = [
+                executor.submit(client.post, f"/{name}/v1/chat/completions", headers=headers, content=body)
+                for name, _, headers, body in calls
+            ]
+            try:
+                deadline = monotonic() + 4
+                while (len(upstream.requests), len(secondary.requests)) != (2, 1) and monotonic() < deadline:
+                    sleep(0.01)
+                assert (len(upstream.requests), len(secondary.requests)) == (2, 1)
+            finally:
+                upstream.allow.set()
+                secondary.allow.set()
+            assert all(future.result(timeout=5).status_code == 502 for future in futures)
+            since = max(instance.detached.values())
+            first = since + clock.interval
+            clock.tick(first)
+            assert all(receiver.terminal(client, call).status_code == 409 for _, call, _, _ in calls)
+            clock.tick(first + clock.interval)
+            for _, call, _, _ in calls[:2]:
+                _drained(receiver, receiver.terminal(client, call), call, started, since=since,
+                         first_idle=first, second_idle=clock.now)
+            assert receiver.terminal(client, calls[2][1]).status_code == 409
+            _, extra_headers, extra_body = receiver.call()
+            assert client.post(PATH, headers=extra_headers, content=extra_body).status_code == 409
+            secondary.running = 0
+            _drain_at_boundary(receiver, clock, client, calls[2][1], started, clock.now)
+            upstream.mode = "complete"
+            assert client.post(PATH, headers=extra_headers, content=extra_body).status_code == 200
+            for _, call, _, _ in calls:
+                assert receiver.terminal(client, call).json()["body"]["outcome"] == "pool_drained"
+            assert instance.ledger.unterminated() == {}
+
+
+@pytest.mark.parametrize("fence_before_commit", [False, True])
+def test_late_acceptance_after_cancellation_is_held_and_fence_is_atomic(receivers, fence_before_commit):
+    receiver, upstream = receivers
+    receiver.capacity(3)
+    receiver.drain("vllm-metrics")
+    instance = receiver.new_receiver()
+    app = create_app(instance)
+    accept = instance.ledger.accept
+    entered, release, finished = Event(), Event(), Event()
+    results = []
+
+    def delayed_accept(*args):
+        entered.set()
+        try:
+            assert release.wait(5)
+            accepted = accept(*args)
+            results.append(accepted)
+            return accepted
+        finally:
+            finished.set()
+
+    instance.ledger.accept = delayed_accept
+    call, headers, body = receiver.call()
+    next_call, next_headers, next_body = receiver.call(2)
+
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            control = {"Authorization": f"Bearer {receiver.controller}"}
+            request = asyncio.create_task(client.post(PATH, headers=headers, content=body))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+                if fence_before_commit:
+                    assert (await client.post(CONTROL_PATH + "/fence", json={"generation": 1},
+                                              headers=control)).status_code == 200
+            finally:
+                release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+            assert results == [not fence_before_commit]
+            pending = {} if fence_before_commit else {(call["call_id"], call["attempt"]): "qwen"}
+            assert instance.ledger.unterminated() == pending
+            assert (await client.post(CONTROL_PATH + "/fence", json={"generation": 1}, headers=control)).status_code == 200
+            instance.ledger.accept = accept
+            assert (await client.post(PATH, headers=headers, content=body)).status_code == 409
+            terminal_path = f"{CONTROL_PATH}/calls/{call['call_id']}/{call['attempt']}"
+            if not fence_before_commit:
+                assert (await client.post(PATH, headers=next_headers, content=next_body)).status_code == 409
+                assert (await client.post(terminal_path, json=call, headers=control)).status_code == 409
+                deadline = monotonic() + 5
+                while (await client.post(terminal_path, json=call, headers=control)).status_code == 409:
+                    assert monotonic() < deadline
+                    await asyncio.sleep(0.05)
+            terminal = (await client.post(terminal_path, json=call, headers=control)).json()
+            expected = {"state": "not_started"} if fence_before_commit else {"state": "ended", "outcome": "pool_drained"}
+            verify_proof(receiver.key, terminal, {**call, "kind": "terminal", "sealed": True, **expected})
+            assert (await client.post(PATH, headers=next_headers, content=next_body)).status_code == 200
+            assert instance.ledger.unterminated() == {}
+
+    asyncio.run(run())
+    assert [row[1] for row in upstream.requests] == [next_call["call_id"]]
+
+
+@pytest.mark.parametrize("pause", ["before_accept", "after_accept"])
+def test_observation_loss_blocks_pending_acceptance_and_forwarding(receivers, pause):
+    receiver, upstream = receivers
+    receiver.capacity(3)
+    receiver.drain("vllm-metrics")
+    instance = receiver.new_receiver()
+    app = create_app(instance)
+    first, first_headers, first_body = receiver.call()
+    second, second_headers, second_body = receiver.call()
+    first_gate, entered, release = Event(), Event(), Event()
+    upstream.call_gates[first["call_id"]] = first_gate
+    upstream.mode = "error"
+    upstream.running = 1
+    accept = instance.ledger.accept
+
+    def delayed_accept(binding, *args):
+        if binding.call_id != second["call_id"]:
+            return accept(binding, *args)
+        if pause == "after_accept":
+            accepted = accept(binding, *args)
+        entered.set()
+        assert release.wait(5)
+        return accept(binding, *args) if pause == "before_accept" else accepted
+
+    instance.ledger.accept = delayed_accept
+
+    async def run():
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            first_request = asyncio.create_task(client.post(PATH, headers=first_headers, content=first_body))
+            second_request = None
+            try:
+                assert await asyncio.to_thread(upstream.arrived.wait, 2)
+                second_request = asyncio.create_task(client.post(PATH, headers=second_headers, content=second_body))
+                assert await asyncio.to_thread(entered.wait, 2)
+                first_gate.set()
+                assert (await first_request).status_code == 502
+                assert (first["call_id"], first["attempt"]) in instance.detached
+                upstream.mode = "complete"
+            finally:
+                first_gate.set()
+                release.set()
+            assert second_request is not None
+            second_result = await second_request
+            assert (second_result.status_code, len(upstream.requests)) == (409, 1)
+            pending = {(first["call_id"], first["attempt"]): "qwen"}
+            if pause == "after_accept":
+                pending[(second["call_id"], second["attempt"])] = "qwen"
+            assert instance.ledger.unterminated() == pending
+            upstream.running = 0
+            deadline = monotonic() + 5
+            while instance.ledger.unterminated():
+                assert monotonic() < deadline
+                await asyncio.sleep(0.05)
+            for call in (first, second) if pause == "after_accept" else (first,):
+                control = {"Authorization": f"Bearer {receiver.controller}"}
+                terminal = await client.post(f"{CONTROL_PATH}/calls/{call['call_id']}/{call['attempt']}",
+                                             headers=control, json=call)
+                assert terminal.status_code == 200
+                verify_proof(receiver.key, terminal.json(), {
+                    **call, "kind": "terminal", "sealed": True, "state": "ended", "outcome": "pool_drained",
+                })
+            assert len(upstream.requests) == 1
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(("probe", "path"), [("llama-slots", "/slots"), ("llama-metrics", "/metrics")])

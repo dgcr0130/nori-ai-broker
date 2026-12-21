@@ -4,7 +4,7 @@
     "gpu-77": {
       "physical_identity": "gpu-77",
       "control_credential": "controller",
-      "limit": 1
+      "limit": 2
     }
   },
   "endpoints": {
