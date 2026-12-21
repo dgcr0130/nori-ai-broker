@@ -570,6 +570,30 @@ def test_merge_does_not_fold_different_selector_requirements() -> None:
     assert len(merge_needs((first, second), Case("A B").text)) == 2
 
 
+@pytest.mark.parametrize("chosen_first", [True, False])
+def test_merge_equivalent_resolved_read_outputs_prefers_fixed(chosen_first: bool) -> None:
+    first = need("S1", 0, COMM, "count")
+    second = replace(first, id="S2", span=Span(2, 3))
+    chosen = (OutputSlot("count", SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE),)
+    if chosen_first:
+        first = replace(first, outputs=chosen)
+    else:
+        second = replace(second, outputs=chosen)
+    (merged,) = merge_needs((first, second), Case("A B").text)
+    assert merged.outputs == (OutputSlot("count", SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE),)
+    assert merged.span == Span(0, 3)
+
+
+@pytest.mark.parametrize("status,name,target", [(SlotStatus.UNRESOLVED, "count", "JIG-05"),
+                                                (SlotStatus.CHOSEN, "occurredAt", "JIG-05"),
+                                                (SlotStatus.CHOSEN, "count", "JIG-06")])
+def test_merge_preserves_different_or_unresolved_read_outputs(status, name, target) -> None:
+    first = need("S1", 0, COMM, "count")
+    second = replace(need("S2", 2, COMM, name, target),
+                     outputs=(OutputSlot(name, status, DecidedBy.MODEL_CHOICE),))
+    assert len(merge_needs((first, second), Case("A B").text)) == 2
+
+
 def test_merge_preserves_referenced_producers_and_remaps_all_references() -> None:
     # NP17B의 선행 시각을 별도로 유지하고, 피연산자·조건도 같은 번호로 바꿉니다.
     first = need("P1", 2, COMM, "occurredAt")

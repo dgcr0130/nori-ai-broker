@@ -10,6 +10,14 @@ from .runtime import effective_runtime, lock_gate, one, runtime
 from .wire import ApiProblem
 
 LEASE = timedelta(seconds=12)
+PRECEDENT_QUERY_STAGE = "classification.precedent-query"
+PRECEDENT_SELECTION_STAGE = "workflow.precedent-selection"
+
+
+def optional_query_stage(stage: str) -> bool:
+    return stage == PRECEDENT_QUERY_STAGE or stage.startswith("rag.query/")
+
+
 FAIR_JOBS = """
     SELECT j.*
     FROM broker.job j
@@ -124,8 +132,12 @@ async def latest_calls(db, job_id):
 
 
 async def reserve_stages(db, job, config, now):
-    local = await one(db, """SELECT 1 FROM broker.job_stage WHERE job_id = %s AND role = 'local'
-                              AND NOT starts_with(stage, 'rag.round/') AND state IN ('PENDING','RUNNING') LIMIT 1""", (job["id"],))
+    local = await one(db, """SELECT 1 FROM broker.job_stage local_stage WHERE job_id = %s AND role = 'local'
+                              AND NOT starts_with(stage, 'rag.round/') AND state IN ('PENDING','RUNNING')
+                              AND (stage <> %s OR EXISTS (SELECT 1 FROM broker.job_stage query_stage
+                                  WHERE query_stage.job_id = local_stage.job_id AND query_stage.stage = %s
+                                    AND query_stage.state IN ('CONFIRMED','FAILED'))) LIMIT 1""",
+                      (job["id"], PRECEDENT_SELECTION_STAGE, PRECEDENT_QUERY_STAGE))
     ready = local is not None
     problem = None
     for call in await latest_calls(db, job["id"]):
@@ -149,11 +161,11 @@ async def reserve_stages(db, job, config, now):
                     """, (Jsonb({"error": "LLM_UNAVAILABLE"}), job["id"], call["stage"]))
                 ready = True
                 continue
-            if call["stage"].startswith("rag.query/"):
+            if optional_query_stage(call["stage"]):
                 await retire_call(db, call, now)
                 await db.execute("""
                     UPDATE broker.job_stage SET state = 'FAILED', result = %s WHERE job_id = %s AND stage = %s
-                    """, (Jsonb({"error": "RAG_UNAVAILABLE"}), job["id"], call["stage"]))
+                    """, (Jsonb({"error": "LLM_UNAVAILABLE" if call["stage"] == PRECEDENT_QUERY_STAGE else "RAG_UNAVAILABLE"}), job["id"], call["stage"]))
                 ready = True
             else:
                 problem = state

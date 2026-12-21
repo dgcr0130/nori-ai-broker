@@ -847,8 +847,12 @@ def _can_merge(left: Need, right: Need, protected: set[str], mentions: tuple[Men
            for period in (item.period, *(operand.period for operand in _operands(item)))
            for slot in (period.start, period.end)):
         return False
+    same_resolved_outputs = (left.kind == right.kind == NeedKind.READ and bool(left.outputs) and bool(right.outputs)
+                             and all(output.status in {SlotStatus.FIXED, SlotStatus.CHOSEN}
+                                     for output in (*left.outputs, *right.outputs))
+                             and {output.name for output in left.outputs} == {output.name for output in right.outputs})
     return _merge_key(left) == _merge_key(right) and (
-        left.outputs == right.outputs or _coordinated_outputs(left, right, mentions, question)
+        left.outputs == right.outputs or same_resolved_outputs or _coordinated_outputs(left, right, mentions, question)
     )
 
 
@@ -921,10 +925,20 @@ def merge_needs(needs: tuple[Need, ...], text: TextAnalysis) -> tuple[Need, ...]
             continue
         first = merged[index]
         original_ids[need.id] = original_ids[first.id]
+        outputs = tuple(dict.fromkeys((*first.outputs, *need.outputs)))
+        if first.kind == NeedKind.READ and all(output.status in {SlotStatus.FIXED, SlotStatus.CHOSEN}
+                                               for output in outputs):
+            # 같은 산출물의 서버 확정 근거를 모델 선택보다 우선 보존합니다.
+            by_name = {}
+            for output in outputs:
+                previous = by_name.get(output.name)
+                if previous is None or (previous.status == SlotStatus.CHOSEN and output.status == SlotStatus.FIXED):
+                    by_name[output.name] = output
+            outputs = tuple(by_name.values())
         merged[index] = replace(
             first, span=Span(first.span.start, max(first.span.end, need.span.end)),
             anchors=tuple(dict.fromkeys((*first.anchors, *need.anchors))),
-            outputs=tuple(dict.fromkeys((*first.outputs, *need.outputs))),
+            outputs=outputs,
         )
     return tuple(_renumber(need, original_ids) for need in merged)
 

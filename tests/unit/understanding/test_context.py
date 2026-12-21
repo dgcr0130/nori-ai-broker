@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -179,6 +180,59 @@ def test_plan_rejects_changed_stage_bytes_and_old_verdict(monkeypatch):
     old_preparation = prepared | {"analysisDigest": fingerprint(old_document)}
     with pytest.raises(ContractError, match="재구성한 입력이 다릅니다"):
         asyncio.run(execution.plan_requirements(store, job, registration, old_preparation, {"needs": []}))
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_incident_plan_reconstructs_saved_stage_and_uses_its_schema(monkeypatch, typed):
+    registration = workflow("tc")
+    admitted = datetime(2026, 12, 16, tzinfo=UTC)
+    question = ("2026년 11월 7일 08:33부터 08:48까지의 기록을 기준으로, "
+                "08:40경 EQP-TEST62가 HSMS 응답은 보내지만 TC에서 설비를 식별하지 못했다는 신고가 있었는데, "
+                "해당 세션의 식별 정보와 실패 시점을 대조해 주시겠어요?")
+    context = approved_context({}, ZoneInfo(registration.timezone), admitted)
+    analysis = analyze(question, registration, context, frozenset(DecisionType))
+    profile = _classification_profile()
+    flat_request = execution._classification_request(analysis, registration, (profile,))
+    typed_request = execution._classification_request(analysis, registration, (profile,), owner_system="tc")
+    assert typed_request != flat_request
+    request = typed_request if typed else flat_request
+    stage_input = execution._classification_input(request)
+    prepared = {"question": question, "references": {}, "referenceOrder": [], "blocked": {},
+                "analysisDigest": fingerprint(request.text)}
+    pinned = SimpleNamespace(profiles={"profile": profile},
+                             systems={"tc": SimpleNamespace(routes={"classification": ["profile"]})})
+
+    @asynccontextmanager
+    async def connection():
+        yield object()
+
+    async def runtime(db, revision):
+        return pinned
+
+    async def stage(db, job, name):
+        return {"input": stage_input}
+
+    async def scopes(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(execution, "runtime", runtime)
+    monkeypatch.setattr(execution, "_stage", stage)
+    monkeypatch.setattr(execution, "decide_scopes", scopes)
+    monkeypatch.setattr(execution.ExecutionIdentity, "from_job", lambda job: SimpleNamespace(deadline=admitted))
+    job = {"request_fields": {}, "created_at": admitted, "owner_system": "tc", "runtime_revision": "runtime", "id": uuid4()}
+    store = SimpleNamespace(pool=SimpleNamespace(connection=connection), access=None)
+    flat = {"a_verdicts": {}, "b_coverage": {"U01": {"b_choice": "investigate", "c_outputs": []}}, "c_points": {}, "d_extra": []}
+    variant = flat | {"b_coverage": {"U01": {"a_scope": "TC", "b_purpose": "INVESTIGATE", "c_read_intent": "NONE", "d_outputs": []}}}
+    plan = asyncio.run(execution.plan_requirements(store, job, registration, prepared, variant if typed else flat))
+    assert [item["intent"] for item in plan["requirements"]] == ["investigate"]
+    with pytest.raises(ContractError, match="분류 판정 계약"):
+        asyncio.run(execution.plan_requirements(store, job, registration, prepared, flat if typed else variant))
+    stage_input["text"] += " "
+    with pytest.raises(ContractError, match="재구성한 입력이 다릅니다"):
+        asyncio.run(execution.plan_requirements(store, job, registration, prepared, variant if typed else flat))
+    stage_input = []
+    with pytest.raises(ContractError, match="재구성한 입력이 다릅니다"):
+        asyncio.run(execution.plan_requirements(store, job, registration, prepared, variant if typed else flat))
 
 
 @pytest.mark.parametrize(("minutes", "expected"), [

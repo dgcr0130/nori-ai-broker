@@ -11,6 +11,7 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, rsa
 
 from .json_codec import canonical_json, decode_base64url, read_json
+from .understanding.precedents import PrecedentCorpus, registered_corpus
 from .wire import ApiProblem, _timezone, mask_text
 
 SYSTEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -106,6 +107,7 @@ class WorkflowRegistration:
     contrast_enabled: bool
     contrast_pairs: Mapping[str, tuple[dict, dict]]
     documents: Mapping[str, tuple[str, ...]]  # 문서 도구별 주제 제목. documents 절이 없으면 비어 있습니다
+    precedents: PrecedentCorpus | None = field(default=None, repr=False)
 
 
 def _keys(value, required):
@@ -152,14 +154,14 @@ def _mapping(loader, node):
 _UniqueYaml.add_constructor("tag:yaml.org,2002:map", _mapping)
 
 
-def _workflow(path: Path | bytes, host: HostRegistration | None):
+def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system: str | None = None):
     data = path.read_bytes() if isinstance(path, Path) else path
     if len(data) > MAX_WORKFLOW_BYTES:
         raise ValueError
     raw = yaml.load(data.decode("utf-8"), Loader=_UniqueYaml)
     if not isinstance(raw, dict):
         raise ValueError
-    _keys({name: value for name, value in raw.items() if name != "documents"},
+    _keys({name: value for name, value in raw.items() if name not in {"documents", "precedents"}},
           "timezone limits comparison identifiers intents contrasts")
     _timezone(raw["timezone"])
     limits = _keys(raw["limits"], "needs tools perTool supplements searchRounds")
@@ -321,11 +323,12 @@ def _workflow(path: Path | bytes, host: HostRegistration | None):
             pairs[name] = tuple(pair)
     except (ValueError, KeyError, TypeError):
         pairs = {}
+    precedents = registered_corpus(raw.get("precedents"), intents, owner_system)
     return WorkflowRegistration(
         raw["timezone"], _limit(limits["needs"], 4), _limit(limits["tools"], 12),
         _limit(limits["perTool"], 3), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
-        MappingProxyType(pairs), documents,
+        MappingProxyType(pairs), documents, precedents,
     ), sha256(data).hexdigest()
 
 

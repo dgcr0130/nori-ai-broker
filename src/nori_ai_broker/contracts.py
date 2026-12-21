@@ -151,7 +151,7 @@ class ContractRegistry:
                 contract = await fetch_contract(http, system)
                 host, review = replace(host, tools=contract.tools), contract.review_permission
             reason = "WORKFLOW_INVALID"
-            workflow = _workflow(system.workflow_bytes, host)[0] if system.workflow_bytes is not None else None
+            workflow = _workflow(system.workflow_bytes, host, owner_system=system_id)[0] if system.workflow_bytes is not None else None
             reason = "SOURCES_INVALID"
             sources = parse_sources(system_id, system.document_entries, host)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, re.error,

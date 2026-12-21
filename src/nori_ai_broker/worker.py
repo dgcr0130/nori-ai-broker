@@ -16,7 +16,7 @@ from .knowledge.index import ingest_batch
 from .model_gateway import Approval, EgressClient, dispatch, http_client, requeue_call, reserve_call, retire_call
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .registration import RegistrationRevision
-from .scheduler import LEASE, current_time, latest_calls, owned_job, promote_waiting, reserve_stages, yield_job
+from .scheduler import LEASE, current_time, latest_calls, optional_query_stage, owned_job, promote_waiting, reserve_stages, yield_job
 from .worker_health import health_directory, probe_healthy
 from langsmith import tracing_context
 
@@ -49,11 +49,11 @@ async def claim_job(store: JobStore, worker_id: UUID) -> dict | None:
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "LLM_UNAVAILABLE"))
                 continue
             calls = await latest_calls(db, job["id"])
-            if any(call["state"] in {"CONSUMED", "UNCERTAIN"} and not call["stage"].startswith("rag.query/") for call in calls):
+            if any(call["state"] in {"CONSUMED", "UNCERTAIN"} and not optional_query_stage(call["stage"]) for call in calls):
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"))
                 continue
             for call in calls:
-                if call["stage"].startswith("rag.query/") and call["state"] == "CONSUMED":
+                if optional_query_stage(call["stage"]) and call["state"] == "CONSUMED":
                     await retire_call(db, call, now)
                 if call["state"] == "NOT_SENT" or (
                     call["state"] == "RESERVED" and call["ownership"] is not None

@@ -17,7 +17,8 @@ from nori_ai_broker.understanding.convert import to_plan
 from nori_ai_broker.understanding.types import (
     KEEP, NONE_OPTION, NOT_REQUEST, Analysis, Answers, ApprovedContext, Candidate, CandidateVerdict,
     Clause, ClauseMood, ContextRef, CoverageVerdict, DecidedBy, DecisionPoint, DecisionType, Dependency,
-    Draft, ExtraVerdict, IntentTerm, JsonValue, Mention, MentionType, NeedKind, NonRequest, NonRequestReason, Option, Origin,
+    Draft, ExtraVerdict, FormatKind, FormatTerm, IntentTerm, JsonValue, Mention, MentionType, NeedKind, NonRequest, NonRequestReason, Option, Origin,
+    OutputSlot, OutputState, OutputTerm,
     Need, ParseStatus, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, PointVerdict,
     ReferenceKind, ReferenceTerm, RefKind, RefTag, Resolution, Selector,
     SlotStatus, SlotValue, Source, Span,
@@ -311,6 +312,113 @@ def test_resume_inherits_approved_target_and_period() -> None:
     assert tuple((slot.value, slot.source, slot.ref) for slot in (need.period.start, need.period.end)) == tuple(
         (value, Source.HISTORY, "r1") for value in window
     )
+
+
+def _coverage(clause: Clause, identifier: str = "U1") -> UncoveredClause:
+    point = DecisionPoint(f"{identifier}/judgement", DecisionType.UNCOVERED, identifier, "",
+                          tuple(Option(name, name) for name in ("connection", NOT_REQUEST, NONE_OPTION)), False)
+    return UncoveredClause(identifier, clause.id, clause.span, point, (("connection", ("connectionState",)),))
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_extra_respects_span_owned_by_another_clause(overlap: bool) -> None:
+    analysis = _analysis(2)
+    first = analysis.candidates[0].draft
+    if overlap:
+        first = replace(first, span=Span(first.span.start, analysis.text.clauses[1].span.end))
+    analysis = replace(analysis, candidates=(_candidate(first),))
+    verdict = replace(_keep(analysis), extra=(ExtraVerdict("m2", "READ", "connection"),))
+    graph = decision.decide(analysis, verdict, workflow("tc"))
+    assert len(graph.needs) == (1 if overlap else 2)
+
+
+@pytest.mark.parametrize("missing,outputs,explicit,inherits", [
+    ((), ("count",), False, True),
+    (("outputs",), ("count",), False, False),
+    ((), ("unknown",), False, False),
+    ((), ("count",), True, False),
+])
+def test_resume_inherits_only_approved_unchanged_outputs(missing, outputs, explicit, inherits) -> None:
+    question = "첫 번째 조회의 통신 시각을 확인해 주세요" if explicit else "앞의 조회를 계속 확인해 주세요"
+    span = Span(0, len(question))
+    term = Mention("m1", MentionType.REFERENCE, Span(0, 4), "c1",
+                   ReferenceTerm(ReferenceKind.RESUME, 1 if explicit else None, None))
+    mentions = (term,)
+    if explicit:
+        start = question.index("통신 시각")
+        mentions += (Mention("m2", MentionType.OUTPUT, Span(start, start + len("통신 시각")), "c1",
+                             OutputTerm((("communications", "occurredAt"),), OutputState.POSITIVE)),)
+    ref = ContextRef("r1", RefKind.HISTORY, RefTag.RESUME, "EQP", "ETCH-BIRCH", None,
+                     "communications", outputs, missing, (), 1)
+    draft = Draft("S1", "communications", tuple(m.id for m in mentions), "c1", span, Origin.TERM)
+    analysis = Analysis(TextAnalysis(question, (Clause("c1", span, ClauseMood.REQUEST),), mentions, ()),
+                        replace(CONTEXT, refs=(ref,)), (_candidate(draft),), (), (), 5, ())
+    need, = decision.decide(analysis, _keep(analysis), workflow("tc")).needs
+    assert need.resume.ref == "r1"
+    assert (need.outputs == (OutputSlot("count", SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE),)) == inherits
+    if explicit:
+        assert [output.name for output in need.outputs] == ["occurredAt"]
+
+
+@pytest.mark.parametrize("outputs,choice,contained,duplicate,expected", [
+    (("connectionState",), KEEP, True, False, ("connection",)),
+    (("port",), KEEP, True, False, ("connection", "CLARIFY")),
+    (("connectionState",), KEEP, False, False, ("connection", "CLARIFY")),
+    (("connectionState",), NOT_REQUEST, True, False, ("CLARIFY",)),
+    (("connectionState",), KEEP, True, True, ("connection", "CLARIFY")),
+])
+def test_not_request_repeated_outputs_require_unique_contained_keep(outputs, choice, contained, duplicate, expected) -> None:
+    analysis = _analysis()
+    clause = analysis.text.clauses[0]
+    uncovered = _coverage(clause if contained else replace(clause, span=Span(0, 8)))
+    candidates = analysis.candidates
+    if duplicate:
+        candidates += (_candidate(replace(candidates[0].draft, id="S2")),)
+    analysis = replace(analysis, candidates=candidates, uncovered=(uncovered,))
+    verdict = Verdict(tuple(CandidateVerdict(c.draft.id, choice) for c in candidates),
+                      (CoverageVerdict(uncovered.id, NOT_REQUEST, outputs),), (), ())
+    assert tuple(n.intent for n in decision.decide(analysis, verdict, workflow("tc")).needs) == expected
+
+
+@pytest.mark.parametrize("approved,independent,expected_pure", [(True, False, True), (False, False, False),
+                                                                (True, True, False)])
+def test_presentation_across_clauses_requires_fixed_answer_and_no_other_request(approved, independent, expected_pure) -> None:
+    question = "이전 답변을, 목록으로 보여 주세요"
+    clauses = (Clause("c1", Span(0, 6), ClauseMood.REQUEST),
+               Clause("c2", Span(8, len(question)), ClauseMood.REQUEST))
+    mentions = (Mention("m1", MentionType.REFERENCE, Span(0, 5), "c1", ReferenceTerm(ReferenceKind.ANSWER, None, None)),
+                Mention("m2", MentionType.FORMAT, Span(8, 10), "c2", FormatTerm(FormatKind.LIST)))
+    if independent:
+        question += ", 등록 IP도"
+        start = question.index("등록")
+        clauses += (Clause("c3", Span(start, len(question)), ClauseMood.REQUEST),)
+        mentions += (Mention("m3", MentionType.OUTPUT, Span(start, start + 5), "c3",
+                             OutputTerm((("registration", "ip"),), OutputState.POSITIVE)),)
+    refs = (ContextRef("a1", RefKind.HISTORY, RefTag.ANSWER, None, None, None, None, (), (), ("connection",), 1),)
+    uncovered = tuple(_coverage(clause, f"U{i}") for i, clause in enumerate(clauses, 1))
+    analysis = Analysis(TextAnalysis(question, clauses, mentions, ()), replace(CONTEXT, refs=refs if approved else ()),
+                        (), uncovered, (), 5, ())
+    verdict = replace(EMPTY_VERDICT, coverage=tuple(CoverageVerdict(u.id, NONE_OPTION, ()) for u in uncovered))
+    graph = decision.decide(analysis, verdict, workflow("tc"))
+    assert graph.presentation.pure == expected_pure
+    assert (not graph.needs) == expected_pure
+
+
+@pytest.mark.parametrize("prefix,tail,choice,expected", [
+    ("연결 상태가 궁금한데", "같이 알려 주세요", KEEP, ("connection",)),
+    ("연결 상태가 궁금한데", "같이 알려 주세요", NOT_REQUEST, ("CLARIFY",)),
+    ("연결 상태를 보고", "같이 알려 주세요", KEEP, ("connection", "CLARIFY")),
+    ("연결 상태가 궁금한데", "등록 IP도 알려 주세요", KEEP, ("connection", "CLARIFY")),
+])
+def test_object_free_followup_requires_selected_assume_clause(prefix, tail, choice, expected) -> None:
+    question = f"{prefix}, {tail}"
+    clauses = (Clause("c1", Span(0, len(prefix)), ClauseMood.REQUEST),
+               Clause("c2", Span(len(prefix) + 2, len(question)), ClauseMood.REQUEST))
+    draft = Draft("S1", "connection", (), "c1", clauses[0].span, Origin.TERM)
+    uncovered = _coverage(clauses[1])
+    analysis = Analysis(TextAnalysis(question, clauses, (), ()), CONTEXT, (_candidate(draft),), (uncovered,), (), 5, ())
+    verdict = Verdict((CandidateVerdict(draft.id, choice),), (CoverageVerdict(uncovered.id, NONE_OPTION, ()),), (), ())
+    assert tuple(n.intent for n in decision.decide(analysis, verdict, workflow("tc")).needs) == expected
 
 
 _DOCS = Path(__file__).resolve().parents[3] / "docs/tc-classification-questions"

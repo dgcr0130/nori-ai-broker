@@ -28,7 +28,7 @@ from .model_contract import (
 )
 from .model_gateway import Approval, http_client, reconcile_call
 from .runtime import call_allowed, effective_runtime, lock_gate, one, runtime
-from .scheduler import current_time
+from .scheduler import PRECEDENT_QUERY_STAGE, current_time
 
 LOGGER = logging.getLogger(__name__)
 APPROVAL_LIMIT = 2048
@@ -88,7 +88,8 @@ async def consume_dispatch(pool, approval: Approval, secrets: Secrets) -> dict |
             )
             if job is None:
                 return None
-            if row["input"].get("classification") is True or row["input"].get("writing") is True:
+            if (row["input"].get("classification") is True or row["input"].get("writing") is True
+                    or row["stage"] == PRECEDENT_QUERY_STAGE):
                 grant = await one(db, """
                     SELECT 1 FROM broker.workflow_model_approval
                     WHERE call_id = %s AND attempt = %s AND ownership = %s

@@ -432,7 +432,7 @@ class ModelReceiver:
                 sleep(receiver.latency.get(endpoint, 0))
                 if "input" in data:
                     mode = getattr(receiver, "embedding_response_mode", None) or mode
-                    vectors = ([1.0, 0.0], [0.0, 1.0])
+                    vectors = getattr(receiver, "embedding_vectors", ([1.0, 0.0], [0.0, 1.0]))
                     value = {"model": data["model"], "data": [
                         {"index": i, "embedding": vectors[i % 2] if mode != "dimension" else [1.0]}
                         for i in reversed(range(len(data["input"])))

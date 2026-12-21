@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 
 from ..registration import WorkflowRegistration
+from .mentions import _REQUEST_ASSUME
 from .operations import OperationDraft, apply_overflow, build_operations, distribute, merge_needs, resolve_operation
 from .slot_period import resolve_conditions, resolve_period, resolve_selectors
 from .slot_refs import cancelled_resumes, resolve_outputs, resolve_presentation, resolve_resume, resolve_target
@@ -23,6 +24,10 @@ _RESOLVED = frozenset({SlotStatus.FIXED, SlotStatus.CHOSEN})
 _NON_REQUEST = frozenset(NonRequestReason) - {NonRequestReason.SELECTOR, NonRequestReason.SELF_CONDITION}
 _EXTRA_BOUNDARY = re.compile(r"[,;!?。](?=\s|$)|\n")
 _EDGE_PUNCTUATION = ",;.!?。"
+_OBJECT_FREE_REQUEST = re.compile(
+    r"(?:(?:같이|함께|아울러)\s+)?(?:알려|보여|확인해|조회해)\s*"
+    r"(?:줘(?:요)?|주(?:세요|십시오|시겠어요|시겠습니까|실래요|실\s*수\s*있나요|실\s*수\s*있을까요))"
+)
 
 
 @dataclass(frozen=True)
@@ -122,7 +127,7 @@ def _extra_requests(analysis: Analysis, extras: tuple[ExtraVerdict, ...], judged
         if anchor in occupied:
             continue
         reserved = (*(record.span for record in records),
-                    *(item.draft.span for item in (*judged, *result) if item.draft.clause == clause.id))
+                    *(item.draft.span for item in (*judged, *result)))
         span = _extra_span(text, clause.span, mention.span if mention is not None else clause.span, reserved)
         if span is None:
             continue
@@ -142,6 +147,20 @@ def _extra_requests(analysis: Analysis, extras: tuple[ExtraVerdict, ...], judged
     return tuple(result)
 
 
+def _pure_presentation(analysis: Analysis, verdict: Verdict, registration: WorkflowRegistration) -> bool:
+    if analysis.candidates or not analysis.uncovered or verdict.extra:
+        return False
+    presentation = resolve_presentation(analysis.text, analysis.context, (), {}, registration=registration).slot
+    if presentation.kind is None or presentation.answer.status != SlotStatus.FIXED:
+        return False
+    mentions = analysis.text.mentions
+    return all(isinstance(m.payload, FormatTerm) or (
+        isinstance(m.payload, ReferenceTerm) and m.payload.kind == ReferenceKind.ANSWER
+    ) for m in mentions) and all(
+        any(item.span.covers(m.span) for m in mentions) for item in analysis.uncovered
+    )
+
+
 def _judge(analysis: Analysis, verdict: Verdict, operations: tuple[OperationDraft, ...],
            registration: WorkflowRegistration) -> tuple[tuple[_Judged, ...], tuple[NonRequest, ...]]:
     text = analysis.text
@@ -158,6 +177,8 @@ def _judge(analysis: Analysis, verdict: Verdict, operations: tuple[OperationDraf
     spans = tuple(record.span for record in blocked)
     blocked_mentions = {identifier for record in blocked for identifier in record.mentions}
     blocked_mentions.update(mention.id for mention in text.mentions if _covers(mention.span, spans))
+    kept: list[Draft] = []
+    selected_clauses: set[str] = set()
     for candidate in analysis.candidates:
         draft, point = candidate.draft, candidate.judgement
         if _covers(draft.span, spans) or (draft.anchors and set(draft.anchors) <= blocked_mentions):
@@ -169,13 +190,38 @@ def _judge(analysis: Analysis, verdict: Verdict, operations: tuple[OperationDraf
             continue
         intent = draft.intent if choice in {KEEP, NONE_OPTION} else choice
         judged.append(_Judged(replace(draft, intent=intent), choice == NONE_OPTION))
+        if choice == KEEP:
+            kept.append(draft)
+        if choice == KEEP or choice in registration.intents:
+            selected_clauses.add(draft.clause)
+    model_drafts = tuple(c.draft for c in analysis.candidates if c.judgement.key not in analysis.local_clarify)
+    predecessors = {right.id: left for left, right in zip(text.clauses[:-1], text.clauses[1:], strict=True)}
+    pure_presentation = _pure_presentation(analysis, verdict, registration)
     for item in analysis.uncovered:
         if _covers(item.span, spans):
             continue
         choices = coverage[item.id] if item.judgement.key not in analysis.local_clarify else []
         choice, outputs = choices[0] if len(choices) == 1 else (NONE_OPTION, ())
-        if not _valid_choices(item.judgement, (choice,)):
+        valid_choice = len(choices) == 1 and _valid_choices(item.judgement, (choice,))
+        if not valid_choice:
             choice = NONE_OPTION
+        elif pure_presentation:
+            choice, outputs = NOT_REQUEST, ()
+        elif choice == NOT_REQUEST and outputs and len(set(outputs)) == len(outputs):
+            # 미대응 범위에 이미 확정된 후보의 산출물만 반복한 경우 독립 요구를 만들지 않습니다.
+            parents = [draft for draft in kept if item.span.covers(draft.span)]
+            if len(parents) == 1 and parents[0].intent in registration.intents:
+                fixed = resolve_outputs(parents[0], model_drafts, text, registration, {}).slot
+                if set(outputs) <= {output.name for output in fixed if output.status == SlotStatus.FIXED}:
+                    outputs = ()
+        elif choice == NONE_OPTION and not outputs:
+            # 앞 절의 요청을 마무리하는 목적어 없는 서술어는 같은 요구에 속합니다.
+            previous = predecessors.get(item.clause)
+            if (previous is not None and previous.id in selected_clauses
+                    and _REQUEST_ASSUME.search(previous.span.text(text.question))
+                    and not any(item.span.overlaps(m.span) for m in text.mentions)
+                    and _OBJECT_FREE_REQUEST.fullmatch(item.span.text(text.question))):
+                choice = NOT_REQUEST
         if choice == NOT_REQUEST and not outputs:
             records.append(_record(text, item.clause, item.span, NonRequestReason.BACKGROUND))
             continue
@@ -288,6 +334,11 @@ def _make_need(item: _Judged, drafts: tuple[Draft, ...], analysis: Analysis, ans
             if inherited.period is not None and "period" in rule.fields:
                 period = PeriodSlots(_inherited(period.start, inherited.period[0], inherited.id),
                                      _inherited(period.end, inherited.period[1], inherited.id))
+            if (not clarify and inherited.intent == draft.intent and inherited.outputs
+                    and "outputs" not in inherited.missing and set(inherited.outputs) <= set(rule.outputs)
+                    and not any(isinstance(m.payload, OutputTerm) for m in text.mentions)):
+                outputs = tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
+                                for name in inherited.outputs)
     intent = NeedKind.CLARIFY if clarify else draft.intent
     kind = _kind(intent, resolved_operation, registration)
     return Need(draft.id, kind, intent, DecidedBy.SERVER_UNIQUE if clarify else DecidedBy.MODEL_CHOICE,

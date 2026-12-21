@@ -8,7 +8,7 @@ from .answers import WRITING_STAGE, compose_answer, writing_input
 from .execution import (
     CLASSIFICATION, GATHER, PLAN, PREPARATION, _current, _save, _stage, authorize_classification,
     _stored_scopes, authorize_model_input, finish_workflow, gather_requirements, plan_requirements, prepare_classification,
-    workflow_state,
+    workflow_state, complete_precedent_classification,
 )
 from .authorization import permission_error
 from .jobs import JobStore, Outcome, access_failure, unavailable_outcome
@@ -16,7 +16,7 @@ from .knowledge.workflow import QUERY_PREFIX, authorize_query
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
-from .scheduler import current_time, latest_calls, owned_job, reserve_stages, yield_job
+from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, current_time, latest_calls, optional_query_stage, owned_job, reserve_stages, yield_job
 
 
 class Execution(TypedDict, total=False):
@@ -83,8 +83,8 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 if call["stage"] == WRITING_STAGE:
                     await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
                     return {"approval": None}
-                if call["stage"].startswith(QUERY_PREFIX):
-                    await _fail_rag(db, job, call["stage"], "RAG_UNAVAILABLE")
+                if optional_query_stage(call["stage"]):
+                    await _fail_rag(db, job, call["stage"], "LLM_UNAVAILABLE" if call["stage"] == PRECEDENT_QUERY_STAGE else "RAG_UNAVAILABLE")
                     return {"approval": None, "continue_execution": True}
                 await store._finish(db, job, now, Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"))
                 return {"approval": None}
@@ -121,8 +121,8 @@ async def _fail_rag(db, job, stage, code):
 
 async def _confirm_stage(db, store, job, call, now, config) -> bool:
     if call["error"] is not None or call["response"] is None or not await call_allowed(db, config, call):
-        if call["stage"].startswith(QUERY_PREFIX):
-            await _fail_rag(db, job, call["stage"], "RAG_UNAVAILABLE")
+        if optional_query_stage(call["stage"]):
+            await _fail_rag(db, job, call["stage"], "LLM_UNAVAILABLE" if call["stage"] == PRECEDENT_QUERY_STAGE else "RAG_UNAVAILABLE")
             return True
         if call["stage"] == WRITING_STAGE:
             await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE", "model": call["response"]}, failed=True)
@@ -166,9 +166,9 @@ async def confirm_dispatch(store, state: Execution) -> bool:
             await retire_call(db, row, now)
             await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
             return False
-        if row["stage"].startswith(QUERY_PREFIX):
+        if optional_query_stage(row["stage"]):
             await retire_call(db, row, now)
-            await _fail_rag(db, job, row["stage"], "RAG_UNAVAILABLE")
+            await _fail_rag(db, job, row["stage"], "LLM_UNAVAILABLE" if row["stage"] == PRECEDENT_QUERY_STAGE else "RAG_UNAVAILABLE")
             return True
         if row["state"] in {"CONSUMED", "UNCERTAIN"}:
             await store._finish(db, job, now, Outcome("FAILED", "FAILED", "WORKER_INTERRUPTED"))
@@ -214,6 +214,18 @@ def build_graph(store: JobStore, egress: EgressClient):
             async with store.pool.connection() as db:
                 phase = await _stage(db, job, PREPARATION)
                 classification = await _stage(db, job, CLASSIFICATION)
+                selection = await _stage(db, job, PRECEDENT_SELECTION_STAGE) if phase["result"].get("precedentSelection") is True else None
+                query = await _stage(db, job, PRECEDENT_QUERY_STAGE) if selection is not None else None
+            if phase["result"].get("precedentSelection") is True and (selection is None or query is None):
+                return await fail(job, PREPARATION, "CONTRACT_INVALID")
+            if classification is None and selection and query and query["state"] in {"CONFIRMED", "FAILED"}:
+                try:
+                    if not await complete_precedent_classification(store, job, registration, phase["result"]):
+                        return {"approval": None, "next_node": END}
+                except (ContractError, ValueError):
+                    return await fail(job, PREPARATION, "CONTRACT_INVALID")
+                async with store.pool.connection() as db:
+                    classification = await _stage(db, job, CLASSIFICATION)
             if classification and classification["state"] == "CONFIRMED":
                 return {"approval": None, "next_node": "plan"}
         reserved = await next_step(store, state)

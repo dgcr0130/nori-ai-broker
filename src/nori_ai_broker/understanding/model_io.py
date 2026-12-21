@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from copy import deepcopy
 from typing import TypedDict, cast
 
 from jsonschema import Draft202012Validator
 
 from ..registration import WorkflowRegistration
+from .precedents import Precedent, precedent_text
 from .types import (
     KEEP,
     NONE_OPTION,
@@ -16,6 +18,7 @@ from .types import (
     Analysis,
     Candidate,
     CandidateVerdict,
+    ClauseMood,
     CoverageVerdict,
     DecisionPoint,
     DecisionType,
@@ -27,8 +30,14 @@ from .types import (
     NeedKind,
     OutputState,
     OutputTerm,
+    ParseStatus,
+    PeriodEdge,
+    PeriodKind,
+    PeriodTerm,
     PointVerdict,
     Span,
+    TargetKind,
+    TargetTerm,
     TextAnalysis,
     UncoveredClause,
     Verdict,
@@ -117,6 +126,14 @@ _ENDINGS = tuple(sorted({
     "한", "할", "해", "했", "되는", "되면", "된", "될", "돼", "됩니다",
 }, key=len, reverse=True))
 _WORD_BREAK = re.compile(r"\W+")
+_INCIDENT_PURPOSES = ("READ", "EXPLAIN", "HOW_TO", "ADMIN_HOW_TO", "INVESTIGATE", "WRITE",
+                      "UNSUPPORTED_INFO", "CLARIFY", "NOT_REQUEST", "HELP")
+_PURPOSE_ROUTES = {
+    "EXPLAIN": "explain", "HOW_TO": "howTo", "ADMIN_HOW_TO": "adminHowTo", "INVESTIGATE": "investigate",
+    "WRITE": "UNSUPPORTED", "UNSUPPORTED_INFO": "OUT_OF_SCOPE", "CLARIFY": "CLARIFY",
+    "HELP": "GENERAL_HELP", "NOT_REQUEST": "NOT_REQUEST",
+}
+_INCIDENT_ACTIONS = {"explain": "EXPLAIN", "howTo": "HOW_TO", "adminHowTo": "HOW_TO", "investigate": "INVESTIGATE"}
 
 
 class VerdictError(ValueError):
@@ -469,6 +486,17 @@ def build_request(
     예산을 넘으면 실측한 전체 문구를 지킨 채 문서 주제를 남길 순서의 뒤에서부터 먼저 뺍니다. 주제를 모두 빼도 넘을 때만
     머리말·뜻·기능 한계 문구를 짧은 문구로 바꾸고 같은 방식으로 주제를 남깁니다.
     """
+    total, renderers = _topic_renderers(analysis, registration)
+    for render in renderers:
+        request = render(total)
+        if fits(request):
+            return request
+        if fits(render(0)):
+            return render(_most_topics(render, fits, total))
+    raise ValueError("INPUT_BUDGET_EXCEEDED")
+
+
+def _topic_renderers(analysis: Analysis, registration: WorkflowRegistration):
     candidates, coverage = _model_judgements(analysis)
     schema = _verdict_schema(analysis, registration, candidates, coverage)
     features = _feature_names(analysis, registration, candidates, coverage)
@@ -484,13 +512,40 @@ def build_request(
         shortened = (_SHORT_INSTRUCTIONS.get(line, line) for line in lines(count, _SHORT_NO_PERIOD, _SHORT_EXTRA))
         return ModelRequest("\n".join(shortened), schema)
 
-    for render in (full, compact):
-        request = render(len(ranked))
-        if fits(request):
-            return request
-        if fits(render(0)):
-            return render(_most_topics(render, fits, len(ranked)))
-    raise ValueError("INPUT_BUDGET_EXCEEDED")
+    return len(ranked), (full, compact)
+
+
+def accepts_precedents(analysis: Analysis, registration: WorkflowRegistration, request: ModelRequest) -> bool:
+    candidates, coverage = _model_judgements(analysis)
+    return not candidates and bool(coverage) and request.schema == _verdict_schema(analysis, registration, candidates, coverage)
+
+
+def with_precedents(analysis: Analysis, registration: WorkflowRegistration, request: ModelRequest,
+                    selected: tuple[Precedent, ...], fits: Callable[[ModelRequest], bool]) -> ModelRequest:
+    if not selected or not accepts_precedents(analysis, registration, request):
+        return request
+    total, renderers = _topic_renderers(analysis, registration)
+    # 먼저 기존 문구 그대로 시도하고, 같은 렌더러의 문서 주제만 우선순위 뒤에서부터 줄입니다.
+    reconstructed = None
+    for count in range(len(selected), 0, -1):
+        suffix = precedent_text(selected[:count])
+        augmented = ModelRequest(request.text + suffix, request.schema)
+        if fits(augmented):
+            return augmented
+        if reconstructed is None:
+            for render in renderers:
+                found = next((n for n in range(total, -1, -1) if render(n) == request), None)
+                if found is not None:
+                    reconstructed = (render, found)
+                    break
+            if reconstructed is None:
+                raise ValueError("기존 분류 요청의 주제 렌더링을 재현할 수 없습니다")
+        render, keep = reconstructed
+        for n in range(keep - 1, -1, -1):
+            trimmed = ModelRequest(render(n).text + suffix, request.schema)
+            if fits(trimmed):
+                return trimmed
+    return request
 
 
 def _most_topics(
@@ -510,13 +565,113 @@ def _most_topics(
     return fitting
 
 
-def parse_verdict(raw: JsonValue, analysis: Analysis, registration: WorkflowRegistration) -> Verdict:
+def _incident_context(analysis: Analysis, registration: WorkflowRegistration) -> bool:
+    if analysis.candidates or len(analysis.uncovered) != 1 or analysis.points or analysis.local_clarify:
+        return False
+    clauses = analysis.text.clauses
+    current = analysis.uncovered[0].clause
+    index = next(i for i, clause in enumerate(clauses) if clause.id == current)
+    if clauses[index].mood != ClauseMood.REQUEST:
+        return False
+    background: set[str] = set()
+    for clause in reversed(clauses[:index]):
+        if clause.mood != ClauseMood.BACKGROUND:
+            break
+        background.add(clause.id)
+    if not background:
+        return False
+    targets, periods = set(), set()
+    for mention in analysis.text.mentions:
+        if mention.clause not in background and mention.clause != current:
+            continue
+        term = mention.payload
+        if (isinstance(term, TargetTerm) and term.kind == TargetKind.EXPLICIT and term.value is not None
+                and term.target_type in registration.identifier_patterns
+                and re.fullmatch(registration.identifier_patterns[term.target_type], term.value)):
+            targets.add(mention.clause)
+        if (isinstance(term, PeriodTerm) and term.kind == PeriodKind.EXPLICIT and term.edge == PeriodEdge.WINDOW
+                and term.status == ParseStatus.VALUE and term.start is not None and term.end is not None):
+            periods.add(mention.clause)
+    return bool(targets and periods and background.intersection(targets | periods))
+
+
+def incident_request(analysis: Analysis, registration: WorkflowRegistration, baseline: ModelRequest,
+                     owner_system: str) -> ModelRequest | None:
+    """실측된 사건 문맥의 단일 요구만 동일한 기능·주제 목록 위에서 범위와 목적부터 고릅니다."""
+    if not _incident_context(analysis, registration):
+        return None
+    scope = owner_system.upper()
+    if not scope or scope in {"OTHER", "UNKNOWN", "HELP"}:
+        return None
+    if any(name not in registration.intents or registration.intents[name].action != action
+           for name, action in _INCIDENT_ACTIONS.items()):
+        return None
+    _, coverage = _model_judgements(analysis)
+    (ref, item), = coverage.items()
+    choices = tuple(option.value for option in item.judgement.options)
+    if not set(_PURPOSE_ROUTES.values()) <= set(choices):
+        return None
+    read_routes = [name for name in choices if name in registration.intents and registration.intents[name].action == "READ"]
+    if not read_routes:
+        return None
+    schema = deepcopy(baseline.schema)
+    properties = cast(dict, schema["properties"])["b_coverage"]["properties"]
+    properties[ref] = _object_schema({
+        "a_scope": _enum((scope, "OTHER", "UNKNOWN", "HELP"), context=f"{ref}.a_scope"),
+        "b_purpose": _enum(_INCIDENT_PURPOSES, context=f"{ref}.b_purpose"),
+        "c_read_intent": _enum((*read_routes, NONE_OPTION), context=f"{ref}.c_read_intent"),
+        "d_outputs": properties[ref]["properties"]["c_outputs"],
+    })
+    head = baseline.text.split("\n[공통 선택지 뜻]", 1)[0].rstrip()
+    extra = next(line for line in baseline.text.splitlines() if line.startswith("d_extra:"))
+    instruction = (
+        "[판정 항목]\n"
+        f"{ref}: 요청 대상부터 a_scope로 선택. {scope}={scope} 업무·화면·관리·{scope} 연계 장애, "
+        "OTHER=다른 시스템·일상 자체, UNKNOWN=대상/뜻 불명, HELP=도우미.\n"
+        "b_purpose: READ=실제 값, EXPLAIN=의미·차이, HOW_TO=사용법, ADMIN_HOW_TO=운영관리, "
+        "INVESTIGATE=실제 사건의 증거·원인, WRITE=직접 변경·실행, "
+        "UNSUPPORTED_INFO=미지원 정보, CLARIFY=불명확, NOT_REQUEST=비요청, HELP=도움말.\n"
+        "READ만 c_read_intent에 해당 조회 기능, d_outputs에 직접 물은 그 기능 산출물. 나머지는 NONE과 []. "
+        f"{scope}의 사건에 타 시스템이 언급돼도 {scope} 조사라면 {scope}입니다.\n"
+        f"{extra}"
+    )
+    return ModelRequest(head + "\n\n" + instruction, schema)
+
+
+def _decode_incident(raw: JsonValue) -> JsonValue:
+    # 송신 스키마로 검증한 뒤 기존 의도·산출물 및 추가 요청 계약에 다시 결속합니다.
+    response = cast(dict, raw)
+    (ref, fields), = response["b_coverage"].items()
+    scope, purpose = fields["a_scope"], fields["b_purpose"]
+    if scope == "OTHER":
+        route = "OUT_OF_SCOPE"
+    elif scope == "HELP":
+        route = "GENERAL_HELP"
+    elif scope == "UNKNOWN":
+        route = "CLARIFY"
+    elif purpose == "READ":
+        route = fields["c_read_intent"] if fields["c_read_intent"] != NONE_OPTION else "CLARIFY"
+    else:
+        route = _PURPOSE_ROUTES[purpose]
+    outputs = fields["d_outputs"] if scope not in {"OTHER", "HELP", "UNKNOWN"} and purpose == "READ" else []
+    return response | {"b_coverage": {ref: {"b_choice": route, "c_outputs": outputs}}}
+
+
+def parse_verdict(raw: JsonValue, analysis: Analysis, registration: WorkflowRegistration,
+                  *, request: ModelRequest | None = None) -> Verdict:
     """송신 스키마로 응답을 검증합니다. 위반이면 VerdictError입니다.
 
     PointVerdict.ref는 analysis.points의 위치를 1부터 세어 자리 맞춤 없이 D1, D2 등으로 기록합니다.
     """
     candidates, coverage = _model_judgements(analysis)
     schema = _verdict_schema(analysis, registration, candidates, coverage)
+    if request is not None and request.schema != schema:
+        # 재구성하여 저장 입력과 일치시킨 typed 요청만 이 경로로 들어옵니다.
+        error = next(Draft202012Validator(request.schema).iter_errors(raw), None)
+        if error is not None:
+            path = ".".join(str(part) for part in error.absolute_path) or "응답"
+            raise VerdictError(f"{path}의 판정이 {error.validator} 제약을 위반했습니다")
+        raw = _decode_incident(raw)
     error = next(Draft202012Validator(schema).iter_errors(raw), None)
     if error is not None:
         path = ".".join(str(part) for part in error.absolute_path) or "응답"

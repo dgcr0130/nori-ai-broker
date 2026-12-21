@@ -17,13 +17,14 @@ from .model_contract import ModelInputError, ModelProfile, fingerprint
 from .references import ContractError, _canonical_time, _valid_window, resolve_references
 from .registration import WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
-from .scheduler import _add_stage, current_time, owned_job
+from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, _add_stage, current_time, owned_job
 from .understanding.candidates import analyze
 from .understanding.context import approved_context
 from .understanding.convert import to_plan
 from .understanding.decide import decide
-from .understanding.model_io import VerdictError, build_request, parse_verdict
-from .understanding.types import Analysis, DecisionType, JsonValue, ModelRequest
+from .understanding.model_io import VerdictError, accepts_precedents, build_request, incident_request, parse_verdict, with_precedents
+from .understanding.precedents import mask_question
+from .understanding.types import SPECIAL_INTENTS, Analysis, DecisionType, JsonValue, ModelRequest
 from .wire import _time
 
 PREPARATION = "workflow.prepare"
@@ -249,18 +250,52 @@ def _classification_input(request: ModelRequest) -> dict[str, JsonValue]:
 
 def _classification_request(
     analysis: Analysis, registration: WorkflowRegistration, profiles: tuple[ModelProfile, ...],
+    *, owner_system: str | None = None, stored_schema: JsonValue = None,
 ) -> ModelRequest:
-    def fits(request: ModelRequest) -> bool:
-        data = _classification_input(request)
-        for profile in profiles:
-            try:
-                profile.prepare(data)
-            except ModelInputError:
-                continue
-            return True
-        return False
+    baseline = build_request(analysis, registration, lambda request: _classification_fits(request, profiles))
+    # 이미 준비된 요청은 당시 확정한 flat 스키마와 입력 예산으로 재구성합니다.
+    if owner_system is None or stored_schema == baseline.schema:
+        return baseline
+    incident = incident_request(analysis, registration, baseline, owner_system)
+    return incident if incident is not None and _classification_fits(incident, profiles) else baseline
 
-    return build_request(analysis, registration, fits)
+
+def _classification_fits(request, profiles):
+    for profile in profiles:
+        try:
+            profile.prepare(_classification_input(request))
+        except ModelInputError:
+            continue
+        return True
+    return False
+
+
+def _precedent_query_input(analysis, registration, request, pinned, job):
+    corpus = registration.precedents
+    owner = job["owner_system"]
+    system = pinned.systems[owner]
+    if (corpus is None or corpus.owner_system != owner.casefold()
+            or not accepts_precedents(analysis, registration, request)
+            or job["calls_used"] + 2 > system.call_budget):
+        return None
+    data = {"items": [mask_question(analysis.text.question)]}
+    for name in system.routes.get("query_embedding", ()):
+        profile = pinned.profiles[name]
+        if profile.embedding is None or profile.embedding.identity != corpus.space:
+            continue
+        try:
+            profile.prepare(data)
+        except ModelInputError:
+            continue
+        return data
+    return None
+
+
+def _selected_precedent_request(analysis, registration, request, profiles, result):
+    corpus = registration.precedents
+    selected = corpus.select(result) if corpus and accepts_precedents(analysis, registration, request) else ()
+    updated = with_precedents(analysis, registration, request, selected, lambda candidate: _classification_fits(candidate, profiles))
+    return updated, [row.index for row in selected]
 
 
 async def prepare_classification(store, job, registration):
@@ -314,23 +349,85 @@ async def prepare_classification(store, job, registration):
     context = approved_context(references, zone, reference_time)
     analysis = analyze(question, registration, context, ADMITTED_DECISIONS)
     profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
-    request = _classification_request(analysis, registration, profiles)
+    request = _classification_request(analysis, registration, profiles, owner_system=job["owner_system"])
     data = _classification_input(request)
     # 판단 선택지가 참조 값을 담을 수 있어 승인된 참조 전체의 보호 범위를 결속합니다.
     model_scopes = list(dict.fromkeys(scope for ref in references.values() for scope in _stored_scopes(ref["scopes"])))
     history_documents = [document for ref in references.values() for document in ref.get("documents", [])]
     async with store.pool.connection() as db, db.transaction():
-        if await _current(db, store, job) is None:
+        live = await _current(db, store, job)
+        if live is None:
             return False
         stage = await _stage(db, job, PREPARATION)
         if stage["state"] != "PENDING":
             return stage["state"] == "CONFIRMED"
-        await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
+        query = _precedent_query_input(analysis, registration, request, pinned, live)
+        if query is None:
+            await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
+        else:
+            corpus = registration.precedents
+            await _add_stage(db, job, PRECEDENT_QUERY_STAGE, "query_embedding", query)
+            await _add_stage(db, job, PRECEDENT_SELECTION_STAGE, "local",
+                             {"assetSha256": corpus.sha256, "space": corpus.space})
         await _save(db, job, PREPARATION, {"question": question, "references": references, "blocked": blocked,
                                           "blockedUnknown": blocked_unknown, "referenceOrder": list(references),
                                           "analysisDigest": fingerprint(request.text),
                                           "modelScopes": [scope.stored() for scope in model_scopes],
+                                          **({"precedentSelection": True} if query is not None else {}),
                                           **({"modelDocuments": history_documents} if history_documents else {})})
+    return True
+
+
+def _prepared_analysis(job, registration, preparation):
+    refs = preparation["references"]
+    order = preparation.get("referenceOrder")
+    if (not isinstance(order, list) or any(not isinstance(item, str) for item in order)
+            or len(order) != len(refs) or set(order) != refs.keys()):
+        raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다")
+    refs = {key: refs[key] for key in order}
+    _, _, zone, reference_time = resolve_references(
+        job["request_fields"], registration, job["created_at"], lambda _type, _value: (),
+    )
+    context = approved_context(refs, zone, reference_time)
+    return analyze(preparation["question"], registration, context, ADMITTED_DECISIONS), refs
+
+
+def _reconstruct_precedents(analysis, registration, request, profiles, preparation, query, selection, owner):
+    corpus = registration.precedents
+    if (corpus is None or corpus.owner_system != owner.casefold()
+            or selection["input"] != {"assetSha256": corpus.sha256, "space": corpus.space}
+            or query is None or query["state"] not in {"CONFIRMED", "FAILED"}
+            or query["input"] != {"items": [mask_question(analysis.text.question)]}
+            or not accepts_precedents(analysis, registration, request)
+            or fingerprint(request.text) != preparation.get("analysisDigest")):
+        raise ContractError("등록 선례 질의와 분류 준비 입력을 확인할 수 없습니다")
+    result = query["result"] if query["state"] == "CONFIRMED" else None
+    updated, selected = _selected_precedent_request(analysis, registration, request, profiles, result)
+    return updated, {"indices": selected, "analysisDigest": fingerprint(updated.text)}
+
+
+async def complete_precedent_classification(store, job, registration, preparation):
+    async with store.pool.connection() as db:
+        query = await _stage(db, job, PRECEDENT_QUERY_STAGE)
+        selection = await _stage(db, job, PRECEDENT_SELECTION_STAGE)
+        pinned = await runtime(db, job["runtime_revision"])
+    if selection is None or query is None or query["state"] not in {"CONFIRMED", "FAILED"}:
+        return False
+    analysis, _ = _prepared_analysis(job, registration, preparation)
+    profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
+    base = _classification_request(analysis, registration, profiles, owner_system=job["owner_system"])
+    updated, evidence = await asyncio.to_thread(_reconstruct_precedents, analysis, registration, base, profiles,
+                                               preparation, query, selection, job["owner_system"])
+    async with store.pool.connection() as db, db.transaction():
+        if await _current(db, store, job) is None:
+            return False
+        current = await _stage(db, job, PRECEDENT_SELECTION_STAGE)
+        if current["state"] == "CONFIRMED":
+            return current["result"] == evidence and await _stage(db, job, CLASSIFICATION) is not None
+        if current != selection or await _stage(db, job, PRECEDENT_QUERY_STAGE) != query:
+            raise ContractError("선례 확정 중 저장 단계가 바뀌었습니다")
+        await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, _classification_input(updated))
+        await _save(db, job, PRECEDENT_SELECTION_STAGE, evidence)
     return True
 
 
@@ -394,33 +491,35 @@ async def authorize_model_input(store, job, approval, timeout, scopes, documents
 
 
 async def plan_requirements(store, job, registration, preparation, raw):
-    question = preparation["question"]
-    refs = preparation["references"]
-    order = preparation.get("referenceOrder")
-    if (not isinstance(order, list) or any(not isinstance(item, str) for item in order)
-            or len(order) != len(refs) or set(order) != refs.keys()):
-        raise ContractError("분류에 송신한 참조 순서를 확인할 수 없습니다")
-    refs = {key: refs[key] for key in order}
-    _, _, zone, reference_time = resolve_references(
-        job["request_fields"], registration, job["created_at"], lambda _type, _value: (),
-    )
-    context = approved_context(refs, zone, reference_time)
-    analysis = analyze(question, registration, context, ADMITTED_DECISIONS)
+    analysis, refs = _prepared_analysis(job, registration, preparation)
     async with store.pool.connection() as db:
         pinned = await runtime(db, job["runtime_revision"])
         stage = await _stage(db, job, CLASSIFICATION)
+        selection = await _stage(db, job, PRECEDENT_SELECTION_STAGE) if preparation.get("precedentSelection") is True else None
+        query = await _stage(db, job, PRECEDENT_QUERY_STAGE) if selection is not None else None
     profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
+    if stage is None or not isinstance(stage["input"], dict):
+        raise ContractError("분류에 송신한 입력과 재구성한 입력이 다릅니다")
     try:
-        request = _classification_request(analysis, registration, profiles)
+        request = _classification_request(analysis, registration, profiles, owner_system=job["owner_system"],
+                                          stored_schema=stage["input"].get("schema"))
     except ValueError as error:
         if str(error) != "INPUT_BUDGET_EXCEEDED":
             raise
         raise ContractError("분류에 송신한 입력을 같은 예산에서 재현할 수 없습니다") from error
-    if (stage is None or _classification_input(request) != stage["input"]
-            or fingerprint(request.text) != preparation.get("analysisDigest")):
+    expected_digest = preparation.get("analysisDigest")
+    if preparation.get("precedentSelection") is True and selection is None:
+        raise ContractError("저장된 분류 선례 단계가 없습니다")
+    if selection is not None:
+        request, evidence = await asyncio.to_thread(_reconstruct_precedents, analysis, registration, request, profiles,
+                                                    preparation, query, selection, job["owner_system"])
+        if selection["state"] != "CONFIRMED" or selection["result"] != evidence:
+            raise ContractError("저장된 분류 선례와 재구성 결과가 다릅니다")
+        expected_digest = evidence["analysisDigest"]
+    if (_classification_input(request) != stage["input"] or fingerprint(request.text) != expected_digest):
         raise ContractError("분류에 송신한 입력과 재구성한 입력이 다릅니다")
     try:
-        verdict = parse_verdict(raw, analysis, registration)
+        verdict = parse_verdict(raw, analysis, registration, request=request)
     except VerdictError as error:
         raise ContractError("분류 판정 계약을 충족하지 않습니다") from error
     graph = decide(analysis, verdict, registration)
@@ -445,6 +544,9 @@ async def plan_requirements(store, job, registration, preparation, raw):
         if item["index"] is None:
             continue
         need = graph.needs[item["index"]]
+        # 특수 의도는 to_plan에서 업무 입력을 만들지 않으므로 보호 참조를 실행 입력으로 결속하지 않습니다.
+        if need.intent in SPECIAL_INTENTS:
+            continue
         slots = need.operation.operands if need.operation else (need,)
         for values, operand in zip(item["inputs"], slots, strict=True):
             keys = {key for key in (operand.target.ref, operand.period.start.ref, operand.period.end.ref,

@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 
 from nori_ai_broker.execution import _classification_input, _classification_request
 from nori_ai_broker.json_codec import canonical_json
-from nori_ai_broker.model_contract import ModelProfile
+from nori_ai_broker.model_contract import ModelInputError, ModelProfile
 from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.model_io import VerdictError, _enum, build_request, parse_verdict
 from nori_ai_broker.wire import mask_text
@@ -42,10 +42,16 @@ from nori_ai_broker.understanding.types import (
     Origin,
     OutputState,
     OutputTerm,
+    ParseStatus,
+    PeriodEdge,
+    PeriodKind,
+    PeriodTerm,
     PointVerdict,
     RefKind,
     RefTag,
     Span,
+    TargetKind,
+    TargetTerm,
     TextAnalysis,
     UncoveredClause,
     Verdict,
@@ -183,6 +189,117 @@ def _profile() -> ModelProfile:
         "evidence_tokens": 0, "template_token_overhead": 128, "prompt": "질문을 분류합니다.",
         "output_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     })
+
+
+def _incident_analysis() -> Analysis:
+    question = "어제 EQP-TEST62에 장애가 있었습니다. 원인을 찾아 주시겠어요?"
+    boundary = question.index("원인")
+    clauses = (Clause("c1", Span(0, boundary - 1), ClauseMood.BACKGROUND),
+               Clause("c2", Span(boundary, len(question)), ClauseMood.REQUEST))
+    start = datetime(2026, 12, 15, tzinfo=UTC)
+    end = datetime(2026, 12, 16, tzinfo=UTC)
+    target_start = question.index("EQP-")
+    mentions = (Mention("m1", MentionType.PERIOD, Span(0, 2), "c1",
+                        PeriodTerm(PeriodKind.EXPLICIT, PeriodEdge.WINDOW, ParseStatus.VALUE, start, end, None)),
+                Mention("m2", MentionType.TARGET, Span(target_start, target_start + len("EQP-TEST62")), "c1",
+                        TargetTerm(TargetKind.EXPLICIT, "EQP", "EQP-TEST62", None)))
+    registration = workflow("tc")
+    choices = (*registration.intents, *SPECIAL_INTENTS, NOT_REQUEST)
+    uncovered = UncoveredClause("U1", "c2", clauses[1].span, _point("U1/judgement", DecisionType.UNCOVERED, "U1", choices),
+                                tuple((name, tuple(rule.outputs)) for name, rule in registration.intents.items()))
+    return replace(_empty(question), text=TextAnalysis(question, clauses, mentions, ()), uncovered=(uncovered,))
+
+
+@pytest.mark.parametrize("owner", ["tc", "other-system"])
+def test_incident_request_keeps_baseline_topics_and_saved_flat_schema(owner: str) -> None:
+    source, registry = _incident_analysis(), workflow("tc")
+    profile = _profile()
+    flat = _classification_request(source, registry, (profile,))
+    typed = _classification_request(source, registry, (profile,), owner_system=owner)
+    assert typed != flat
+    assert [line for line in typed.text.splitlines() if "문서 주제:" in line] == [
+        line for line in flat.text.splitlines() if "문서 주제:" in line]
+    fields = typed.schema["properties"]["b_coverage"]["properties"]["U01"]
+    assert fields["required"] == ["a_scope", "b_purpose", "c_read_intent", "d_outputs"]
+    assert fields["properties"]["a_scope"]["enum"] == [owner.upper(), "OTHER", "UNKNOWN", "HELP"]
+    assert _classification_request(source, registry, (profile,), owner_system=owner, stored_schema=flat.schema) == flat
+    assert _classification_request(source, registry, (profile,), owner_system=owner, stored_schema=typed.schema) == typed
+    _, body, _ = profile.prepare(_classification_input(typed))
+    assert body["n"] == 1 and body["stream"] is False
+
+
+def test_incident_request_falls_back_to_original_budgeted_body(monkeypatch) -> None:
+    source, registry, profile = _incident_analysis(), workflow("tc"), _profile()
+    flat = _classification_request(source, registry, (profile,))
+    original = ModelProfile.prepare
+
+    def prepare(self, data):
+        if "a_scope" in data["schema"]["properties"]["b_coverage"]["properties"]["U01"]["properties"]:
+            raise ModelInputError("모델 입력 토큰 한도를 넘었습니다")
+        return original(self, data)
+
+    monkeypatch.setattr(ModelProfile, "prepare", prepare)
+    assert _classification_request(source, registry, (profile,), owner_system="tc") == flat
+
+
+@pytest.mark.parametrize("mutation", ["no_background", "invalid_target", "missing_period", "missing_route", "wrong_action", "point", "multiple"])
+def test_incident_gate_preserves_flat_contract_outside_proven_conditions(mutation: str) -> None:
+    source, registry = _incident_analysis(), workflow("tc")
+    if mutation == "no_background":
+        source = replace(source, text=replace(source.text, clauses=(replace(source.text.clauses[0], mood=ClauseMood.CONDITION),
+                                                                     source.text.clauses[1])))
+    elif mutation == "invalid_target":
+        source = replace(source, text=replace(source.text, mentions=(source.text.mentions[0], replace(
+            source.text.mentions[1], payload=TargetTerm(TargetKind.EXPLICIT, "EQP", "invalid", None)))))
+    elif mutation == "missing_period":
+        source = replace(source, text=replace(source.text, mentions=source.text.mentions[1:]))
+    elif mutation == "missing_route":
+        registry = replace(registry, intents={k: v for k, v in registry.intents.items() if k != "investigate"})
+    elif mutation == "wrong_action":
+        registry = replace(registry, intents=dict(registry.intents) | {"investigate": replace(registry.intents["investigate"], action="READ")})
+    elif mutation == "point":
+        source = replace(source, points=(_point("U1/outputs", DecisionType.OUTPUTS, "U1", ("count",)),))
+    else:
+        source = replace(source, uncovered=(*source.uncovered, replace(source.uncovered[0], id="U2")))
+    profile = _profile()
+    assert _classification_request(source, registry, (profile,), owner_system="tc") == _classification_request(source, registry, (profile,))
+
+
+@pytest.mark.parametrize("scope,purpose,route,outputs,expected,expected_outputs", [
+    ("TC", "INVESTIGATE", "NONE", [], "investigate", ()),
+    ("TC", "READ", "connection", ["connectionState"], "connection", ("connectionState",)),
+    ("TC", "READ", "NONE", [], "CLARIFY", ()),
+    ("OTHER", "READ", "connection", ["connectionState"], "OUT_OF_SCOPE", ()),
+    ("UNKNOWN", "INVESTIGATE", "NONE", [], "CLARIFY", ()),
+    ("HELP", "WRITE", "NONE", [], "GENERAL_HELP", ()),
+    ("TC", "WRITE", "NONE", [], "UNSUPPORTED", ()),
+    ("TC", "ADMIN_HOW_TO", "NONE", [], "adminHowTo", ()),
+])
+def test_incident_decode_validates_and_preserves_existing_coverage(scope, purpose, route, outputs, expected, expected_outputs) -> None:
+    source, registry = _incident_analysis(), workflow("tc")
+    request = _classification_request(source, registry, (_profile(),), owner_system="tc")
+    raw = {"a_verdicts": {}, "b_coverage": {"U01": {"a_scope": scope, "b_purpose": purpose,
+            "c_read_intent": route, "d_outputs": outputs}}, "c_points": {}, "d_extra": []}
+    verdict = parse_verdict(raw, source, registry, request=request)
+    assert verdict.coverage == (CoverageVerdict("U1", expected, expected_outputs),)
+    # 원래 출력 계약은 유지되고 typed 입력에 flat 응답을 섞을 수 없습니다.
+    flat = raw | {"b_coverage": {"U01": {"b_choice": expected, "c_outputs": list(expected_outputs)}}}
+    assert parse_verdict(flat, source, registry) == verdict
+    with pytest.raises(VerdictError):
+        parse_verdict(flat, source, registry, request=request)
+
+
+@pytest.mark.parametrize("field,value", [("a_scope", "OTHER_SYSTEM"), ("b_purpose", "UNKNOWN"),
+                                         ("c_read_intent", "investigate"), ("d_outputs", ["imaginary"]),
+                                         ("d_extra", [{"a_anchor": "unknown", "b_kind": "READ", "c_intent": "connection"}])])
+def test_incident_decode_rejects_invalid_typed_schema(field, value) -> None:
+    source, registry = _incident_analysis(), workflow("tc")
+    request = _classification_request(source, registry, (_profile(),), owner_system="tc")
+    fields = {"a_scope": "TC", "b_purpose": "INVESTIGATE", "c_read_intent": "NONE", "d_outputs": []}
+    raw = {"a_verdicts": {}, "b_coverage": {"U01": fields}, "c_points": {}, "d_extra": []}
+    (raw if field == "d_extra" else fields)[field] = value
+    with pytest.raises(VerdictError):
+        parse_verdict(raw, source, registry, request=request)
 
 
 def test_header_request_fits_and_uses_only_registered_intents_and_outputs() -> None:
