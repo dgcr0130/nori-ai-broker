@@ -189,7 +189,8 @@ _DOC_MARKERS = (
     (DocMarker.PROCEDURE, re.compile(r"절차|순서")),
 )
 _ORDINAL = rf"(?P<ordinal>{_NUMBER})\s*번째|(?P<alternate>첫째|둘째|셋째|넷째)\s*(?:건|요구|답|것)"
-_ANSWER = re.compile(rf"(?:앞선|앞의|앞서|앞에서|이전|직전|아까|그|방금|마지막)\s*(?:받은\s+)?"
+_ANSWER = re.compile(rf"(?:(?:앞선|앞의|앞서|앞에서|이전|직전|아까|그|방금|마지막)\s*(?:받은\s+)?"
+                     rf"|(?:{_NUMBER})\s*(?=(?:답변|답들|답)\s*중))"
                      rf"(?:답변|답들|답)(?:\s*(?:{_NUMBER})\s*개)?"
                      rf"(?:\s*중\s*(?:{_ORDINAL}))?")
 _ANSWER_TOPIC = re.compile(r"(?P<topic>[^,;?!。\n]+?)\s*(?:을|를)\s*(?:설명한|안내한|다룬)\s*답(?:변)?만")
@@ -221,6 +222,8 @@ _FORMAT_TAIL = re.compile(r"\s*[가-힣]")
 _EDITED_SETTING = re.compile(r"(?:설정|간격|크기|길이|수량)(?:을|를)\s*(?:더\s*)?$")
 _BRIEF_ADVERB = re.compile(r"짧게|간단히|간략히")
 _RESPONSE_OBJECT = re.compile(r"(?:답변|답|문장|설명)(?:을|를)?\s*(?:더\s*)?$")
+_DOCUMENT_TARGET_BASIS = re.compile(r"(?:문서|자료|결과)\s*(?:를\s*)?(?:기준(?:으로)?|참조)(?:\s*이후|\s*후)?\s*$")
+_NOMINAL_LIST_END = re.compile(r"\s*(?:(?:만|도|을|를|각각|따로|별도로)\s*)?$")
 _FORMAT_MARKERS = (
     (FormatKind.LIST, re.compile(rf"(?<![가-힣])(?:{_LAYOUT}|글머리표|{_LINE_LAYOUT})|\bas a (?:list|table)\b", re.I)),
     (FormatKind.BRIEF, re.compile(rf"(?<![가-힣])(?:{_LINE_LIMIT}|짧게|간단히|간략히|값만)"
@@ -412,6 +415,55 @@ def _clauses(question: str, protected: tuple[Span, ...], registration: WorkflowR
         if not _DECLARATIVE_END.search(phrase) and not endings:
             clauses[0] = replace(clauses[0], span=Span(0, len(question)))
     return tuple(clauses)
+
+
+def _nominal_requests(question: str, clauses: tuple[Clause, ...], registration: WorkflowRegistration,
+                      targets: list[_Hit]) -> tuple[Clause, ...]:
+    # 서술어를 생략한 조회 목록은 등록 의도와 각 대상의 근거로 판단합니다.
+    # 명시적인 전제·서술·조건절이 있는 문장에는 이 규칙을 적용하지 않습니다.
+    if not clauses or any(clause.mood != ClauseMood.BACKGROUND for clause in clauses):
+        return clauses
+    if any(_DECLARATIVE_END.search(clause.span.text(question)) for clause in clauses):
+        return clauses
+    if _CONDITION.search(question) or _EXCLUDED.search(question) or _CANCELLED.search(question):
+        return clauses
+    semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)))
+
+    def nominal(span: Span) -> bool:
+        owners = [rule for rule in registration.intents.values() if _term_matches(rule.matches, semantic, span)]
+        if not owners:
+            return False
+        # 등록 용어 이후 설명·상태 서술이 이어지면 단순 명사구로 확정하지 않습니다.
+        ends = [term.end for rule in owners for term in _term_matches(
+            (*rule.matches, *(pattern for output in rule.outputs.values() for pattern in output.matches),
+             *(pattern for condition in rule.conditions for pattern in condition.matches)), semantic, span)]
+        tail = question[max(ends):span.end]
+        return bool(_NOMINAL_LIST_END.fullmatch(tail) or _DOCUMENT_TARGET_BASIS.fullmatch(tail.strip()))
+
+    if len(clauses) > 1 and all(nominal(clause.span) for clause in clauses) and all(";" in question[left.span.end:right.span.start]
+              for left, right in zip(clauses, clauses[1:])):
+        return tuple(replace(clause, mood=ClauseMood.REQUEST) for clause in clauses)
+    if len(clauses) == 1 and len(targets) > 1 and "," in question:
+        clause = clauses[0]
+        separators = [match.start() for match in re.compile(",").finditer(question, clause.span.start, clause.span.end)
+                      if not any(item.span.start <= match.start() < item.span.end for item in targets)]
+        starts = [clause.span.start, *(index + 1 for index in separators)]
+        ends = [*separators, clause.span.end]
+        if all(nominal(Span(start, end)) and any(Span(start, end).covers(item.span) for item in targets)
+               for start, end in zip(starts, ends, strict=True)):
+            return (replace(clause, mood=ClauseMood.REQUEST),)
+    return clauses
+
+
+def _answer_format_request(question: str, clause: Clause) -> bool:
+    # 답변을 지시하고 형식 표현으로 끝나는 생략형도 변환 요청입니다.
+    span = clause.span
+    references, _ = _references(question, span)
+    return any(isinstance(item.payload, ReferenceTerm) and item.payload.kind == ReferenceKind.ANSWER
+               for item in references) and any(
+        not question[match.end():span.end].strip()
+        for _, pattern in _FORMAT_MARKERS for match in pattern.finditer(question, span.start, span.end)
+    )
 
 
 def _quoted(question: str) -> tuple[tuple[Span, ...], tuple[Span, ...]]:
@@ -997,6 +1049,16 @@ def _conditions(question: str, clause: Span, registration: WorkflowRegistration,
                 marks.append((span, NonRequestReason.SELF_CONDITION))
                 continue
         hits.append(_Hit(MentionType.CONDITION, _span(condition), ConditionTerm(False, None, None)))
+    # 등록된 술어는 문법상 조건 어미가 없어도 정확한 산출물과 비교값을 갖습니다.
+    owners = {name for item in registered if isinstance(item.payload, IntentTerm) for name in item.payload.intents}
+    for name in sorted(owners):
+        for rule in registration.intents[name].conditions:
+            for span in _matches(rule.matches, question, clause):
+                term = ConditionTerm(False, (rule.intent, rule.output), rule.equals)
+                if any(item.span.overlaps(span) and item.payload == term for item in hits):
+                    continue
+                hits = [item for item in hits if not (span.covers(item.span) and item.payload == ConditionTerm(False, None, None))]
+                hits.append(_Hit(MentionType.CONDITION, span, term))
     return hits, marks
 
 
@@ -1074,7 +1136,7 @@ def _formats(question: str, clause: Clause, writes: list[_Hit], registered: list
                             and item.payload.mood in {WriteMood.IMPERATIVE, WriteMood.AMBIGUOUS} for item in writes)):
                 continue
             if (_FORMAT_TAIL.match(question, span.end, right) or match.group().isascii()
-                    or _request_ending(match.group())):
+                    or _request_ending(match.group()) or _answer_format_request(question, clause)):
                 hits.append(_Hit(MentionType.FORMAT, span, FormatTerm(kind)))
     for match in _DOCUMENT_PURPOSE.finditer(question, left, right):
         if _FORMAT_TAIL.match(question, match.end(), right):
@@ -1120,6 +1182,10 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
     write_matches = tuple(_WRITE.finditer(question))
     clauses = _clauses(question, (*quoted, *(period.span for period in periods), *(item.span for item in targets),
                                   *(_span(match) for match in write_matches)), registration)
+    clauses = _nominal_requests(question, clauses, registration, targets)
+    clauses = tuple(replace(clause, mood=ClauseMood.REQUEST)
+                    if clause.mood == ClauseMood.BACKGROUND and _answer_format_request(question, clause)
+                    else clause for clause in clauses)
     cancelled = _cancelled(question, clauses, quoted, targets)
     semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)))
     excluded = tuple(_span(match) for match in _EXCLUDED.finditer(question))

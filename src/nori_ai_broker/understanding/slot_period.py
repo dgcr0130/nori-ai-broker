@@ -955,7 +955,10 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
     if _independent(draft, drafts, text):
         return ()
     rule = registration.intents.get(draft.intent)
-    if rule is None or rule.action in ("EXPLAIN", "HOW_TO") or rule.document is not None:
+    if rule is None:
+        return ()
+    document = rule.action in ("EXPLAIN", "HOW_TO") or rule.document is not None
+    if document and not rule.conditions:
         return ()
     preceding = _preceding_clause(draft, text)
     clause = text.clause(draft.clause)
@@ -981,6 +984,7 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
         candidates = [
             producer for producer in drafts
             if predicate_output is not None
+            and (not document or producer.span.end <= mention.span.start)
             and (_in_scope(mention, producer) or producer.span.end <= mention.span.end)
             and _condition_producer(producer, predicate_output, text, registration)
         ]
@@ -996,6 +1000,8 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
             and any(re.search(pattern, predicate_text) for pattern in item.matches)
             for item in rule.conditions
         )
+        if document and not registered:
+            continue
         if not registered and predicate_output is None and (
             _RESULT_CONDITION.search(predicate_text)
             or _CONCESSION_LINK.search(text.clause(mention.clause).span.text(text.question))

@@ -212,7 +212,7 @@ class DistributiveTerm:
 class ConditionTerm:
     self_condition: bool              # "작업 ID가 있다면"처럼 자기 존재 조건
     output: tuple[str, str] | None    # 술어가 가리키는 (의도, 산출물)
-    value: str | None                 # 술어 값(등록 displayValues의 키, 예: ONLINE)
+    value: str | int | bool | None    # 등록된 비교값 또는 displayValues의 키
 
 
 class WriteMood(StrEnum):

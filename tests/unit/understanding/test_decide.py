@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from conftest import workflow
-from nori_ai_broker.registration import WorkflowRegistration
+from nori_ai_broker.registration import ConditionRule, WorkflowRegistration
 from nori_ai_broker.understanding import decide as decision
 from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.convert import to_plan
@@ -737,6 +737,121 @@ def test_condition_branch_holds_without_changing_neighbors(original_cases: dict[
 def _plan(analysis: Analysis, verdict: Verdict, registration: WorkflowRegistration) -> dict[str, JsonValue]:
     return to_plan(decision.decide(analysis, verdict, registration), analysis.text, registration,
                    {}, {}, {}, UUID(int=0), {})
+
+
+@pytest.mark.parametrize(("question", "intents", "same_period"), [
+    ("ETC_001 연결 상태, ETC_002 운영 상태", ("connection", "operational"), None),
+    ("ETC_001 운영 상태, ETC_002 연결 상태", ("operational", "connection"), None),
+    ("ETC_001 연결 상태, ETC_002 연결 상태", ("connection", "connection"), None),
+    ("어제 ETC_001 통신 건수, ETC_002 통신 건수", ("communications", "communications"), True),
+    ("어제 ETC_001 통신 건수, 오늘 ETC_002 통신 건수", ("communications", "communications"), False),
+])
+def test_nominal_request_list_keeps_each_argument(question, intents, same_period):
+    registration = workflow("tc")
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    assert not analysis.uncovered
+    plan = _plan(analysis, _keep(analysis), registration)
+    assert [item["intent"] for item in plan["requirements"]] == list(intents)
+    inputs = [item["inputs"][0] for item in plan["requirements"]]
+    assert [item["target"] for item in inputs] == ["ETC_001", "ETC_002"]
+    assert all(item["error"] is None for item in inputs)
+    if same_period is not None:
+        assert all(item["period"] for item in inputs)
+        assert (inputs[0]["period"] == inputs[1]["period"]) == same_period
+
+
+@pytest.mark.parametrize("question", [
+    "ETC_001 연결 상태 정상, ETC_002 운영 상태 정지",
+    "ETC_001 연결 상태, 참고로 ETC_002는 정상",
+    "ETC_001, ETC_002 연결 상태",
+])
+def test_nominal_list_requires_distinct_request_evidence(question):
+    analysis = analyze(question, workflow("tc"), CONTEXT, frozenset(DecisionType))
+    assert not analysis.candidates
+
+
+def _document_chain_registration(unit="EQP"):
+    registration = workflow("tc")
+    doc = registration.intents["howTo"]
+    connection = registration.intents["connection"]
+    intents = {name: rule for name, rule in registration.intents.items() if name != "howTo"}
+    intents["documentA"] = replace(doc, matches=("설비 문서 선택",), outputs={
+        "targetId": replace(doc.outputs["guidance"], path="설비 ID", unit=unit,
+                            cardinality="single", selectors=frozenset({"ONLY"})),
+    })
+    intents["documentB"] = replace(doc, matches=("운영 문서 설명",), conditions=(
+        ConditionRule("connection", ("연결 확인 이후",), "connectionState", "ONLINE"),
+    ))
+    intents["connection"] = replace(connection, outputs={"connectionState": replace(
+        connection.outputs["connectionState"], cardinality="single", selectors=frozenset({"ONLY"}))})
+    return replace(registration, intents=intents, contrast_enabled=False, contrast_pairs={})
+
+
+def test_document_target_and_registered_condition_bind_in_order():
+    registration = _document_chain_registration()
+    question = "설비 문서 선택; 그 설비 연결 상태 문서 기준 이후; 운영 문서 설명 연결 확인 이후"
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    assert not analysis.uncovered
+    first, read, last = _plan(analysis, _keep(analysis), registration)["requirements"]
+    assert [item["intent"] for item in (first, read, last)] == ["documentA", "connection", "documentB"]
+    assert first["outputs"] == ["targetId"] and first["dependsOn"] == []
+    assert read["inputs"][0]["target"] == {"kind": "DEPENDENCY", "span": None, "ref": {
+        "producerNeed": 0, "output": "targetId", "selector": "ONLY", "offsetMinutes": 0}}
+    assert read["dependsOn"] == [0] and read["inputs"][0]["error"] is None
+    assert last["dependsOn"] == [1] and last["conditions"] == [{
+        "producerNeed": 1, "output": "connectionState", "selector": "ONLY", "offsetMinutes": 0, "equals": "ONLINE"}]
+
+
+@pytest.mark.parametrize(("question", "unit"), [
+    ("설비 문서 선택; 그 설비 연결 상태 문서 기준 이후", "string"),
+    ("그 설비 연결 상태 문서 기준 이후; 설비 문서 선택", "EQP"),
+    ("설비 문서 선택; 그 설비 연결 상태", "EQP"),
+    ("설비 문서 선택; 설비 문서 선택; 그 설비 연결 상태 문서 기준 이후", "EQP"),
+])
+def test_document_dependency_requires_type_order_and_reference(question, unit):
+    registration = _document_chain_registration(unit)
+    analysis = analyze(question, registration, CONTEXT, frozenset(DecisionType))
+    read = next(item for item in _plan(analysis, _keep(analysis), registration)["requirements"]
+                if item["intent"] == "connection")
+    assert read["dependsOn"] == []
+    assert read["inputs"][0]["target"] is None
+    assert read.get("error") == "PLAN_INVALID" or read["inputs"][0]["error"] == "RESOURCE_NOT_FOUND"
+
+
+@pytest.mark.parametrize(("question", "kind", "ref"), [
+    ("이전 답변을 목록으로", "LIST", None),
+    ("이전 답변을 짧게", "BRIEF", None),
+    ("두 답 중 첫 번째를 목록으로", "LIST", "a2"),
+    ("직전 답변을 목록으로", "LIST", "a1"),
+    ("두 답 중 세 번째를 짧게", "BRIEF", None),
+])
+def test_elliptical_restyle_uses_only_approved_answer(question, kind, ref):
+    from nori_ai_broker.understanding.context import approved_context
+
+    registration = workflow("tc")
+    references = {key: {"id": key, "kind": "HISTORY", "tag": "answer", "order": order,
+                        "verified": {"requirements": [{"intent": "connection"}]}}
+                  for key, order in (("a1", 1), ("a2", 2))}
+    for approved in (references, {}):
+        context = approved_context(approved, CONTEXT.zone, CONTEXT.reference_time)
+        analysis = analyze(question, registration, context, frozenset(DecisionType))
+        assert not analysis.candidates and not analysis.uncovered
+        plan = to_plan(decision.decide(analysis, EMPTY_VERDICT, registration), analysis.text, registration,
+                       approved, {}, {}, UUID(int=0), {})
+        assert plan["presentation"] == kind and not plan["requirements"]
+        assert plan["answer"] == approved.get(ref)
+        assert plan["error"] == (None if ref in approved else "PLAN_INVALID")
+
+
+def test_restyle_does_not_replace_independent_current_request():
+    registration = workflow("tc")
+    context = replace(CONTEXT, refs=(ContextRef("a1", RefKind.HISTORY, RefTag.ANSWER, None, None, None,
+                                                None, (), (), ("connection",), 1),))
+    analysis = analyze("이전 답변을 목록으로; ETC_001 연결 상태를 알려 주세요", registration, context,
+                       frozenset(DecisionType))
+    graph = decision.decide(analysis, _keep(analysis), registration)
+    assert not graph.presentation.pure
+    assert [need.target.value for need in graph.needs] == ["ETC_001"]
 
 
 @pytest.mark.parametrize("intent,argument", [("connection", "지난달 당시"), ("registration", "어제 오후")])

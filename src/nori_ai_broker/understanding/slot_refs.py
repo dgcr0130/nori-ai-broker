@@ -6,11 +6,12 @@ import re
 from collections.abc import Iterator
 
 from ..registration import IntentRule, WorkflowRegistration
+from .mentions import _DOCUMENT_TARGET_BASIS
 from .types import (
     NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy,
-    DecisionPoint, DecisionType, DocMarker, DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType,
+    DecisionPoint, DecisionType, Dependency, DocMarker, DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType,
     NonRequestReason, Option, Origin, OutputSlot, OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind,
-    ReferenceTerm, RefKind, RefTag, Resolution, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm,
+    ReferenceTerm, RefKind, RefTag, Resolution, Selector, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm,
     TextAnalysis, ValueEdge, ValueTerm, WriteMood, WriteTerm,
 )
 
@@ -386,6 +387,26 @@ def _producer_evidence(target: Mention, text: TextAnalysis,
     return (producer.id, target.id)
 
 
+def _document_target_dependency(mention: Mention, term: TargetTerm, draft: Draft, drafts: tuple[Draft, ...],
+                                text: TextAnalysis, registration: WorkflowRegistration) -> SlotValue[str] | None:
+    if term.count not in (None, 1) or not _DOCUMENT_TARGET_BASIS.search(draft.span.text(text.question)):
+        return None
+    # 지시 대상은 선행 문서가 제공하는 동일 대상 유형의 단일 문자열 산출물이어야 합니다.
+    candidates = []
+    for producer in drafts:
+        rule = registration.intents.get(producer.intent)
+        if producer.id == draft.id or producer.span.end > mention.span.start or rule is None or rule.document is None:
+            continue
+        for name, output in rule.outputs.items():
+            if output.kind == "string" and output.unit == term.target_type and output.cardinality == "single" and "ONLY" in output.selectors:
+                candidates.append((producer, name))
+    if len(candidates) != 1:
+        return _empty(SlotStatus.INVALID, (mention.id,), Source.DEPENDENCY)
+    producer, output = candidates[0]
+    return SlotValue(None, Source.DEPENDENCY, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE,
+                     (*producer.anchors, mention.id), None, Dependency(producer.id, output, Selector.ONLY, 0))
+
+
 def _target_refs(context: ApprovedContext, target_type: str, kind: RefKind) -> tuple[ContextRef, ...]:
     return tuple(ref for ref in _refs(context, RefTag.TARGET, kind) if ref.target_type == target_type)
 
@@ -456,6 +477,9 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
                 refs = ()
             choices.update((ref.id, _context_target(ref, Source.HISTORY, anchor)) for ref in refs)
         elif term.kind == TargetKind.ANAPHOR:
+            document = _document_target_dependency(mention, term, draft, drafts, text, registration) if len(matching) == 1 else None
+            if document is not None:
+                return Resolution(document, ())
             producer_intents = {other.intent for other in drafts if other.id != draft.id}
             dependency = _producer_evidence(mention, text, registration, producer_intents)
             if dependency:
