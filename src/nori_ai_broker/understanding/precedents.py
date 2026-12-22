@@ -17,7 +17,7 @@ from ..json_codec import read_json
 
 ASSET_NAME = "tc-classification-precedents.json.gz"
 CORPUS_OWNER = "tc"
-MAX_PRECEDENTS = 4
+MAX_PRECEDENTS = 8
 DIMENSIONS = 1024
 TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
 CAMEL = re.compile(r"[a-z][A-Z]")

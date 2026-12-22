@@ -17,7 +17,7 @@
   "intents": {
     "connection": {
       "action": "READ",
-      "description": "마지막으로 관측한 접속·연결 여부를 읽습니다. 진행 작업이나 LOT는 운영 상태입니다.",
+      "description": "마지막으로 관측한 접속·연결 여부를 읽습니다. 진행 작업이나 LOT는 운영 상태입니다. 지난 시각의 연결 상태는 돌려주지 않습니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -241,7 +241,7 @@
     },
     "permissions": {
       "action": "READ",
-      "description": "로그인한 본인이 가진 실제 권한을 읽습니다. 권한 코드 자체의 뜻은 설명입니다.",
+      "description": "로그인한 본인이 가진 실제 권한을 읽습니다. 지금 가진 권한만 있고 지난 권한은 없습니다. 권한 코드 자체의 뜻은 설명입니다.",
       "targetType": null,
       "periodRequired": false,
       "fields": [],
@@ -278,7 +278,7 @@
     },
     "demoScenario": {
       "action": "READ",
-      "description": "설비가 대상에 포함된 데모·시뮬레이터 실행 기록을 읽습니다. 카탈로그 존재를 설비 연결로 단정하지 않으며 모델 Flow와 구분합니다.",
+      "description": "설비가 대상에 포함된 데모·시뮬레이터 실행 기록을 읽습니다. 카탈로그 존재를 설비 연결로 단정하지 않으며 모델 Flow와 구분합니다. 시나리오 버전은 돌려주지 않습니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -365,7 +365,7 @@
     },
     "flows": {
       "action": "READ",
-      "description": "설비의 현재 모델에 등록된 Flow 업무 이름과 메시지 이름을 읽습니다.",
+      "description": "설비의 현재 모델에 등록된 Flow(워크플로)의 업무 이름과 그 업무에 대응·매핑된 메시지 이름을 짝지어 읽습니다.",
       "targetType": "EQP",
       "periodRequired": false,
       "fields": [
@@ -800,7 +800,7 @@
     }
   },
   "precedents": {
-    "sha256": "4588aea0a72671d9e19d8b61a76877b85df801734b6de8635fd05d5217f3885d"
+    "sha256": "1dfaed74db20c6160b280f06c038343a46c120496b00324d4005f53498053a7a"
   },
   "documents": {
     "document.user": {

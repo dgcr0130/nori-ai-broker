@@ -18,6 +18,7 @@ from nori_ai_broker.understanding.context import approved_context
 from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.precedents import mask_question, registered_corpus
 from nori_ai_broker.understanding.reading import REQUEST_LENGTH
+from nori_ai_broker.understanding.types import SPECIAL_INTENTS
 
 
 QUESTION = "이 AI가 지원하는 기능이 뭐야?"
@@ -40,16 +41,18 @@ def classification_fixture(input_tokens=11_264):
 def test_registered_corpus_and_nearest_examples():
     registration, profile, analyzed, request, result = classification_fixture()
     corpus = registration.precedents
-    assert len(corpus.examples) == 1113 and len(corpus.vectors) == 1081
+    assert len(corpus.examples) == 1737 and len(corpus.vectors) == 1705
+    # 모든 기능에 확정된 예시가 있어야 그 기능을 물은 질문에 같은 유형의 예시가 붙습니다.
+    assert {need.intent for row in corpus.examples for need in row.needs} == {*registration.intents, *SPECIAL_INTENTS}
     altered_intents = {name:rule for name,rule in registration.intents.items() if name != "howTo"}
     assert registered_corpus({"sha256":corpus.sha256}, altered_intents, "system-a") is None
     with pytest.raises(ValueError, match="선례 의도가 등록 계약"):
         registered_corpus({"sha256":corpus.sha256}, altered_intents, "tc")
     assert mask_question("EQP-001 EqpName abc.def x_0 Text") == "# # # # text"
     nearest = corpus.nearest(result)
-    assert len(nearest) == 4 and nearest[0].masked == mask_question(QUESTION)
+    assert len(nearest) == 8 and nearest[0].masked == mask_question(QUESTION)
     # 가까운 선례가 없는 질문에도 답의 모양을 보여 줄 예시를 그대로 넣습니다.
-    assert len(corpus.nearest({"space": corpus.space, "vectors": [[1.0] + [0.0]*1023]})) == 4
+    assert len(corpus.nearest({"space": corpus.space, "vectors": [[1.0] + [0.0]*1023]})) == 8
     for broken in (None, {"space": "other", "vectors": result["vectors"]}, {"space": corpus.space, "vectors": []},
                    {"space": corpus.space, "vectors": [[2.0] + [0.0]*1023]}, {"space": corpus.space, "vectors": [[0.0]]}):
         assert corpus.nearest(broken) == ()
@@ -234,7 +237,7 @@ def test_workflow_sends_authorized_query_then_one_classification(monkeypatch):
     second = asyncio.run(graph.ainvoke(invocation))
     assert second["continue_execution"] and sent == authorized == [PRECEDENT_QUERY_STAGE,execution.CLASSIFICATION]
     assert job["calls_used"]==2 and stages[PRECEDENT_SELECTION_STAGE]["state"]=="CONFIRMED"
-    assert len(json.loads(stages[execution.CLASSIFICATION]["input"]["text"])["examples"]) == 4
+    assert len(json.loads(stages[execution.CLASSIFICATION]["input"]["text"])["examples"]) == 8
 
 
 @pytest.mark.parametrize("grant", [False, True])
