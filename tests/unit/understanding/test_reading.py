@@ -103,7 +103,7 @@ def test_approved_references_are_candidates() -> None:
 
 
 def answer(**changes: JsonValue) -> dict[str, JsonValue]:
-    return {"needs": [{"request": "EQP-A1과 EQP-A2의", "intent": "communications", "subjects": ["EQP-A1", "EQP-A2"],
+    return {"needs": [{"request": "EQP-A1과 EQ", "intent": "communications", "subjects": ["EQP-A1", "EQP-A2"],
                        "calc": "차이"} | changes]}
 
 

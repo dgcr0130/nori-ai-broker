@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from itertools import product
 
 from ..registration import IntentRule, WorkflowRegistration
-from .types import OperationKind, Span
+from .types import ConditionTerm, MentionType, OperationKind, Span, TextAnalysis
 
 
 FOLLOWING = "앞결과"
@@ -16,12 +17,35 @@ CALCULATIONS: Mapping[str, OperationKind | None] = {
 }
 OUT_OF_SCOPE, UNSUPPORTED, CLARIFY = "OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY"
 _MARKER = 10
-_CALCULATION = re.compile(r"비교|차이|합계|더하|더한|합산|합친|빼|서로 같은|몇 건 더|평균|보다")
 _PROHIBITION = re.compile(r"(?<!까)지(?:는|도|를)?\s*(?:말(?:아\s*(?:줘|주\w*))?|마(?!지막|저)\w*)")
 _REQUEST_ENDING = re.compile(r"줘|주세요|주시|주실|주십|까요|나요|싶")
 _CLAUSE_START = re.compile(r"(?:^|[,.?!\n]|(?<=[고며서면]))\s*$|(?:는데|지만|주시고|주고)\s+$")
-# "연결 상태와 상관없이", "아까 조회했던"처럼 기능 낱말이 배경으로만 쓰인 자리입니다.
-_BACKGROUND = re.compile(r"^[^,.?!]{0,6}?(?:상관\s*없이|관계\s*없이|무관하게|봤던|조회했던|확인했던|물어봤던)")
+# "아까 조회했던"처럼 기능 낱말이 지난 조회를 가리키는 자리와, "연결 상태와 상관없이"를 더한 배경 자리입니다.
+_RECALLED = re.compile(r"^[^,.?!]{0,6}?(?:봤던|조회했던|확인했던|물어봤던)")
+# "연결 상태 말고", "작업 이름 대신", "접속 여부는 따로 보고,"처럼 답에서 빼 달라는 자리입니다. "말고도", "바꾸지 말고", "통신 기록에서 S6 빼고"는 아닙니다.
+_EXCLUDED = re.compile(r"^(?:(?!에서)[^,.?!]){0,6}?(?:빼고|제외하고|제쳐\s*두|(?<!지)(?<!지 )말고(?!도)"
+                       r"|(?<![을를도은는])(?<![을를도은는] )대신|(?<=[은는] )따로\s*(?:보고|두고)(?=,|$|\s+(?!싶)))")
+# "연결 상태를 확인하는 방법", "통신 로그 메뉴"처럼 값이 아니라 안내를 묻는 자리입니다.
+_GUIDED = re.compile(r"^[^,.?!]{0,16}?(?:방법|메뉴|절차)")
+_BACKGROUND = re.compile(rf"{_RECALLED.pattern}|{_EXCLUDED.pattern}|{_GUIDED.pattern}|^[^,.?!]{{0,6}}?(?:상관\s*없이|관계\s*없이|무관하게)")
+# "연결된 작업 이름"처럼 뒤 이름을 꾸미는 말입니다. "연결된 설비", "연결된 상태"는 그 기능을 물은 것입니다.
+_MODIFYING = re.compile(r"된\s*(?!설비|장비|상태|것|건|적|채|지)[가-힣A-Za-z]")
+# "제 권한으로 데모 시작이 되나요"처럼 권한이 미치는 대상으로 적은 기능은 따로 조회하지 않습니다.
+_PERMITTED = re.compile(r"권한(?:만)?으로")
+# "운영 상태와 등록 IP"처럼 기능 낱말 뒤에 다른 기능을 나란히 적은 자리입니다. "통신 로그에서 LOT가 든 것", "운영 상태와 달리"는 아닙니다.
+_JOINED = re.compile(r"\s*[가-힣A-Za-z]{0,4}?(?:와|과|(?:이)?랑|하고|및|,|·|/)(?!\s*(?:달리|다르게|별개|관련|비슷))")
+_GUIDANCE = re.compile(r"방법|절차|경로|순서|어떻게|어디서|어디에|어느|화면|메뉴|려면|무슨\s*말|뜻|의미|차이|이유|규칙|설명")
+# "순서대로 볼 수 있나요", "이번에 확인한 내용만 글머리표로 보여 줘"처럼 앞 요구의 답을 보여 주는 방식만 적은 말입니다.
+_ARRANGED = re.compile(
+    r"(?:\W*(?:이번에|방금|위|그|모두|전부|각각|같이|함께|순서대로|차례(?:대)?로|한\s?번에|한꺼번에|한눈에|나란히|보기|좋게|쉽게|간단히|짧게"
+    r"|확인한|조회한|정리해서?|요약해서?|내용|결과|값|항목|정보|것|표|목록|글머리표|한\s?줄|형식|교대|인수인계|메모|보고서|붙이도록|붙일"
+    r"|볼|수|있게|있도록|보여|알려|적어|있나요|있을까요|있어요?|줘|주세요|주시겠어요|주실래요)(?:만|을|를|은|는|도|으?로|에|의)?)+\W*")
+# "두 항목을 어디까지 볼 수 있나요"처럼 앞에 적은 항목들을 보여 달라고만 한 말입니다.
+_LISTED = re.compile(r"\W*(?:위|이|그)?\s*(?:두|세|네)\s*(?:항목|값|가지|정보|내용)(?:을|를|은|는|도|만)?"
+                     r"\s*(?:(?:어디까지|모두|전부|각각|같이|함께|한\s?번에)\s*)*(?:볼|보여|알려|확인할)[가-힣\s]*\W*")
+# "DLQ 항목도 보여 줘", "재연결 방법을 알려 줘"처럼 낱말 바로 뒤에서 그 답을 달라고 하는 자리입니다.
+_ASKED = re.compile(r"^[^,.?!]{0,20}?(?:보여|알려|조회해|정리해|찾아|가져|뽑아|나열|목록|설명|뭐|무엇|뭔|궁금"
+                    r"|(?:봐|확인해|체크해|살펴|점검해|세어)\s*(?:줘|주|줄))")
 
 
 @dataclass(frozen=True)
@@ -54,7 +78,7 @@ def _occurrences(text: str, marker: str, start: int) -> Iterator[int]:
 
 
 def locate(question: str, rows: tuple[ReadNeed, ...]) -> tuple[ReadNeed, ...]:
-    """요구가 시작되는 곳을 공백을 무시하고 찾아 다음 요구가 시작되기 전까지의 원문 구간으로 되살립니다."""
+    """요구가 시작되는 곳을 공백을 무시하고 찾아 다음 요구가 시작되기 전까지의 원문 구간으로 되살리고, 질문에 나온 순서로 돌려줍니다."""
     positions = [index for index, char in enumerate(question) if not char.isspace()]
     packed = "".join(question[index] for index in positions)
     starts: list[int | None] = []
@@ -82,7 +106,11 @@ def locate(question: str, rows: tuple[ReadNeed, ...]) -> tuple[ReadNeed, ...]:
         end = min((other for other in starts if other is not None and other > start), default=len(question))
         end = start + len(question[start:end].rstrip(" \t\r\n,;"))
         result.append(replace(row, text=question[start:end], span=Span(start, end)))
-    return tuple(result)
+    # 모델이 한 구절의 다른 기능을 맨 뒤에 덧붙이기도 합니다. 원문에서 못 찾은 요구는 앞 요구 바로 뒤에 둡니다.
+    places: list[int] = []
+    for start in starts:
+        places.append(start if start is not None else places[-1] if places else 0)
+    return tuple(result[index] for index in sorted(range(len(result)), key=places.__getitem__))
 
 
 def _reads(registration: WorkflowRegistration) -> dict[str, tuple[re.Pattern[str], ...]]:
@@ -90,12 +118,16 @@ def _reads(registration: WorkflowRegistration) -> dict[str, tuple[re.Pattern[str
             for name, rule in registration.intents.items() if rule.action == "READ"}
 
 
-def _mentioned(text: str, reads: Mapping[str, tuple[re.Pattern[str], ...]], *, requested: bool) -> list[str]:
-    """등록된 기능 낱말이 처음 나온 순서대로 조회 기능을 돌려줍니다. requested면 배경으로만 쓰인 기능을 뺍니다."""
+def _background(text: str, match: re.Match[str]) -> bool:
+    return _BACKGROUND.match(text[match.end():]) is not None or _MODIFYING.match(text, match.end() - 1) is not None
+
+
+def _mentioned(text: str, reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> list[str]:
+    """등록된 기능 낱말이 처음 나온 순서대로 조회 기능을 돌려줍니다. 배경으로만 쓰인 기능은 뺍니다."""
     first: dict[str, int] = {}
     for name, patterns in reads.items():
         matches = [match for pattern in patterns for match in pattern.finditer(text)]
-        if matches and (not requested or any(not _BACKGROUND.match(text[match.end():]) for match in matches)):
+        if matches and not all(_background(text, match) for match in matches):
             first[name] = min(match.start() for match in matches)
     return sorted(first, key=first.__getitem__)
 
@@ -108,15 +140,13 @@ def _prohibited(text: str) -> bool:
 
 def _restored(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration,
               reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> tuple[ReadNeed, ...]:
-    """대상이 있는 '범위 밖'과 '확인 필요'에 등록 기능 낱말이 있으면 그 기능으로 되돌리고, 하지 말라는 구절은 뺍니다."""
+    """'확인 필요'와, 문서가 받지 않는 기간까지 고른 안내에 등록 기능 낱말이 있으면 그 기능으로 되돌리고, 하지 말라는 구절은 뺍니다."""
     result: list[ReadNeed] = []
     for row in rows:
-        if row.intent == OUT_OF_SCOPE and row.subjects:
-            names = _mentioned(row.text, reads, requested=False)
-            if _CALCULATION.search(row.text):
-                names = [name for name in names if registration.intents[name].operations]
-        elif row.intent == CLARIFY:
-            names = _mentioned(row.text, reads, requested=True)
+        rule = registration.intents.get(row.intent)
+        if (row.intent == CLARIFY or rule is not None and rule.action in {"EXPLAIN", "HOW_TO"} and row.subjects and row.times
+                and _GUIDANCE.search(row.text) is None):
+            names = _mentioned(row.text, reads)
         else:
             names = []
         result.extend(replace(row, intent=name) for name in names)
@@ -125,12 +155,21 @@ def _restored(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration,
     return tuple(result)
 
 
+def _joined(text: str, own: tuple[re.Pattern[str], ...], other: tuple[re.Pattern[str], ...]) -> bool:
+    """두 기능 낱말 가운데 앞에 적은 것 바로 뒤에 "와", "이랑", 쉼표가 붙었는지 봅니다."""
+    spans = ([match.span() for pattern in patterns for match in pattern.finditer(text)] for patterns in (own, other))
+    return any(first[1] <= second[0] and _JOINED.match(text, first[1]) is not None
+               for first, second in map(sorted, product(*spans)))
+
+
 def _completed(rows: tuple[ReadNeed, ...], reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> tuple[ReadNeed, ...]:
-    """조회 한 항목의 구간에 다른 조회 기능이 함께 적혀 있으면 빠진 기능을 채웁니다."""
+    """조회 한 항목의 구간에 다른 조회 기능이 나란히 적혀 있으면 빠진 기능을 채웁니다."""
     result: list[ReadNeed] = []
     for row in rows:
         peers = {other.intent for other in rows if other.text == row.text}
-        names = _mentioned(row.text, reads, requested=True) if row.intent in reads else []
+        fillable = row.intent in reads and _PERMITTED.search(row.text) is None
+        names = [name for name in (_mentioned(row.text, reads) if fillable else ())
+                 if name == row.intent or _joined(row.text, reads[row.intent], reads[name])]
         if row.intent not in names or len(names) < 2 or len(peers) > 1:
             result.append(row)
             continue
@@ -143,6 +182,59 @@ def _completed(rows: tuple[ReadNeed, ...], reads: Mapping[str, tuple[re.Pattern[
     return tuple(result)
 
 
+def _conditioned(rows: tuple[ReadNeed, ...], text: TextAnalysis, reads: Mapping[str, tuple[re.Pattern[str], ...]]
+                 ) -> tuple[ReadNeed, ...]:
+    """"연결이 끊겨 있으면 통신 기록을 보여 줘"처럼 조회나 실행의 조건으로 다른 조회의 값을 적었는데 그 조회가 없으면 바로 앞에 둡니다."""
+    result = list(rows)
+    for mention in text.of_type(MentionType.CONDITION):
+        term = mention.payload
+        assert isinstance(term, ConditionTerm)
+        if term.self_condition or term.output is None or term.value is None:
+            continue
+        intent, _ = term.output
+        place = next((index for index, row in enumerate(result) if row.span is not None and row.span.covers(mention.span)), None)
+        if place is None or intent not in reads or any(row.intent == intent for row in result):
+            continue
+        if result[place].intent in reads or result[place].intent == UNSUPPORTED:
+            result.insert(place, replace(result[place], intent=intent, times=(), calculation=None))
+    return tuple(result)
+
+
+def _followed(text: str, patterns: tuple[re.Pattern[str], ...], by: re.Pattern[str]) -> bool:
+    """기능 낱말이 나온 곳마다 그 말이 뒤따르는지 봅니다."""
+    matches = [match for pattern in patterns for match in pattern.finditer(text)]
+    return bool(matches) and all(by.match(text[match.end():]) for match in matches)
+
+
+def _asked(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
+    return any(_ASKED.match(text[match.end():]) for pattern in patterns for match in pattern.finditer(text))
+
+
+def _attached(row: ReadNeed, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration,
+              reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> bool:
+    """다른 요구에 딸린 말인지 봅니다.
+
+    답을 보여 주는 방식, 빼 달라는 기능, 앞 항목들만 가리킨 안내, 조사에 쓰는 자료, 지난 조회를 가리킨 말, 조회를 안내로 한 번 더 적은 것입니다.
+    """
+    if row.intent == OUT_OF_SCOPE:
+        return row is not rows[0] and _ARRANGED.fullmatch(row.text) is not None
+    rule = registration.intents.get(row.intent)
+    if rule is None or rule.action == "INVESTIGATE":
+        return False
+    if row.intent in reads and len(rows) > 1 and _followed(row.text, reads[row.intent], _EXCLUDED):
+        return True
+    if row.intent not in reads and row is not rows[0] and _LISTED.fullmatch(row.text) and _GUIDANCE.search(row.text) is None:
+        return True
+    peers = tuple(other for other in rows if other.text == row.text and other.intent != row.intent)
+    actions = {other.intent: found.action for other in peers if (found := registration.intents.get(other.intent)) is not None}
+    if "INVESTIGATE" in actions.values():
+        return not _asked(row.text, reads.get(row.intent, (_GUIDANCE,)))
+    if row.intent in reads:
+        return bool(actions) and _followed(row.text, reads[row.intent], _RECALLED)
+    return (any(other.intent in reads and set(other.subjects) & set(row.subjects) for other in peers)
+            and _GUIDANCE.search(row.text) is None)
+
+
 def _pairs(subjects: tuple[str, ...], times: tuple[str, ...]) -> frozenset[tuple[str | None, str | None]]:
     return frozenset((subject, time) for subject in subjects or (None,) for time in times or (None,))
 
@@ -153,13 +245,23 @@ def _measured(text: str, rule: IntentRule) -> frozenset[str]:
                      and any(re.search(pattern, text, re.I) for pattern in output.matches))
 
 
+def _asked_part(item: CountedNeed, subjects: frozenset[str]) -> str:
+    """"A의 통신 시각과 B의 통신 건수"처럼 한 구절에 여러 대상을 적었으면 그 대상 이름부터 다음 대상 이름 앞까지입니다."""
+    text = item.source.text
+    start = text.find(item.subjects[0]) if item.subjects else -1
+    if start < 0:
+        return text
+    return text[start:min((at for subject in subjects - {*item.subjects} if (at := text.find(subject, start)) >= 0), default=len(text))]
+
+
 def _incomparable(row: ReadNeed, times: tuple[str, ...], same: list[CountedNeed], rule: IntentRule) -> bool:
     """앞에서 따로 읽은 시각과 건수처럼 단위가 다른 값끼리의 합계·차이입니다."""
     if row.calculation not in {OperationKind.SUM, OperationKind.DIFFERENCE}:
         return False
     operands = _pairs(row.subjects, times)
     used = [item for item in same if not times and len(row.subjects) < 2 or _pairs(item.subjects, item.times) & operands]
-    units = [_measured(item.source.text, rule) for item in used]
+    subjects = frozenset(subject for item in used for subject in item.subjects)
+    units = [_measured(_asked_part(item, subjects), rule) for item in used]
     return len(set(units)) > 1 and all(len(unit) == 1 for unit in units)
 
 
@@ -232,7 +334,11 @@ def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tup
                 result.append(CountedNeed(row, OUT_OF_SCOPE, (), ()))
                 continue
         if FOLLOWING in times:
-            times = (FOLLOWING,)
+            # 앞 조회와 그 결과로 정하는 뒤 조회를 한 항목에 적었으면 앞 조회의 기간은 아직 읽지 않은 것입니다.
+            own = tuple(time for time in times if time != FOLLOWING)
+            read = {time for item in result for time in item.times}
+            unread = rule.action == "READ" and row.calculation is None and read.isdisjoint(own)
+            times = (*own, FOLLOWING) if unread else (FOLLOWING,)
         for subjects in tuple((subject,) for subject in row.subjects) or ((),):
             for window in tuple((time,) for time in times) or ((),):
                 if not _repeated(row.intent, subjects, window, result):
@@ -240,6 +346,7 @@ def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tup
     return _joined_refusals(result)
 
 
-def settle(question: str, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
+def settle(text: TextAnalysis, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
     reads = _reads(registration)
-    return count(_completed(_restored(locate(question, rows), registration, reads), reads), registration)
+    read = _conditioned(_completed(_restored(locate(text.question, rows), registration, reads), reads), text, reads)
+    return count(tuple(row for row in read if not _attached(row, read, registration, reads)), registration)

@@ -511,7 +511,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
         rows = parse_reading(raw, request)
     except ReadingError as error:
         raise ContractError("분류 응답 계약을 충족하지 않습니다") from error
-    graph = build_graph(text, context, settle(text.question, rows, registration), choices(text, context), registration)
+    graph = build_graph(text, context, settle(text, rows, registration), choices(text, context), registration)
     result = to_plan(graph, registration, refs, preparation["blocked"],
                      preparation.get("blockedUnknown", {}), job["id"], job["request_fields"].get("options") or {})
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.

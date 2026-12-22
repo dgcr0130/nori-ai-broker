@@ -455,6 +455,15 @@ def test_rendering_condition_keeps_real_execution_conditions(question: str, expe
     assert bool(_analyze(question).of_type(MentionType.CONDITION)) == expected
 
 
+# TC-0775, TC-0776, TC-0857
+@pytest.mark.parametrize(("phrase", "value"), [
+    ("연결됨으로 확인되면", "ONLINE"), ("연결이 끊겨 있으면", "OFFLINE"), ("연결이 끊긴 것으로 확인되면", "OFFLINE"),
+])
+def test_condition_reads_a_registered_value(phrase: str, value: str) -> None:
+    condition, = _analyze(f"EQP-A1이 마지막 관측에서 {phrase} 통신 기록을 보여 주세요.").of_type(MentionType.CONDITION)
+    assert condition.payload == ConditionTerm(False, ("connection", "connectionState"), value)
+
+
 # TC-0011, TC-0014, NP09A
 @pytest.mark.parametrize(("key", "expected"), [("TC-0011", OperationKind.COMPARE), ("TC-0014", OperationKind.COMPARE),
                                                ("NP09A", OperationKind.SUM)])

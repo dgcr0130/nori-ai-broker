@@ -1,9 +1,10 @@
 """모델이 적은 요구를 서버가 정리하고 세는 규칙을 확인합니다."""
 
 import pytest
-from classified import row
+from classified import REFERENCE, SEOUL, row
 from conftest import workflow
 
+from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.needs import CountedNeed, ReadNeed, locate, settle
 from nori_ai_broker.understanding.types import OperationKind
 
@@ -13,7 +14,9 @@ COMM = "communications"
 
 
 def counted(question: str, *rows: ReadNeed, system: str = "tc") -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
-    return [(need.intent, need.subjects, need.times) for need in settle(question, rows, workflow(system))]
+    registration = workflow(system)
+    text = analyze_text(question, registration, SEOUL, REFERENCE)
+    return [(need.intent, need.subjects, need.times) for need in settle(text, rows, registration)]
 
 
 def located(question: str, *requests: str) -> list[str | None]:
@@ -51,9 +54,18 @@ def test_one_phrase_may_hold_two_features() -> None:
     assert located(question, question, question) == [question, question]
 
 
+def test_needs_keep_the_order_of_the_question() -> None:
+    # 모델이 첫 구절의 다른 기능을 맨 뒤에 덧붙인 실제 답입니다(TC-0728). 원문에 없는 구절은 앞 요구 뒤에 남습니다.
+    question = "EQP-A1의 마지막 연결과 등록 IP를 확인하고, 데모의 실행 상태도 알려 줘"
+    first, second = "EQP-A1의 마지막 연결과 등록 IP를 확인하고", "데모의 실행 상태도 알려 줘"
+    answer = (row(first, "connection", "EQP-A1"), row("없는 문장입니다", "howTo"), row(second, "demoScenario", "EQP-A1"),
+              row(first, "registration", "EQP-A1"))
+    assert [intent for intent, _, _ in counted(question, *answer)] == ["connection", "howTo", "registration", "demoScenario"]
+
+
 @pytest.mark.parametrize(("question", "answer", "expected"), [
-    # 대상이 있는 '범위 밖'에 등록 기능 낱말이 있으면 그 조회입니다.
-    ("EQP-A1의 등록 포트가 뭐야?", row("EQP-A1의 등록 포트", "OUT_OF_SCOPE", "EQP-A1"), [("registration", ("EQP-A1",), ())]),
+    # 기능 낱말이 들어 있어도 범위 밖으로 읽은 요구는 그대로 둡니다.
+    ("EQP-A1에 걸린 LOT 수율이 몇 퍼센트야?", row("EQP-A1에 걸린", "OUT_OF_SCOPE", "EQP-A1"), [("OUT_OF_SCOPE", ("EQP-A1",), ())]),
     ("그 설비 연결 상태 좀", row("그 설비 연결 상태", "CLARIFY"), [("connection", (), ())]),
     # 기능 낱말이 배경으로만 쓰였으면 되돌리지 않습니다.
     ("연결 상태와 상관없이 봐 줘", row("연결 상태와 상관없이", "CLARIFY"), [("CLARIFY", (), ())]),
@@ -75,9 +87,117 @@ def test_feature_left_out_of_a_phrase_is_added() -> None:
     assert counted(question, row(question, "connection", "EQP-A1")) == [
         ("connection", ("EQP-A1",), ()), ("operational", ("EQP-A1",), ()),
     ]
-    # "상관없이" 앞의 기능은 요청이 아닙니다(TC-0775).
-    question = "EQP-A1의 연결 상태와 상관없이 현재 LOT를 보여 줘"
-    assert counted(question, row(question, "operational", "EQP-A1")) == [("operational", ("EQP-A1",), ())]
+    question = "EQP-A1 연결 상태랑 등록 IP, 현재 LOT 한꺼번에 보여 줘"
+    assert [intent for intent, _, _ in counted(question, row(question, "connection", "EQP-A1"))] == [
+        "connection", "registration", "operational",
+    ]
+
+
+@pytest.mark.parametrize(("question", "intent"), [
+    ("EQP-A1의 연결 상태와 상관없이 현재 LOT를 보여 줘", "operational"),  # TC-0775
+    ("EQP-A1의 현재 LOT 대신 모델 Flow 작업명을 보여 줘", "flows"),  # TC-0809
+    ("EQP-A1의 모델 Flow에서 JOB_READY에 연결된 작업 이름을 알려 줘", "flows"),  # TC-0151
+    ("내 권한 코드를 보여 주고 연결 상태를 확인하는 방법을 알려 줘", "permissions"),  # TC-0832
+    ("제 권한으로 데모 실행 상태를 볼 수 있나요", "permissions"),
+    ("내 권한에 통신 로그 조회도 들어 있어?", "permissions"),
+    # 다른 기능 낱말이 그 조회의 조건이나 배경입니다.
+    ("EQP-A1 DLQ에 빠진 수신 메시지가 몇 건이야?", "dlq"),
+    ("EQP-A1 통신 로그에서 LOT 번호가 들어간 메시지만 보여 줘", COMM),
+    ("EQP-A1 운영 상태와 달리 등록 정보는 옛날 값인 것 같은데 등록 정보 보여 줘", "registration"),
+])
+def test_feature_named_without_a_request_is_not_added(question: str, intent: str) -> None:
+    subjects = () if intent == "permissions" else ("EQP-A1",)
+    assert counted(question, row(question, intent, *subjects)) == [(intent, subjects, ())]
+
+
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    ("EQP-A1의 접속 여부는 따로 보고", "등록 IP를 알려 줘", ["registration"]),  # TC-0071
+    ("EQP-A1의 마지막 연결 상태 말고", "등록 IP를 알려 줘", ["registration"]),  # TC-0022
+    ("EQP-A1의 연결 상태는 빼고", "등록 IP를 알려 줘", ["registration"]),  # TC-0847
+    ("EQP-A1의 연결 상태 말고도", "등록 IP도 알려 줘", ["connection", "registration"]),
+    ("EQP-A1의 연결 상태를 대신 확인하고", "등록 IP도 알려 줘", ["connection", "registration"]),
+    ("EQP-A1의 연결 상태는 따로 보고 싶고", "등록 IP도 알려 줘", ["connection", "registration"]),
+    ("EQP-A1의 연결 상태는 바꾸지 말고 확인만 하고", "등록 IP도 알려 줘", ["connection", "registration"]),
+    ("EQP-A1의 연결 상태를 따로 보고 어느 쪽이 먼저인지 알려 주고", "등록 IP도 알려 줘", ["connection", "registration"]),
+    ("EQP-A1의 연결 상태에서 색 빼고 알려 주고", "등록 IP도 알려 줘", ["connection", "registration"]),
+])
+def test_feature_the_user_leaves_out_is_not_a_need(first: str, second: str, expected: list[str]) -> None:
+    rows = (row(first, "connection", "EQP-A1"), row(second, "registration", "EQP-A1"))
+    assert [intent for intent, _, _ in counted(f"{first}, {second}", *rows)] == expected
+
+
+@pytest.mark.parametrize(("question", "condition"), [
+    ("EQP-A1이 마지막 관측에서 연결됨으로 확인되면 현재 LOT를 보여 줘", "연결됨으로 확인되면"),  # TC-0775
+    ("EQP-A1의 연결이 끊긴 것으로 확인되면 현재 LOT를 보여 줘", "연결이 끊긴 것으로 확인되면"),  # TC-0857
+])
+def test_value_used_as_a_condition_is_read_first(question: str, condition: str) -> None:
+    assert counted(question, row(question, "operational", "EQP-A1")) == [
+        ("connection", ("EQP-A1",), ()), ("operational", ("EQP-A1",), ()),
+    ]
+    # 이미 읽은 조회는 다시 더하지 않습니다.
+    rows = (row(question, "connection", "EQP-A1"), row(condition, "operational", "EQP-A1"))
+    assert [intent for intent, _, _ in counted(question, *rows)] == ["connection", "operational"]
+
+
+@pytest.mark.parametrize(("question", "intent", "expected"), [
+    ("연결이 끊겨 있으면 어떤 화면에서 확인하나요?", "howTo", ["howTo"]),
+    ("설비 연결이 끊겨 있으면 운영자는 무엇부터 점검해야 하나요?", "adminHowTo", ["adminHowTo"]),
+    ("EQP-A1이 연결됨으로 표시되면 통신도 정상이라는 뜻인가요?", "explain", ["explain"]),
+    ("연결이 끊겨 있으면 다시 연결해 주세요", "UNSUPPORTED", ["connection", "UNSUPPORTED"]),  # TC-0894
+])
+def test_condition_in_a_guidance_question_is_not_read(question: str, intent: str, expected: list[str]) -> None:
+    assert [name for name, _, _ in counted(question, row(question, intent))] == expected
+
+
+@pytest.mark.parametrize(("last", "intent", "kept"), [
+    # 앞 요구의 답을 보여 주는 방식입니다(TC-0691, TC-0737, TC-0650).
+    ("교대 메모에 붙이도록 정리해 주시겠어요?", "OUT_OF_SCOPE", False),
+    ("순서대로 볼 수 있나요?", "OUT_OF_SCOPE", False),
+    ("이번에 확인한 내용만 글머리표로 보여 주시겠어요?", "OUT_OF_SCOPE", False),
+    ("그 결과를 메일로 보내 주시겠어요?", "OUT_OF_SCOPE", True),
+    # 앞 항목들을 한데 가리킨 말입니다(TC-0864). 차이를 묻는 말은 설명 요구입니다.
+    ("두 항목을 어디까지 볼 수 있나요?", "explain", False),
+    ("두 항목의 차이를 설명해 주시겠어요?", "explain", True),
+    ("두 값은 어느 화면에서 볼 수 있나요?", "howTo", True),
+    ("두 값이 다르면 무엇을 믿어야 하나요?", "explain", True),
+])
+def test_words_about_the_earlier_answer_are_not_a_need(last: str, intent: str, kept: bool) -> None:
+    question = f"EQP-A1의 등록 IP와 연결 상태가 궁금해요. {last}"
+    first = "EQP-A1의 등록 IP와 연결 상태가 궁금해요"
+    rows = (row(first, "registration", "EQP-A1"), row(first, "connection", "EQP-A1"), row(last, intent))
+    assert [name for name, _, _ in counted(question, *rows)] == ["registration", "connection", *([intent] if kept else [])]
+    # 질문이 그 말뿐이면 그대로 둡니다.
+    assert [name for name, _, _ in counted(last, row(last, intent))] == [intent]
+
+
+def test_explanation_with_a_period_is_the_read_it_names() -> None:
+    # 문서 설명은 기간을 받지 않습니다(TC-0207).
+    question = "EQP-A1의 어제 통신 기록이 일부만 보인다면 최초 통신 시각을 확정할 수 있는지도 알려 줘"
+    rows = (row("EQP-A1의 어제", COMM, "EQP-A1", times=("T1",)), row("최초 통신 시각", "explain", "EQP-A1", times=("T1",)))
+    assert counted(question, *rows) == [(COMM, ("EQP-A1",), ("T1",))]
+
+
+@pytest.mark.parametrize(("question", "intents", "expected"), [
+    # 조사는 그 구절의 조회와 설명을 함께 다룹니다(TC-0574, TC-0559).
+    ("오늘 EQP-A1의 격리 표시가 남은 이유를 DLQ와 대조해 구별해 줘", ("investigate", "dlq", "explain"), ["investigate"]),
+    ("오늘 EQP-A1의 장애 원인을 조사하고 DLQ 항목도 보여 주고 재연결 방법을 알려 줘", ("investigate", "dlq", "howTo"),
+     ["investigate", "dlq", "howTo"]),
+    ("오늘 EQP-A1의 장애 원인과 그 시간 DLQ 항목을 함께 정리해 줘", ("investigate", "dlq"), ["investigate", "dlq"]),
+    # 조사와 함께 적었어도 직접 바꿔 달라는 요구는 남습니다.
+    ("오늘 EQP-A1의 장애 원인을 조사하고 설정을 고쳐 줘", ("investigate", "UNSUPPORTED"), ["investigate", "UNSUPPORTED"]),
+    # 지난 조회를 가리킨 말은 요구가 아닙니다(TC-0854).
+    ("방금 통신 건수를 봤던 것과 같은 기간으로 EQP-A1의 DLQ를 볼 수 있나요", ("dlq", COMM), ["dlq"]),
+    # 방법이나 뜻을 묻지 않는 안내는 조회의 말투입니다(TC-0227). 화면 경로를 묻는 안내는 남습니다(TC-0816).
+    ("EQP-A1의 오늘 통신 건수를 확정할 수 있는지 확인해 줘", ("explain", COMM), [COMM]),
+    ("EQP-A1의 연결을 확인하는 화면 경로와 실제 연결 상태를 알려 줘", ("howTo", "connection"), ["howTo", "connection"]),
+    ("EQP-A1 등록 포트 값이랑 그걸 고치려면 뭘 눌러야 하는지 알려 줘", ("registration", "howTo"), ["registration", "howTo"]),
+    ("EQP-A1 운영 상태가 RUN이라는데 지금 값이랑 RUN이 무슨 말인지 알려 줘", ("operational", "explain"),
+     ["operational", "explain"]),
+    ("어제 EQP-A1 통신 장애 원인이랑 DLQ 건수 좀 봐 줘", ("investigate", "dlq"), ["investigate", "dlq"]),
+])
+def test_one_phrase_read_as_several_needs_keeps_the_real_ones(question: str, intents: tuple[str, ...], expected: list[str]) -> None:
+    rows = tuple(row(question, intent, "EQP-A1") for intent in intents)
+    assert [intent for intent, _, _ in counted(question, *rows)] == expected
 
 
 def test_each_target_and_period_is_one_need() -> None:
@@ -105,8 +225,20 @@ def test_period_from_an_earlier_result_replaces_the_named_one() -> None:
     assert counted(question, *rows) == [(COMM, ("EQP-A1",), ("T1",)), ("dlq", ("EQP-A1",), ("앞결과",))]
 
 
+def test_earlier_read_in_the_same_row_is_its_own_need() -> None:
+    # 앞 조회와 그 결과로 정하는 뒤 조회를 한 항목에 적은 답입니다(TC-0784).
+    question = "오늘 EQP-A1의 마지막 통신 시각을 찾고 그 뒤 10분 동안 통신 건수를 세 줘"
+    assert counted(question, row(question, COMM, "EQP-A1", times=("T1", "앞결과"))) == [
+        (COMM, ("EQP-A1",), ("T1",)), (COMM, ("EQP-A1",), ("앞결과",)),
+    ]
+    # 다른 대상이라도 앞에서 이미 읽은 기간은 앞결과의 기준일 뿐입니다.
+    question = "EQP-A1이 오늘 마지막으로 통신한 시각 뒤에 EQP-A2 DLQ에 쌓인 거 보여 줘"
+    rows = (row("EQP-A1이 오늘", COMM, "EQP-A1", times=("T1",)), row("EQP-A2 DLQ에", "dlq", "EQP-A2", times=("T1", "앞결과")))
+    assert counted(question, *rows) == [(COMM, ("EQP-A1",), ("T1",)), ("dlq", ("EQP-A2",), ("앞결과",))]
+
+
 def settled(question: str, *rows: ReadNeed) -> tuple[CountedNeed, ...]:
-    return settle(question, rows, TC)
+    return settle(analyze_text(question, TC, SEOUL, REFERENCE), rows, TC)
 
 
 @pytest.mark.parametrize(("calc", "kind"), [("비교", OperationKind.COMPARE), ("합계", OperationKind.SUM),
@@ -143,7 +275,11 @@ def test_calculation_between_different_units_is_out_of_scope() -> None:
     question = "어제 EQP-A1의 마지막 통신 시각과 EQP-A2의 통신 건수를 보여 주고 두 값을 빼 줘"
     rows = (row("어제 EQP-A1의", COMM, "EQP-A1"), row("EQP-A2의 통신 건수", COMM, "EQP-A2"),
             row("두 값을 빼 줘", COMM, "EQP-A1", "EQP-A2", calc="차이"))
-    assert counted(question, *rows) == [(COMM, ("EQP-A1",), ()), (COMM, ("EQP-A2",), ()), ("OUT_OF_SCOPE", (), ())]
+    expected = [(COMM, ("EQP-A1",), ()), (COMM, ("EQP-A2",), ()), ("OUT_OF_SCOPE", (), ())]
+    assert counted(question, *rows) == expected
+    # 두 대상을 한 항목에 적은 답도 대상마다 물은 값을 봅니다.
+    together = row("어제 EQP-A1의 마지막 통신 시각과 EQP-A2의 통신 건수를 보여 주고", COMM, "EQP-A1", "EQP-A2")
+    assert counted(question, together, rows[-1]) == expected
 
 
 @pytest.mark.parametrize("calc", ["합계", "차이"])

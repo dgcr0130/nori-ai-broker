@@ -8,7 +8,7 @@ from ..registration import WorkflowRegistration
 from .needs import CLARIFY, FOLLOWING, CountedNeed, ReadNeed
 from .operations import OperationDraft, build_operations, requested_operation, resolve_operation, usable_mentions
 from .reading import Choices
-from .slot_period import period_undecided, resolve_conditions, resolve_period, resolve_selectors
+from .slot_period import resolve_conditions, resolve_period, resolve_selectors, undecided_periods
 from .slot_refs import resolve_outputs, resolve_presentation, resolve_resume, resolve_target
 from .types import (
     SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ContextRef, DecidedBy, Draft, IntentTerm, Mention, MentionType,
@@ -81,7 +81,7 @@ def _window_mentions(need: CountedNeed, span: Span, found: Choices, text: TextAn
         return ()
     names = need.times
     windows = tuple(name for name in found.times if name != FOLLOWING)
-    if (not names and len(windows) == 1 and not period_undecided(text)
+    if (not names and len(windows) == 1 and not undecided_periods(text)
             and not any(_other_period(item, context) and span.covers(item.span) for item in active)):
         names = windows
     groups = (tuple(item for item in active if item.id in found.times.get(name, ())) for name in names)
@@ -89,8 +89,8 @@ def _window_mentions(need: CountedNeed, span: Span, found: Choices, text: TextAn
 
 
 def _belongs(mention: Mention, need: CountedNeed, subjects: tuple[Mention, ...], windows: tuple[Mention, ...],
-             producer: bool) -> bool:
-    """요구 구간 안의 언급 중 다른 기능·대상·기간의 것을 뺍니다."""
+             producer: bool, undecided: bool) -> bool:
+    """요구 구간 안의 언급 중 다른 기능·대상·기간의 것을 뺍니다. 구간 안에 기간을 아직 안 정했다고 적었으면 다른 기간을 대신 쓰지 않습니다."""
     term = mention.payload
     if isinstance(term, IntentTerm):
         return need.intent in term.intents
@@ -99,7 +99,7 @@ def _belongs(mention: Mention, need: CountedNeed, subjects: tuple[Mention, ...],
     if isinstance(term, TargetTerm):
         return not subjects
     if isinstance(term, PeriodTerm):
-        return not windows and not (FOLLOWING in need.times and term.edge == PeriodEdge.WINDOW)
+        return not windows and not undecided and not (FOLLOWING in need.times and term.edge == PeriodEdge.WINDOW)
     if isinstance(term, ValueTerm) and term.edge != ValueEdge.NONE:
         return producer or not windows
     return True
@@ -153,6 +153,7 @@ def _produces(index: int, counted: tuple[CountedNeed, ...], registration: Workfl
 def _drafts(counted: tuple[CountedNeed, ...], found: Choices, text: TextAnalysis, active: tuple[Mention, ...],
             context: ApprovedContext, registration: WorkflowRegistration) -> tuple[Draft, ...]:
     result = []
+    undecided = undecided_periods(text)
     spans = _spans(counted, text.question)
     targets = tuple(_subject_mentions(need, span, active, registration) for need, span in zip(counted, spans, strict=True))
     periods = tuple(_window_mentions(need, span, found, text, active, context, registration)
@@ -164,7 +165,7 @@ def _drafts(counted: tuple[CountedNeed, ...], found: Choices, text: TextAnalysis
             index, counted, span, tuple(mentions[0] if len(mentions) == 1 else None for mentions in marks), active,
         ))
         own = (item for item in active if span.covers(item.span) and item.id not in others
-               and _belongs(item, need, subjects, windows, producer))
+               and _belongs(item, need, subjects, windows, producer, any(map(span.covers, undecided))))
         anchors = sorted(dict.fromkeys((*own, *subjects, *windows)), key=lambda item: item.span)
         origin = Origin.OPERATION if need.operands else Origin.PRODUCER if producer else Origin.TERM
         result.append(Draft(f"n{index + 1}", need.intent, tuple(item.id for item in anchors),
@@ -200,7 +201,7 @@ def _unusable_period(draft: Draft, drafts: tuple[Draft, ...], found: Choices, te
     """기간을 받지 않는 기능에 다른 요구가 쓰지 않는 기간이 적혀 있으면 확인이 필요합니다."""
     used = {anchor for other in drafts if _accepts_period(other.intent, registration) for anchor in other.anchors}
     named = {identifier for group in found.times.values() for identifier in group}
-    evidence = () if period_undecided(text) else tuple(anchor for anchor in draft.anchors if anchor in named - used)
+    evidence = () if undecided_periods(text) else tuple(anchor for anchor in draft.anchors if anchor in named - used)
     slot = _empty(_unusable(evidence), evidence)
     return PeriodSlots(slot, slot)
 

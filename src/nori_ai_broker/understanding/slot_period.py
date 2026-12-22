@@ -207,10 +207,15 @@ def _coordination_gap(text: TextAnalysis, left: Span, right: Span, target_type: 
     return text.question[left.end:modifier.span.start] + text.question[modifier.span.end + 1:right.start]
 
 
-def period_undecided(text: TextAnalysis) -> bool:
-    """"시간대는 아직 안 정했어요"처럼 조회할 기간을 정하지 않았다고 적었는지 봅니다."""
-    return any(_UNDECIDED.search(clause.span.text(text.question), noun.end())
-               for clause in text.clauses for noun in _PERIOD_NOUN.finditer(clause.span.text(text.question)))
+def undecided_periods(text: TextAnalysis) -> tuple[Span, ...]:
+    """"시간대는 아직 안 정했어요"처럼 조회할 기간을 정하지 않았다고 적은 자리입니다."""
+    found: list[Span] = []
+    for clause in text.clauses:
+        words = clause.span.text(text.question)
+        for noun in _PERIOD_NOUN.finditer(words):
+            if (undecided := _UNDECIDED.search(words, noun.end())) is not None:
+                found.append(Span(clause.span.start + noun.start(), clause.span.start + undecided.end()))
+    return tuple(found)
 
 
 def _current_snapshot_day(period: Mention, draft: Draft, text: TextAnalysis, rule: IntentRule | None) -> bool:

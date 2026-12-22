@@ -93,6 +93,10 @@ def test_undecided_period_is_not_filled_in() -> None:
     first, second = graph(question, TC, row("어제 EQP-A1의", COMM, "EQP-A1"), row("DLQ도 보고", "dlq", "EQP-A1")).needs
     assert period(first) == ("12-13 00:00", "12-14 00:00")
     assert second.period.start.status == SlotStatus.UNRESOLVED
+    # 한 구절에 적힌 "오늘"은 진행 작업의 것이고 통신 시간대는 정하지 않았습니다(TC-0862).
+    question = "EQP-A1의 오늘 현재 작업과 통신 기록이 필요한데 통신을 어느 시간대로 볼지는 아직 안 정했어요"
+    _, records = graph(question, TC, row(question, "operational", "EQP-A1"), row(question, COMM, "EQP-A1")).needs
+    assert records.intent == COMM and records.period.start.status == SlotStatus.UNRESOLVED
 
 
 @pytest.mark.parametrize(("question", "second"), [
@@ -177,7 +181,7 @@ def _graph_unchecked(question: str, *rows: ReadNeed) -> tuple[Need, ...]:
 
     approved = context()
     text = analyze_text(question, TC, approved.zone, approved.reference_time)
-    return build_graph(text, approved, settle(question, rows, TC), choices(text, approved), TC).needs
+    return build_graph(text, approved, settle(text, rows, TC), choices(text, approved), TC).needs
 
 
 def test_target_named_only_in_the_approved_context() -> None:

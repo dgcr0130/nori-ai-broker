@@ -155,7 +155,7 @@ def test_input_budget_counts_the_fixed_instructions_as_registered_tokens():
     ("안녕하세요", {"request": "안녕하세요", "intent": "GENERAL_HELP", "subjects": []}, ["GENERAL_HELP"]),
     ("2026년 11월 7일 08:33부터 08:48까지의 기록을 기준으로, 08:40경 EQP-TEST62가 HSMS 응답은 보내지만 TC에서 설비를 "
      "식별하지 못했다는 신고가 있었는데, 해당 세션의 식별 정보와 실패 시점을 대조해 주시겠어요?",
-     {"request": "2026년 11월 7일 08:33부터", "intent": "investigate", "subjects": ["EQP-TEST62"]}, ["investigate"]),
+     {"request": "2026년 11월 ", "intent": "investigate", "subjects": ["EQP-TEST62"]}, ["investigate"]),
 ])
 def test_plan_reconstructs_the_saved_stage_and_rejects_changed_bytes(monkeypatch, question, raw, intents):
     registration = workflow("tc")

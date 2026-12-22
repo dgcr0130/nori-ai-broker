@@ -29,7 +29,7 @@ def graph(question: str, registration: WorkflowRegistration, *rows: ReadNeed,
     assert all(item.text in question for item in rows)
     approved = approved or context()
     text = analyze_text(question, registration, approved.zone, approved.reference_time)
-    return build_graph(text, approved, settle(question, rows, registration), choices(text, approved), registration)
+    return build_graph(text, approved, settle(text, rows, registration), choices(text, approved), registration)
 
 
 def only(result: RequirementGraph, intent: str) -> Need:

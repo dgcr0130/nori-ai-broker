@@ -17,6 +17,7 @@ from nori_ai_broker.scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_
 from nori_ai_broker.understanding.context import approved_context
 from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.precedents import mask_question, registered_corpus
+from nori_ai_broker.understanding.reading import REQUEST_LENGTH
 
 
 QUESTION = "이 AI가 지원하는 기능이 뭐야?"
@@ -144,7 +145,7 @@ def test_precedent_stage_reconstruction_and_resume(monkeypatch, query_state):
     text = stages[execution.CLASSIFICATION]["input"]["text"]
     assert (text != request.text) == (query_state == "CONFIRMED")
     for special in ("GENERAL_HELP", "OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY"):
-        raw = {"needs": [{"request": QUESTION, "intent": special, "subjects": []}]}
+        raw = {"needs": [{"request": QUESTION[:REQUEST_LENGTH], "intent": special, "subjects": []}]}
         plan = asyncio.run(execution.plan_requirements(store,job,registration,preparation,raw))
         assert [item["intent"] for item in plan["requirements"]] == [special]
     stages[PRECEDENT_SELECTION_STAGE]["result"]["indices"] = [-1]

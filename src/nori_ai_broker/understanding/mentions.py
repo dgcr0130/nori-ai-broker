@@ -989,7 +989,7 @@ def _display_pattern(label: str) -> re.Pattern[str]:
     attributive, *connectives = map(re.escape, forms)
     verbal = "|".join(connectives)
     return re.compile(rf"(?:{literal})|{subject}(?:(?:{verbal})\s*있|"
-                      rf"{attributive}(?=\s*(?:있|상태|(?:이)?라면|다면|면|$)))", re.I)
+                      rf"{attributive}(?=\s*(?:있|상태|것으로|(?:이)?라면|다면|면|$)))", re.I)
 
 
 def _instant_subject(question: str, clause: Span, end: int, registered: list[_Hit],
