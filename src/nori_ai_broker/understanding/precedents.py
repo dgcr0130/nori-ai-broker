@@ -17,7 +17,6 @@ from ..json_codec import read_json
 
 ASSET_NAME = "tc-classification-precedents.json.gz"
 CORPUS_OWNER = "tc"
-MIN_SIMILARITY = .70
 MAX_PRECEDENTS = 4
 DIMENSIONS = 1024
 TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
@@ -69,7 +68,8 @@ class PrecedentCorpus:
     examples: tuple[Precedent, ...]
     vectors: Mapping[str, tuple[float, ...]]
 
-    def nearest(self, result) -> tuple[tuple[float, Precedent], ...]:
+    def nearest(self, result) -> tuple[Precedent, ...]:
+        """가까운 순서로 돌려줍니다. 멀어도 답 모양의 예시가 되므로 유사도로 거르지 않습니다."""
         if (not isinstance(result, dict) or result.get("space") != self.space
                 or not isinstance(result.get("vectors"), list) or len(result["vectors"]) != 1):
             return ()
@@ -82,13 +82,7 @@ class PrecedentCorpus:
              for row in self.examples),
             key=lambda item: (-item[0], item[1]),
         )
-        return tuple((score, row) for score, _, row in ranked[:MAX_PRECEDENTS])
-
-    def select(self, result) -> tuple[Precedent, ...]:
-        ranked = self.nearest(result)
-        if not ranked or ranked[0][0] < MIN_SIMILARITY:
-            return ()
-        return tuple(row for _, row in ranked)
+        return tuple(row for _, _, row in ranked[:MAX_PRECEDENTS])
 
 
 @lru_cache(maxsize=2)
@@ -134,12 +128,3 @@ def registered_corpus(value, intents, owner_system: str | None = None) -> Preced
             if action is None or need.act != action or (need.subject is not None and not isinstance(need.subject, str)):
                 raise ValueError("선례 의도가 등록 계약과 다릅니다")
     return corpus
-
-
-def precedent_text(rows: tuple[Precedent, ...]) -> str:
-    header = "\n\n[과거 분류 선례] 아래는 다른 질문의 행위·의도·대상 참고입니다. 현재 질문의 대상, 기간, 권한, 산출물과 S/U 선택지는 현재 입력에서 독립 판단합니다. 후보 의도와 같으면 KEEP, 다르면 현재 선택 가능한 의도를 고릅니다."
-    lines = []
-    for row in rows:
-        labels = ", ".join(f"{n.act}/{n.intent}" + (f"({n.subject})" if n.subject and n.subject in row.question else "") for n in row.needs)
-        lines.append(f"- «{row.question}» → {labels}")
-    return header + "\n" + "\n".join(lines)

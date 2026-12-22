@@ -53,6 +53,26 @@ def test_stored_revision_without_reserved_fields_loads(receiver, registration, e
     }
 
 
+def test_only_classification_profiles_register_instruction_tokens(receiver, registration):
+    raw = receiver.config(registration)
+    raw["profiles"]["a-classification"].update(prompt="", instruction_tokens=100)
+    config = RuntimeConfig.model_validate(raw)
+    assert config.profiles["a-classification"].instruction_tokens == 100
+    # 값을 적지 않은 기존 판본은 저장 모양과 지문이 그대로입니다.
+    stored = config.model_dump()["profiles"]
+    assert [name for name, profile in stored.items() if "instruction_tokens" in profile] == ["a-classification"]
+
+    for role, changes, message in (
+        ("writing", {"instruction_tokens": 100}, "분류 지시문의 토큰 한도"),
+        ("classification", {"instruction_tokens": 512}, "분류 지시문의 토큰 한도"),
+        ("writing", {"prompt": ""}, "프롬프트와 결과 스키마"),
+    ):
+        broken = receiver.config(registration)
+        broken["profiles"][f"a-{role}"].update(changes)
+        with pytest.raises(ValueError, match=message):
+            RuntimeConfig.model_validate(broken)
+
+
 @pytest.mark.parametrize("slot", ["RUNNING", "WAITING"])
 def test_has_slot_keeps_unused_reservations_for_others(slot):
     limits_a = SimpleNamespace(running=4, waiting=4, reserved_running=0, reserved_waiting=0)

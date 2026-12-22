@@ -137,6 +137,8 @@ class ModelProfile(Configuration):
     context_tokens: Bound
     template: Name
     template_token_overhead: SlotCount
+    # 고정 분류 지시문에 잡아 두는 토큰 수입니다. 모델에서 잰 값 이상으로 등록하며, 0이면 바이트 수로 셉니다.
+    instruction_tokens: SlotCount = Field(default=0, exclude_if=lambda count: count == 0)
     prompt: Annotated[str, StringConstraints(max_length=16000)] = ""
     output_schema: dict | None = None
     thinking: bool = False
@@ -150,6 +152,8 @@ class ModelProfile(Configuration):
             raise ValueError("입출력 토큰의 합은 문맥 한도 이하여야 합니다")
         if self.evidence_tokens > self.input_tokens or self.template_token_overhead >= self.input_tokens:
             raise ValueError("입력 토큰 한도를 확인해 주세요")
+        if self.instruction_tokens and self.role != "classification" or self.instruction_tokens >= self.input_tokens:
+            raise ValueError("분류 지시문의 토큰 한도를 확인해 주세요")
         if self.embedding is not None:
             if (
                 self.role not in {"query_embedding", "ingest_embedding", "preparation"}
@@ -160,7 +164,8 @@ class ModelProfile(Configuration):
             ):
                 raise ValueError("임베딩 역할의 공간·토큰 계약을 확인해 주세요")
         else:
-            if self.role in {"query_embedding", "ingest_embedding"} or not self.prompt or not self.output_schema:
+            if (self.role in {"query_embedding", "ingest_embedding"} or not self.output_schema
+                    or not self.prompt and self.role != "classification"):
                 raise ValueError("생성 모델의 프롬프트와 결과 스키마가 필요합니다")
             if self.thinking != (0 < self.reasoning_tokens < self.output_tokens):
                 raise ValueError("사고 모드와 토큰 한도를 확인해 주세요")

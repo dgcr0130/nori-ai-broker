@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from conftest import Signer, workflow
@@ -52,6 +54,6 @@ def test_registered_precedent_query_through_job_and_egress(
             assert query["state"] == ("FAILED" if invalid_embedding else "CONFIRMED")
             assert selection["state"] == classification["state"] == "CONFIRMED"
             assert bool(selection["result"]["indices"]) is not invalid_embedding
-            assert ("[과거 분류 선례]" in classification["input"]["text"]) is not invalid_embedding
+            assert bool(json.loads(classification["input"]["text"])["examples"]) is not invalid_embedding
             assert [entry["data"]["model"] for entry in receiver.accepted] == ["bge-m3", "chat-model"]
             assert not host.calls

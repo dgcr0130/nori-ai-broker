@@ -14,7 +14,7 @@
       "credential": "qwen",
       "upstream_url": "http://192.168.0.77:8000/v1",
       "upstream_credential": "qwen.1",
-      "operations": {"chat/completions": ["qwen3.5-9b"]},
+      "operations": {"chat/completions": ["qwen3.5-27b"]},
       "drain_probe": "vllm-metrics"
     },
     "bge": {

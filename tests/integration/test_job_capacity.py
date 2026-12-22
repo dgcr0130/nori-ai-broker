@@ -146,6 +146,9 @@ def test_rollback_runtime_leaves_no_unsupported_live_references(
         with launch(revision=registration, phase_one_admission=False) as api:
             store = api.app.state.jobs
             default = approved_runtime(receiver, registration)
+            for profile in default["profiles"].values():
+                # 이전 판은 지시문 토큰 수를 모르므로, 그 값이 없는 설정으로 되돌릴 수 있어야 합니다.
+                profile.pop("instruction_tokens", None)
             explicit = deepcopy(default)
             explicit["revision"] += "-zero"
             explicit["systems"][a.system].update(reserved_running=0, reserved_waiting=0)

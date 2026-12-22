@@ -80,7 +80,7 @@ def deployment():
 def test_qwen_structured_korean_roles(deployment, role, record_property):
     models, cases, client = deployment
     profile = models.profile(role)
-    assert profile.model == "qwen3.5-9b", "승인한 Qwen3.5-9B 모델 프로필이 필요합니다"
+    assert profile.model == "qwen3.5-27b", "승인한 Qwen3.5-27B 모델 프로필이 필요합니다"
     case = getattr(cases, role)
     assert re.search(r"[가-힣]", case.text), "한국어 인수 질문이 필요합니다"
     path, payload, _ = profile.prepare({"text": case.text, "evidence": case.evidence, role: True})
@@ -109,7 +109,7 @@ def test_qwen_structured_korean_roles(deployment, role, record_property):
 def test_qwen_korean_screen_facts_and_no_image_control(deployment, record_property):
     models, cases, client = deployment
     registered = models.profile("writing")
-    assert registered.model == "qwen3.5-9b"
+    assert registered.model == "qwen3.5-27b"
     profile = registered.model_copy(update={"output_schema": IMAGE_SCHEMA})
     case = cases.image
     assert set(case.expected) == set(FIELDS) and all(case.expected.values()), "이미지의 ID·값·단위 정답을 확정하세요"

@@ -8,11 +8,11 @@ from collections.abc import Iterator
 from ..registration import IntentRule, WorkflowRegistration
 from .mentions import _DOCUMENT_TARGET_BASIS
 from .types import (
-    NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy,
-    DecisionPoint, DecisionType, Dependency, DocMarker, DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType,
-    NonRequestReason, Option, Origin, OutputSlot, OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, ReferenceKind,
-    ReferenceTerm, RefKind, RefTag, Resolution, Selector, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm,
-    TextAnalysis, ValueEdge, ValueTerm, WriteMood, WriteTerm,
+    SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy, Dependency, DocMarker,
+    DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason, Origin, OutputSlot,
+    OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, RefKind, RefTag, ReferenceKind, ReferenceTerm,
+    Selector, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
+    WriteMood, WriteTerm,
 )
 
 _CLARIFICATION_REPLY = re.compile(
@@ -46,7 +46,6 @@ _INTERROGATIVE_FIELD = re.compile(r"(?:어느|어떤|무슨)\s+")
 _RELATION_QUESTION = re.compile(r"(?:에|와|과)\s+(?:해당하|속하|일치하|대응하|연결되)[가-힣]*(?:지|가)(?:도|는)?(?=\s|$)")
 _EQUAL_ATTRIBUTE = re.compile(r"(?:같은|동일한|일치하는)(?=\s)")
 _JOINT_REQUEST = re.compile(r"(?<!\w)(?:같이|함께)(?!\w)")
-_VALUE_ADNOMINAL = re.compile(r"(?:한|된|던|하는|나는|온|낸|간|힌)$")
 _ATTRIBUTE_SUBJECT = re.compile(r"\s*(?:(?:이|가|은|는)\s+)?")
 _CONDITIONAL_SUBJECT = re.compile(r"(?:이|가|은|는)(?=\s|$)")
 _REQUESTED_OBJECT_LINK = re.compile(r"(?:을|를)\s+[가-힣]+(?:려는데|려면|려고)\s*$")
@@ -60,7 +59,10 @@ _SOLE_OUTPUT = re.compile(r"\s*만(?!이?\s*아니라|큼)")
 _WITHOUT = re.compile(r"\s+없이(?=\s|$)")
 _ONLY_PARTICLE = re.compile(r"\S만(?=\s|$)(?!\s*(?:아니라|해도))")
 _ROW_COLLECTION = re.compile(r"(?:기록|이력|내역)$")
+_ROW_CONTAINER = re.compile(r"(?:기록|로그|이벤트|내역|이력|메시지)$")
+_ALSO_REQUESTED = re.compile(r"\s*(?:와|과|이?랑|하고|및|도|,|(?:을|를)(?!\s*(?:보고|기준으로|바탕으로|토대로)))")
 _COLLECTION_SCOPE = re.compile(r"(?<!\w)(?:전체|전부|모든|각각)(?:를|을|의|가|이|는|은|도)?(?!\w)")
+_VALUE_ADNOMINAL = re.compile(r"(?:한|된|던|하는|나는|온|낸|간|힌)$")
 _COORDINATE_PARTICLE = re.compile(r"\s*(?:이?랑|과|와|및)(?=\s|$)")
 _ABSENCE_END = re.compile(r"(?:없|비어 있)(?:으)?면\s*$")
 _PRESENCE_ONLY = re.compile(r"\s*(?:있|존재하)(?:으)?면\s*")
@@ -95,32 +97,6 @@ def _empty(status: SlotStatus, evidence: tuple[str, ...] = (), source: Source = 
 
 def _fixed(value: str, source: Source, evidence: tuple[str, ...], ref: str | None = None) -> SlotValue[str]:
     return SlotValue(value, source, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE, evidence, ref, None)
-
-
-def _choice(point: DecisionPoint, answers: Answers) -> tuple[tuple[str, ...], SlotStatus]:
-    choices = answers.get(point.key, (NONE_OPTION,))
-    if choices == (NONE_OPTION,):
-        return (), SlotStatus.UNRESOLVED
-    allowed = {option.value for option in point.options[:-1]}
-    if (not choices or not set(choices) <= allowed or len(choices) != len(set(choices))
-            or (not point.multiple and len(choices) != 1)):
-        return (), SlotStatus.INVALID
-    return choices, SlotStatus.CHOSEN
-
-
-def _reference_choice(key: str, subject: str, question: str, candidates: dict[str, SlotValue[str]],
-                      evidence: tuple[str, ...], answers: Answers) -> Resolution[SlotValue[str]]:
-    options = tuple(Option(id_, slot.value or id_) for id_, slot in candidates.items())
-    point = DecisionPoint(key, DecisionType.REFERENCE, subject, question,
-                          (*options, Option(NONE_OPTION, "해당 없음")), False)
-    if key not in answers:
-        return Resolution(_empty(SlotStatus.UNRESOLVED, evidence), (point,))
-    choices, status = _choice(point, answers)
-    if not choices:
-        return Resolution(_empty(status, (*evidence, key), decided_by=DecidedBy.MODEL_CHOICE), ())
-    selected = candidates[choices[0]]
-    return Resolution(SlotValue(selected.value, selected.source, status, DecidedBy.MODEL_CHOICE,
-                                selected.evidence, selected.ref, None), ())
 
 
 def _in_scope(mention: Mention, draft: Draft) -> bool:
@@ -444,11 +420,11 @@ def _anaphor(mention: Mention, term: TargetTerm, text: TextAnalysis,
 
 
 def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-                   registration: WorkflowRegistration, answers: Answers) -> Resolution[SlotValue[str]]:
+                   registration: WorkflowRegistration) -> SlotValue[str]:
     """6.7. 원문 명시·이번 요청·이력·생산값의 근거에서 대상을 정합니다."""
     rule = registration.intents.get(draft.intent)
     if rule is None or rule.target_type is None:
-        return Resolution(_empty(SlotStatus.ABSENT), ())
+        return _empty(SlotStatus.ABSENT)
     target_type = rule.target_type
     mentions = _target_mentions(draft, drafts, text, target_type, registration)
 
@@ -456,7 +432,7 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
                 if isinstance(item.payload, TargetTerm) and item.payload.target_type == target_type]
     evidence = tuple(item.id for item in mentions)
     if mentions and not matching:
-        return Resolution(_empty(SlotStatus.INVALID, evidence), ())
+        return _empty(SlotStatus.INVALID, evidence)
 
     choices: dict[str, SlotValue[str]] = {}
     for mention, term in matching:
@@ -466,7 +442,7 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
         elif term.kind == TargetKind.REQUEST:
             refs = _target_refs(context, target_type, RefKind.REQUEST)
             if len(refs) != 1 or not refs[0].target:
-                return Resolution(_empty(SlotStatus.UNRESOLVED, anchor), ())
+                return _empty(SlotStatus.UNRESOLVED, anchor)
             choices[mention.id] = _context_target(refs[0], Source.REQUEST, anchor)
         elif term.kind == TargetKind.HISTORY:
             refs = tuple(ref for ref in _target_refs(context, target_type, RefKind.HISTORY) if ref.target)
@@ -479,20 +455,18 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
         elif term.kind == TargetKind.ANAPHOR:
             document = _document_target_dependency(mention, term, draft, drafts, text, registration) if len(matching) == 1 else None
             if document is not None:
-                return Resolution(document, ())
+                return document
             producer_intents = {other.intent for other in drafts if other.id != draft.id}
             dependency = _producer_evidence(mention, text, registration, producer_intents)
             if dependency:
-                return Resolution(_empty(SlotStatus.INVALID, dependency, Source.DEPENDENCY), ())
+                return _empty(SlotStatus.INVALID, dependency, Source.DEPENDENCY)
             resolved = _anaphor(mention, term, text, context)
             if resolved is not None:
                 choices[mention.id] = resolved
 
     if len(choices) == 1:
-        return Resolution(next(iter(choices.values())), ())
-    if choices:
-        return _reference_choice(f"{draft.id}/target", draft.id, "어느 대상을 조회할까요?", choices, evidence, answers)
-    return Resolution(_empty(SlotStatus.UNRESOLVED, evidence), ())
+        return next(iter(choices.values()))
+    return _empty(SlotStatus.UNRESOLVED, evidence)
 
 
 def _preceding_background(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> set[str]:
@@ -654,7 +628,10 @@ def _requested_outputs(positive: list[tuple[Mention, set[str]]], text: TextAnaly
                                        and names != values and _REQUESTED_OBJECT_LINK.fullmatch(
                                            text.question[item.span.end:mention.span.start])
                                        for item, values in positive))
-        if not (source or generic or modifier or condition or conditional_subject):
+        counted = any(all(rule.outputs[name].evidence == "count" for name in values) for _, values in positive)
+        container = (counted and all(rule.outputs[name].evidence == "row" for name in names)
+                     and _ROW_CONTAINER.search(mention.span.text(text.question)) and not _ALSO_REQUESTED.match(tail))
+        if not (source or generic or modifier or condition or conditional_subject or container):
             fields = _whole_row(rule) if _record_request(mention, text) else set()
             requested.update(fields if fields and region.covers(mention.span) else names)
     return requested
@@ -717,25 +694,18 @@ def _displayed_absence(draft: Draft, text: TextAnalysis) -> set[tuple[str, str]]
 
 
 def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration,
-                    answers: Answers) -> Resolution[tuple[OutputSlot, ...]]:
-    """6.3. 산출물 상태에서 집합을 정하고 모호하면 OUTPUTS 판단 지점을 냅니다."""
+                    ) -> tuple[OutputSlot, ...]:
+    """6.3. 원문이 가리킨 항목을 정합니다. 없으면 앞의 같은 기능이 가리킨 항목, 그것도 없으면 기록 항목 전체입니다."""
     rule = registration.intents.get(draft.intent)
     if rule is None or not rule.outputs:
-        return Resolution((), ())
+        return ()
     selected_values = _selected_value_outputs(draft, text, rule)
     if draft.origin == Origin.PRODUCER and selected_values and not _value_describes_row(draft, text, rule):
-        return Resolution(tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
-                                for name in rule.outputs if name in selected_values), ())
+        return tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for name in rule.outputs if name in selected_values)
     states: dict[OutputState, set[str]] = {state: set() for state in OutputState}
     positive_terms: list[tuple[Mention, set[str]]] = []
-    unmatched_terms: list[Mention] = []
     siblings = tuple(sibling for sibling in drafts if sibling.id != draft.id and sibling.intent == draft.intent
                      and sibling.clause == draft.clause)
-    other_anchors = {anchor for other in drafts if other.id != draft.id and other.intent != draft.intent
-                     for anchor in other.anchors}
-    other_intents = tuple(item.span for item in text.of_type(MentionType.INTENT)
-                          if item.id in other_anchors and isinstance(item.payload, IntentTerm)
-                          and draft.intent not in item.payload.intents)
     other_spans = tuple(other.span for other in drafts
                         if other.id != draft.id and other.intent != draft.intent and other.clause == draft.clause)
     scope = draft.span if siblings else text.clause(draft.clause).span
@@ -767,27 +737,6 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
         if (mention.id not in draft.anchors and mention.clause == draft.clause
                 and not draft.span.covers(mention.span) and any(span.covers(mention.span) for span in other_spans)):
             continue
-        # 다른 요구의 의도 표현에 속한 미대응 명사는 현재 요구의 산출물 근거가 될 수 없습니다.
-        if state == OutputState.UNMATCHED_COORDINATE and mention.id not in draft.anchors and (
-            mention.id in other_anchors or any(span.covers(mention.span) for span in other_intents)
-        ):
-            continue
-        if state == OutputState.UNMATCHED_COORDINATE and any(
-            item.span.overlaps(mention.span) and isinstance(item.payload, IntentTerm)
-            and (draft.intent not in item.payload.intents or (
-                item.id in draft.anchors and item.span.covers(mention.span) and item.span != mention.span
-                and any(
-                    item.span.overlaps(output.span) and isinstance(output.payload, OutputTerm)
-                    and output.payload.state == OutputState.POSITIVE
-                    and mention.span.end < output.span.start
-                    and text.question[mention.span.end:output.span.start].isspace()
-                    and any(owner == draft.intent for owner, _ in output.payload.outputs)
-                    for output in text.of_type(MentionType.OUTPUT, mention.clause)
-                )
-            ))
-            for item in text.of_type(MentionType.INTENT, mention.clause)
-        ):
-            continue
         blocked = _BLOCKED - {NonRequestReason.EXCLUDED} if state == OutputState.EXCLUDED else _BLOCKED
         if _marked(mention, text).intersection(blocked):
             continue
@@ -796,58 +745,25 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
             positive_terms.append((mention, names))
         else:
             states[state].update(names)
-        if state == OutputState.UNMATCHED_COORDINATE:
-            unmatched_terms.append(mention)
 
     output_scope = (Span(scope.start, text.clause(condition_request).span.end)
                     if condition_request is not None else scope)
     positive_terms.extend(_coordinated_values(draft, text, rule, positive_terms))
     states[OutputState.POSITIVE] = _requested_outputs(positive_terms, text, rule, output_scope)
     states[OutputState.POSITIVE].update(name for owner, name in _displayed_absence(draft, text) if owner == draft.intent)
-    if not positive_terms and not unmatched_terms:
+    if not positive_terms:
         states[OutputState.POSITIVE].update(selected_values)
-    full_record = states[OutputState.POSITIVE] == _whole_row(rule) and any(
-        _record_request(item, text) for item, _ in positive_terms
-    )
-    unmatched = any(draft.span.covers(item.span) or not full_record for item in unmatched_terms)
-    document_sibling = any(
-        other.id != draft.id and other.clause == draft.clause
-        and (other_rule := registration.intents.get(other.intent)) is not None and other_rule.document is not None
-        for other in drafts
-    )
-    if document_sibling and len(states[OutputState.POSITIVE]) > 1:
-        unmatched |= any(
-            isinstance(item.payload, IntentTerm) and draft.intent not in item.payload.intents
-            and any((intent_rule := registration.intents.get(intent)) is not None and intent_rule.document is not None
-                    for intent in item.payload.intents)
-            and any(item.span.covers(output.span) for output, _ in positive_terms)
-            for item in text.of_type(MentionType.INTENT, draft.clause)
-        )
     excluded = states[OutputState.EXCLUDED]
-    if len(rule.outputs) == 1:
-        return Resolution(tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
-                                for name in rule.outputs if name not in excluded), ())
     background = states[OutputState.CONCESSIVE] - excluded
-    omitted = excluded if plural else excluded | (background - states[OutputState.POSITIVE])
-    allowed = tuple(name for name in rule.outputs if name not in omitted)
-    positive = states[OutputState.POSITIVE].intersection(allowed)
-    if not allowed:
-        return Resolution((), ())
-    if positive and not unmatched and not (background and plural):
-        return Resolution(tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
-                                for name in allowed if name in positive), ())
-
-    key = f"{draft.id}/outputs"
-    options = tuple(Option(name, rule.outputs[name].description) for name in allowed)
-    point = DecisionPoint(key, DecisionType.OUTPUTS, draft.id, "어떤 산출물을 조회할까요?",
-                          (*options, Option(NONE_OPTION, "해당 없음")), True)
-    names, status = _choice(point, answers)
-    if status == SlotStatus.CHOSEN:
-        slots = tuple(OutputSlot(name, status, DecidedBy.MODEL_CHOICE) for name in allowed if name in names)
-    else:
-        decided_by = DecidedBy.MODEL_CHOICE if key in answers else None
-        slots = tuple(OutputSlot(name, SlotStatus.UNRESOLVED, decided_by) for name in allowed)
-    return Resolution(slots, () if key in answers else (point,))
+    named = states[OutputState.POSITIVE] - excluded | (background if plural or not states[OutputState.POSITIVE] else set())
+    allowed = tuple(name for name in rule.outputs if name not in excluded | (background - named))
+    if not named:
+        previous = tuple(other for other in drafts[:drafts.index(draft)] if other.intent == draft.intent)
+        named = {slot.name for other in previous[-1:]
+                 for slot in resolve_outputs(other, drafts, text, registration)}.intersection(allowed)
+    names = (tuple(name for name in allowed if name in named)
+             or tuple(name for name in allowed if rule.outputs[name].evidence == "row") or allowed)
+    return tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for name in names)
 
 
 def _reference_mentions(text: TextAnalysis, kind: ReferenceKind) -> tuple[tuple[Mention, ReferenceTerm], ...]:
@@ -902,9 +818,34 @@ def _reply_slots(text: TextAnalysis) -> tuple[tuple[Mention, str], ...]:
     return tuple(slots)
 
 
+def _names_intent(draft: Draft, text: TextAnalysis) -> bool:
+    """이 요구의 절이 기능 이름을 직접 적었는지 봅니다."""
+    return any(isinstance(item.payload, IntentTerm) and item.clause == draft.clause and draft.intent in item.payload.intents
+               for item in text.mentions)
+
+
+def _names_other_target(draft: Draft, ref: ContextRef, text: TextAnalysis) -> bool:
+    """고쳐 달라는 말 없이 미해결 요구와 다른 대상을 적었으면 새 요구입니다."""
+    named = {item.payload.value.casefold() for item in text.of_type(MentionType.TARGET)
+             if item.id in draft.anchors and isinstance(item.payload, TargetTerm)
+             and item.payload.kind == TargetKind.EXPLICIT and item.payload.value is not None}
+    return bool(named) and ref.target is not None and ref.target.casefold() not in named and not _CORRECTION.search(text.question)
+
+
 def _short_reply(draft: Draft, text: TextAnalysis, refs: tuple[ContextRef, ...],
                  reply_slots: tuple[tuple[Mention, str], ...]) -> SlotValue[str]:
-    if len(reply_slots) != 1 or _reference_mentions(text, ReferenceKind.SKIP_RESUME):
+    if _reference_mentions(text, ReferenceKind.SKIP_RESUME):
+        return _empty(SlotStatus.ABSENT)
+    clause = text.clause(draft.clause)
+    supplied = {slot: item.id for item, slot in reply_slots if slot != "outputs"}
+    if _CONTINUATION.search(text.question, clause.span.start, clause.span.end) and not _names_intent(draft, text):
+        # 빠졌던 대상·기간을 적고 "이어서"만 말한 답입니다.
+        waiting = tuple(ref for ref in refs if supplied.keys() & set(ref.missing)
+                        and (draft.intent in SPECIAL_INTENTS or ref.intent == draft.intent)
+                        and not _names_other_target(draft, ref, text))
+        if len(waiting) == 1:
+            return _fixed(waiting[0].id, Source.HISTORY, (*supplied.values(), waiting[0].id), waiting[0].id)
+    if len(reply_slots) != 1:
         return _empty(SlotStatus.ABSENT)
     mention, slot = reply_slots[0]
     rest = text.question[:mention.span.start] + text.question[mention.span.end:]
@@ -916,14 +857,14 @@ def _short_reply(draft: Draft, text: TextAnalysis, refs: tuple[ContextRef, ...],
 
 
 def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
-                   answers: Answers, *, registration: WorkflowRegistration) -> Resolution[SlotValue[str]]:
+                   registration: WorkflowRegistration) -> SlotValue[str]:
     """6.9. 순번·의도·누락 칸에서 이어받을 미해결 요구를 고릅니다."""
     refs = _refs(context, RefTag.RESUME)
     detected = _reference_mentions(text, ReferenceKind.RESUME)
     references = tuple((item, term) for item, term in detected if _in_scope(item, draft))
     reply_slots = _reply_slots(text)
     if not references:
-        return Resolution(_short_reply(draft, text, refs, reply_slots), ())
+        return _short_reply(draft, text, refs, reply_slots)
 
     ordinals = tuple((item, term) for item, term in references if term.ordinal is not None)
     if not ordinals and any(_CONTINUATION.search(item.span.text(text.question)) for item, _ in references):
@@ -936,13 +877,11 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
     evidence = tuple(item.id for item, _ in references)
     cancelled = set(cancelled_resumes(text, context))
     matches: dict[str, SlotValue[str]] = {}
-    narrowed = False
     for _, term in references:
         candidates = tuple(ref for ref in _ordinal(refs, term.ordinal) if ref.id not in cancelled)
         if draft.intent not in SPECIAL_INTENTS:
             candidates = tuple(ref for ref in candidates if ref.intent == draft.intent)
         if term.topic is not None:
-            count = len(candidates)
             topic = term.topic.text(text.question)
             intents = _topic_intents(text, term.topic, registration)
             if intents:
@@ -958,7 +897,6 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
             if targets:
                 candidates = tuple(ref for ref in candidates if ref.target is not None
                                    and ref.target.casefold() in targets)
-            narrowed |= len(candidates) < count
         supplied = {slot for mention, slot in reply_slots if _in_scope(mention, draft)
                     and (term.topic is None or not term.topic.covers(mention.span))}
         if supplied and term.ordinal is None:
@@ -968,13 +906,16 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
                                  or "period" in supplied and ref.period is not None
                                  or "outputs" in supplied and bool(ref.outputs))
             ))
+        candidates = tuple(ref for ref in candidates if not _names_other_target(draft, ref, text))
         matches.update((ref.id, _fixed(ref.id, Source.HISTORY, (*evidence, ref.id), ref.id)) for ref in candidates)
     if len(matches) == 1:
-        return Resolution(next(iter(matches.values())), ())
-    if matches and narrowed:
-        return _reference_choice(f"{draft.id}/resume", draft.id, "어느 미해결 요구를 이어받을까요?",
-                                 matches, evidence, answers)
-    return Resolution(_empty(SlotStatus.UNRESOLVED, evidence), ())
+        return next(iter(matches.values()))
+    if not matches and _names_intent(draft, text) and all(
+            term.ordinal is None and term.topic is None and _CONTINUATION.match(item.span.text(text.question))
+            for item, term in references):
+        # 기능을 직접 적은 새 요청의 "이어서"는 순서를 뜻합니다.
+        return _empty(SlotStatus.ABSENT)
+    return _empty(SlotStatus.UNRESOLVED, evidence)
 
 
 def _format_kind(text: TextAnalysis) -> FormatKind | None:
@@ -1013,13 +954,13 @@ def _format_kind(text: TextAnalysis) -> FormatKind | None:
     return None
 
 
-def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: tuple[Draft, ...],
-                         answers: Answers, *, registration: WorkflowRegistration) -> Resolution[Presentation]:
+def resolve_presentation(text: TextAnalysis, context: ApprovedContext, requested: bool,
+                         registration: WorkflowRegistration) -> Presentation:
     """6.9. 형식 표지와 답변 참조로 형식 변경과 이전 답변을 정합니다."""
     kind = _format_kind(text)
     references = _reference_mentions(text, ReferenceKind.ANSWER)
     if kind is None or not references:
-        return Resolution(Presentation(kind, _empty(SlotStatus.ABSENT), False), ())
+        return Presentation(kind, _empty(SlotStatus.ABSENT), False)
 
     specific = tuple((item, term) for item, term in references if term.topic is not None or term.ordinal is not None)
     references = specific or references
@@ -1035,16 +976,11 @@ def resolve_presentation(text: TextAnalysis, context: ApprovedContext, drafts: t
             latest = min(ref.order for ref in selected)
             selected = tuple(ref for ref in selected if ref.order == latest)
         candidates.update((ref.id, _fixed(ref.id, Source.HISTORY, (item.id, ref.id), ref.id)) for ref in selected)
-    pure = not drafts
+    pure = not requested
     evidence = tuple(item.id for item, _ in references)
     if len(candidates) == 1:
-        answer = next(iter(candidates.values()))
-        return Resolution(Presentation(kind, answer, pure), ())
-    if candidates and specific:
-        result = _reference_choice("presentation/answer", evidence[0], "어느 이전 답변의 형식을 바꿀까요?",
-                                   candidates, evidence, answers)
-        return Resolution(Presentation(kind, result.slot, pure), result.points)
-    return Resolution(Presentation(kind, _empty(SlotStatus.UNRESOLVED, evidence), pure), ())
+        return Presentation(kind, next(iter(candidates.values())), pure)
+    return Presentation(kind, _empty(SlotStatus.UNRESOLVED, evidence), pure)
 
 
 def cancelled_resumes(text: TextAnalysis, context: ApprovedContext) -> tuple[str, ...]:

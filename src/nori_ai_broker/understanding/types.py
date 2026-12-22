@@ -14,9 +14,6 @@ from zoneinfo import ZoneInfo
 type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
 
 SPECIAL_INTENTS = ("GENERAL_HELP", "UNSUPPORTED", "CLARIFY", "OUT_OF_SCOPE")
-KEEP = "KEEP"
-NOT_REQUEST = "NOT_REQUEST"
-NONE_OPTION = "NONE"
 
 
 @dataclass(frozen=True, order=True)
@@ -351,139 +348,22 @@ class ApprovedContext:
     reference_time: datetime  # Job 접수 시각(UTC)
 
 
-# 5.1 요구 후보와 판단 지점
+# 요구를 원문에 결속한 초안
 
 class Origin(StrEnum):
-    TERM = "TERM"            # 절 안의 등록 의도 용어
-    PRODUCER = "PRODUCER"    # 생산 요구가 없는 V 언급
-    OPERATION = "OPERATION"  # X 언급
-    UNCOVERED = "UNCOVERED"  # 미대응 절에 대한 모델 답
-    EXTRA = "EXTRA"          # 모델이 추가한 요청
+    TERM = "TERM"            # 값을 그대로 답하는 요구
+    PRODUCER = "PRODUCER"    # 뒤 요구가 이 요구의 시각을 기간 경계로 씁니다
+    OPERATION = "OPERATION"  # 두 대상이나 두 기간의 값을 계산합니다
 
 
 @dataclass(frozen=True)
 class Draft:
-    id: str  # 후보 S#, 미대응 U#, 추가 E#
+    id: str  # "n1"부터 요구 순서. 그래프의 Need.id와 같습니다
     intent: str  # 등록 의도 또는 SPECIAL_INTENTS
     anchors: tuple[str, ...]  # 근거 언급 ID
     clause: str
     span: Span
     origin: Origin
-
-
-class DecisionType(StrEnum):
-    """6.11의 판단 종류 일곱 가지입니다. 프로필 승인은 이 단위로 합니다."""
-
-    CANDIDATE = "CANDIDATE"
-    UNCOVERED = "UNCOVERED"
-    WRITE_MOOD = "WRITE_MOOD"
-    OUTPUTS = "OUTPUTS"
-    DISTRIBUTION = "DISTRIBUTION"
-    PERIOD_ATTACHMENT = "PERIOD_ATTACHMENT"
-    REFERENCE = "REFERENCE"
-
-
-@dataclass(frozen=True)
-class Option:
-    value: str  # 의도 이름, 산출물 이름, 참조 ID, 후보 ID, "SPLIT"·"OPERAND", KEEP, NOT_REQUEST, NONE_OPTION
-    label: str  # 모델에게 보일 한국어 풀이
-
-
-@dataclass(frozen=True)
-class DecisionPoint:
-    key: str  # 호출 전후에 같은 판단을 가리키는 결정적 키(예: "S2/outputs")
-    type: DecisionType
-    subject: str  # 판단 대상 후보 ID나 언급 ID
-    question: str  # 모델에게 보일 질문
-    options: tuple[Option, ...]  # 마지막은 항상 NONE_OPTION
-    multiple: bool  # True면 여러 값을 고를 수 있습니다(OUTPUTS)
-
-    def __post_init__(self) -> None:
-        if not self.options or self.options[-1].value != NONE_OPTION:
-            raise ValueError(f"{self.key}의 마지막 선택지는 {NONE_OPTION}이어야 합니다")
-        values = [option.value for option in self.options]
-        if len(values) != len(set(values)):
-            raise ValueError(f"{self.key}의 선택지 값이 중복됩니다")
-
-
-type Answers = dict[str, tuple[str, ...]]  # DecisionPoint.key → 모델이 고른 Option.value들
-
-
-@dataclass(frozen=True)
-class Candidate:
-    draft: Draft
-    judgement: DecisionPoint  # type CANDIDATE. KEEP·NOT_REQUEST·다른 종류·다른 등록 의도·NONE_OPTION
-    facts: tuple[str, ...]    # 선택지에 붙일 등록 제약 사실 문장
-
-
-@dataclass(frozen=True)
-class UncoveredClause:
-    id: str  # "U1"
-    clause: str
-    span: Span
-    judgement: DecisionPoint  # type UNCOVERED. 의도들·NOT_REQUEST·NONE_OPTION
-    outputs: tuple[tuple[str, tuple[str, ...]], ...]  # 의도별로 고를 수 있는 등록 산출물
-
-
-@dataclass(frozen=True)
-class Analysis:
-    text: TextAnalysis
-    context: ApprovedContext
-    candidates: tuple[Candidate, ...]
-    uncovered: tuple[UncoveredClause, ...]
-    points: tuple[DecisionPoint, ...]  # 칸 판단 지점. 모델에게 보이는 ID는 위치 순서의 "D1", "D2", ...
-    extra_limit: int                   # d_extra 최대 개수(요구 상한 + 1), 호출 전에 고정합니다
-    local_clarify: tuple[str, ...]     # 미승인 판단 종류라 묻지 않고 확인으로 보낸 DecisionPoint.key
-
-
-@dataclass(frozen=True)
-class Resolution[T]:
-    """칸 해석 결과입니다. answers 없이 부르면 물어야 할 판단 지점을, answers를 주면 확정한 칸을 돌려줍니다."""
-
-    slot: T
-    points: tuple[DecisionPoint, ...]
-
-
-# 5.2 모델 판정
-
-@dataclass(frozen=True)
-class CandidateVerdict:
-    ref: str     # S#
-    choice: str  # Option.value
-
-
-@dataclass(frozen=True)
-class CoverageVerdict:
-    ref: str                  # U#
-    choice: str               # Option.value
-    outputs: tuple[str, ...]  # 고른 의도의 등록 산출물
-
-
-@dataclass(frozen=True)
-class PointVerdict:
-    ref: str                  # D#
-    choices: tuple[str, ...]  # Option.value. multiple이 아니면 정확히 하나
-
-
-@dataclass(frozen=True)
-class ExtraVerdict:
-    anchor: str  # 아직 어느 요구도 쓰지 않은 언급 ID 또는 절 ID
-    kind: str    # NeedKind 값
-    intent: str  # 등록 의도 또는 SPECIAL_INTENTS
-
-
-@dataclass(frozen=True)
-class Verdict:
-    candidates: tuple[CandidateVerdict, ...]
-    coverage: tuple[CoverageVerdict, ...]
-    points: tuple[PointVerdict, ...]
-    extra: tuple[ExtraVerdict, ...]
-
-
-@dataclass(frozen=True)
-class ModelRequest:
-    text: str                     # 모델에 그대로 보낼 분류 항목표
-    schema: dict[str, JsonValue]    # 구조화 출력 JSON Schema(배열 길이·선택지를 enum·minItems·maxItems로 고정)
 
 
 # 4.2 요구 그래프
@@ -498,13 +378,6 @@ class NeedKind(StrEnum):
     GENERAL_HELP = "GENERAL_HELP"
 
 
-class Independence(StrEnum):
-    INDEPENDENT = "INDEPENDENT"
-    CONSUMER = "CONSUMER"
-    CONDITIONAL = "CONDITIONAL"
-    OPERAND_ONLY = "OPERAND_ONLY"
-
-
 class Source(StrEnum):
     EXPLICIT = "EXPLICIT"
     REQUEST = "REQUEST"
@@ -517,10 +390,10 @@ class SlotStatus(StrEnum):
     FIXED = "FIXED"
     CHOSEN = "CHOSEN"
     ABSENT = "ABSENT"          # 의도가 그 칸을 받지 않습니다
-    UNRESOLVED = "UNRESOLVED"  # 후보가 여럿인데 가르는 근거가 없거나 모델이 NONE을 골랐습니다
+    UNRESOLVED = "UNRESOLVED"  # 후보가 없거나 여럿인데 가르는 근거가 없습니다
     UNPARSED = "UNPARSED"
     INVALID = "INVALID"        # 등록·계약 제약 위반
-    HELD = "HELD"              # 실행 조건 불성립·연산 역할 미정
+    HELD = "HELD"              # 연산 역할 미정
 
 
 class DecidedBy(StrEnum):
@@ -531,7 +404,7 @@ class DecidedBy(StrEnum):
 
 @dataclass(frozen=True)
 class Dependency:
-    producer: str  # 생산 요구 ID(호출 전에는 Draft.id, 그래프에서는 Need.id)
+    producer: str  # 생산 요구 ID
     output: str    # 생산 의도의 등록 산출물
     selector: Selector
     offset_minutes: int  # 이동 없음은 0
@@ -543,7 +416,7 @@ class SlotValue[T]:
     source: Source
     status: SlotStatus
     decided_by: DecidedBy | None
-    evidence: tuple[str, ...]      # 근거 언급 ID·참조 ID·판단 키
+    evidence: tuple[str, ...]      # 근거 언급 ID·참조 ID
     ref: str | None                # REQUEST·HISTORY 출처의 ContextRef.id
     dependency: Dependency | None  # DEPENDENCY 출처의 결속
 
@@ -584,11 +457,9 @@ class Operation:
 
 @dataclass(frozen=True)
 class Condition:
-    producer: str | None  # 선행 요구 ID. 정할 수 없으면 None이고 status는 UNRESOLVED입니다
-    output: str | None
-    equals: str | int | bool | None
-    registered: bool  # 등록된 조건인지. 등록되지 않았으면 소비 분기는 HELD입니다
-    status: SlotStatus
+    producer: str  # 선행 요구 ID
+    output: str
+    equals: str | int | bool
     evidence: tuple[str, ...]  # 근거 K 언급 ID
 
 
@@ -597,11 +468,9 @@ class Need:
     id: str  # "n1"부터 원문 순서
     kind: NeedKind
     intent: str  # 등록 의도 또는 SPECIAL_INTENTS
-    decided_by: DecidedBy  # 종류·의도를 정한 쪽
     anchors: tuple[str, ...]
-    clause: str | None
-    span: Span  # 근거 언급을 덮는 원문 구간
-    independence: Independence
+    clause: str
+    span: Span  # 요구가 시작된 곳부터 다음 요구 앞까지의 원문 구간
     target: SlotValue[str]
     period: PeriodSlots
     outputs: tuple[OutputSlot, ...]
@@ -621,8 +490,5 @@ class Presentation:
 @dataclass(frozen=True)
 class RequirementGraph:
     needs: tuple[Need, ...]
-    non_requests: tuple[NonRequest, ...]
     presentation: Presentation
-    overflow: Span | None              # 합친 뒤 독립 요구가 상한을 넘을 때 첫 초과 요구의 위치
-    cancelled_resumes: tuple[str, ...]  # "넘어가고"로 취소한 미해결 요구 ContextRef.id
-    unanswered: tuple[str, ...]        # 호출 뒤에도 남은 불변식 위반으로 확인으로 보낸 절·언급 ID
+    overflow: Span | None  # 요구가 상한을 넘을 때 첫 초과 요구의 위치

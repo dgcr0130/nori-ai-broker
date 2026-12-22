@@ -36,7 +36,7 @@ def approved_runtime(receiver, registration, *, shared=False):
         data = receiver.config(registration, n=4, q=6, shared=True, batch_turn=2)
         for profile in data["profiles"].values():
             if profile["role"] == "classification":
-                profile.update(input_tokens=20_000, context_tokens=24_000)
+                profile.update(input_tokens=20_000, context_tokens=24_000, instruction_tokens=4_000)
     data["systems"]["system-a"].update({"call_budget": 12})
     return data
 

@@ -50,7 +50,7 @@ def runtime(receiver, registration):
     config = receiver.config(registration)
     for profile in config["profiles"].values():
         if profile["role"] == "classification":
-            profile["input_tokens"], profile["context_tokens"] = 20_000, 24_000
+            profile.update(input_tokens=20_000, context_tokens=24_000, instruction_tokens=4_000)
     return config
 
 

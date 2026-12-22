@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 
-from classification_support import classification_question, verdict
+from classification_support import classification_question, needs, verdict
 from rag_support import DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_workflow import activate_workflow, submit
@@ -24,6 +24,8 @@ def test_real_worker_searches_at_most_two_rounds_and_distinguishes_unavailable(
         question = classification_question(payload)
         if question == general:
             return verdict(payload, GENERAL_HELP=())
+        if question == "; ".join(mixed):
+            return needs(payload, *((phrase, "howTo", ()) for phrase in mixed))
         return verdict(payload, howTo=('guidance',))
 
     receiver.structured = respond
@@ -91,8 +93,8 @@ def test_document_work_document_chain_uses_two_rounds_and_registered_bindings(
     work = "그 설비 연결 상태 문서 기준 이후"
     b = "운영 문서 설명 연결 확인 이후"
     question = f"{a}; {work}; {b}"
-    receiver.structured = lambda payload: verdict(
-        payload, documentA=("targetId",), connection=("connectionState",), documentB=("guidance",),
+    receiver.structured = lambda payload: needs(
+        payload, (a, "documentA", ()), (work, "connection", ()), (b, "documentB", ()),
     )
 
     with run_host() as host:

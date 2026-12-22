@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13,32 +14,30 @@ from nori_ai_broker.model_contract import ModelProfile, fingerprint
 from nori_ai_broker.model_gateway import Approval
 from nori_ai_broker.references import ContractError
 from nori_ai_broker.scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, optional_query_stage
-from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.context import approved_context
-from nori_ai_broker.understanding.model_io import accepts_precedents
+from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.precedents import mask_question, registered_corpus
-from nori_ai_broker.understanding.types import DecisionType
 
 
 QUESTION = "이 AI가 지원하는 기능이 뭐야?"
 ADMITTED = datetime(2026, 12, 16, tzinfo=UTC)
 
 
-def classification_fixture():
+def classification_fixture(input_tokens=11_264):
     registration = workflow("tc")
-    profile = ModelProfile.model_construct(role="classification", model="fixture", prompt="분류합니다.",
-                                            evidence_tokens=0, input_tokens=7168, template_token_overhead=0,
-                                            output_tokens=512, thinking=False)
+    profile = ModelProfile.model_construct(role="classification", model="fixture", prompt="", evidence_tokens=0,
+                                            input_tokens=input_tokens, instruction_tokens=3_500, template_token_overhead=64,
+                                            output_tokens=1_024, thinking=False)
     context = approved_context({}, ZoneInfo(registration.timezone), ADMITTED)
-    analysis = analyze(QUESTION, registration, context, frozenset(DecisionType))
-    request = execution._classification_request(analysis, registration, (profile,), owner_system="tc")
+    text = analyze_text(QUESTION, registration, context.zone, context.reference_time)
+    request, _ = execution._classification_request(text, context, registration, (profile,), ())
     corpus = registration.precedents
     result = {"space": corpus.space, "vectors": [list(corpus.vectors[mask_question(QUESTION)])]}
-    return registration, profile, analysis, request, result
+    return registration, profile, (text, context), request, result
 
 
-def test_registered_corpus_and_query_gate():
-    registration, profile, analysis, request, result = classification_fixture()
+def test_registered_corpus_and_nearest_examples():
+    registration, profile, analyzed, request, result = classification_fixture()
     corpus = registration.precedents
     assert len(corpus.examples) == 1113 and len(corpus.vectors) == 1081
     altered_intents = {name:rule for name,rule in registration.intents.items() if name != "howTo"}
@@ -46,34 +45,49 @@ def test_registered_corpus_and_query_gate():
     with pytest.raises(ValueError, match="선례 의도가 등록 계약"):
         registered_corpus({"sha256":corpus.sha256}, altered_intents, "tc")
     assert mask_question("EQP-001 EqpName abc.def x_0 Text") == "# # # # text"
-    assert accepts_precedents(analysis, registration, request)
-    assert len(corpus.select(result)) == 4
-    assert corpus.select({"space": "other", "vectors": result["vectors"]}) == ()
-    assert corpus.select({"space": corpus.space, "vectors": [[1.0] + [0.0]*1023]}) == ()
-    augmented, selected = execution._selected_precedent_request(analysis, registration, request, (profile,), result)
-    assert selected and augmented.schema == request.schema and "[과거 분류 선례]" in augmented.text
-    assert execution._selected_precedent_request(analysis, registration, request, (profile,), None) == (request, [])
+    nearest = corpus.nearest(result)
+    assert len(nearest) == 4 and nearest[0].masked == mask_question(QUESTION)
+    # 가까운 선례가 없는 질문에도 답의 모양을 보여 줄 예시를 그대로 넣습니다.
+    assert len(corpus.nearest({"space": corpus.space, "vectors": [[1.0] + [0.0]*1023]})) == 4
+    for broken in (None, {"space": "other", "vectors": result["vectors"]}, {"space": corpus.space, "vectors": []},
+                   {"space": corpus.space, "vectors": [[2.0] + [0.0]*1023]}, {"space": corpus.space, "vectors": [[0.0]]}):
+        assert corpus.nearest(broken) == ()
+
+
+def test_examples_are_dropped_from_the_farthest_until_the_input_fits():
+    registration, profile, (text, context), request, result = classification_fixture()
+    nearest = registration.precedents.nearest(result)
+    full, used = execution._classification_request(text, context, registration, (profile,), nearest)
+    assert used == nearest and full.schema == request.schema and full.instructions == request.instructions
+    assert [row["question"] for row in json.loads(full.text)["examples"]] == [row.question for row in nearest]
+    three, _ = execution._classification_request(text, context, registration, (profile,), nearest[:3])
+    limit = profile.instruction_tokens + profile.template_token_overhead + len(three.text.encode())
+    _, tight, *_ = classification_fixture(limit)
+    assert execution._classification_request(text, context, registration, (tight,), nearest) == (three, nearest[:3])
+    with pytest.raises(ValueError, match="INPUT_BUDGET_EXCEEDED"):
+        execution._classification_request(text, context, registration, (tight.model_copy(update={"input_tokens": 3_600}),), nearest)
+
+
+def test_precedent_query_needs_the_registered_space_and_call_budget():
+    registration, *_ = classification_fixture()
+    corpus = registration.precedents
     query_profile = SimpleNamespace(embedding=SimpleNamespace(identity=corpus.space), prepare=lambda data: None)
     system = SimpleNamespace(call_budget=12, routes={"query_embedding": ["query"]})
     pinned = SimpleNamespace(systems={"tc": system, "other": system}, profiles={"query": query_profile})
-    assert execution._precedent_query_input(analysis, registration, request, pinned, {"owner_system":"tc","calls_used":0}) == {"items":[mask_question(QUESTION)]}
-    assert execution._precedent_query_input(analysis, registration, request, pinned, {"owner_system":"other","calls_used":0}) is None
-    assert execution._precedent_query_input(analysis, registration, request, pinned, {"owner_system":"tc","calls_used":11}) is None
-    candidate = analyze("PHOTO_002 설비에 등록된 IP 주소가 뭔가요?", registration,
-                        approved_context({}, ZoneInfo(registration.timezone), ADMITTED), frozenset(DecisionType))
-    candidate_request = execution._classification_request(candidate, registration, (profile,), owner_system="tc")
-    assert not accepts_precedents(candidate, registration, candidate_request)
-    typed = analyze("2026년 11월 7일 08:33부터 08:48까지의 기록을 기준으로, "
-                    "08:40경 EQP-TEST62가 HSMS 응답은 보내지만 TC에서 설비를 식별하지 못했다는 신고가 있었는데, "
-                    "해당 세션의 식별 정보와 실패 시점을 대조해 주시겠어요?", registration,
-                    approved_context({}, ZoneInfo(registration.timezone), ADMITTED), frozenset(DecisionType))
-    typed_request = execution._classification_request(typed, registration, (profile,), owner_system="tc")
-    assert not accepts_precedents(typed, registration, typed_request)
+
+    def query(owner, used):
+        return execution._precedent_query_input(QUESTION, registration, pinned, {"owner_system": owner, "calls_used": used})
+
+    assert query("tc", 0) == {"items": [mask_question(QUESTION)]}
+    assert query("other", 0) is None
+    assert query("tc", 11) is None
+    query_profile.embedding.identity = "0"*64
+    assert query("tc", 0) is None
 
 
 @pytest.mark.parametrize("query_state", ["CONFIRMED", "FAILED"])
 def test_precedent_stage_reconstruction_and_resume(monkeypatch, query_state):
-    registration, profile, analysis, request, result = classification_fixture()
+    registration, profile, _, request, result = classification_fixture()
     corpus = registration.precedents
     pinned = SimpleNamespace(profiles={"profile": profile},
                              systems={"tc": SimpleNamespace(routes={"classification": ["profile"]})})
@@ -130,7 +144,7 @@ def test_precedent_stage_reconstruction_and_resume(monkeypatch, query_state):
     text = stages[execution.CLASSIFICATION]["input"]["text"]
     assert (text != request.text) == (query_state == "CONFIRMED")
     for special in ("GENERAL_HELP", "OUT_OF_SCOPE", "UNSUPPORTED", "CLARIFY"):
-        raw = {"a_verdicts": {}, "b_coverage": {"U01": {"b_choice": special, "c_outputs": []}}, "c_points": {}, "d_extra": []}
+        raw = {"needs": [{"request": QUESTION, "intent": special, "subjects": []}]}
         plan = asyncio.run(execution.plan_requirements(store,job,registration,preparation,raw))
         assert [item["intent"] for item in plan["requirements"]] == [special]
     stages[PRECEDENT_SELECTION_STAGE]["result"]["indices"] = [-1]
@@ -139,7 +153,7 @@ def test_precedent_stage_reconstruction_and_resume(monkeypatch, query_state):
 
 
 def test_workflow_sends_authorized_query_then_one_classification(monkeypatch):
-    registration, profile, analysis, request, result = classification_fixture()
+    registration, profile, _, request, result = classification_fixture()
     query_profile = SimpleNamespace(embedding=SimpleNamespace(identity=registration.precedents.space), prepare=lambda data: None)
     pinned = SimpleNamespace(profiles={"classification": profile,"query":query_profile},
                              systems={"tc":SimpleNamespace(call_budget=12,routes={"classification":["classification"],"query_embedding":["query"]})})
@@ -219,7 +233,7 @@ def test_workflow_sends_authorized_query_then_one_classification(monkeypatch):
     second = asyncio.run(graph.ainvoke(invocation))
     assert second["continue_execution"] and sent == authorized == [PRECEDENT_QUERY_STAGE,execution.CLASSIFICATION]
     assert job["calls_used"]==2 and stages[PRECEDENT_SELECTION_STAGE]["state"]=="CONFIRMED"
-    assert "[과거 분류 선례]" in stages[execution.CLASSIFICATION]["input"]["text"]
+    assert len(json.loads(stages[execution.CLASSIFICATION]["input"]["text"])["examples"]) == 4
 
 
 @pytest.mark.parametrize("grant", [False, True])

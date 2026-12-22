@@ -18,13 +18,14 @@ from .references import ContractError, _canonical_time, _valid_window, resolve_r
 from .registration import WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, _add_stage, current_time, owned_job
-from .understanding.candidates import analyze
 from .understanding.context import approved_context
 from .understanding.convert import to_plan
-from .understanding.decide import decide
-from .understanding.model_io import VerdictError, accepts_precedents, build_request, incident_request, parse_verdict, with_precedents
-from .understanding.precedents import mask_question
-from .understanding.types import SPECIAL_INTENTS, Analysis, DecisionType, JsonValue, ModelRequest
+from .understanding.graph import build_graph
+from .understanding.mentions import analyze_text
+from .understanding.needs import settle
+from .understanding.precedents import Precedent, mask_question
+from .understanding.reading import ReadingError, ReadingRequest, build_reading, choices, parse_reading
+from .understanding.types import SPECIAL_INTENTS, ApprovedContext, JsonValue, TextAnalysis
 from .wire import _time
 
 PREPARATION = "workflow.prepare"
@@ -34,8 +35,6 @@ GATHER = "workflow.gather"
 CALL_PREFIX = "workflow.read/"
 USABLE = {"SUCCESS", "EMPTY", "PARTIAL"}
 HISTORY_TURNS = 12
-# 프로필별 승인 측정(M2) 전 값이며, 측정 후 프로필 설정으로 옮깁니다.
-ADMITTED_DECISIONS = frozenset(DecisionType)
 CLARIFICATION_QUESTION = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
 OVERFLOW_QUESTION = "질문을 최대 네 가지의 확인 항목으로 나누어 주세요."
 OUT_OF_SCOPE_TEXT = "등록된 업무 범위 밖의 요청은 처리할 수 없습니다."
@@ -244,23 +243,23 @@ async def _prompt_history(store, job, registration, history, verdicts):
     return turns
 
 
-def _classification_input(request: ModelRequest) -> dict[str, JsonValue]:
-    return {"text": request.text, "classification": True, "schema": request.schema}
+def _classification_input(request: ReadingRequest) -> dict[str, JsonValue]:
+    return {"instructions": request.instructions, "text": request.text, "classification": True, "schema": request.schema}
 
 
 def _classification_request(
-    analysis: Analysis, registration: WorkflowRegistration, profiles: tuple[ModelProfile, ...],
-    *, owner_system: str | None = None, stored_schema: JsonValue = None,
-) -> ModelRequest:
-    baseline = build_request(analysis, registration, lambda request: _classification_fits(request, profiles))
-    # 이미 준비된 요청은 당시 확정한 flat 스키마와 입력 예산으로 재구성합니다.
-    if owner_system is None or stored_schema == baseline.schema:
-        return baseline
-    incident = incident_request(analysis, registration, baseline, owner_system)
-    return incident if incident is not None and _classification_fits(incident, profiles) else baseline
+    text: TextAnalysis, context: ApprovedContext, registration: WorkflowRegistration,
+    profiles: tuple[ModelProfile, ...], examples: tuple[Precedent, ...],
+) -> tuple[ReadingRequest, tuple[Precedent, ...]]:
+    """등록된 입력 한도에 맞을 때까지 먼 선례부터 덜어 냅니다."""
+    for size in range(len(examples), -1, -1):
+        request = build_reading(text, context, registration, examples[:size])
+        if _classification_fits(request, profiles):
+            return request, examples[:size]
+    raise ValueError("INPUT_BUDGET_EXCEEDED")
 
 
-def _classification_fits(request, profiles):
+def _classification_fits(request: ReadingRequest, profiles: tuple[ModelProfile, ...]) -> bool:
     for profile in profiles:
         try:
             profile.prepare(_classification_input(request))
@@ -270,15 +269,14 @@ def _classification_fits(request, profiles):
     return False
 
 
-def _precedent_query_input(analysis, registration, request, pinned, job):
+def _precedent_query_input(question, registration, pinned, job):
     corpus = registration.precedents
     owner = job["owner_system"]
     system = pinned.systems[owner]
     if (corpus is None or corpus.owner_system != owner.casefold()
-            or not accepts_precedents(analysis, registration, request)
             or job["calls_used"] + 2 > system.call_budget):
         return None
-    data = {"items": [mask_question(analysis.text.question)]}
+    data = {"items": [mask_question(question)]}
     for name in system.routes.get("query_embedding", ()):
         profile = pinned.profiles[name]
         if profile.embedding is None or profile.embedding.identity != corpus.space:
@@ -289,13 +287,6 @@ def _precedent_query_input(analysis, registration, request, pinned, job):
             continue
         return data
     return None
-
-
-def _selected_precedent_request(analysis, registration, request, profiles, result):
-    corpus = registration.precedents
-    selected = corpus.select(result) if corpus and accepts_precedents(analysis, registration, request) else ()
-    updated = with_precedents(analysis, registration, request, selected, lambda candidate: _classification_fits(candidate, profiles))
-    return updated, [row.index for row in selected]
 
 
 async def prepare_classification(store, job, registration):
@@ -347,9 +338,9 @@ async def prepare_classification(store, job, registration):
     history = await _prompt_history(store, job, registration, history_rows, checked)
     references.update((ref["id"], ref) for turn in history for ref in turn["references"])
     context = approved_context(references, zone, reference_time)
-    analysis = analyze(question, registration, context, ADMITTED_DECISIONS)
+    text = analyze_text(question, registration, context.zone, context.reference_time)
     profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
-    request = _classification_request(analysis, registration, profiles, owner_system=job["owner_system"])
+    request, _ = _classification_request(text, context, registration, profiles, ())
     data = _classification_input(request)
     # 판단 선택지가 참조 값을 담을 수 있어 승인된 참조 전체의 보호 범위를 결속합니다.
     model_scopes = list(dict.fromkeys(scope for ref in references.values() for scope in _stored_scopes(ref["scopes"])))
@@ -361,7 +352,7 @@ async def prepare_classification(store, job, registration):
         stage = await _stage(db, job, PREPARATION)
         if stage["state"] != "PENDING":
             return stage["state"] == "CONFIRMED"
-        query = _precedent_query_input(analysis, registration, request, pinned, live)
+        query = _precedent_query_input(question, registration, pinned, live)
         if query is None:
             await _add_stage(db, job, CLASSIFICATION, CLASSIFICATION, data)
         else:
@@ -378,7 +369,7 @@ async def prepare_classification(store, job, registration):
     return True
 
 
-def _prepared_analysis(job, registration, preparation):
+def _prepared_analysis(job, registration, preparation) -> tuple[TextAnalysis, ApprovedContext, dict]:
     refs = preparation["references"]
     order = preparation.get("referenceOrder")
     if (not isinstance(order, list) or any(not isinstance(item, str) for item in order)
@@ -389,21 +380,21 @@ def _prepared_analysis(job, registration, preparation):
         job["request_fields"], registration, job["created_at"], lambda _type, _value: (),
     )
     context = approved_context(refs, zone, reference_time)
-    return analyze(preparation["question"], registration, context, ADMITTED_DECISIONS), refs
+    return analyze_text(preparation["question"], registration, zone, reference_time), context, refs
 
 
-def _reconstruct_precedents(analysis, registration, request, profiles, preparation, query, selection, owner):
+def _request_with_precedents(text, context, registration, profiles, preparation, query, selection, owner):
     corpus = registration.precedents
+    base, _ = _classification_request(text, context, registration, profiles, ())
     if (corpus is None or corpus.owner_system != owner.casefold()
             or selection["input"] != {"assetSha256": corpus.sha256, "space": corpus.space}
             or query is None or query["state"] not in {"CONFIRMED", "FAILED"}
-            or query["input"] != {"items": [mask_question(analysis.text.question)]}
-            or not accepts_precedents(analysis, registration, request)
-            or fingerprint(request.text) != preparation.get("analysisDigest")):
+            or query["input"] != {"items": [mask_question(text.question)]}
+            or fingerprint(base.text) != preparation.get("analysisDigest")):
         raise ContractError("등록 선례 질의와 분류 준비 입력을 확인할 수 없습니다")
-    result = query["result"] if query["state"] == "CONFIRMED" else None
-    updated, selected = _selected_precedent_request(analysis, registration, request, profiles, result)
-    return updated, {"indices": selected, "analysisDigest": fingerprint(updated.text)}
+    nearest = corpus.nearest(query["result"]) if query["state"] == "CONFIRMED" else ()
+    request, examples = _classification_request(text, context, registration, profiles, nearest)
+    return request, {"indices": [row.index for row in examples], "analysisDigest": fingerprint(request.text)}
 
 
 async def complete_precedent_classification(store, job, registration, preparation):
@@ -413,10 +404,9 @@ async def complete_precedent_classification(store, job, registration, preparatio
         pinned = await runtime(db, job["runtime_revision"])
     if selection is None or query is None or query["state"] not in {"CONFIRMED", "FAILED"}:
         return False
-    analysis, _ = _prepared_analysis(job, registration, preparation)
+    text, context, _ = _prepared_analysis(job, registration, preparation)
     profiles = tuple(pinned.profiles[name] for name in pinned.systems[job["owner_system"]].routes[CLASSIFICATION])
-    base = _classification_request(analysis, registration, profiles, owner_system=job["owner_system"])
-    updated, evidence = await asyncio.to_thread(_reconstruct_precedents, analysis, registration, base, profiles,
+    updated, evidence = await asyncio.to_thread(_request_with_precedents, text, context, registration, profiles,
                                                preparation, query, selection, job["owner_system"])
     async with store.pool.connection() as db, db.transaction():
         if await _current(db, store, job) is None:
@@ -491,7 +481,7 @@ async def authorize_model_input(store, job, approval, timeout, scopes, documents
 
 
 async def plan_requirements(store, job, registration, preparation, raw):
-    analysis, refs = _prepared_analysis(job, registration, preparation)
+    text, context, refs = _prepared_analysis(job, registration, preparation)
     async with store.pool.connection() as db:
         pinned = await runtime(db, job["runtime_revision"])
         stage = await _stage(db, job, CLASSIFICATION)
@@ -501,8 +491,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
     if stage is None or not isinstance(stage["input"], dict):
         raise ContractError("분류에 송신한 입력과 재구성한 입력이 다릅니다")
     try:
-        request = _classification_request(analysis, registration, profiles, owner_system=job["owner_system"],
-                                          stored_schema=stage["input"].get("schema"))
+        request, _ = _classification_request(text, context, registration, profiles, ())
     except ValueError as error:
         if str(error) != "INPUT_BUDGET_EXCEEDED":
             raise
@@ -511,7 +500,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
     if preparation.get("precedentSelection") is True and selection is None:
         raise ContractError("저장된 분류 선례 단계가 없습니다")
     if selection is not None:
-        request, evidence = await asyncio.to_thread(_reconstruct_precedents, analysis, registration, request, profiles,
+        request, evidence = await asyncio.to_thread(_request_with_precedents, text, context, registration, profiles,
                                                     preparation, query, selection, job["owner_system"])
         if selection["state"] != "CONFIRMED" or selection["result"] != evidence:
             raise ContractError("저장된 분류 선례와 재구성 결과가 다릅니다")
@@ -519,11 +508,11 @@ async def plan_requirements(store, job, registration, preparation, raw):
     if (_classification_input(request) != stage["input"] or fingerprint(request.text) != expected_digest):
         raise ContractError("분류에 송신한 입력과 재구성한 입력이 다릅니다")
     try:
-        verdict = parse_verdict(raw, analysis, registration, request=request)
-    except VerdictError as error:
-        raise ContractError("분류 판정 계약을 충족하지 않습니다") from error
-    graph = decide(analysis, verdict, registration)
-    result = to_plan(graph, analysis.text, registration, refs, preparation["blocked"],
+        rows = parse_reading(raw, request)
+    except ReadingError as error:
+        raise ContractError("분류 응답 계약을 충족하지 않습니다") from error
+    graph = build_graph(text, context, settle(text.question, rows, registration), choices(text, context), registration)
+    result = to_plan(graph, registration, refs, preparation["blocked"],
                      preparation.get("blockedUnknown", {}), job["id"], job["request_fields"].get("options") or {})
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.
     identity = ExecutionIdentity.from_job(job)

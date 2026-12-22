@@ -2,22 +2,18 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, UUID, uuid5
-from zoneinfo import ZoneInfo
 
 import pytest
+from classified import context, graph, only, row
 from conftest import workflow
 
 from nori_ai_broker.execution import _execute_need
 from nori_ai_broker.model_contract import fingerprint
-from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.convert import to_plan
-from nori_ai_broker.understanding.decide import decide
 from nori_ai_broker.understanding.types import (
-    KEEP, ApprovedContext, CandidateVerdict, Clause, ClauseMood, Condition, ContextRef, DecidedBy,
-    DecisionType, Dependency, FormatKind, Independence, IntentTerm,
-    JsonValue, Mention, MentionType, Need, NeedKind, Operand, OperandRole, Operation,
-    OperationKind, OutputSlot, PeriodSlots, PointVerdict, Presentation, RefKind, RefTag,
-    RequirementGraph, Selector, SlotStatus, SlotValue, Source, Span, TextAnalysis, Verdict,
+    Condition, ContextRef, DecidedBy, Dependency, FormatKind, JsonValue, Need, NeedKind, Operand, OperandRole, Operation,
+    OperationKind, OutputSlot, PeriodSlots, Presentation, RefKind, RefTag, RequirementGraph, Selector, SlotStatus,
+    SlotValue, Source, Span,
 )
 
 
@@ -41,21 +37,18 @@ def window(start: datetime = START, end: datetime = END) -> PeriodSlots:
 
 def need(identifier: str, intent: str, span: Span, *outputs: str, target: str | None = None,
          period: PeriodSlots | None = None, kind: NeedKind = NeedKind.READ) -> Need:
-    return Need(identifier, kind, intent, DecidedBy.SERVER_UNIQUE, (), None, span,
-                Independence.INDEPENDENT, fixed(target) if target else empty(),
+    return Need(identifier, kind, intent, (), "c1", span, fixed(target) if target else empty(),
                 period or PeriodSlots(empty(), empty()),
                 tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for name in outputs),
                 (), None, (), empty())
 
 
-def plan(question: str, *needs: Need, text: TextAnalysis | None = None,
-         references: dict[str, dict[str, JsonValue]] | None = None, options: dict[str, bool] | None = None,
-         blocked: dict[str, list[str]] | None = None, unknown: dict[str, list[str]] | None = None,
-         presentation: Presentation | None = None, overflow: Span | None = None,
-         unanswered: tuple[str, ...] = ()) -> dict[str, JsonValue]:
-    graph = RequirementGraph(needs, (), presentation or Presentation(None, empty(), False), overflow, (), unanswered)
-    return to_plan(graph, text or TextAnalysis(question, (), (), ()), TC, references or {},
-                   blocked or {}, unknown or {}, JOB, options or {})
+def plan(*needs: Need, references: dict[str, dict[str, JsonValue]] | None = None,
+         options: dict[str, bool] | None = None, blocked: dict[str, list[str]] | None = None,
+         unknown: dict[str, list[str]] | None = None, presentation: Presentation | None = None,
+         overflow: Span | None = None) -> dict[str, JsonValue]:
+    built = RequirementGraph(needs, presentation or Presentation(None, empty(), False), overflow)
+    return to_plan(built, TC, references or {}, blocked or {}, unknown or {}, JOB, options or {})
 
 
 def item(result: dict[str, JsonValue], position: int = 0) -> dict[str, JsonValue]:
@@ -90,7 +83,7 @@ def test_single_read_has_head_plan_keys_and_stable_id() -> None:
     question = "LATHE-12 모델에 어떤 SECS 메시지가 정의돼 있는지 알려줄래?"
     span = Span(0, len(question))
     node = need("n1", "modelDefinition", span, "secsMessage", target="LATHE-12")
-    result = plan(question, node)
+    result = plan(node)
     assert set(result) == {"requirements", "presentation", "answer", "error", "searchRounds"}
     assert result["error"] is result["answer"] is result["presentation"] is None
     assert result["searchRounds"] == TC.max_search_rounds
@@ -100,7 +93,7 @@ def test_single_read_has_head_plan_keys_and_stable_id() -> None:
         "resumeNeedId": None, "missingOutputs": [], "operation": None,
         "inputs": [input_value("LATHE-12")], "conditions": [],
     }
-    assert result == plan(question, node)
+    assert result == plan(node)
 
 
 def test_explicit_period_matches_head_canonical_time() -> None:
@@ -109,7 +102,7 @@ def test_explicit_period_matches_head_canonical_time() -> None:
     first = START.astimezone(timezone(timedelta(hours=9))).replace(microsecond=120_000)
     node = need("n1", "communications", Span(0, len(question)), "communications",
                 target="VORTEX-8", period=window(first))
-    assert item(plan(question, node))["inputs"] == [
+    assert item(plan(node))["inputs"] == [
         input_value("VORTEX-8", ["2026-12-02T01:00:00.12Z", "2026-12-02T03:00:00Z"])
     ]
 
@@ -126,8 +119,8 @@ def test_context_inputs_come_from_stored_rows(source: Source) -> None:
         "r1": {"tag": "target", "kind": source, "type": "EQP", "value": "STAMP-POLAR"},
         "t1": {"tag": "period", "kind": source, "value": list(period)},
     }
-    assert item(plan(question, node, references=refs))["inputs"] == [input_value("STAMP-POLAR", list(period))]
-    assert item(plan(question, node))["inputs"] == [input_value(None, error="RESOURCE_NOT_FOUND")]
+    assert item(plan(node, references=refs))["inputs"] == [input_value("STAMP-POLAR", list(period))]
+    assert item(plan(node))["inputs"] == [input_value(None, error="RESOURCE_NOT_FOUND")]
 
 
 @pytest.mark.parametrize("split_producers", [False, True])
@@ -144,7 +137,7 @@ def test_dependent_period_keeps_each_extremum_producer_and_signed_offset(split_p
                     period=PeriodSlots(bound(first.id, Selector.EARLIEST, start_offset),
                                        bound(last.id, Selector.LATEST, end_offset)))
     producers = (first, last) if split_producers else (first,)
-    result = plan("처음끝", *producers, consumer)
+    result = plan(*producers, consumer)
     if split_producers:
         assert item(result)["displaySelector"] == "EARLIEST"
         assert item(result, 1)["displaySelector"] == "LATEST"
@@ -162,7 +155,7 @@ def test_mixed_dependent_period_keeps_explicit_edge() -> None:
     source = need("n1", "communications", Span(0, 2), "occurredAt", target="DRUM-30", period=window())
     consumer = need("n2", "dlq", Span(2, 4), "entries", target="DRUM-30",
                     period=PeriodSlots(bound("n1", Selector.LATEST), fixed(END)))
-    assert item(plan("통신조회", source, consumer), 1)["inputs"] == [input_value("DRUM-30", {
+    assert item(plan(source, consumer), 1)["inputs"] == [input_value("DRUM-30", {
         "from": {"kind": "DEPENDENCY", "binding": binding(0, "LATEST", 0)}, "to": "2026-12-02T03:00:00Z",
     })]
 
@@ -174,7 +167,7 @@ def test_dependent_target_uses_head_target_binding_wrapper() -> None:
     target: SlotValue[str] = SlotValue(None, Source.DEPENDENCY, SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE,
                                      (), None, Dependency("n1", "equipmentId", Selector.ONLY, 0))
     chosen = OutputSlot("port", SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
-    result = item(plan("대상조회", source, replace(node, target=target, outputs=(chosen,))), 1)
+    result = item(plan(source, replace(node, target=target, outputs=(chosen,))), 1)
     assert result["dependsOn"] == [0]
     assert result["outputs"] == ["port"]
     assert result["inputs"] == [input_value({
@@ -192,7 +185,7 @@ def test_operation_has_one_head_input_per_operand(operation: OperationKind, role
                      for role, target in zip(roles, ("ORBIT-A1", "ORBIT-A2"), strict=True))
     node = need("n1", "communications", Span(0, 2), "count", kind=NeedKind.OPERATION)
     node = replace(node, operation=Operation(operation, operands, SlotStatus.FIXED))
-    result = item(plan("연산", node))
+    result = item(plan(node))
     period: list[JsonValue] = ["2026-12-02T01:00:00Z", "2026-12-02T03:00:00Z"]
     assert result["operation"] == operation.value
     assert result["inputs"] == [
@@ -216,7 +209,7 @@ def test_unresolved_operand_output_requests_output_clarification(
     second = replace(first, target=fixed("HELIX-9"), output=unresolved)
     node = need("n1", "communications", Span(0, 2), kind=NeedKind.OPERATION)
     node = replace(node, outputs=need_outputs, operation=Operation(OperationKind.COMPARE, (first, second), SlotStatus.FIXED))
-    result = plan("비교", node)
+    result = plan(node)
     planned = item(result)
 
     assert result["error"] is None
@@ -242,7 +235,7 @@ def test_held_operation_does_not_hold_independent_read() -> None:
     node = need("n1", "communications", Span(0, 2), "count", kind=NeedKind.OPERATION)
     held = replace(node, operation=Operation(OperationKind.DIFFERENCE, (first, second), SlotStatus.HELD))
     keep = need("n2", "modelDefinition", Span(2, 4), "secsMessage", target="FAN-ROOK")
-    result = plan("차이정의", held, keep)
+    result = plan(held, keep)
     period: list[JsonValue] = ["2026-12-02T01:00:00Z", "2026-12-02T03:00:00Z"]
     assert result["error"] is None
     assert item(result)["operation"] == "DIFFERENCE"
@@ -260,15 +253,15 @@ def test_missing_target_period_and_outputs_use_head_clarification_fields() -> No
     # TC-0749(대상), NP11B(기간), NP30B(산출물).
     node = need("n1", "communications", Span(0, 2), "count", period=window())
     unresolved = replace(node, target=empty(SlotStatus.UNRESOLVED))
-    assert item(plan("조회", unresolved))["inputs"] == [
+    assert item(plan(unresolved))["inputs"] == [
         input_value(None, ["2026-12-02T01:00:00Z", "2026-12-02T03:00:00Z"], "RESOURCE_NOT_FOUND")
     ]
     node = replace(node, target=fixed("VORTEX-8"))
     for status in (SlotStatus.UNRESOLVED, SlotStatus.UNPARSED):
         incomplete = replace(node, period=PeriodSlots(empty(status), node.period.end))
-        assert item(plan("조회", incomplete))["inputs"] == [input_value("VORTEX-8", error="TIME_WINDOW_REQUIRED")]
+        assert item(plan(incomplete))["inputs"] == [input_value("VORTEX-8", error="TIME_WINDOW_REQUIRED")]
     output = OutputSlot("occurredAt", SlotStatus.UNRESOLVED, None)
-    result = item(plan("조회", replace(node, outputs=(*node.outputs, output))))
+    result = item(plan(replace(node, outputs=(*node.outputs, output))))
     assert result["outputs"] == ["count"]
     assert result["missingOutputs"] == ["occurredAt"]
     assert "error" not in result
@@ -282,10 +275,10 @@ def test_invalid_period_and_operand_hold_only_their_requirement(operand: Operand
     # 값이 확정되지 않은 계약 위반은 해당 요구를 보류합니다.
     node = need("n1", "communications", Span(0, 2), "count", target="CRANE-7")
     node = replace(node, period=PeriodSlots(empty(SlotStatus.INVALID), fixed(END)))
-    assert item(plan("조회", node))["error"] == "PLAN_INVALID"
+    assert item(plan(node))["error"] == "PLAN_INVALID"
     other = Operand(OperandRole.VALUE, fixed("CRANE-8"), window(), fixed("count"))
     operation = Operation(OperationKind.SUM, (operand, other), SlotStatus.FIXED)
-    result = plan("합계", replace(node, period=PeriodSlots(empty(), empty()), operation=operation))
+    result = plan(replace(node, period=PeriodSlots(empty(), empty()), operation=operation))
     assert result["error"] is None
     assert item(result)["error"] == "PLAN_INVALID"
 
@@ -302,17 +295,10 @@ def test_overlong_explicit_period_is_input_clarification(
     system: str, question: str, intent: str, output: str, target: str,
 ) -> None:
     registration = workflow(system)
-    context = ApprovedContext((), ZoneInfo(registration.timezone), START)
-    analysis = analyze(question, registration, context, frozenset(DecisionType))
-    candidate, = analysis.candidates
-    assert candidate.draft.intent == intent
-    points = tuple(PointVerdict(f"D{index}", (output,)) for index, point in enumerate(analysis.points, 1)
-                   if point.type == DecisionType.OUTPUTS)
-    verdict = Verdict((CandidateVerdict(candidate.draft.id, KEEP),), (), points, ())
-    graph = decide(analysis, verdict, registration)
-    node, = graph.needs
+    built = graph(question, registration, row(question, intent, target))
+    node, = built.needs
     assert node.period.start.status == node.period.end.status == SlotStatus.INVALID
-    result = to_plan(graph, analysis.text, registration, {}, {}, {}, JOB, {})
+    result = to_plan(built, registration, {}, {}, {}, JOB, {})
     planned = item(result)
     assert result["error"] is None
     assert planned.get("error") is None
@@ -334,7 +320,7 @@ def test_invalid_dependency_or_explicit_hold_preserves_independent_read(status: 
         last = fixed(START + timedelta(days=40))
     consumer = need("n2", "dlq", Span(9, 18), "entries", target="EQP-R301", period=PeriodSlots(first, last))
     independent = need("n3", "connection", Span(19, len(question)), "connectionState", target="EQP-R301")
-    result = plan(question, producer, consumer, independent)
+    result = plan(producer, consumer, independent)
     assert result["error"] is None
     assert item(result, 1)["error"] == "PLAN_INVALID"
     assert item(result, 1)["inputs"] == [input_value("EQP-R301")]
@@ -342,23 +328,15 @@ def test_invalid_dependency_or_explicit_hold_preserves_independent_read(status: 
     assert item(result, 2)["inputs"] == [input_value("EQP-R301")]
 
 
-def test_registered_and_held_condition_use_head_condition_keys() -> None:
-    # TC-0776. 등록 분기는 같은 조건 형태를 쓰고 TC의 미등록 분기는 보류합니다.
+def test_registered_condition_uses_head_condition_keys() -> None:
+    # TC-0776
     source = need("n1", "connection", Span(0, 2), "connectionState", target="CURE-RESIN")
     node = need("n2", "communications", Span(2, 4), "communications", target="CURE-RESIN", period=window())
-    condition = Condition("n1", "connectionState", "OFFLINE", True, SlotStatus.FIXED, ())
-    active = item(plan("조건조회", source, replace(node, conditions=(condition,))), 1)
+    condition = Condition("n1", "connectionState", "OFFLINE", ())
+    active = item(plan(source, replace(node, conditions=(condition,))), 1)
     assert active["dependsOn"] == [0]
     assert active["conditions"] == [binding(0, "ONLY", 0, "connectionState") | {"equals": "OFFLINE"}]
     assert "error" not in active
-    held = replace(node, conditions=(replace(condition, registered=False, status=SlotStatus.HELD),))
-    result = plan("조건조회", source, held)
-    assert item(result, 1)["error"] == "PLAN_INVALID"
-    assert "error" not in item(result)
-    unknown = Condition(None, None, None, False, SlotStatus.UNRESOLVED, ())
-    result = plan("조건조회", source, replace(node, conditions=(unknown,)))
-    assert item(result, 1)["error"] == "PLAN_INVALID"
-    assert item(result, 1)["dependsOn"] == []
 
 
 def test_explicit_blocked_target_uses_head_fingerprint_and_error_priority() -> None:
@@ -366,11 +344,11 @@ def test_explicit_blocked_target_uses_head_fingerprint_and_error_priority() -> N
     node = need("n1", "modelDefinition", Span(0, 2), "secsMessage", target="LATHE-12")
     matching = {"EQP": [fingerprint("LATHE-12")]}
     other = {"EQP": [fingerprint("OTHER-9")]}
-    assert item(plan("조회", node, blocked=matching, unknown=matching))["inputs"] == [input_value(None, error="DENIED")]
-    assert item(plan("조회", node, blocked=other, unknown=matching))["inputs"] == [
+    assert item(plan(node, blocked=matching, unknown=matching))["inputs"] == [input_value(None, error="DENIED")]
+    assert item(plan(node, blocked=other, unknown=matching))["inputs"] == [
         input_value(None, error="PERMISSION_UNAVAILABLE")
     ]
-    assert item(plan("조회", node, blocked=other))["inputs"] == [input_value("LATHE-12")]
+    assert item(plan(node, blocked=other))["inputs"] == [input_value("LATHE-12")]
 
 
 @pytest.mark.parametrize(("kind", "error"), [
@@ -383,9 +361,9 @@ def test_special_intent_uses_head_error(kind: NeedKind, error: str | None) -> No
     node = need("n1", kind.value, Span(0, 2), "count", kind=kind, target="EQP-C101", period=window())
     node = replace(node, outputs=(*node.outputs, OutputSlot("occurredAt", SlotStatus.UNRESOLVED, None)),
                    operation=Operation(OperationKind.SUM, (), SlotStatus.HELD),
-                   conditions=(Condition("missing", "count", 0, True, SlotStatus.FIXED, ()),),
+                   conditions=(Condition("missing", "count", 0, ()),),
                    selectors=(fixed(Selector.LATEST),))
-    result = plan("요청", node)
+    result = plan(node)
     assert result["error"] is None
     planned = item(result)
     assert planned["error"] == error
@@ -395,16 +373,10 @@ def test_special_intent_uses_head_error(kind: NeedKind, error: str | None) -> No
     assert "displaySelector" not in planned
 
 
-def test_unanswered_tc_0001_keeps_graph_evidence_out_of_work_inputs() -> None:
-    # TC-0001
-    question = "설비 EQP-C101은 마지막 관측에서 연결된 상태였나요?"
-    context = ApprovedContext((), ZoneInfo("Asia/Seoul"), datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
-    analysis = analyze(question, TC, context, frozenset(DecisionType))
-    graph = decide(analysis, None, TC)
-    node, = graph.needs
-    assert node.intent == "CLARIFY"
-    assert node.target.value == "EQP-C101"
-    planned = item(to_plan(graph, analysis.text, TC, {}, {}, {}, JOB, {}))
+def test_empty_reading_asks_the_user_instead_of_finishing_silently() -> None:
+    # 모델이 요구를 하나도 적지 않았고 형식 변경도 아니면 확인을 요청합니다.
+    built = graph("그 설비를 좀 부탁해요", TC)
+    planned = item(to_plan(built, TC, {}, {}, {}, JOB, {}))
     assert planned["intent"] == "CLARIFY"
     assert planned["inputs"] == planned["outputs"] == planned["missingOutputs"] == []
     assert planned["error"] == "PLAN_INVALID"
@@ -431,18 +403,11 @@ def test_resumed_questions_use_original_target_and_confirmed_period(
         ref_id: {"kind": "HISTORY", "tag": "resume", "id": ref_id, "intent": intent,
                  "outputs": [output], "missing": list(missing), "target": saved_target, "period": None},
     }
-    context = ApprovedContext((ref,), ZoneInfo("Asia/Seoul"), datetime.fromisoformat("2026-12-14T12:00:00+09:00"))
-    analysis = analyze(question, TC, context, frozenset(DecisionType))
-    candidate, = analysis.candidates
-    assert candidate.draft.intent == intent
-    points = tuple(PointVerdict(f"D{index}", (output,)) for index, point in enumerate(analysis.points, 1)
-                   if point.type == DecisionType.OUTPUTS)
-    verdict = Verdict((CandidateVerdict(candidate.draft.id, KEEP),), (), points, ())
-    graph = decide(analysis, verdict, TC)
-    node, = graph.needs
+    built = graph(question, TC, row(question, intent, *(() if saved_target else (target,))), approved=context(ref))
+    node = only(built, intent)
     assert node.resume.ref == ref_id
     assert node.target.source == (Source.HISTORY if saved_target else Source.EXPLICIT)
-    result = to_plan(graph, analysis.text, TC, references, {}, {}, JOB, {})
+    result = to_plan(built, TC, references, {}, {}, JOB, {})
     planned = item(result)
     assert result["error"] is None and "error" not in planned
     assert planned["intent"] == intent
@@ -463,8 +428,8 @@ def test_header_registration_keeps_its_intent_outputs_and_resumed_period() -> No
     node = need("n1", intent, Span(0, len(question)), output, target="DEVICE-12",
                 period=PeriodSlots(fixed(START, Source.HISTORY, ref_id), fixed(END, Source.HISTORY, ref_id)))
     node = replace(node, resume=fixed(ref_id, Source.HISTORY, ref_id))
-    graph = RequirementGraph((node,), (), Presentation(None, empty(), False), None, (), ())
-    planned = item(to_plan(graph, TextAnalysis(question, (), (), ()), registration, references, {}, {}, JOB, {}))
+    built = RequirementGraph((node,), Presentation(None, empty(), False), None)
+    planned = item(to_plan(built, registration, references, {}, {}, JOB, {}))
     assert registration.intents[intent].target_type == "resource"
     assert output in registration.intents[intent].outputs
     assert planned["intent"] == intent
@@ -480,20 +445,20 @@ def test_header_registration_keeps_its_intent_outputs_and_resumed_period() -> No
 def test_disabled_option_uses_head_item_and_top_level_errors(intent: str, option: str, kind: NeedKind) -> None:
     # TC-0899에 등장하는 읽기와 문서 의도의 옵션을 각각 막습니다.
     node = need("n1", intent, Span(0, 2), kind=kind)
-    result = plan("요청", node, options={option: False})
+    result = plan(node, options={option: False})
     assert item(result)["error"] == result["error"] == "PLAN_INVALID"
 
 
 def test_optional_document_and_resume_keep_head_keys() -> None:
     # NP15A, TC-0696.
     node = need("n1", "investigate", Span(0, 2), "observations", target="GEAR-15", period=window())
-    assert item(plan("조사", node))["optionalDocument"] == TC.intents["investigate"].optional_document
-    assert "optionalDocument" not in item(plan("조사", node, options={"allowKnowledge": False}))
+    assert item(plan(node))["optionalDocument"] == TC.intents["investigate"].optional_document
+    assert "optionalDocument" not in item(plan(node, options={"allowKnowledge": False}))
     followup = need("n1", "registration", Span(0, 2), "port", target="BAKE-CINNAMON")
     followup = replace(followup, resume=fixed("ignored-value", Source.HISTORY, "resume-2"))
-    assert item(plan("계속", followup))["resumeNeedId"] == "resume-2"
+    assert item(plan(followup))["resumeNeedId"] == "resume-2"
     unresolved = replace(followup, resume=empty(SlotStatus.UNRESOLVED))
-    assert item(plan("계속", unresolved))["error"] == "PLAN_INVALID"
+    assert item(plan(unresolved))["error"] == "PLAN_INVALID"
 
 
 @pytest.mark.parametrize("has_answer", [False, True])
@@ -501,7 +466,7 @@ def test_pure_presentation_uses_head_short_plan(has_answer: bool) -> None:
     # TC-0644
     answer: dict[str, JsonValue] = {"id": "a1", "tag": "answer", "kind": "HISTORY", "verified": {}, "scopes": []}
     presentation = Presentation(FormatKind.LIST, fixed("a1", Source.HISTORY, "a1"), True)
-    result = plan("앞선 답변을 목록으로", references={"a1": answer} if has_answer else {}, presentation=presentation)
+    result = plan(references={"a1": answer} if has_answer else {}, presentation=presentation)
     assert result == {"requirements": [], "presentation": "LIST", "answer": answer if has_answer else None,
                       "error": None if has_answer else "PLAN_INVALID"}
 
@@ -509,36 +474,6 @@ def test_pure_presentation_uses_head_short_plan(has_answer: bool) -> None:
 def test_overflow_uses_head_short_plan() -> None:
     # TC-0791
     node = need("n1", "connection", Span(0, 2), "connectionState", target="ETCH-WILLOW")
-    assert plan("연결 데모", node, overflow=Span(3, 5)) == {
+    assert plan(node, overflow=Span(3, 5)) == {
         "requirements": [], "presentation": None, "answer": None, "error": "PLAN_INVALID", "overflow": True,
     }
-
-
-def test_omissions_sort_by_span_and_bind_to_execution_positions() -> None:
-    # HEAD의 생략 항목 키를 쓰고 v5에서는 절과 언급 ID를 CLARIFY로 보존합니다.
-    question = "뭐지 처음 기타 디엘큐"
-    clause = Clause("c1", Span(0, 2), ClauseMood.REQUEST)
-    mention = Mention("m1", MentionType.INTENT, Span(6, 8), "c2", IntentTerm(("dlq",)))
-    text = TextAnalysis(question, (clause,), (mention,), ())
-    producer = need("n1", "communications", Span(3, 5), "occurredAt", target="DRUM-30", period=window())
-    consumer = need("n2", "dlq", Span(9, 12), "entries", target="DRUM-30",
-                    period=PeriodSlots(bound("n1", Selector.LATEST), fixed(END)))
-    result = plan(question, consumer, producer, text=text, unanswered=("m1", "c1"))
-    omitted: dict[str, JsonValue] = {
-        "id": str(uuid5(NAMESPACE_URL, f"{JOB}/omitted/1")), "index": None, "intent": "CLARIFY",
-        "span": {"start": 0, "end": 2}, "outputs": [], "missingOutputs": [], "inputs": [],
-        "dependsOn": [], "error": "PLAN_INVALID",
-    }
-    requirements = result["requirements"]
-    assert isinstance(requirements, list)
-    assert requirements[0] == omitted
-    assert requirements[2] == omitted | {
-        "id": str(uuid5(NAMESPACE_URL, f"{JOB}/omitted/0")), "span": {"start": 6, "end": 8},
-    }
-    assert item(result, 1)["index"] == 1
-    planned = item(result, 3)
-    assert planned["index"] == 0
-    assert planned["dependsOn"] == [1]
-    assert planned["inputs"] == [input_value("DRUM-30", {
-        "from": {"kind": "DEPENDENCY", "binding": binding(1, "LATEST", 0)}, "to": "2026-12-02T03:00:00Z",
-    })]

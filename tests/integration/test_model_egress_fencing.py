@@ -598,7 +598,7 @@ def test_unknown_hold_rotates_generation_automatically(
     with run_host() as host:
         registration = hosted(registration_files, workflow_signer, host, "tc")
         config = receiver.config(registration, shared=True)
-        config["profiles"]["b-classification"].update(input_tokens=20_000, context_tokens=24_000)
+        config["profiles"]["b-classification"].update(input_tokens=20_000, context_tokens=24_000, instruction_tokens=4_000)
         with launch(revision=registration, phase_one_admission=False) as api:
             assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
             store = api.app.state.jobs

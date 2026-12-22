@@ -1,29 +1,35 @@
-"""연산·분배·합치기·초과를 처리합니다(analysis-v5.md 6.4, 6.10)."""
+"""등록된 계산의 피연산자와 역할을 정합니다."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from datetime import datetime
 
 from ..registration import IntentRule, WorkflowRegistration
 from .slot_period import resolve_period
 from .slot_refs import resolve_target
 from .types import (
-    NONE_OPTION, Answers, ApprovedContext, Clause, DecidedBy, DecisionPoint, DecisionType,
-    DistributiveKind, DistributiveTerm, DocMarker, DocTerm, Draft, Independence, IntentTerm, Mention, MentionType, Need,
-    NeedKind,
-    NonRequestReason, OffsetStatus, Operand, OperandRole, Operation, OperationKind, OperationTerm, Option, Origin,
-    OutputState, OutputTerm, ParseStatus, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, ReferenceKind, ReferenceTerm,
-    Resolution, Selector,
-    SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
+    ApprovedContext, Clause, DecidedBy, DistributiveKind, DistributiveTerm, Draft, IntentTerm, Mention, MentionType, NonRequestReason, OffsetStatus, Operand,
+    OperandRole, Operation, OperationKind, OperationTerm, Origin, OutputState, OutputTerm, ParseStatus, PeriodEdge,
+    PeriodKind, PeriodSlots, PeriodTerm, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis,
+    ValueEdge, ValueTerm,
 )
+
+
+@dataclass(frozen=True)
+class Scope:
+    """계산 하나가 쓰는 언급과 피연산자 후보입니다."""
+
+    mentions: tuple[Mention, ...]
+    targets: tuple[Mention, ...]
+    windows: tuple[tuple[Mention, ...], ...]
 
 
 @dataclass(frozen=True)
 class OperationDraft:
     id: str            # "X1"부터 등장 순
-    mention: str       # X 언급 ID
+    trigger: Mention | None  # 계산을 요청한 X 언급. 원문의 등록 낱말로 찾지 못했으면 None
+    scope: Scope
     intent: str        # 이 연산을 등록한 의도
     kind: OperationKind
     clause: str
@@ -61,19 +67,11 @@ _DERIVED_COORDINATE = re.compile(rf",\s*(?=(?:{_DERIVED_WINDOW.pattern})\s*(?:�
 _PRODUCER_CONNECTIVE = re.compile(r"(?:을|를)?\s+[가-힣]+(?:아서|어서|해서|아|어|해|고)\s*[,，]?\s*")
 _FRAGMENT_PARTICLES = re.compile(r"[\s,]*(?:(?:의|가|이|을|를|은|는|와|과|랑|에서|에도)[\s,]*)?")
 _OUTPUT_CONJUNCTION = re.compile(r"(?:이랑|랑|와|과|및|하고)(?=\s|$)")
-_PERIOD_PARTITION = re.compile(r"\s*(?:(?:구간|기간|시간대)\s*)?(?:으)?로\s+나(?:눠(?:서)?|누어(?:서)?|누고)(?=\s|[,.?!]|$)")
-_NOMINAL_ADJUNCT = re.compile(r"\s+[^\W\d_]+\s*")
-_TEMPORAL_MODIFIER = re.compile(r"\s*(?:지금|현재)\s+")
-_STATE_INTERROGATIVE = re.compile(r"\s+[가-힣]*(?:아|어|여|해|돼|되어|려|혀)\s+있(?:나요|습니까|어요|니|는가|는지요)\s*[?.。]?\s*")
 _ORDINAL_NUMBERS = {"첫": 1, "한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5}
-_LOCAL_ORDINAL = re.compile(
-    r"(?<![\w-])(?:(?P<number>첫|한|두|세|네|다섯|[1-9][0-9]*)\s*번\s*째|앞의\s*것)"
-    r"(?=\s|[.,;!?。]|$|(?:것|요구|조회|값|결과|부터|까지|에서|으로|만|와|과|을|를|은|는|이|가|의)(?![가-힣]))"
-)
 _OPERAND_LIMIT = 4
 
 
-def _active(text: TextAnalysis) -> tuple[Mention, ...]:
+def usable_mentions(text: TextAnalysis) -> tuple[Mention, ...]:
     return tuple(sorted((
         mention for mention in text.mentions
         if not any(
@@ -129,13 +127,6 @@ def _group_targets(text: TextAnalysis, start: int, end: int, mentions: tuple[Men
     number = reference["count"]
     count = int(number) if number.isascii() else _ORDINAL_NUMBERS[number]
     return group if len(group) == count else ()
-
-
-@dataclass(frozen=True)
-class _Scope:
-    mentions: tuple[Mention, ...]
-    targets: tuple[Mention, ...]
-    windows: tuple[tuple[Mention, ...], ...]
 
 
 def _windows(mentions: tuple[Mention, ...]) -> tuple[tuple[Mention, ...], ...]:
@@ -241,7 +232,7 @@ def _consumer_start(terms: tuple[Mention, ...], question: str, start: int, stop:
     return start
 
 
-def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scope:
+def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> Scope:
     clause = text.clause(x.clause)
     prior_clauses = tuple(item for item in text.clauses if item.span.end <= clause.span.start)
     previous = max(prior_clauses, key=lambda item: item.span.end, default=None)
@@ -329,7 +320,7 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> _Scop
             and target_mentions[0].span.end <= windows[0][0].span.start):
         # 기간별 피연산자의 공통 대상은 승인 참조를 확인할 때까지 언급으로 보존합니다.
         targets = target_mentions
-    return _Scope(local, targets, windows)
+    return Scope(local, targets, windows)
 
 
 def _period_anchor(window: tuple[Mention, ...]) -> Span:
@@ -372,7 +363,7 @@ def _roles(term: OperationTerm, positions: tuple[Span, ...], x: Mention, text: T
 
 def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> tuple[OperationDraft, ...]:
     """6.4의 1~3·5. X 언급마다 범위·피연산자·역할을 정합니다. 등록 연산이 아니면 만들지 않습니다."""
-    active = _active(text)
+    active = usable_mentions(text)
     result: list[OperationDraft] = []
     for mention in active:
         term = mention.payload
@@ -399,7 +390,7 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
             if not choices:
                 choices = tuple(name for name, rule in registration.intents.items()
                                 if types == {rule.target_type} and term.kind in rule.operations
-                                and _display_outputs(rule, mention, text.question))
+                                and _display_outputs(rule, mention.span.text(text.question)))
             elif len(choices) > 1:
                 grounded = {name for item in scope.mentions if isinstance(item.payload, IntentTerm)
                             for name in item.payload.intents}
@@ -417,7 +408,7 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
         start = min(mention.span.start, positions[0].start, *(item.span.start for item in scope.mentions))
         end = max(mention.span.end, positions[-1].end, *(item.span.end for item in scope.mentions))
         result.append(OperationDraft(
-            f"X{len(result) + 1}", mention.id, choices[0], term.kind, mention.clause, Span(start, end),
+            f"X{len(result) + 1}", mention, scope, choices[0], term.kind, mention.clause, Span(start, end),
             () if by_period else tuple(item.id for item in scope.targets),
             tuple(item.id for window in scope.windows for item in window
                   if item.type == MentionType.PERIOD) if by_period else (),
@@ -426,8 +417,30 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
     return tuple(result)
 
 
-def _display_outputs(rule: IntentRule, trigger: Mention, question: str) -> tuple[str, ...]:
-    phrase = trigger.span.text(question)
+def requested_operation(kind: OperationKind, draft: Draft, targets: tuple[Mention, ...], windows: tuple[Mention, ...],
+                        text: TextAnalysis) -> OperationDraft | None:
+    """모델이 읽은 대상과 기간으로 계산을 구성합니다. 계산을 요청하는 말투를 서버가 알아보지 못했을 때 씁니다."""
+    by_period = len(targets) == 1
+    positions = tuple(item.span for item in (windows if by_period else targets))
+    if len(positions) < 2 or not targets:
+        return None
+    active = usable_mentions(text)
+    local = tuple(item for item in active if draft.span.covers(item.span))
+    if draft.intent not in _intent_names(local):
+        # "합계도 알려 줘"처럼 앞 구절의 값을 받는 계산은 앞에 적힌 산출물을 씁니다.
+        local = active
+    trigger = next((item for item in local if isinstance(item.payload, OperationTerm) and item.payload.kind == kind), None)
+    roles = _roles(trigger.payload, positions, trigger, text) if (
+        trigger is not None and isinstance(trigger.payload, OperationTerm)
+    ) else () if kind == OperationKind.DIFFERENCE else (OperandRole.VALUE,) * len(positions)
+    return OperationDraft(
+        draft.id, trigger, Scope(local, targets, tuple((item,) for item in windows)), draft.intent, kind, draft.clause, draft.span,
+        () if by_period else tuple(item.id for item in targets), tuple(item.id for item in windows) if by_period else (),
+        roles, SlotStatus.FIXED if roles else SlotStatus.HELD, len(positions) > _OPERAND_LIMIT,
+    )
+
+
+def _display_outputs(rule: IntentRule, phrase: str) -> tuple[str, ...]:
     return tuple(
         name for name, output in rule.outputs.items() if any(
             re.search(r"\s*".join(map(re.escape, label.split())), phrase, re.I)
@@ -436,8 +449,8 @@ def _display_outputs(rule: IntentRule, trigger: Mention, question: str) -> tuple
     )
 
 
-def _operation_output(scope: _Scope, intent: str, kind: OperationKind, rule: IntentRule,
-                      trigger: Mention, question: str) -> SlotValue[str]:
+def _operation_output(scope: Scope, intent: str, kind: OperationKind, rule: IntentRule,
+                      trigger: Mention | None, question: str) -> SlotValue[str]:
     mentioned: dict[str, list[str]] = {}
     for item in scope.mentions:
         term = item.payload
@@ -468,8 +481,8 @@ def _operation_output(scope: _Scope, intent: str, kind: OperationKind, rule: Int
         evidence = [item.id for item in scope.mentions if isinstance(item.payload, IntentTerm)
                     and intent in item.payload.intents]
         mentioned = {name: evidence for name, output in rule.outputs.items() if not output.matches and evidence}
-    if not mentioned and kind == OperationKind.COMPARE:
-        mentioned = {name: [trigger.id] for name in _display_outputs(rule, trigger, question)}
+    if not mentioned and kind == OperationKind.COMPARE and trigger is not None:
+        mentioned = {name: [trigger.id] for name in _display_outputs(rule, trigger.span.text(question))}
     eligible = tuple(
         name for name in mentioned
         if name not in source_outputs and (rule.outputs[name].cardinality == "single" or name in selected
@@ -485,7 +498,7 @@ def _operation_output(scope: _Scope, intent: str, kind: OperationKind, rule: Int
     return SlotValue(None, Source.NONE, SlotStatus.UNRESOLVED, None, evidence, None, None)
 
 
-def _target_windows(scope: _Scope, text: TextAnalysis) -> tuple[tuple[Mention, ...], ...]:
+def _target_windows(scope: Scope, text: TextAnalysis) -> tuple[tuple[Mention, ...], ...]:
     windows: list[tuple[Mention, ...]] = []
     for window in scope.windows:
         term = window[0].payload
@@ -539,16 +552,15 @@ def _operand_period(operation: OperationDraft, index: int, target: Mention, wind
         text, clauses=(*text.clauses, Clause(clause_id, operation.span, home.mood)),
         mentions=tuple(replace(item, clause=clause_id) if item.id in boundary_ids else item for item in text.mentions),
     )
-    return resolve_period(draft, drafts, local_text, context, registration, {}).slot
+    return resolve_period(draft, drafts, local_text, context, registration)
 
 
 def resolve_operation(operation: OperationDraft, drafts: tuple[Draft, ...], text: TextAnalysis,
                       context: ApprovedContext, registration: WorkflowRegistration) -> Operation:
     """6.4의 6·7. 피연산자마다 대상·기간·산출물 칸을 채운 연산을 만듭니다."""
-    trigger = text.mention(operation.mention)
-    scope = _scope(trigger, text, _active(text))
+    scope = operation.scope
     rule = registration.intents[operation.intent]
-    output = _operation_output(scope, operation.intent, operation.kind, rule, trigger, text.question)
+    output = _operation_output(scope, operation.intent, operation.kind, rule, operation.trigger, text.question)
     if operation.operand_targets:
         targets = tuple(text.mention(identifier) for identifier in operation.operand_targets)
         windows = _target_windows(replace(scope, targets=targets), text)
@@ -563,400 +575,9 @@ def resolve_operation(operation: OperationDraft, drafts: tuple[Draft, ...], text
     for index, (role, target, window) in enumerate(zip(roles, targets, windows, strict=True), 1):
         target_draft = Draft(f"{operation.id}/{index}/target", operation.intent, (target.id,),
                              target.clause, target.span, Origin.OPERATION)
-        slot = resolve_target(target_draft, drafts, text, context, registration, {}).slot
+        slot = resolve_target(target_draft, drafts, text, context, registration)
         period = _operand_period(operation, index, target, window, drafts, text, context, registration)
         operands.append(Operand(role, slot, period, output))
     if operation.kind == OperationKind.DIFFERENCE and operation.status == SlotStatus.FIXED:
         operands.sort(key=lambda operand: operand.role != OperandRole.BASELINE)
     return Operation(operation.kind, tuple(operands), operation.status)
-
-
-def _split_draft(draft: Draft, groups: tuple[tuple[Mention, ...], ...]) -> tuple[Draft, ...]:
-    varying = {item.id for group in groups for item in group}
-    return tuple(
-        replace(draft, id=f"{draft.id}.{index}",
-                anchors=tuple(anchor for anchor in draft.anchors
-                              if anchor not in varying or anchor in {item.id for item in group}),
-                span=(Span(min(item.span.start for item in group), max(item.span.end for item in group))
-                      if all(item.clause == draft.clause for item in group) else draft.span))
-        for index, group in enumerate(groups, 1)
-    )
-
-
-def _distribution_scope(draft: Draft, drafts: tuple[Draft, ...],
-                        active: tuple[Mention, ...]) -> tuple[Mention, ...]:
-    scoped = tuple(item for item in active if item.id in draft.anchors or
-                   (item.clause == draft.clause and draft.span.covers(item.span)))
-    owned = {item.id for item in scoped}
-    # 근거 바깥의 표지는 같은 절에서 바로 앞에 있는 요구에 붙습니다.
-    trailing = tuple(
-        item for item in active if item.type == MentionType.DISTRIBUTIVE and item.clause == draft.clause
-        and item.span.start >= draft.span.end and item.id not in owned
-        and not any(peer.id != draft.id and peer.clause == draft.clause
-                    and peer.span.start <= item.span.start and peer.span.end > draft.span.end for peer in drafts)
-    )
-    return tuple(sorted((*scoped, *trailing), key=lambda item: item.span))
-
-
-def _partitioned_periods(draft: Draft, scope: tuple[Mention, ...], question: str) -> tuple[tuple[Mention, ...], ...]:
-    periods = tuple(item for item in scope if item.clause == draft.clause and isinstance(item.payload, PeriodTerm)
-                    and item.payload.edge == PeriodEdge.WINDOW and draft.span.covers(item.span))
-    endings = tuple(index for index, item in enumerate(periods)
-                    if _PERIOD_PARTITION.match(question, item.span.end, draft.span.end))
-    if len(endings) != 1:
-        return ()
-    (end,) = endings
-    start = end
-    while start > 0 and _OUTPUT_CONJUNCTION.fullmatch(
-        question[periods[start - 1].span.end:periods[start].span.start].strip()
-    ):
-        start -= 1
-    return tuple((item,) for item in periods[start:end + 1]) if start < end else ()
-
-
-def _distribution_groups(scope: tuple[Mention, ...], markers: tuple[Mention, ...]) -> tuple[tuple[Mention, ...], ...]:
-    periods = tuple(item for item in scope if isinstance(item.payload, PeriodTerm)
-                    and item.payload.edge == PeriodEdge.WINDOW)
-    if any(isinstance(marker.payload, DistributiveTerm) and marker.payload.kind == DistributiveKind.ENUMERATION
-           for marker in markers) and len(periods) > 1:
-        return tuple((period,) for period in periods)
-    values = tuple(item for item in scope if isinstance(item.payload, ValueTerm)
-                   and item.payload.selector is not None and item.payload.edge == ValueEdge.NONE)
-    if len(values) > 1 and len(periods) > 1:
-        groups = tuple(
-            (period, *tuple(item for item in values if period.span.end <= item.span.start < next_period))
-            for period, next_period in zip(periods, (*(item.span.start for item in periods[1:]), float("inf")), strict=True)
-        )
-        if all(len(group) > 1 for group in groups) and sum(len(group) - 1 for group in groups) == len(values):
-            signatures = {
-                (term.kind, term.edge, term.status, term.start, term.end, term.relative_to)
-                for period in periods if isinstance(term := period.payload, PeriodTerm)
-            }
-            if len(signatures) > 1:
-                return groups
-    return ()
-
-
-def _distribution_choice(draft: Draft, answers: Answers) -> Resolution[str]:
-    key = f"{draft.id}/distribution"
-    if key not in answers:
-        point = DecisionPoint(
-            key, DecisionType.DISTRIBUTION, draft.id, "각각의 값을 연산에 표시하나요, 설비별로 따로 조회하나요?",
-            (Option("OPERAND", "연산에 각 피연산자 값 표시"), Option("SPLIT", "설비별 조회"),
-             Option(NONE_OPTION, "해당 없음")), False,
-        )
-        return Resolution(NONE_OPTION, (point,))
-    choice = answers[key]
-    if len(choice) != 1 or choice[0] not in {"OPERAND", "SPLIT", NONE_OPTION}:
-        raise ValueError(f"{key}의 답이 분배 선택지와 일치하지 않습니다")
-    return Resolution(choice[0], ())
-
-
-def distribute(drafts: tuple[Draft, ...], operations: tuple[OperationDraft, ...], text: TextAnalysis,
-               answers: Answers) -> Resolution[tuple[Draft, ...]]:
-    """6.4의 4와 6.5의 열거 규칙. 분배·열거 표지로 요구 후보를 나누거나 묶고, 두 가지로 읽히면 판단 지점을 냅니다."""
-    active = _active(text)
-    result: list[Draft] = []
-    points: list[DecisionPoint] = []
-    for draft in drafts:
-        scope = _distribution_scope(draft, drafts, active)
-        partitions = _partitioned_periods(draft, scope, text.question)
-        if partitions and draft.origin == Origin.TERM:
-            grounds = tuple(item.id for item in scope if item.type in {MentionType.TARGET, MentionType.OUTPUT})
-            anchors = tuple(dict.fromkeys((*draft.anchors, *grounds, *(group[0].id for group in partitions))))
-            result.extend(_split_draft(replace(draft, anchors=anchors), partitions))
-            continue
-        markers = tuple(item for item in scope if isinstance(item.payload, DistributiveTerm)
-                        and item.payload.kind != DistributiveKind.REGARDLESS)
-        if not markers or draft.origin == Origin.OPERATION:
-            result.append(draft)
-            continue
-        targets = _operand_targets(scope, active)
-        if not any(item.type == MentionType.TARGET for item in scope):
-            targets = _group_targets(text, draft.span.start, draft.span.end, active)
-        target_keys = {_target_key(item) for item in targets}
-        comparable = tuple(
-            (operation, {_target_key(text.mention(identifier)) for identifier in operation.operand_targets})
-            for operation in operations if operation.intent == draft.intent and operation.operand_targets
-        )
-        if any(target_keys == operands and (
-            operation.clause == draft.clause or (
-                operation.span.overlaps(draft.span)
-                and _coordinate_reference(text.question, text.clause(operation.clause).span.start,
-                                          text.mention(operation.mention).span.start, active)
-            )
-        ) for operation, operands in comparable):
-            result.append(draft)
-            continue
-        if len(targets) > 1 and any(operation.clause != draft.clause and target_keys & operands
-                                    for operation, operands in comparable):
-            choice = _distribution_choice(draft, answers)
-            points.extend(choice.points)
-            if choice.slot != "SPLIT":
-                result.append(draft)
-                continue
-        groups = _distribution_groups(scope, markers) or (tuple((item,) for item in targets) if len(targets) > 1 else ())
-        if not groups:
-            result.append(draft)
-            continue
-        chosen = tuple(item for group in groups for item in group)
-        inherited = tuple(item.id for item in (*scope, *chosen)
-                          if item.type in {MentionType.PERIOD, MentionType.VALUE} or item in chosen)
-        anchors = tuple(dict.fromkeys((*draft.anchors, *inherited, *(marker.id for marker in markers))))
-        result.extend(_split_draft(replace(draft, anchors=anchors), groups))
-    return Resolution(tuple(result), tuple(points))
-
-
-def _slot_identity[T](slot: SlotValue[T]) -> tuple[object, ...]:
-    unresolved_evidence = slot.evidence if slot.status in {SlotStatus.UNRESOLVED, SlotStatus.INVALID} else ()
-    return slot.value, slot.source, slot.status, slot.ref, slot.dependency, unresolved_evidence
-
-
-def _period_identity(period: PeriodSlots) -> tuple[tuple[object, ...], tuple[object, ...]]:
-    return _slot_identity(period.start), _slot_identity(period.end)
-
-
-def _operands(need: Need) -> tuple[Operand, ...]:
-    return need.operation.operands if need.operation is not None else ()
-
-
-def _referenced_slots(need: Need) -> tuple[SlotValue[str] | SlotValue[datetime] | SlotValue[Selector], ...]:
-    return (need.target, need.period.start, need.period.end, *need.selectors, need.resume, *(
-        slot for item in _operands(need) for slot in (item.target, item.period.start, item.period.end, item.output)
-    ))
-
-
-def _merge_key(need: Need) -> tuple[object, ...]:
-    operation = need.operation
-    operation_key = None if operation is None else (
-        operation.kind, operation.status, tuple(
-            (item.role, _slot_identity(item.target), _period_identity(item.period), _slot_identity(item.output))
-            for item in operation.operands
-        ), need.span,
-    )
-    return (need.kind, need.intent, _slot_identity(need.target), _period_identity(need.period),
-            tuple(map(_slot_identity, need.selectors)), operation_key, need.conditions, need.independence,
-            _slot_identity(need.resume))
-
-
-def _output_mentions(need: Need, mentions: tuple[Mention, ...]) -> tuple[Mention, ...]:
-    outputs = {(need.intent, output.name) for output in need.outputs}
-    terms = tuple(item for item in mentions if item.clause == need.clause and isinstance(item.payload, OutputTerm)
-                  and item.payload.state == OutputState.POSITIVE and outputs.intersection(item.payload.outputs))
-    anchored = tuple(item for item in terms if item.id in need.anchors)
-    return anchored or tuple(item for item in terms if need.span.covers(item.span))
-
-
-def _coordinated_outputs(left: Need, right: Need, mentions: tuple[Mention, ...], question: str) -> bool:
-    if left.clause is None or left.clause != right.clause:
-        return False
-    registered_phrases = tuple(
-        item.span for item in mentions if item.clause == left.clause
-        and isinstance(item.payload, IntentTerm) and left.intent in item.payload.intents
-    )
-    for first in _output_mentions(left, mentions):
-        for second in _output_mentions(right, mentions):
-            before, after = sorted((first.span, second.span))
-            if before.end > after.start:
-                continue
-            for match in _OUTPUT_CONJUNCTION.finditer(question, before.end, after.start):
-                # O가 등록 구절의 일부인 경우 접속사 앞뒤의 수식 범위를 I 언급에서 확인합니다.
-                tail = question[before.end:match.start()]
-                head = question[match.end():after.start]
-                tail_licensed = (not tail.strip() or any(
-                    span.overlaps(before) and span.end >= before.end + len(tail.rstrip())
-                    for span in registered_phrases
-                ) or (match.group() in {"이랑", "랑", "와", "과"} and _NOMINAL_ADJUNCT.fullmatch(tail)))
-                head_licensed = (not head.strip() or _TEMPORAL_MODIFIER.fullmatch(head) or any(
-                    span.overlaps(after) and span.start <= match.end() + len(head) - len(head.lstrip())
-                    for span in registered_phrases
-                ))
-                if tail_licensed and head_licensed:
-                    return True
-    return False
-
-
-def _ordered_references(needs: tuple[Need, ...], text: TextAnalysis, mentions: tuple[Mention, ...]) -> set[str]:
-    protected: set[str] = set()
-    for match in _LOCAL_ORDINAL.finditer(text.question):
-        span = Span(*match.span())
-        if any(item.span.covers(span) and item.reason in _SKIPPED for item in text.non_requests):
-            continue
-        if any(item.span.covers(span) and (
-            item.type == MentionType.FORMAT
-            or isinstance(item.payload, ReferenceTerm) and item.payload.kind == ReferenceKind.ANSWER
-        ) for item in mentions):
-            continue
-        clause = next((item for item in text.clauses if item.span.covers(span)), None)
-        if clause is None or not any(
-            (need.clause == clause.id or (need.clause is None and need.span.overlaps(clause.span)))
-            and need.span.end >= span.end and need.resume.ref is None for need in needs
-        ):
-            continue
-        preceding = tuple(need for need in needs if need.span.end <= span.start)
-        number = match["number"]
-        if number is None:
-            protected.update(item.id for item in preceding[-1:])
-        else:
-            if number.isascii() and len(number) > len(str(len(preceding))):
-                continue
-            ordinal = int(number) if number.isascii() else _ORDINAL_NUMBERS[number]
-            if ordinal <= len(preceding):
-                # 앞 항을 합쳐도 뒤에서 가리키는 순번이 달라집니다.
-                protected.update(item.id for item in preceding[:ordinal])
-    enumerations = {item.id for item in mentions
-                    if isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.ENUMERATION}
-    protected.update(need.id for need in needs if enumerations.intersection(need.anchors))
-    return protected
-
-
-def _same_doc_topic(left: Need, right: Need, mentions: tuple[Mention, ...], question: str) -> bool:
-    if left.span.text(question).casefold().split() == right.span.text(question).casefold().split():
-        return True
-    if left.clause is None or left.clause != right.clause or left.span.end > right.span.start:
-        return False
-    if not _OUTPUT_CONJUNCTION.fullmatch(question[left.span.end:right.span.start].strip()):
-        return False
-    # 문서 요청 표지가 뒤에만 붙은 등위 논항은 같은 주제 범위를 이룹니다.
-    return not any(left.span.covers(item.span) and (
-        isinstance(item.payload, DocTerm)
-        or (isinstance(item.payload, IntentTerm) and left.intent in item.payload.intents)
-    ) for item in mentions) and any(
-        item.id in right.anchors and isinstance(item.payload, IntentTerm) and right.intent in item.payload.intents
-        for item in mentions
-    )
-
-
-def _doc_repeats_read(need: Need, mentions: tuple[Mention, ...], question: str) -> bool:
-    markers = tuple(item for item in mentions if item.clause == need.clause and need.span.covers(item.span)
-                    and isinstance(item.payload, DocTerm))
-    if len(markers) != 1:
-        return False
-    (marker,) = markers
-    return (marker.payload == DocTerm(DocMarker.HOW) and marker.span.text(question) == "어떻게"
-            and any(item.id in need.anchors and item.span.covers(marker.span) for item in mentions)
-            and _STATE_INTERROGATIVE.fullmatch(question[marker.span.end:need.span.end]) is not None)
-
-
-def _can_merge(left: Need, right: Need, protected: set[str], mentions: tuple[Mention, ...], question: str) -> bool:
-    if left.id in protected or right.id in protected:
-        return False
-    if left.kind == right.kind == NeedKind.DOC and not _same_doc_topic(left, right, mentions, question):
-        return False
-    if any(slot.status == SlotStatus.UNPARSED for item in (left, right)
-           for period in (item.period, *(operand.period for operand in _operands(item)))
-           for slot in (period.start, period.end)):
-        return False
-    same_resolved_outputs = (left.kind == right.kind == NeedKind.READ and bool(left.outputs) and bool(right.outputs)
-                             and all(output.status in {SlotStatus.FIXED, SlotStatus.CHOSEN}
-                                     for output in (*left.outputs, *right.outputs))
-                             and {output.name for output in left.outputs} == {output.name for output in right.outputs})
-    return _merge_key(left) == _merge_key(right) and (
-        left.outputs == right.outputs or same_resolved_outputs or _coordinated_outputs(left, right, mentions, question)
-    )
-
-
-def _renumber(need: Need, identifiers: dict[str, str]) -> Need:
-    def slot[T](value: SlotValue[T]) -> SlotValue[T]:
-        dep = value.dependency
-        return value if dep is None else replace(value, dependency=replace(dep, producer=identifiers[dep.producer]))
-
-    def period(value: PeriodSlots) -> PeriodSlots:
-        return PeriodSlots(slot(value.start), slot(value.end))
-
-    operation = need.operation
-    if operation is not None:
-        operation = replace(operation, operands=tuple(
-            replace(item, target=slot(item.target), period=period(item.period), output=slot(item.output))
-            for item in operation.operands
-        ))
-    return replace(
-        need, id=identifiers[need.id], target=slot(need.target), period=period(need.period),
-        selectors=tuple(map(slot, need.selectors)),
-        resume=slot(need.resume), operation=operation,
-        conditions=tuple(
-            replace(item, producer=identifiers[item.producer]) if item.producer is not None else item
-            for item in need.conditions
-        ),
-    )
-
-
-def merge_needs(needs: tuple[Need, ...], text: TextAnalysis) -> tuple[Need, ...]:
-    """6.10. 모든 칸과 출처가 같은 요구만 합치고 생산·소비·조건·피연산자 참조를 다시 붙입니다."""
-    ordered = tuple(sorted(needs, key=lambda item: item.span.start))
-    mentions = _active(text)
-    references: dict[str, set[str]] = {}
-    for need in needs:
-        for slot in _referenced_slots(need):
-            dependency = slot.dependency
-            if dependency is not None:
-                references.setdefault(dependency.producer, set()).update(slot.evidence)
-        for condition in need.conditions:
-            if condition.producer is not None:
-                references.setdefault(condition.producer, set())
-    referenced = set(references)
-    protected = referenced | _ordered_references(ordered, text, mentions)
-    targets = {item.id: item.span for item in mentions if isinstance(item.payload, TargetTerm)
-               and item.payload.kind == TargetKind.EXPLICIT}
-    read_scopes = {(need.clause, need.span) for need in ordered if need.kind == NeedKind.READ
-                   and need.target.source == Source.EXPLICIT and need.target.value is not None
-                   and any(identifier in targets and need.span.covers(targets[identifier])
-                           for identifier in need.target.evidence)}
-    boundary_evidence = {item.id for item in mentions
-                         if isinstance(item.payload, ValueTerm) and item.payload.edge != ValueEdge.NONE}
-    boundary_evidence.intersection_update(identifier for evidence in references.values() for identifier in evidence)
-    merged: list[Need] = []
-    original_ids: dict[str, str] = {}
-    for need in ordered:
-        # 동일 범위의 구체적 조회가 이미 상태 의문을 처리합니다.
-        if (need.kind == NeedKind.DOC and need.id not in protected and (need.clause, need.span) in read_scopes
-                and _doc_repeats_read(need, mentions, text.question)):
-            continue
-        if (need.independence == Independence.INDEPENDENT and need.anchors
-                and set(need.anchors) <= boundary_evidence):
-            if need.id not in protected:
-                continue
-            need = replace(need, independence=Independence.OPERAND_ONLY)
-        index = next((i for i, item in enumerate(merged)
-                      if _can_merge(item, need, protected, mentions, text.question)), None)
-        if index is None:
-            original_ids[need.id] = f"n{len(merged) + 1}"
-            merged.append(need)
-            continue
-        first = merged[index]
-        original_ids[need.id] = original_ids[first.id]
-        outputs = tuple(dict.fromkeys((*first.outputs, *need.outputs)))
-        if first.kind == NeedKind.READ and all(output.status in {SlotStatus.FIXED, SlotStatus.CHOSEN}
-                                               for output in outputs):
-            # 같은 산출물의 서버 확정 근거를 모델 선택보다 우선 보존합니다.
-            by_name = {}
-            for output in outputs:
-                previous = by_name.get(output.name)
-                if previous is None or (previous.status == SlotStatus.CHOSEN and output.status == SlotStatus.FIXED):
-                    by_name[output.name] = output
-            outputs = tuple(by_name.values())
-        merged[index] = replace(
-            first, span=Span(first.span.start, max(first.span.end, need.span.end)),
-            anchors=tuple(dict.fromkeys((*first.anchors, *need.anchors))),
-            outputs=outputs,
-        )
-    return tuple(_renumber(need, original_ids) for need in merged)
-
-
-def apply_overflow(needs: tuple[Need, ...], limit: int) -> tuple[tuple[Need, ...], Span | None]:
-    """6.10. 독립 요구 수가 상한을 넘으면 요구를 비우고 첫 초과 요구의 위치를 돌려줍니다."""
-    independent = tuple(
-        need for need in needs if need.independence == Independence.INDEPENDENT and (
-            need.kind in {NeedKind.READ, NeedKind.OPERATION, NeedKind.DOC}
-            or (need.kind == NeedKind.CLARIFY and (
-                need.operation is not None or need.outputs or any(
-                    slot.evidence for slot in (need.target, need.period.start, need.period.end)
-                )
-            ))
-        )
-    )
-    if limit < 0:
-        raise ValueError("독립 요구 상한은 음수가 될 수 없습니다")
-    if len(independent) > limit:
-        return (), independent[limit].span
-    return needs, None

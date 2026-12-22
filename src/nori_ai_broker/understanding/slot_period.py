@@ -9,10 +9,10 @@ from zoneinfo import ZoneInfo
 
 from ..registration import IntentRule, WorkflowRegistration
 from .types import (
-    NONE_OPTION, SPECIAL_INTENTS, Answers, ApprovedContext, Clause, ClauseMood, Condition, ConditionTerm,
-    DecidedBy, DecisionPoint, DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft, IntentTerm,
-    Mention, MentionType, NonRequestReason, OffsetStatus, Option, Origin, OutputState, OutputTerm, ParseStatus,
-    PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag, Resolution, Selector, SlotStatus, SlotValue, Source,
+    SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, Condition, ConditionTerm,
+    DecidedBy, Dependency, DistributiveKind, DistributiveTerm, Draft, IntentTerm,
+    Mention, MentionType, NonRequestReason, OffsetStatus, Origin, OutputState, OutputTerm, ParseStatus,
+    PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag, Selector, SlotStatus, SlotValue, Source,
     Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
 )
 
@@ -35,20 +35,11 @@ _LOCAL_TIME = re.compile(
     r"(?<!\w)(?:그때|(?:이|그|같은|해당)\s*(?:시간대|시간|기간|구간))(?:에(?:서)?|의|을|를|은|는)?(?!\w)"
 )
 _TIME_EQUALITY = re.compile(r"(?<!\w)(?:그|이|해당)\s*(?:시각|시점)[과와]\s+[^.!?\n]*?같(?:은|을)")
-_RESULT_CONDITION = re.compile(
-    r"(?:없(?:으)?면|비(?:면|어\s*있으면)|않으면|못하면|이상(?:이)?면|이하(?:이)?면)$"
-)
 _CONCESSION_END = re.compile(r"(?:더라도|[아어]도|돼도|해도)$")
-_CONCESSION_LINK = re.compile(r"(?:더라도|[아어]도|돼도|해도)(?:\s|,)")
 _OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|후)\s*까지$")
 _PERIOD_NOUN = re.compile(r"(?:기간|시간대?|구간|범위)")
 _UNDECIDED = re.compile(r"미정|(?:안|못)\s*(?:정|결정|선택)|(?:정하|정해지|결정하|결정되|선택하)지\s*(?:않|못)")
 _EXISTENCE = re.compile(r"(?:있|없)(?:다면|으면)$")
-_AVAILABLE_VALUE = re.compile(r"(?:있|존재하|확인되|나오|잡히|기록되|발견되)(?:다면|으면|면)$")
-_SUBJECT_PARTICLE = re.compile(r"\s*(?:이|가|은|는)?\s*")
-_MULTIPLE_SUBJECT = re.compile(r"\s*(?:이|가|은|는)?\s*(?:여러|복수의)\s*$")
-_COUNT_CONDITION = re.compile(r"(?:개|건|항목)(?:이)?라면$")
-_COMPLETE_LIST = re.compile(r"빠짐없이|누락\s*없이|모두|전부")
 _TWO_INSTANTS = re.compile(r"(?:두|2\s*개의)\s*(?:시각|시점|시간)\s*사이")
 
 
@@ -214,6 +205,12 @@ def _coordination_gap(text: TextAnalysis, left: Span, right: Span, target_type: 
     (modifier,) = modifiers
     # 등위 항의 등록 대상은 그 항의 주어만 바꾸므로 별개의 기간 수식으로 보지 않습니다.
     return text.question[left.end:modifier.span.start] + text.question[modifier.span.end + 1:right.start]
+
+
+def period_undecided(text: TextAnalysis) -> bool:
+    """"시간대는 아직 안 정했어요"처럼 조회할 기간을 정하지 않았다고 적었는지 봅니다."""
+    return any(_UNDECIDED.search(clause.span.text(text.question), noun.end())
+               for clause in text.clauses for noun in _PERIOD_NOUN.finditer(clause.span.text(text.question)))
 
 
 def _current_snapshot_day(period: Mention, draft: Draft, text: TextAnalysis, rule: IntentRule | None) -> bool:
@@ -457,38 +454,9 @@ def _attached_periods(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysi
     return tuple(attached)
 
 
-def _pick[T](draft: Draft, suffix: str, options: dict[str, tuple[str, T]],
-             answers: Answers) -> Resolution[tuple[T, str | None] | None]:
-    key = f"{draft.id}/{suffix}"
-    if key in answers:
-        chosen = answers[key]
-        if len(chosen) != 1 or chosen[0] not in options:
-            return Resolution(None, ())
-        return Resolution((options[chosen[0]][1], key), ())
-    if len(options) == 1:
-        (_, value), = options.values()
-        return Resolution((value, None), ())
-    if not options:
-        return Resolution(None, ())
-    choices = tuple(Option(identifier, label) for identifier, (label, _) in options.items())
-    point = DecisionPoint(key, DecisionType.PERIOD_ATTACHMENT, draft.id,
-                          "이 요구의 기간 경계는 어느 근거에 해당하나요?",
-                          (*choices, Option(NONE_OPTION, "해당 없음")), False)
-    return Resolution(None, (point,))
-
-
-def _pending(draft: Draft, suffix: str, answers: Answers) -> SlotValue[datetime]:
-    key = f"{draft.id}/{suffix}"
-    if key in answers:
-        return _empty(SlotStatus.UNRESOLVED, (key,), decided_by=DecidedBy.MODEL_CHOICE)
-    return _empty(SlotStatus.UNRESOLVED)
-
-
-def _chosen(slot: SlotValue[datetime], key: str | None) -> SlotValue[datetime]:
-    if key is None:
-        return slot
-    status = SlotStatus.CHOSEN if slot.status == SlotStatus.FIXED else slot.status
-    return replace(slot, status=status, decided_by=DecidedBy.MODEL_CHOICE, evidence=(*slot.evidence, key))
+def _only[T](options: dict[str, T]) -> T | None:
+    """후보가 하나일 때만 고릅니다. 여럿이면 확인이 필요합니다."""
+    return next(iter(options.values())) if len(options) == 1 else None
 
 
 def _dates(mention: Mention, text: TextAnalysis, zone: ZoneInfo | timezone) -> tuple[datetime | None, datetime | None]:
@@ -562,7 +530,7 @@ def _chronological_pair(first: Draft, second: Draft, drafts: tuple[Draft, ...], 
 
 
 def _producer_options(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: tuple[Draft, ...],
-                      text: TextAnalysis, registration: WorkflowRegistration) -> dict[str, tuple[str, Dependency]]:
+                      text: TextAnalysis, registration: WorkflowRegistration) -> dict[str, Dependency]:
     term = _value_term(mention)
     modifier = _target_values(text.mention(term.target_modifier), text) if term.target_modifier else frozenset()
     offset = term.offset_minutes or 0
@@ -616,16 +584,13 @@ def _producer_options(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: 
     return {
         dependency.producer if counts[dependency.producer] == 1 else (
             f"{dependency.producer}/{dependency.output}/{dependency.selector}"
-        ): (
-            f"{producer.span.text(text.question)} ({dependency.output}, {dependency.selector})", dependency,
-        )
-        for producer, _, dependency in candidates
+        ): dependency
+        for _, _, dependency in candidates
     }
 
 
 def _dependency_boundary(mention: Mention, edge: PeriodEdge, draft: Draft, drafts: tuple[Draft, ...],
-                         text: TextAnalysis, registration: WorkflowRegistration, answers: Answers,
-                         max_offset: int) -> Resolution[SlotValue[datetime]]:
+                         text: TextAnalysis, registration: WorkflowRegistration, max_offset: int) -> SlotValue[datetime]:
     term = _value_term(mention)
     evidence = (mention.id,)
     if term.offset_status == OffsetStatus.NOT_INTEGER or (
@@ -633,18 +598,11 @@ def _dependency_boundary(mention: Mention, edge: PeriodEdge, draft: Draft, draft
         and (type(term.offset_minutes) is not int or abs(term.offset_minutes) > max_offset)
         and not (_value_edge(mention, text) == ValueEdge.BETWEEN and edge == PeriodEdge.FROM)
     ):
-        return Resolution(_empty(SlotStatus.INVALID, evidence, Source.DEPENDENCY, DecidedBy.SERVER_UNIQUE), ())
-    boundary = "start" if edge == PeriodEdge.FROM else "end"
-    suffix = f"period/{boundary}/{mention.id}/producer"
-    options = _producer_options(mention, edge, draft, drafts, text, registration)
-    picked = _pick(draft, suffix, options, answers)
-    if picked.slot is None:
-        pending = _pending(draft, suffix, answers)
-        return Resolution(replace(pending, source=Source.DEPENDENCY, evidence=(*evidence, *pending.evidence)),
-                          picked.points)
-    dependency, key = picked.slot
-    slot = SlotValue(None, Source.DEPENDENCY, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE, evidence, None, dependency)
-    return Resolution(_chosen(slot, key), ())
+        return _empty(SlotStatus.INVALID, evidence, Source.DEPENDENCY, DecidedBy.SERVER_UNIQUE)
+    dependency = _only(_producer_options(mention, edge, draft, drafts, text, registration))
+    if dependency is None:
+        return _empty(SlotStatus.UNRESOLVED, evidence, Source.DEPENDENCY)
+    return SlotValue(None, Source.DEPENDENCY, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE, evidence, None, dependency)
 
 
 def _referenced_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
@@ -736,71 +694,34 @@ def _edge_mentions(periods: tuple[Mention, ...], values: tuple[Mention, ...],
 
 def _resolve_edge(draft: Draft, edge: PeriodEdge, periods: tuple[Mention, ...], values: tuple[Mention, ...],
                   drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-                  registration: WorkflowRegistration, answers: Answers, rule: IntentRule,
-                  selected_period: Mention | None = None) -> Resolution[SlotValue[datetime]]:
-    mentions = _edge_mentions(periods, values, edge, text)
-    suffix = "period/start" if edge == PeriodEdge.FROM else "period/end"
-    if selected_period is not None:
-        if _period_edge(selected_period, text) == edge:
-            boundary = _period_boundary(selected_period, edge, text, context)
-            return Resolution(_chosen(boundary, f"{draft.id}/period"), ())
-        suffix = f"{suffix}/{selected_period.id}"
-    options = {item.id: (item.span.text(text.question), item) for item in sorted(mentions, key=lambda item: item.span)}
-    pick = _pick(draft, suffix, options, answers)
-    if pick.slot is None:
-        # 모호한 언급을 고른 뒤 새 생산자 질문이 생기지 않도록 가능한 경계의 판단을 미리 만듭니다.
-        points = tuple(
-            point for item in mentions if item.type == MentionType.VALUE
-            for point in _dependency_boundary(item, edge, draft, drafts, text, registration, answers,
-                                              rule.max_offset).points
-        )
-        return Resolution(_pending(draft, suffix, answers), (*pick.points, *points) if pick.points else ())
-    mention, key = pick.slot
+                  registration: WorkflowRegistration, rule: IntentRule) -> SlotValue[datetime]:
+    mention = _only({item.id: item for item in _edge_mentions(periods, values, edge, text)})
+    if mention is None:
+        return _empty(SlotStatus.UNRESOLVED)
     if mention.type == MentionType.PERIOD:
-        return Resolution(_chosen(_period_boundary(mention, edge, text, context), key), ())
-    resolved = _dependency_boundary(mention, edge, draft, drafts, text, registration, answers, rule.max_offset)
-    return Resolution(_chosen(resolved.slot, key), resolved.points)
+        return _period_boundary(mention, edge, text, context)
+    return _dependency_boundary(mention, edge, draft, drafts, text, registration, rule.max_offset)
 
 
 def _period_slots(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-                  registration: WorkflowRegistration, answers: Answers, rule: IntentRule) -> Resolution[PeriodSlots]:
+                  registration: WorkflowRegistration, rule: IntentRule) -> PeriodSlots:
     periods, values = _sources(draft, drafts, text, context, registration)
-    selected_period = None
     if any(_period_edge(mention, text) == PeriodEdge.WINDOW for mention in periods):
-        choices = {item.id: (item.span.text(text.question), item) for item in sorted(periods, key=lambda item: item.span)}
-        picked = _pick(draft, "period", choices, answers)
-        if picked.slot is None:
-            pending = _pending(draft, "period", answers)
-            if not picked.points:
-                return Resolution(PeriodSlots(pending, pending), ())
-            partial = tuple(item for item in periods if _period_edge(item, text) != PeriodEdge.WINDOW)
-            extra = (
-                point for item in partial
-                for edge in (PeriodEdge.FROM, PeriodEdge.TO)
-                for point in _resolve_edge(draft, edge, partial, values, drafts, text, context,
-                                           registration, answers, rule, item).points
-            )
-            points = tuple({point.key: point for point in (*picked.points, *extra)}.values())
-            return Resolution(PeriodSlots(pending, pending), points)
-        mention, key = picked.slot
-        if _period_edge(mention, text) == PeriodEdge.WINDOW:
-            start = _chosen(_period_boundary(mention, PeriodEdge.FROM, text, context), key)
-            end = _chosen(_period_boundary(mention, PeriodEdge.TO, text, context), key)
-            return Resolution(PeriodSlots(start, end), ())
-        periods = tuple(item for item in periods if _period_edge(item, text) != PeriodEdge.WINDOW)
-        selected_period = mention
+        mention = _only({item.id: item for item in periods})
+        if mention is None:
+            pending: SlotValue[datetime] = _empty(SlotStatus.UNRESOLVED)
+            return PeriodSlots(pending, pending)
+        return PeriodSlots(_period_boundary(mention, PeriodEdge.FROM, text, context),
+                           _period_boundary(mention, PeriodEdge.TO, text, context))
     if not periods and not values and not rule.period_required:
         absent: SlotValue[datetime] = _empty(SlotStatus.ABSENT)
-        return Resolution(PeriodSlots(absent, absent), ())
-    start = _resolve_edge(draft, PeriodEdge.FROM, periods, values, drafts, text, context,
-                          registration, answers, rule, selected_period)
-    end = _resolve_edge(draft, PeriodEdge.TO, periods, values, drafts, text, context,
-                        registration, answers, rule, selected_period)
-    return Resolution(PeriodSlots(start.slot, end.slot), (*start.points, *end.points))
+        return PeriodSlots(absent, absent)
+    return PeriodSlots(*(_resolve_edge(draft, edge, periods, values, drafts, text, context, registration, rule)
+                         for edge in (PeriodEdge.FROM, PeriodEdge.TO)))
 
 
 def _bounds(slot: SlotValue[datetime], drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-            registration: WorkflowRegistration, answers: Answers) -> tuple[datetime, datetime] | None:
+            registration: WorkflowRegistration) -> tuple[datetime, datetime] | None:
     if slot.value is not None:
         return slot.value, slot.value
     if slot.dependency is None:
@@ -808,7 +729,7 @@ def _bounds(slot: SlotValue[datetime], drafts: tuple[Draft, ...], text: TextAnal
     dependency = slot.dependency
     producer = next(draft for draft in drafts if draft.id == dependency.producer)
     rule = registration.intents[producer.intent]
-    period = _period_slots(producer, drafts, text, context, registration, answers, rule).slot
+    period = _period_slots(producer, drafts, text, context, registration, rule)
     start, end = period.start.value, period.end.value
     if start is None or end is None or not window_valid(start, end, rule.max_minutes):
         return None
@@ -817,7 +738,7 @@ def _bounds(slot: SlotValue[datetime], drafts: tuple[Draft, ...], text: TextAnal
 
 
 def _invalid_window(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-                    registration: WorkflowRegistration, answers: Answers, max_minutes: int) -> PeriodSlots:
+                    registration: WorkflowRegistration, max_minutes: int) -> PeriodSlots:
     start, end = period.start, period.end
     if start.value is not None and end.value is not None:
         if not window_valid(start.value, end.value, max_minutes):
@@ -832,8 +753,8 @@ def _invalid_window(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAn
             return period if 0 < delta <= max_minutes else PeriodSlots(start, replace(end, status=SlotStatus.INVALID))
         if beginning.selector == Selector.LATEST and ending.selector == Selector.EARLIEST and delta <= 0:
             return PeriodSlots(start, replace(end, status=SlotStatus.INVALID))
-    lower = _bounds(start, drafts, text, context, registration, answers)
-    upper = _bounds(end, drafts, text, context, registration, answers)
+    lower = _bounds(start, drafts, text, context, registration)
+    upper = _bounds(end, drafts, text, context, registration)
     if lower is None or upper is None or lower[0] < upper[1]:
         return period
     return PeriodSlots(
@@ -843,23 +764,14 @@ def _invalid_window(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAn
 
 
 def resolve_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-                   registration: WorkflowRegistration, answers: Answers) -> Resolution[PeriodSlots]:
+                   registration: WorkflowRegistration) -> PeriodSlots:
     """6.5·6.6. 이 요구에 붙는 기간과 시작·끝 경계의 출처를 정합니다."""
     rule = None if draft.intent in SPECIAL_INTENTS else registration.intents[draft.intent]
     if rule is None or "period" not in rule.fields:
-        evidence = tuple(
-            item.id for item in _attached_periods(draft, drafts, text, registration)
-            if _period_term(item).kind == PeriodKind.EXPLICIT
-            and not _current_snapshot_day(item, draft, text, rule)
-        )
-        slot: SlotValue[datetime] = (
-            _empty(SlotStatus.INVALID, evidence, Source.EXPLICIT, DecidedBy.SERVER_UNIQUE)
-            if evidence else _empty(SlotStatus.ABSENT)
-        )
-        return Resolution(PeriodSlots(slot, slot), ())
-    result = _period_slots(draft, drafts, text, context, registration, answers, rule)
-    return Resolution(_invalid_window(result.slot, drafts, text, context, registration, answers, rule.max_minutes),
-                      result.points)
+        absent: SlotValue[datetime] = _empty(SlotStatus.ABSENT)
+        return PeriodSlots(absent, absent)
+    return _invalid_window(_period_slots(draft, drafts, text, context, registration, rule),
+                           drafts, text, context, registration, rule.max_minutes)
 
 
 def resolve_selectors(draft: Draft, text: TextAnalysis,
@@ -912,52 +824,14 @@ def _condition_producer(draft: Draft, output: tuple[str, str], text: TextAnalysi
     return not anchored or output in anchored
 
 
-def _describes_requested_list(mention: Mention, draft: Draft, text: TextAnalysis, rule: IntentRule) -> bool:
-    if not (_COUNT_CONDITION.fullmatch(mention.span.text(text.question))
-            and _COMPLETE_LIST.search(draft.span.text(text.question))):
-        return False
-    requested = {
-        name for item in text.of_type(MentionType.OUTPUT, draft.clause)
-        if _in_scope(item, draft) and _usable(item, text) and isinstance(item.payload, OutputTerm)
-        and item.payload.state == OutputState.POSITIVE
-        for intent, name in item.payload.outputs
-        if intent == draft.intent and name in rule.outputs and rule.outputs[name].cardinality == "multiple"
-    }
-    return any(
-        item.span.end <= mention.span.start and _usable(item, text)
-        and _MULTIPLE_SUBJECT.fullmatch(text.question[item.span.end:mention.span.start])
-        and isinstance(item.payload, OutputTerm) and item.payload.state == OutputState.POSITIVE
-        and any(intent == draft.intent and name in requested for intent, name in item.payload.outputs)
-        for item in text.of_type(MentionType.OUTPUT, mention.clause)
-    )
-
-
-def _availability_is_bound(mention: Mention, drafts: tuple[Draft, ...], text: TextAnalysis,
-                           registration: WorkflowRegistration, periods: tuple[PeriodSlots, ...]) -> bool:
-    if not _AVAILABLE_VALUE.fullmatch(mention.span.text(text.question)):
-        return False
-    bindings = {slot.dependency for period in periods for slot in (period.start, period.end)
-                if slot.dependency is not None and slot.status in {SlotStatus.FIXED, SlotStatus.CHOSEN}}
-    return any(
-        item.clause == mention.clause and item.span.end <= mention.span.start
-        and _SUBJECT_PARTICLE.fullmatch(text.question[item.span.end:mention.span.start])
-        and binding.output in _instant_outputs(producer, _value_term(item), registration)
-        and binding.selector == _value_term(item).selector
-        for binding in bindings for producer in drafts if binding.producer == producer.id
-        for item in _produced_values(producer, text, registration)
-    )
-
-
 def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
-                       registration: WorkflowRegistration, *, periods: tuple[PeriodSlots, ...] = ()
-                       ) -> tuple[Condition, ...]:
-    """6.8. 조건 언급을 선행 요구·술어·등록 여부의 관계로 남깁니다."""
-    if _independent(draft, drafts, text):
-        return ()
+                       registration: WorkflowRegistration) -> tuple[Condition, ...]:
+    """6.8. 앞선 다른 요구의 값으로 정해지는 조건만 실행 조건으로 남깁니다. 자기 결과에 대한 조건은 답변에서 다룹니다."""
     rule = registration.intents.get(draft.intent)
-    if rule is None:
+    if rule is None or _independent(draft, drafts, text):
         return ()
-    document = rule.action in ("EXPLAIN", "HOW_TO") or rule.document is not None
+    # 문서 안내는 등록된 조건이 있을 때만 앞 조회의 값을 기다립니다.
+    document = rule.action not in {"READ", "INVESTIGATE"}
     if document and not rule.conditions:
         return ()
     preceding = _preceding_clause(draft, text)
@@ -966,13 +840,10 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
     for mention in text.of_type(MentionType.CONDITION):
         term = mention.payload
         assert isinstance(term, ConditionTerm)
-        if term.self_condition or not _usable(mention, text):
-            continue
-        predicate_text = mention.span.text(text.question)
-        if _CONCESSION_END.search(predicate_text) or any(
-            item.reason == NonRequestReason.CONCESSIVE and item.span.covers(mention.span)
-            for item in text.non_requests
-        ):
+        if (term.self_condition or term.output is None or term.value is None or not _usable(mention, text)
+                or _CONCESSION_END.search(mention.span.text(text.question)) or any(
+                    item.reason == NonRequestReason.CONCESSIVE and item.span.covers(mention.span)
+                    for item in text.non_requests)):
             continue
         if (mention.id not in draft.anchors
                 and not (clause.mood != ClauseMood.CONDITION and mention.clause == clause.id
@@ -980,44 +851,16 @@ def resolve_conditions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
                 and not (preceding is not None and preceding.mood == ClauseMood.CONDITION
                          and mention.clause == preceding.id)):
             continue
-        predicate_output = term.output
-        candidates = [
-            producer for producer in drafts
-            if predicate_output is not None
-            and (not document or producer.span.end <= mention.span.start)
-            and (_in_scope(mention, producer) or producer.span.end <= mention.span.end)
-            and _condition_producer(producer, predicate_output, text, registration)
-        ]
-        owners = [producer for producer in candidates if _in_scope(mention, producer)]
-        if owners:
-            candidates = owners
-        producer_id = candidates[0].id if len(candidates) == 1 else None
-        if producer_id == draft.id:
+        if document and not any((item.intent, item.output) == term.output and item.equals == term.value and any(
+                re.search(pattern, mention.span.text(text.question)) for pattern in item.matches) for item in rule.conditions):
             continue
-        registered = any(
-            (predicate_output is None or (item.intent, item.output) == predicate_output)
-            and (term.value is None or item.equals == term.value)
-            and any(re.search(pattern, predicate_text) for pattern in item.matches)
-            for item in rule.conditions
-        )
-        if document and not registered:
-            continue
-        if not registered and predicate_output is None and (
-            _RESULT_CONDITION.search(predicate_text)
-            or _CONCESSION_LINK.search(text.clause(mention.clause).span.text(text.question))
-            or _same_result_condition(mention, draft, text, registration)
-            or _describes_requested_list(mention, draft, text, rule)
-            or _availability_is_bound(mention, drafts, text, registration, periods)
-        ):
-            continue
-        if not registered:
-            status = SlotStatus.HELD
-        elif producer_id is None or predicate_output is None or term.value is None:
-            status = SlotStatus.UNRESOLVED
-        else:
-            status = SlotStatus.FIXED
-        output = predicate_output[1] if predicate_output is not None else None
-        conditions.append(Condition(producer_id, output, term.value, registered, status, (mention.id,)))
+        candidates = [producer for producer in drafts
+                      if (_in_scope(mention, producer) or producer.span.end <= mention.span.end)
+                      and (not document or producer.span.end <= mention.span.start)
+                      and _condition_producer(producer, term.output, text, registration)]
+        owners = [producer for producer in candidates if _in_scope(mention, producer)] or candidates
+        if len(owners) == 1 and owners[0].id != draft.id:
+            conditions.append(Condition(owners[0].id, term.output[1], term.value, (mention.id,)))
     return tuple(dict.fromkeys(conditions))
 
 

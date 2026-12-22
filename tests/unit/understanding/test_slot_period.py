@@ -5,20 +5,21 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from classified import graph, only, row
 from conftest import workflow
 
 from nori_ai_broker.registration import ConditionRule, WorkflowRegistration
-from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.mentions import analyze_text
+from nori_ai_broker.understanding.needs import ReadNeed
 from nori_ai_broker.understanding.slot_period import (
     resolve_conditions, resolve_period, resolve_selectors, window_valid,
 )
 from nori_ai_broker.understanding.types import (
-    NONE_OPTION, Analysis, ApprovedContext, Clause, ClauseMood, Condition, ConditionTerm, ContextRef,
-    DecidedBy, DecisionType, Dependency, DistributiveKind, DistributiveTerm, Draft, Mention,
-    MentionType, OffsetStatus, Origin, OutputState, OutputTerm, ParseStatus, Payload, PeriodEdge, PeriodKind,
+    ApprovedContext, Clause, ClauseMood, Condition, ConditionTerm, ContextRef,
+    DecidedBy, Dependency, DistributiveKind, DistributiveTerm, Draft, Mention,
+    MentionType, Need, OffsetStatus, Origin, OutputState, OutputTerm, ParseStatus, Payload, PeriodEdge, PeriodKind,
     PeriodSlots, PeriodTerm,
-    RefKind, RefTag, Resolution, Selector, SlotStatus, Source, Span, TargetKind, TargetTerm, TextAnalysis,
+    RefKind, RefTag, Selector, SlotStatus, Source, Span, TargetKind, TargetTerm, TextAnalysis,
     ValueEdge, ValueTerm,
 )
 
@@ -87,12 +88,8 @@ class Case:
         self.drafts.append(draft)
         return draft
 
-    def resolve(self, draft: Draft, refs: tuple[ContextRef, ...] = (),
-                answers: dict[str, tuple[str, ...]] | None = None) -> Resolution[PeriodSlots]:
-        return resolve_period(
-            draft, tuple(self.drafts), self.text, ApprovedContext(refs, ZONE, at(30, 12)),
-            TC, {} if answers is None else answers,
-        )
+    def resolve(self, draft: Draft, refs: tuple[ContextRef, ...] = ()) -> PeriodSlots:
+        return resolve_period(draft, tuple(self.drafts), self.text, ApprovedContext(refs, ZONE, at(30, 12)), TC)
 
 
 def dep(draft: Draft, selector: Selector, offset: int = 0) -> Dependency:
@@ -108,10 +105,10 @@ def test_two_extremes_of_one_producer():
     between = case.value("두 시각 사이", edge=ValueEdge.BETWEEN, anaphor=True)
     producer = case.draft("communications", "PICK-HONEY의 첫 통신 시각과 마지막 통신 시각", first, last)
     consumer = case.draft("dlq", "두 시각 사이 DLQ", between)
-    supplied = case.resolve(producer).slot
+    supplied = case.resolve(producer)
     assert supplied.start.value == at(9, 6)
     assert supplied.end.evidence == (period,)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(producer, Selector.EARLIEST)
     assert slots.end.dependency == dep(producer, Selector.LATEST)
     assert slots.start.source == slots.end.source == Source.DEPENDENCY
@@ -126,7 +123,7 @@ def test_only_producer_with_an_explicit_end():
     case.period("08시까지", end=at(21, 8), edge=PeriodEdge.TO, after=case.question.index("그때부터"))
     producer = case.draft("communications", "LIFT-CREEK에서 유일하게 발생한 통신의 시각", only)
     consumer = case.draft("dlq", "그때부터 08시까지 데드레터 큐", start)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(producer, Selector.ONLY)
     assert (slots.end.source, slots.end.value) == (Source.EXPLICIT, at(21, 8))
     (selector,) = resolve_selectors(producer, case.text, TC)
@@ -148,10 +145,10 @@ def test_target_modifier_selects_each_producer():
     one = case.draft("communications", "PACK-ORANGE와 PACK-PEACH에서 각각 가장 먼저 통신한 시각", orange, first)
     two = case.draft("communications", "PACK-ORANGE와 PACK-PEACH에서 각각 가장 먼저 통신한 시각", peach, first)
     consumer = case.draft("communications", "PACK-ORANGE의 첫 시각부터 PACK-PEACH의 첫 시각까지 PACK-PEACH에서 발생한 통신 건수", start, end)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(one, Selector.EARLIEST)
     assert slots.end.dependency == dep(two, Selector.EARLIEST)
-    assert case.resolve(two).slot.start.value == at(25, 9)
+    assert case.resolve(two).start.value == at(25, 9)
 
 
 def test_mixed_boundary_and_separate_request():
@@ -165,10 +162,10 @@ def test_mixed_boundary_and_separate_request():
     producer = case.draft("communications", "DIE-LEMON의 2026년 11월 27일 14시부터 15시까지 마지막 통신 시각", last)
     consumer = case.draft("dlq", "그때부터 15시까지 DLQ 항목", start)
     other = case.draft("operational", "BOND-LIME의 현재 작업 번호도 따로", separate)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(producer, Selector.LATEST)
     assert slots.end.value == at(27, 15)
-    assert case.resolve(other).slot.start.status == SlotStatus.ABSENT
+    assert case.resolve(other).start.status == SlotStatus.ABSENT
 
 
 @pytest.mark.parametrize("target", ["YARN-8", "YARN-3"])
@@ -181,8 +178,8 @@ def test_date_modifies_inline_producer(target):
     until = case.period("오늘 오전 10시까지", end=at(20, 10), edge=PeriodEdge.TO)
     producer = case.draft("communications", "YARN-3의 마지막 통신 시각부터", producer_target, start)
     consumer = case.draft("dlq", "오늘 오전 10시까지", start, until)
-    assert case.resolve(producer).slot.start.evidence == (yesterday,)
-    slots = case.resolve(consumer).slot
+    assert case.resolve(producer).start.evidence == (yesterday,)
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(producer, Selector.LATEST)
     assert slots.end.evidence == (until,)
     assert resolve_selectors(consumer, case.text, TC) == ()
@@ -216,7 +213,7 @@ def test_one_request_displays_both_extremes(explicit_end: bool):
     assert all(slot.source == Source.EXPLICIT and slot.status == SlotStatus.FIXED
                and slot.decided_by == DecidedBy.SERVER_UNIQUE for slot in selectors)
     assert resolve_selectors(consumer, case.text, TC) == ()
-    period = case.resolve(consumer).slot
+    period = case.resolve(consumer)
     assert period.start.dependency == dep(producer, Selector.EARLIEST)
     if explicit_end:
         assert (period.end.source, period.end.value) == (Source.EXPLICIT, end)
@@ -238,7 +235,7 @@ def test_requested_output_can_also_supply_a_boundary():
     assert tuple(slot.value for slot in resolve_selectors(producer, case.text, TC)) == (
         Selector.EARLIEST, Selector.LATEST,
     )
-    assert case.resolve(consumer).slot.start.dependency == dep(producer, Selector.EARLIEST)
+    assert case.resolve(consumer).start.dependency == dep(producer, Selector.EARLIEST)
     assert resolve_selectors(consumer, case.text, TC) == ()
     assert resolve_selectors(implicit, case.text, TC) == ()
     (display,) = resolve_selectors(boundary_only, case.text, TC)
@@ -273,16 +270,16 @@ def test_approved_context_has_independent_edge_selection(kind):
     producer = case.draft("communications", first, last)
     consumer = case.draft("dlq", second, start, end)
     ref = ContextRef("r1", ref_kind, RefTag.PERIOD, None, None, (at(11, 7), at(11, 10)), None, (), (), (), 1)
-    slots = case.resolve(consumer, (ref,)).slot
+    slots = case.resolve(consumer, (ref,))
     assert (slots.start.source, slots.start.value, slots.start.ref) == (Source(kind.value), at(11, 7), "r1")
     assert slots.start.evidence == (start, ref.id)
-    missing = case.resolve(consumer).slot
+    missing = case.resolve(consumer)
     assert missing.start.status == SlotStatus.UNRESOLVED
     assert missing.end.dependency == dep(producer, Selector.LATEST)
     if kind == PeriodKind.HISTORY:
-        assert case.resolve(producer).slot.start.status == SlotStatus.FIXED
+        assert case.resolve(producer).start.status == SlotStatus.FIXED
     duplicate = replace(ref, id="r2")
-    assert case.resolve(consumer, (ref, duplicate)).slot.start.status == SlotStatus.UNRESOLVED
+    assert case.resolve(consumer, (ref, duplicate)).start.status == SlotStatus.UNRESOLVED
 
 
 def test_context_end_uses_reference_end():
@@ -291,7 +288,7 @@ def test_context_end_uses_reference_end():
     end = case.period("이 기간 끝까지", edge=PeriodEdge.TO, kind=PeriodKind.REQUEST)
     draft = case.draft("dlq", "DLQ")
     ref = ContextRef("r1", RefKind.REQUEST, RefTag.PERIOD, None, None, (at(19, 9), at(19, 10)), None, (), (), (), 1)
-    slot = case.resolve(draft, (ref,)).slot.end
+    slot = case.resolve(draft, (ref,)).end
     assert (slot.value, slot.source, slot.evidence, slot.ref) == (at(19, 10), Source.REQUEST, (end, "r1"), "r1")
 
 
@@ -301,7 +298,7 @@ def test_leading_period_shared_by_coordinated_outputs():
     first = case.draft("communications", "어제 통신 건수", period)
     second = case.draft("dlq", "DLQ 항목")
     for draft in (first, second):
-        slots = case.resolve(draft).slot
+        slots = case.resolve(draft)
         assert slots.start.evidence == slots.end.evidence == (period,)
 
 
@@ -319,9 +316,9 @@ def test_offsets_on_different_producers():
     one = case.draft("communications", "ETCH-RILL이 2026년 11월 20일 오전 9시부터 10시 사이에 처음 통신한 시각", early)
     two = case.draft("communications", "오전 11시부터 정오 사이에 마지막으로 통신한 시각", late)
     consumer = case.draft("dlq", second, start, end)
-    assert case.resolve(one).slot.start.value == at(20, 9)
-    assert case.resolve(two).slot.start.value == at(20, 11)
-    slots = case.resolve(consumer).slot
+    assert case.resolve(one).start.value == at(20, 9)
+    assert case.resolve(two).start.value == at(20, 11)
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(one, Selector.EARLIEST, -5)
     assert slots.end.dependency == dep(two, Selector.LATEST, 5)
 
@@ -336,11 +333,11 @@ def test_relative_day_and_offset_duration():
     producer = case.draft("communications", "ROLL-COMET에서 확인한 마지막 통신 시각", last)
     consumer = case.draft("communications", "그 뒤 10분 동안 통신 건수", duration)
     operand = case.draft("communications", "같은 날 13시부터 13시 10분까지", baseline)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(producer, Selector.LATEST)
     assert slots.end.dependency == dep(producer, Selector.LATEST, 10)
-    assert case.resolve(operand).slot.start.value == at(20, 13)
-    assert case.resolve(operand).slot.end.value == at(20, 13, 10)
+    assert case.resolve(operand).start.value == at(20, 13)
+    assert case.resolve(operand).end.value == at(20, 13, 10)
 
 
 def test_fractional_offset_and_self_condition_are_local():
@@ -358,11 +355,11 @@ def test_fractional_offset_and_self_condition_are_local():
     producer = case.draft("communications", first, last)
     consumer = case.draft("dlq", "그 시각에서 정확히 2분 30초 전부터 그 시각까지의 DLQ", start, end)
     ip = case.draft("registration", "지금 등록 IP")
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert (slots.start.status, slots.start.evidence) == (SlotStatus.INVALID, (start,))
     assert slots.end.dependency == dep(producer, Selector.LATEST)
-    assert case.resolve(producer).slot.start.status == SlotStatus.FIXED
-    assert case.resolve(ip).slot.start.status == SlotStatus.ABSENT
+    assert case.resolve(producer).start.status == SlotStatus.FIXED
+    assert case.resolve(ip).start.status == SlotStatus.ABSENT
     assert resolve_conditions(producer, tuple(case.drafts), case.text, TC) == ()
 
 
@@ -376,10 +373,10 @@ def test_offset_cap():
     producer = case.draft("communications", "LOAD-DUSK에서 제일 먼저 기록된 통신 시각", earliest)
     consumer = case.draft("dlq", "그 시점부터 2000분 동안의 DLQ 항목", start, end)
     other = case.draft("operational", "현재 운영 상태")
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.dependency == dep(producer, Selector.EARLIEST)
     assert slots.end.status == SlotStatus.INVALID
-    assert case.resolve(other).slot.end.status == SlotStatus.ABSENT
+    assert case.resolve(other).end.status == SlotStatus.ABSENT
 
 
 def test_certain_reversal_uses_exclusive_producer_end():
@@ -391,10 +388,10 @@ def test_certain_reversal_uses_exclusive_producer_end():
     start = case.period("같은 날 10시", at(7, 10), relative_to=initial, edge=PeriodEdge.POINT)
     producer = case.draft("communications", "MIX-SPINDLE의 통신 첫 시각", earliest)
     consumer = case.draft("dlq", "그 시각을 종료로 같은 날 10시를 시작으로 설정해 DLQ", start, end)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.status == SlotStatus.FIXED
     assert (slots.end.status, slots.end.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
-    assert case.resolve(producer).slot.end.status == SlotStatus.FIXED
+    assert case.resolve(producer).end.status == SlotStatus.FIXED
 
 
 @pytest.mark.parametrize("case_id", ["TC-0767", "TC-0769"])
@@ -418,13 +415,13 @@ def test_coordinated_targets_share_leading_period(case_id):
     )
     connection = case.draft("connection", second)
     for operand in operands:
-        slots = case.resolve(operand).slot
+        slots = case.resolve(operand)
         assert slots.start.evidence == slots.end.evidence == (mention,)
-    assert case.resolve(connection).slot.start.status == SlotStatus.ABSENT
+    assert case.resolve(connection).start.status == SlotStatus.ABSENT
 
 
 @pytest.mark.parametrize("case_id", ["TC-0775", "TC-0776"])
-def test_only_conditional_consumer_is_held(case_id):
+def test_condition_on_another_need_binds_only_its_consumer(case_id):
     # TC-0775, TC-0776
     if case_id == "TC-0775":
         first = "장비 TEST-KITE가 마지막 관측에서 연결됨으로 확인되면"
@@ -446,26 +443,20 @@ def test_only_conditional_consumer_is_held(case_id):
     consumer = case.draft(intent, second, condition)
     separate = case.draft(other, third, independent)
     assert resolve_conditions(consumer, tuple(case.drafts), case.text, TC) == (
-        Condition(producer.id, "connectionState", value, False, SlotStatus.HELD, (condition,)),
+        Condition(producer.id, "connectionState", value, (condition,)),
     )
     for draft in (producer, separate):
         assert resolve_conditions(draft, tuple(case.drafts), case.text, TC) == ()
-    rule = ConditionRule("connection", (predicate,), "connectionState", value)
-    registration = replace(TC, intents={**TC.intents, intent: replace(TC.intents[intent], conditions=(rule,))})
-    assert resolve_conditions(consumer, tuple(case.drafts), case.text, registration) == (
-        Condition(producer.id, "connectionState", value, True, SlotStatus.FIXED, (condition,)),
-    )
 
 
-@pytest.mark.parametrize("registered", [False, True])
 @pytest.mark.parametrize(
     ("output", "value", "producer_count"),
     [(None, None, 1), (("connection", "connectionState"), None, 1),
      (("connection", "connectionState"), "ONLINE", 0), (("connection", "connectionState"), "ONLINE", 2)],
     ids=["no-predicate", "no-value", "no-producer", "ambiguous-producer"],
 )
-def test_incomplete_condition_keeps_known_fields_and_is_local(
-    registered: bool, output: tuple[str, str] | None, value: str | None, producer_count: int,
+def test_condition_without_a_known_value_or_a_single_producer_is_dropped(
+    output: tuple[str, str] | None, value: str | None, producer_count: int,
 ):
     first = "A의 연결 상태를 확인하고 B의 연결 상태도 확인해 연결됨으로 확인되면"
     second = "현재 작업 번호를 이어서 확인해 주시고,"
@@ -478,67 +469,38 @@ def test_incomplete_condition_keeps_known_fields_and_is_local(
     producers = tuple(case.draft("connection", excerpt) for excerpt in possible[:producer_count])
     consumer = case.draft("operational", second, mention)
     independent = case.draft("registration", third)
-    registration = TC
-    if registered:
-        rule = ConditionRule("connection", (predicate,), "connectionState", "ONLINE")
-        intent = replace(TC.intents["operational"], conditions=(rule,))
-        registration = replace(TC, intents={**TC.intents, "operational": intent})
-
-    producer_id = producers[0].id if producer_count == 1 and output is not None else None
-    status = SlotStatus.UNRESOLVED if registered else SlotStatus.HELD
-    assert resolve_conditions(consumer, tuple(case.drafts), case.text, registration) == (
-        Condition(producer_id, output[1] if output else None, value, registered, status, (mention,)),
-    )
-    for draft in (*producers, independent):
-        assert resolve_conditions(draft, tuple(case.drafts), case.text, registration) == ()
+    for draft in (*producers, consumer, independent):
+        assert resolve_conditions(draft, tuple(case.drafts), case.text, TC) == ()
 
 
-def test_period_decision_is_closed_and_preserves_provenance():
+def test_two_windows_without_a_choice_are_unresolved():
     case = Case("어제나 오늘 통신을 보여 주세요.")
-    yesterday = case.period("어제", at(19, 0), at(20, 0))
+    case.period("어제", at(19, 0), at(20, 0))
     today = case.period("오늘", at(20, 0), at(21, 0))
-    draft = case.draft("communications", "통신")
-    pending = case.resolve(draft)
-    (point,) = pending.points
-    assert (point.key, point.type, point.subject, point.multiple) == (
-        f"{draft.id}/period", DecisionType.PERIOD_ATTACHMENT, draft.id, False,
-    )
-    assert tuple(option.value for option in point.options) == (yesterday, today, NONE_OPTION)
-    assert pending.slot.start.status == SlotStatus.UNRESOLVED
-    chosen = case.resolve(draft, answers={point.key: (today,)})
-    assert chosen.points == ()
-    assert (chosen.slot.start.value, chosen.slot.end.value) == (at(20, 0), at(21, 0))
-    assert chosen.slot.start.status == chosen.slot.end.status == SlotStatus.CHOSEN
-    assert chosen.slot.end.decided_by == DecidedBy.MODEL_CHOICE
-    assert chosen.slot.end.evidence == (today, point.key)
-    rejected = case.resolve(draft, answers={point.key: (NONE_OPTION,)})
-    assert rejected.points == ()
-    assert rejected.slot.start.status == SlotStatus.UNRESOLVED
-    incompatible = case.resolve(draft, answers={point.key: ("m99",)})
-    assert incompatible.points == ()
-    assert incompatible.slot.start.status == SlotStatus.UNRESOLVED
+    pending = case.resolve(case.draft("communications", "통신"))
+    assert pending.start.status == pending.end.status == SlotStatus.UNRESOLVED
+    chosen = case.resolve(case.draft("communications", "통신", today))
+    assert (chosen.start.value, chosen.end.value) == (at(20, 0), at(21, 0))
+    assert chosen.start.status == chosen.end.status == SlotStatus.FIXED
+    assert (chosen.end.decided_by, chosen.end.evidence) == (DecidedBy.SERVER_UNIQUE, (today,))
 
 
-def test_absent_invalid_unparsed_and_window_edges():
+def test_unparsed_and_window_edges():
     case = Case("어제 권한하고 새벽쯤 DLQ를 보고, 통신도 보여 주세요.",
                 "어제 권한하고", "새벽쯤 DLQ를 보고,", "통신도 보여 주세요.")
-    period = case.period("어제", at(19, 0), at(20, 0))
+    case.period("어제", at(19, 0), at(20, 0))
     malformed = case.period("새벽쯤", status=ParseStatus.UNPARSED)
-    permissions = case.draft("permissions", "권한")
     dlq = case.draft("dlq", "DLQ")
     comm = case.draft("communications", "통신")
-    invalid = case.resolve(permissions).slot
-    assert invalid.start.status == invalid.end.status == SlotStatus.INVALID
-    assert invalid.start.evidence == (period,)
-    assert case.resolve(dlq).slot.end.evidence == (malformed,)
-    assert case.resolve(dlq).slot.end.status == SlotStatus.UNPARSED
-    assert case.resolve(comm).slot.start.status == SlotStatus.UNRESOLVED
+    assert case.resolve(dlq).end.evidence == (malformed,)
+    assert case.resolve(dlq).end.status == SlotStatus.UNPARSED
+    assert case.resolve(comm).start.status == SlotStatus.UNRESOLVED
     assert window_valid(at(19, 0), at(19, 1), 60)
     assert not window_valid(at(19, 0), at(19, 1) + timedelta(microseconds=1), 60)
     assert not window_valid(at(19, 1), at(19, 1), 60)
 
 
-def test_reference_with_multiple_producers_requires_a_modifier():
+def test_reference_with_multiple_producers_is_unresolved():
     one = "어제 A의 마지막 통신 시각을 알려 주세요."
     two = "오늘 B의 마지막 통신 시각을 알려 주세요."
     three = "그 마지막 시각부터 13시까지 DLQ를 보여 주세요."
@@ -547,24 +509,11 @@ def test_reference_with_multiple_producers_requires_a_modifier():
     b = case.value("마지막 통신 시각", Selector.LATEST, after=len(one))
     boundary = case.value("그 마지막 시각부터", Selector.LATEST, edge=ValueEdge.FROM, anaphor=True)
     case.period("13시까지", end=at(20, 13), edge=PeriodEdge.TO)
-    first = case.draft("communications", one, a)
-    second = case.draft("communications", two, b)
-    consumer = case.draft("dlq", three, boundary)
-    (point,) = case.resolve(consumer).points
-    assert point.type == DecisionType.PERIOD_ATTACHMENT
-    assert tuple(option.value for option in point.options) == (first.id, second.id, NONE_OPTION)
-    chosen = case.resolve(consumer, answers={point.key: (second.id,)})
-    assert chosen.points == ()
-    assert chosen.slot.start.dependency == dep(second, Selector.LATEST)
-    assert (chosen.slot.start.status, chosen.slot.start.decided_by) == (SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
-    assert chosen.slot.end.status == SlotStatus.FIXED
-    assert case.resolve(consumer, answers={point.key: (NONE_OPTION,)}).slot.start.status == SlotStatus.UNRESOLVED
-    mention = case.mentions[2]
-    case.mentions[2] = Mention(mention.id, mention.type, mention.span, mention.clause,
-                               ValueTerm((), None, OffsetStatus.NONE, None, ValueEdge.FROM, True, None))
-    unresolved = case.resolve(consumer)
-    assert unresolved.points == ()
-    assert unresolved.slot.start.status == SlotStatus.UNRESOLVED
+    case.draft("communications", one, a)
+    case.draft("communications", two, b)
+    slots = case.resolve(case.draft("dlq", three, boundary))
+    assert slots.start.status == SlotStatus.UNRESOLVED
+    assert (slots.end.status, slots.end.value) == (SlotStatus.FIXED, at(20, 13))
 
 
 def test_independence_marker_on_the_consumer_suppresses_dependency():
@@ -577,7 +526,7 @@ def test_independence_marker_on_the_consumer_suppresses_dependency():
     separate = case.mention(MentionType.DISTRIBUTIVE, "별도로", DistributiveTerm(DistributiveKind.SEPARATE))
     case.draft("communications", first, last)
     consumer = case.draft("dlq", "DLQ", boundary, separate)
-    slots = case.resolve(consumer).slot
+    slots = case.resolve(consumer)
     assert slots.start.status == SlotStatus.UNRESOLVED
     assert slots.start.source == Source.NONE
     assert slots.end.value == at(20, 13)
@@ -806,14 +755,14 @@ def test_corpus_period_selectors_and_conditions(identifier: str) -> None:
     differences: list[tuple[str, str, object, object]] = []
     for draft, need in zip(drafts, expected, strict=True):
         assert f"{draft.intent}(" in needs
-        period = resolve_period(draft, drafts, text, context, TC, {})
+        period = resolve_period(draft, drafts, text, context, TC)
         edges = tuple(
             (slot.source, slot.status, slot.dependency if slot.dependency is not None else slot.value)
-            for slot in (period.slot.start, period.slot.end)
+            for slot in (period.start, period.end)
         )
         expected_edges = tuple(_expected_edge(item) for item in need.boundaries)
         if edges != expected_edges:
-            differences.append((draft.id, "period", expected_edges, (edges, period.points)))
+            differences.append((draft.id, "period", expected_edges, edges))
         selectors = tuple((slot.value, slot.source, slot.status) for slot in resolve_selectors(draft, text, TC))
         expected_selectors = tuple((value, Source.EXPLICIT, SlotStatus.FIXED) for value in need.selectors)
         if selectors != expected_selectors:
@@ -825,12 +774,12 @@ def test_corpus_period_selectors_and_conditions(identifier: str) -> None:
             evidence = tuple(item.id for item in text.of_type(MentionType.CONDITION)
                              if item.span.text(question) == phrase)
             assert len(evidence) == 1
-            expected_conditions = (Condition(producer, "connectionState", value, False, SlotStatus.HELD, evidence),)
+            expected_conditions = (Condition(producer, "connectionState", value, evidence),)
         if conditions != expected_conditions:
             differences.append((draft.id, "conditions", expected_conditions, conditions))
         if context.refs:
-            no_ref = resolve_period(draft, drafts, text, replace(context, refs=()), TC, {}).slot
-            for original, missing in zip((period.slot.start, period.slot.end), (no_ref.start, no_ref.end), strict=True):
+            no_ref = resolve_period(draft, drafts, text, replace(context, refs=()), TC)
+            for original, missing in zip((period.start, period.end), (no_ref.start, no_ref.end), strict=True):
                 if original.source in (Source.REQUEST, Source.HISTORY):
                     assert original.ref == context.refs[0].id and missing.status == SlotStatus.UNRESOLVED
                 else:
@@ -838,293 +787,246 @@ def test_corpus_period_selectors_and_conditions(identifier: str) -> None:
     assert not differences, (needs, differences)
 
 
-def _a1_analyze(question: str, registration: WorkflowRegistration = TC) -> Analysis:
-    context = ApprovedContext((), ZONE, _REFERENCE)
-    return analyze(question, registration, context, frozenset(DecisionType))
+type Asked = tuple[str, ...]
 
 
-def _a1_request(analysis: Analysis, intent: str, phrase: str, identifier: str = "A1") -> Draft:
-    scope = area(analysis.text.question, phrase)
-    clause = next(item for item in analysis.text.clauses if item.span.covers(scope))
-    return next(
-        (candidate.draft for candidate in analysis.candidates
-         if candidate.draft.intent == intent and candidate.draft.clause == clause.id),
-        Draft(identifier, intent, (), clause.id, clause.span, Origin.UNCOVERED),
-    )
+def _asked(*items: Asked) -> tuple[ReadNeed, ...]:
+    """(기능, 요구 첫 글자들, 대상, 기간 이름...) 꼴의 모델 응답입니다."""
+    return tuple(row(phrase, intent, *filter(None, (target,)), times=times) for intent, phrase, target, *times_ in items
+                 for times in (tuple(times_),))
 
 
-def _a1_period(analysis: Analysis, draft: Draft, drafts: tuple[Draft, ...],
-               registration: WorkflowRegistration = TC) -> PeriodSlots:
-    return resolve_period(draft, drafts, analysis.text, analysis.context, registration, {}).slot
+def _window(need: Need) -> tuple[datetime | None, datetime | None]:
+    return need.period.start.value, need.period.end.value
 
 
-@pytest.mark.parametrize(("question", "phrase", "expected"), [
+@pytest.mark.parametrize(("question", "asked", "expected"), [
     ("11월 9일 오전 6시부터 7시까지 LINE-NEON에서 오류가 났는데, 원인을 조사해 주세요.",
-     "원인을 조사", (at(9, 6), at(9, 7))),
+     ("investigate", "11월 9일 오전", "LINE-NEON"), (at(9, 6), at(9, 7))),
     ("11월 10일 오후 2시부터 3시까지 LINE-NEON의 기록이 비었습니다. 그 사건의 근거를 조사해 주세요.",
-     "그 사건의 근거", (at(10, 14), at(10, 15))),
+     ("investigate", "그 사건의 근거", "LINE-NEON"), (at(10, 14), at(10, 15))),
     ("11월 9일 오전 6시 LINE-NEON에서 오류가 났는데, 원인을 조사해 주세요.",
-     "원인을 조사", (None, None)),
-    ("11월 9일 오전 6시부터 7시까지 LINE-NEON에서 오류가 났습니다. 별도로 LINE-CEDAR의 통신 건수를 보여 주세요.",
-     "통신 건수", (None, None)),
+     ("investigate", "11월 9일 오전", "LINE-NEON"), (None, None)),
     # TC-0526
-    (_question_and_needs("TC-0526")[0], "같은 연결의 사건", (at(7, 8, 12), at(7, 8, 20))),
+    (_question_and_needs("TC-0526")[0], ("investigate", "2026년 11월 7일", "EQP-HS61"), (at(7, 8, 12), at(7, 8, 20))),
+    # TC-0568
+    (_question_and_needs("TC-0568")[0], ("investigate", "공통 배포 결과", "EQP-DP34"), (at(11, 9, 16), at(11, 9, 45))),
+    # TC-0583
+    (_question_and_needs("TC-0583")[0], ("investigate", "2026년 11월 13일", "EQP-OP97"), (at(13, 12, 55), at(13, 13, 11))),
+    # TC-0596
+    (_question_and_needs("TC-0596")[0], ("investigate", "정상 설비의 같은", "EQP-AL11"), (at(14, 12, 55), at(14, 13, 20))),
+    # TC-0599
+    (_question_and_needs("TC-0599")[0], ("investigate", "서로 다른 기록", "EQP-IM11"), (at(14, 16), at(14, 16, 30))),
+    ("11월 10일 08:36부터 08:48까지 LINE-NEON에서 오류가 났고 잠시 뒤 정상이 됐습니다. "
+     "당시 현상의 원인을 조사해 주세요.", ("investigate", "당시 현상의", "LINE-NEON"), (at(10, 8, 36), at(10, 8, 48))),
+    ("11월 10일 08:36부터 08:48까지 LINE-NEON이 멈췄고 다시 시작했습니다. "
+     "별도로 11월 11일 09:00부터 10:00까지 LINE-CEDAR의 통신 기록을 보여 주세요.",
+     ("communications", "별도로 11월", "LINE-CEDAR", "T2"), (at(11, 9), at(11, 10))),
 ])
-def test_a1_background_period(question, phrase, expected):
-    analysis = _a1_analyze(question)
-    intent = "communications" if phrase == "통신 건수" else "investigate"
-    draft = _a1_request(analysis, intent, phrase)
-    period = _a1_period(analysis, draft, (draft,))
-    assert (period.start.value, period.end.value) == expected
+def test_background_window_applies_to_the_request(question: str, asked: Asked, expected: tuple[datetime | None, ...]) -> None:
+    need, = graph(question, TC, *_asked(asked)).needs
+    assert _window(need) == expected
 
 
-@pytest.mark.parametrize(("question", "registration_phrase", "status"), [
+@pytest.mark.parametrize(("question", "asked", "status"), [
     ("LINE-NEON의 등록 IP와 11월 12일 오전 8시부터 9시까지 통신 건수를 알려 주세요.",
-     "등록 IP", SlotStatus.ABSENT),
+     (("registration", "LINE-NEON의", "LINE-NEON"), ("communications", "11월 12일 오전", "LINE-NEON")), SlotStatus.ABSENT),
     ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 통신 건수와 현재 등록 포트를 알려 주세요.",
-     "등록 포트", SlotStatus.ABSENT),
+     (("communications", "11월 12일 오전", "LINE-NEON"), ("registration", "현재 등록 포트", "LINE-NEON")), SlotStatus.ABSENT),
     ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 등록 포트를 알려 주세요.",
-     "등록 포트", SlotStatus.INVALID),
+     (("registration", "11월 12일 오전", "LINE-NEON"),), SlotStatus.INVALID),
     # TC-0641
-    (_question_and_needs("TC-0641")[0], "등록 IP", SlotStatus.ABSENT),
+    (_question_and_needs("TC-0641")[0],
+     (("registration", "PACK-H7의 등록", "PACK-H7"), ("communications", "2026년 11월 25일", "PACK-H7")), SlotStatus.ABSENT),
 ])
-def test_a1_local_period_scope(question, registration_phrase, status):
-    analysis = _a1_analyze(question)
-    left = _a1_request(analysis, "registration", registration_phrase)
-    drafts = tuple(candidate.draft for candidate in analysis.candidates)
-    period = _a1_period(analysis, left, drafts)
+def test_window_is_invalid_only_when_no_other_request_uses_it(
+    question: str, asked: tuple[Asked, ...], status: SlotStatus,
+) -> None:
+    result = graph(question, TC, *_asked(*asked))
+    period = only(result, "registration").period
     assert (period.start.status, period.end.status) == (status, status)
-    for draft in drafts:
-        if draft.intent == "communications":
-            assert _a1_period(analysis, draft, drafts).start.status == SlotStatus.FIXED
+    assert all(need.period.start.status == SlotStatus.FIXED for need in result.needs if need.intent == "communications")
 
 
-@pytest.mark.parametrize(("question", "intent", "phrase"), [
-    ("LINE-NEON의 등록 IP가 있더라도 등록 포트가 비어 있나요?", "registration", "등록 포트"),
-    ("어떤 순서로 항목을 구별하면 되나요?", "explain", "되나요"),
-    ("LINE-NEON의 운영 관측값을 볼 수 없으면 그 점도 알려 주세요.", "operational", "그 점도"),
+@pytest.mark.parametrize(("question", "asked"), [
+    ("LINE-NEON의 등록 IP가 있더라도 등록 포트가 비어 있나요?", ("registration", "LINE-NEON의", "LINE-NEON")),
+    ("어떤 순서로 항목을 구별하면 되나요?", ("explain", "어떤 순서로", "")),
+    ("LINE-NEON의 운영 관측값을 볼 수 없으면 그 점도 알려 주세요.", ("operational", "LINE-NEON의", "LINE-NEON")),
     # TC-0065
-    (_question_and_needs("TC-0065")[0], "registration", "등록 포트"),
-    # TC-0338
-    (_question_and_needs("TC-0338")[0], "explain", "얻는 정보"),
+    (_question_and_needs("TC-0065")[0], ("registration", "설비 EQP-R313", "EQP-R313")),
+    # TC-0202
+    (_question_and_needs("TC-0202")[0], ("communications", "EQP-L731의", "EQP-L731")),
 ])
-def test_a1_explanation_or_result_handling_is_not_execution_condition(question, intent, phrase):
-    analysis = _a1_analyze(question)
-    draft = _a1_request(analysis, intent, phrase)
-    assert resolve_conditions(draft, (draft,), analysis.text, TC) == ()
+def test_explanation_or_own_result_is_not_an_execution_condition(question: str, asked: Asked) -> None:
+    need, = graph(question, TC, *_asked(asked)).needs
+    assert need.conditions == ()
 
 
-@pytest.mark.parametrize(("question", "producer_phrase", "consumer_phrase", "selector", "offset"), [
+@pytest.mark.parametrize(("question", "asked", "selector", "offset"), [
     ("11월 11일 오전 8시부터 9시까지 LINE-NEON의 마지막 통신 시각을 확인해 주세요. 그 시각부터 12분 뒤까지 DLQ를 보여 주세요.",
-     "마지막 통신 시각", "DLQ", Selector.LATEST, 12),
+     (("communications", "11월 11일 오전", "LINE-NEON", "T1"), ("dlq", "그 시각부터 12분", "LINE-NEON", "앞결과")),
+     Selector.LATEST, 12),
     ("11월 11일 오전 8시부터 9시까지 LINE-NEON의 첫 통신 시각을 확인해 주세요. 그때부터 7분 후까지 DLQ를 보여 주세요.",
-     "첫 통신 시각", "DLQ", Selector.EARLIEST, 7),
+     (("communications", "11월 11일 오전", "LINE-NEON", "T1"), ("dlq", "그때부터 7분", "LINE-NEON", "앞결과")),
+     Selector.EARLIEST, 7),
     # TC-0757
-    (_question_and_needs("TC-0757")[0], "마지막 통신 시각", "실제 송수신한 메시지", Selector.LATEST, 20),
+    (_question_and_needs("TC-0757")[0],
+     (("communications", "2026년 11월 15일", "SEAL-RUSH", "T1"), ("communications", "그 시각부터 20분", "SEAL-RUSH", "앞결과")),
+     Selector.LATEST, 20),
 ])
-def test_a1_one_temporal_value_supplies_two_edges(question, producer_phrase, consumer_phrase, selector, offset):
-    analysis = _a1_analyze(question)
-    producer = _a1_request(analysis, "communications", producer_phrase, "producer")
-    if consumer_phrase == "DLQ":
-        consumer = _a1_request(analysis, "dlq", consumer_phrase)
-    else:
-        consumer_scope = area(question, consumer_phrase)
-        consumer = next(item.draft for item in analysis.candidates
-                        if item.draft.id != producer.id and item.draft.span.covers(consumer_scope))
-    period = _a1_period(analysis, consumer, (producer, consumer))
-    assert period.start.dependency == dep(producer, selector)
-    assert period.end.dependency == dep(producer, selector, offset)
+def test_one_temporal_value_supplies_two_edges(question: str, asked: tuple[Asked, ...], selector: Selector, offset: int) -> None:
+    producer, consumer = graph(question, TC, *_asked(*asked)).needs
+    assert consumer.period.start.dependency == Dependency(producer.id, "occurredAt", selector, 0)
+    assert consumer.period.end.dependency == Dependency(producer.id, "occurredAt", selector, offset)
 
 
-@pytest.mark.parametrize(("question", "day", "hour", "duration"), [
-    ("어제 LINE-NEON의 오전 8시부터 9시까지 통신 건수를 알려 주세요.", 13, 8, 60),
-    ("그제 LINE-NEON과의 오후 2시부터 3시까지 통신 건수를 알려 주세요.", 12, 14, 60),
-    # TC-1147
-    (_question_and_needs("TC-1147")[0], 13, 9, 30),
+@pytest.mark.parametrize(("question", "target", "day", "hour", "duration"), [
+    ("어제 LINE-NEON의 오전 8시부터 9시까지 통신 건수를 알려 주세요.", "LINE-NEON", 13, 8, 60),
+    ("그제 LINE-NEON과의 오후 2시부터 3시까지 통신 건수를 알려 주세요.", "LINE-NEON", 12, 14, 60),
 ])
-def test_a1_relative_day_narrows_to_its_clock_window(question, day, hour, duration):
-    analysis = _a1_analyze(question)
-    draft = next(item.draft for item in analysis.candidates if item.draft.intent == "communications")
-    period = _a1_period(analysis, draft, (draft,))
-    assert period.start.value == _december(day, hour)
-    assert period.end.value == period.start.value + timedelta(minutes=duration)
+def test_relative_day_narrows_to_its_clock_window(question: str, target: str, day: int, hour: int, duration: int) -> None:
+    need, = graph(question, TC, row(question, "communications", target)).needs
+    assert _window(need) == (_december(day, hour), _december(day, hour) + timedelta(minutes=duration))
 
 
-@pytest.mark.parametrize(("question", "phrase", "hour"), [
-    ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 통신 건수를 알려 주세요. 이 시간에 DLQ도 보여 주세요.", "이 시간에", 8),
-    ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 통신 건수와 그때 DLQ에 들어간 항목을 알려 주세요.", "DLQ", 8),
+@pytest.mark.parametrize(("question", "asked", "hour"), [
+    ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 통신 건수를 알려 주세요. 이 시간에 DLQ도 보여 주세요.",
+     (("communications", "11월 12일 오전", "LINE-NEON"), ("dlq", "이 시간에 DLQ도", "LINE-NEON")), 8),
+    ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 통신 건수와 그때 DLQ에 들어간 항목을 알려 주세요.",
+     (("communications", "11월 12일 오전", "LINE-NEON", "T1"), ("dlq", "그때 DLQ에 들어간", "LINE-NEON", "T1")), 8),
     # TC-0634
-    (_question_and_needs("TC-0634")[0], "이 시간에", 16),
+    (_question_and_needs("TC-0634")[0],
+     (("communications", "PUMP-MINT에", "PUMP-MINT"), ("dlq", "이 시간에 데드레터", "PUMP-MINT")), 16),
     # TC-0871
-    (_question_and_needs("TC-0871")[0], "DLQ", 14),
+    (_question_and_needs("TC-0871")[0], (("communications", "그 장비의 2026년", "", "T1"), ("dlq", "그때 DLQ에 들어간", "", "T1")), 14),
 ])
-def test_a1_local_time_reference_reuses_text_window(question, phrase, hour):
-    analysis = _a1_analyze(question)
-    draft = _a1_request(analysis, "dlq", phrase)
-    drafts = tuple(candidate.draft for candidate in analysis.candidates)
-    period = _a1_period(analysis, draft, drafts)
-    assert (period.start.value, period.end.value) == (at(12, hour), at(12, hour + 1))
-    assert period.start.source == period.end.source == Source.EXPLICIT
+def test_local_time_reference_reuses_the_text_window(question: str, asked: tuple[Asked, ...], hour: int) -> None:
+    need = only(graph(question, TC, *_asked(*asked)), "dlq")
+    assert _window(need) == (at(12, hour), at(12, hour + 1))
+    assert need.period.start.source == need.period.end.source == Source.EXPLICIT
 
 
-def test_a1_header_uses_only_registered_intents_and_outputs():
+def test_header_uses_only_registered_intents_and_outputs():
     header = workflow("header")
     question = "어제 오전 8시부터 9시까지 LINE-NEON의 통신 기록을 보여 주세요."
     context = ApprovedContext((), ZONE, _REFERENCE)
     text = analyze_text(question, header, ZONE, _REFERENCE)
     scope = text.clauses[0]
     draft = Draft("header", "communications", tuple(item.id for item in text.mentions), scope.id, scope.span, Origin.TERM)
-    result = resolve_period(draft, (draft,), text, context, header, {})
-    assert result.slot.start.value == _december(13, 8)
-    assert result.slot.end.value == _december(13, 9)
+    result = resolve_period(draft, (draft,), text, context, header)
+    assert result.start.value == _december(13, 8)
+    assert result.end.value == _december(13, 9)
     assert resolve_selectors(draft, text, header) == ()
     assert resolve_conditions(draft, (draft,), text, header) == ()
 
 
-@pytest.mark.parametrize(("question", "timed_intent", "start", "end", "independent_intents"), [
+@pytest.mark.parametrize(("question", "asked", "timed", "window"), [
     # TC-0711
-    (_question_and_needs("TC-0711")[0], "dlq", at(26, 15), at(26, 16),
-     {"demoScenario", "connection", "operational"}),
+    (_question_and_needs("TC-0711")[0],
+     (("dlq", "ETCH-VINE에서", "ETCH-VINE"), ("demoScenario", "데모 실행 결과가", "ETCH-VINE"),
+      ("connection", "연결 여부와", "ETCH-VINE"), ("operational", "지금 처리하는 작업", "ETCH-VINE")),
+     "dlq", (at(26, 15), at(26, 16))),
     ("LINE-NEON에서 11월 8일 오전 10시부터 11시까지 DLQ로 간 항목과 데모 실행 결과도 알려 주세요.",
-     "dlq", at(8, 10), at(8, 11), {"demoScenario"}),
+     (("dlq", "LINE-NEON에서", "LINE-NEON"), ("demoScenario", "데모 실행 결과도", "LINE-NEON")), "dlq", (at(8, 10), at(8, 11))),
     ("11월 9일 14시부터 15시까지 LINE-CEDAR의 통신 건수와 연결 여부를 알려 주세요.",
-     "communications", at(9, 14), at(9, 15), {"connection"}),
+     (("communications", "11월 9일 14시", "LINE-CEDAR"), ("connection", "연결 여부를", "LINE-CEDAR")),
+     "communications", (at(9, 14), at(9, 15))),
+    # TC-0692
+    (_question_and_needs("TC-0692")[0],
+     (("communications", "WAFER-FLINT의", "WAFER-FLINT"), ("connection", "마지막 연결 상태와", "WAFER-FLINT"),
+      ("operational", "현재 LOT도", "WAFER-FLINT")), "communications", (at(2, 10), at(2, 11))),
+    ("LINE-CEDAR의 첫 통신 시각과 건수를 어제 오후 2시부터 3시까지 확인하고, 등록 포트도 알려 주세요.",
+     (("communications", "LINE-CEDAR의", "LINE-CEDAR"), ("registration", "등록 포트도", "LINE-CEDAR")),
+     "communications", (_december(13, 14), _december(13, 15))),
 ])
-def test_window_stays_with_the_leading_timed_request(
-    question: str, timed_intent: str, start: datetime, end: datetime, independent_intents: set[str],
-) -> None:
-    analysis = _a1_analyze(question)
-    drafts = tuple(item.draft for item in analysis.candidates)
-    (timed,) = (draft for draft in drafts if draft.intent == timed_intent)
-    independent = tuple(draft for draft in drafts if draft != timed)
-    assert {draft.intent for draft in independent} == independent_intents
-    period = _a1_period(analysis, timed, drafts)
-    assert (period.start.value, period.end.value) == (start, end)
-    assert period.start.source == period.end.source == Source.EXPLICIT
-    for draft in independent:
-        period = _a1_period(analysis, draft, drafts)
-        assert period.start.status == period.end.status == SlotStatus.ABSENT
+def test_window_stays_with_the_timed_request(question: str, asked: tuple[Asked, ...], timed: str,
+                                             window: tuple[datetime, datetime]) -> None:
+    result = graph(question, TC, *_asked(*asked))
+    assert [need.intent for need in result.needs] == [item[0] for item in asked]
+    assert _window(only(result, timed)) == window
+    for need in result.needs:
+        if need.intent != timed:
+            assert need.period.start.status == need.period.end.status == SlotStatus.ABSENT
 
 
 def test_window_directly_modifying_an_unsupported_request_remains_invalid() -> None:
     question = "11월 8일 오전 10시부터 11시까지 LINE-NEON의 데모 실행 결과를 알려 주세요."
-    analysis = _a1_analyze(question)
-    (candidate,) = analysis.candidates
-    assert candidate.draft.intent == "demoScenario"
-    period = _a1_period(analysis, candidate.draft, (candidate.draft,))
-    assert period.start.status == period.end.status == SlotStatus.INVALID
-    assert period.start.evidence == period.end.evidence == (analysis.text.of_type(MentionType.PERIOD)[0].id,)
+    need, = graph(question, TC, row(question, "demoScenario", "LINE-NEON")).needs
+    assert need.period.start.status == need.period.end.status == SlotStatus.INVALID
 
 
-def test_header_window_still_applies_to_two_registered_timed_requests() -> None:
-    header = workflow("header")
+def test_header_window_applies_to_two_registered_timed_requests() -> None:
     question = "11월 8일 오전 10시부터 11시까지 DEVICE-ALPHA의 통신 건수와 DLQ 항목을 알려 주세요."
-    analysis = _a1_analyze(question, header)
-    drafts = tuple(item.draft for item in analysis.candidates)
-    assert {draft.intent for draft in drafts} == {"communications", "dlq"}
-    for draft in drafts:
-        period = _a1_period(analysis, draft, drafts, header)
-        assert (period.start.value, period.end.value) == (at(8, 10), at(8, 11))
-        assert period.start.source == period.end.source == Source.EXPLICIT
+    result = graph(question, workflow("header"), row(question, "communications", "DEVICE-ALPHA"),
+                   row("DLQ 항목을", "dlq", "DEVICE-ALPHA"))
+    assert [need.intent for need in result.needs] == ["communications", "dlq"]
+    for need in result.needs:
+        assert _window(need) == (at(8, 10), at(8, 11))
+        assert need.period.start.source == need.period.end.source == Source.EXPLICIT
 
 
-def test_a1_explicit_range_after_a_producer_is_not_an_offset() -> None:
+def test_explicit_range_after_a_producer_is_not_an_offset() -> None:
     question = ("11월 11일 오전 8시부터 9시까지 LINE-NEON의 첫 통신 시각을 보여 주세요. "
                 "11월 11일 오전 10시부터 11시까지의 DLQ 항목도 확인해 주세요.")
-    analysis = _a1_analyze(question)
-    first = _a1_request(analysis, "communications", "첫 통신 시각")
-    second = _a1_request(analysis, "dlq", "DLQ 항목")
-    period = _a1_period(analysis, second, (first, second))
-    assert period.start.source == period.end.source == Source.EXPLICIT
-    assert (period.start.value, period.end.value) == (at(11, 10), at(11, 11))
+    result = graph(question, TC, row(question, "communications", "LINE-NEON", times=("T1",)),
+                   row("11월 11일 오전 10시", "dlq", "LINE-NEON", times=("T2",)))
+    need = only(result, "dlq")
+    assert need.period.start.source == need.period.end.source == Source.EXPLICIT
+    assert _window(need) == (at(11, 10), at(11, 11))
 
 
-def test_a1_a_separate_date_does_not_narrow_the_previous_day() -> None:
+def test_a_separate_date_does_not_narrow_the_previous_day() -> None:
     question = ("어제 LINE-NEON의 통신 건수를 확인해 주세요. "
                 "오늘 오전 8시부터 9시까지 LINE-NEON의 DLQ도 보여 주세요.")
-    analysis = _a1_analyze(question)
-    first = _a1_request(analysis, "communications", "통신 건수")
-    second = _a1_request(analysis, "dlq", "DLQ")
-    windows = tuple(_a1_period(analysis, draft, (first, second)) for draft in (first, second))
-    assert tuple((period.start.value, period.end.value) for period in windows) == (
-        (_december(13, 0), _december(14, 0)), (_december(14, 8), _december(14, 9)),
-    )
+    first, second = graph(question, TC, row(question, "communications", "LINE-NEON", times=("T1",)),
+                          row("오늘 오전 8시부터", "dlq", "LINE-NEON", times=("T2",))).needs
+    assert _window(first) == (_december(13, 0), _december(14, 0))
+    assert _window(second) == (_december(14, 8), _december(14, 9))
 
 
-def test_a1_approved_history_reference_does_not_reuse_text_window() -> None:
-    question = ("11월 11일 오전 8시부터 9시까지 LINE-NEON의 통신 건수를 보여 주세요. "
-                "직전 조회 기간의 LINE-NEON DLQ도 확인해 주세요.")
-    analysis = _a1_analyze(question)
-    first = _a1_request(analysis, "communications", "통신 건수")
-    second = _a1_request(analysis, "dlq", "DLQ")
-    context = replace(analysis.context, refs=(_period_ref(RefKind.HISTORY, at(10, 6), at(10, 7)),))
-    period = resolve_period(second, (first, second), analysis.text, context, TC, {}).slot
-    assert period.start.source == period.end.source == Source.HISTORY
-    assert (period.start.value, period.end.value) == (at(10, 6), at(10, 7))
+@pytest.mark.parametrize(("phrase", "kind", "source"), [
+    ("직전 조회 기간의 LINE-NEON DLQ도", RefKind.HISTORY, Source.HISTORY),
+    ("이 기간에 LINE-NEON의 DLQ도", RefKind.REQUEST, Source.REQUEST),
+])
+def test_approved_period_reference_does_not_reuse_the_text_window(phrase: str, kind: RefKind, source: Source) -> None:
+    question = f"11월 11일 오전 8시부터 9시까지 LINE-NEON의 통신 건수를 보여 주세요. {phrase} 확인해 주세요."
+    context = ApprovedContext((_period_ref(kind, at(10, 6), at(10, 7)),), ZONE, _REFERENCE)
+    result = graph(question, TC, row(question, "communications", "LINE-NEON"), row(phrase, "dlq", "LINE-NEON"),
+                   approved=context)
+    need = only(result, "dlq")
+    assert need.period.start.source == need.period.end.source == source
+    assert _window(need) == (at(10, 6), at(10, 7))
 
 
-def test_a1_approved_request_reference_does_not_reuse_text_window() -> None:
-    question = ("11월 11일 오전 8시부터 9시까지 LINE-NEON의 통신 건수를 보여 주세요. "
-                "이 기간에 LINE-NEON의 DLQ도 확인해 주세요.")
-    analysis = _a1_analyze(question)
-    first = _a1_request(analysis, "communications", "통신 건수")
-    second = _a1_request(analysis, "dlq", "DLQ")
-    context = replace(analysis.context, refs=(_period_ref(RefKind.REQUEST, at(10, 6), at(10, 7)),))
-    period = resolve_period(second, (first, second), analysis.text, context, TC, {}).slot
-    assert period.start.source == period.end.source == Source.REQUEST
-    assert (period.start.value, period.end.value) == (at(10, 6), at(10, 7))
+@pytest.mark.parametrize(("question", "asked"), [
+    ("LINE-NEON이 연결됨으로 확인되면 현재 작업 번호를 보여 주세요.",
+     (("connection", "LINE-NEON이", "LINE-NEON"), ("operational", "현재 작업 번호를", "LINE-NEON"))),
+    ("LINE-NEON이 연결됨으로 확인되면 어제 첫 통신 시각을 알려 주세요.",
+     (("connection", "LINE-NEON이", "LINE-NEON"), ("communications", "어제 첫 통신", "LINE-NEON"))),
+])
+def test_a_known_predicate_controls_the_consumer(question: str, asked: tuple[Asked, ...]) -> None:
+    producer, consumer = graph(question, TC, *_asked(*asked)).needs
+    condition, = consumer.conditions
+    assert (condition.producer, condition.output, condition.equals) == (producer.id, "connectionState", "ONLINE")
 
 
-def test_a1_a_known_predicate_still_controls_the_consumer() -> None:
-    question = "LINE-NEON이 연결됨으로 확인되면 현재 작업 번호를 보여 주세요."
-    analysis = _a1_analyze(question)
-    first = _a1_request(analysis, "connection", "연결됨으로 확인되면", "producer")
-    second = _a1_request(analysis, "operational", "현재 작업 번호")
-    (condition,) = resolve_conditions(second, (first, second), analysis.text, TC)
-    assert (condition.producer, condition.equals, condition.status) == (first.id, "ONLINE", SlotStatus.HELD)
-
-
-@pytest.mark.parametrize(("question", "hours"), [
+@pytest.mark.parametrize(("question", "asked", "hours"), [
     # TC-0237
-    (_question_and_needs("TC-0237")[0], ((0, 24), (0, 24))),
+    (_question_and_needs("TC-0237")[0],
+     (("communications", "어제 EQP-L770의", "EQP-L770", "T1"), ("communications", "EQP-L771의", "EQP-L771", "T1")), ((0, 24), (0, 24))),
     ("어제 LINE-NEON의 첫 통신 시각과 LINE-CEDAR의 통신 건수를 각각 보여 주세요.",
-     ((0, 24), (0, 24))),
-    ("어제 LINE-NEON의 통신 건수와 LINE-CEDAR의 마지막 통신 시각을 함께 알려 주세요.",
-     ((0, 24), (0, 24))),
+     (("communications", "어제 LINE-NEON의", "LINE-NEON", "T1"), ("communications", "LINE-CEDAR의", "LINE-CEDAR", "T1")), ((0, 24), (0, 24))),
     ("어제 오전 6시부터 7시까지 LINE-NEON의 통신 건수와 "
-     "오전 8시부터 9시까지 LINE-CEDAR의 마지막 통신 시각을 알려 주세요.", ((6, 7), (8, 9))),
+     "오전 8시부터 9시까지 LINE-CEDAR의 마지막 통신 시각을 알려 주세요.",
+     (("communications", "어제 오전 6시부터", "LINE-NEON", "T1"), ("communications", "오전 8시부터", "LINE-CEDAR", "T2")),
+     ((6, 7), (8, 9))),
 ])
-def test_leading_window_shared_by_coordinated_targets(
-    question: str, hours: tuple[tuple[int, int], tuple[int, int]],
-) -> None:
-    analysis = _a1_analyze(question)
-    drafts = tuple(item.draft for item in analysis.candidates if item.draft.intent == "communications")
-    assert len(drafts) == 2
+def test_leading_window_shared_by_coordinated_targets(question: str, asked: tuple[Asked, ...],
+                                                      hours: tuple[tuple[int, int], tuple[int, int]]) -> None:
+    needs = graph(question, TC, *_asked(*asked)).needs
     midnight = _december(13, 0)
-    for draft, (start, end) in zip(drafts, hours, strict=True):
-        window = _a1_period(analysis, draft, drafts)
-        assert (window.start.value, window.end.value) == (
-            midnight + timedelta(hours=start), midnight + timedelta(hours=end),
-        )
-
-
-@pytest.mark.parametrize(("question", "start", "end"), [
-    # TC-0692
-    (_question_and_needs("TC-0692")[0], at(2, 10), at(2, 11)),
-    ("LINE-NEON의 마지막 통신 시각과 건수를 11월 8일 오전 10시부터 11시까지 보여 주고, 현재 운영 상태도 알려 주세요.",
-     at(8, 10), at(8, 11)),
-    ("LINE-CEDAR의 첫 통신 시각과 건수를 어제 오후 2시부터 3시까지 확인하고, 등록 포트도 알려 주세요.",
-     _december(13, 14), _december(13, 15)),
-])
-def test_suffix_window_can_extend_past_the_candidate_excerpt(question: str, start: datetime, end: datetime) -> None:
-    analysis = _a1_analyze(question)
-    drafts = tuple(item.draft for item in analysis.candidates)
-    (read,) = (draft for draft in drafts if draft.intent == "communications")
-    window = _a1_period(analysis, read, drafts)
-    assert (window.start.value, window.end.value) == (start, end)
-    for independent in (draft for draft in drafts if draft.id != read.id):
-        period = _a1_period(analysis, independent, drafts)
-        assert period.start.status == period.end.status == SlotStatus.ABSENT
+    assert [_window(need) for need in needs] == [
+        (midnight + timedelta(hours=start), midnight + timedelta(hours=end)) for start, end in hours]
 
 
 def test_suffix_window_does_not_cross_an_independent_predicate() -> None:
@@ -1135,161 +1037,71 @@ def test_suffix_window_does_not_cross_an_independent_predicate() -> None:
     anchors = tuple(item.id for item in text.of_type(MentionType.INTENT) if scope.covers(item.span))
     draft = Draft("registration", "registration", anchors, clause.id, scope, Origin.TERM)
     context = ApprovedContext((), ZONE, _REFERENCE)
-    period = resolve_period(draft, (draft,), text, context, TC, {}).slot
+    period = resolve_period(draft, (draft,), text, context, TC)
     assert period.start.status == period.end.status == SlotStatus.ABSENT
 
 
-@pytest.mark.parametrize(("question", "status"), [
+@pytest.mark.parametrize(("question", "target", "status"), [
     # TC-0255
-    (_question_and_needs("TC-0255")[0], SlotStatus.INVALID),
-    ("LINE-NEON의 통신 건수를 11월 1일 오전 8시부터 12월 2일 오전 8시 1분까지 보여 주세요.", SlotStatus.INVALID),
-    ("LINE-CEDAR의 통신 건수를 11월 2일 오전 9시부터 12월 3일 오전 9시 1분까지 알려 주세요.", SlotStatus.INVALID),
-    ("LINE-NEON의 통신 건수를 11월 1일 오전 8시부터 12월 2일 오전 8시까지 보여 주세요.", SlotStatus.FIXED),
+    (_question_and_needs("TC-0255")[0], "EQP-L796", SlotStatus.INVALID),
+    ("LINE-NEON의 통신 건수를 11월 1일 오전 8시부터 12월 2일 오전 8시 1분까지 보여 주세요.", "LINE-NEON", SlotStatus.INVALID),
+    ("LINE-NEON의 통신 건수를 11월 1일 오전 8시부터 12월 2일 오전 8시까지 보여 주세요.", "LINE-NEON", SlotStatus.FIXED),
 ])
-def test_absolute_window_at_and_above_registered_maximum(question: str, status: SlotStatus) -> None:
-    analysis = _a1_analyze(question)
-    (draft,) = (item.draft for item in analysis.candidates if item.draft.intent == "communications")
-    period = _a1_period(analysis, draft, (draft,))
-    assert period.start.status == period.end.status == status
-    assert period.start.value is not None and period.end.value is not None
-    assert period.end.value - period.start.value == timedelta(
-        minutes=TC.intents[draft.intent].max_minutes + (status == SlotStatus.INVALID),
-    )
+def test_absolute_window_at_and_above_registered_maximum(question: str, target: str, status: SlotStatus) -> None:
+    need, = graph(question, TC, row(question, "communications", target)).needs
+    assert need.period.start.status == need.period.end.status == status
+    assert need.period.start.value is not None and need.period.end.value is not None
+    assert need.period.end.value - need.period.start.value == timedelta(
+        minutes=TC.intents[need.intent].max_minutes + (status == SlotStatus.INVALID))
 
 
 def test_header_coordinated_targets_use_the_registered_target_type() -> None:
-    header = workflow("header")
     question = "어제 DEVICE-ALPHA의 첫 통신 시각과 DEVICE-BRAVO의 통신 건수를 각각 보여 주세요."
-    analysis = _a1_analyze(question, header)
-    drafts = tuple(item.draft for item in analysis.candidates)
-    assert len(drafts) == 2
-    assert all(draft.intent in header.intents for draft in drafts)
-    for draft in drafts:
-        period = _a1_period(analysis, draft, drafts, header)
-        assert (period.start.value, period.end.value) == (_december(13, 0), _december(14, 0))
+    needs = graph(question, workflow("header"), row(question, "communications", "DEVICE-ALPHA", times=("T1",)),
+                  row("DEVICE-BRAVO의", "communications", "DEVICE-BRAVO", times=("T1",))).needs
+    assert [need.target.value for need in needs] == ["DEVICE-ALPHA", "DEVICE-BRAVO"]
+    assert all(_window(need) == (_december(13, 0), _december(14, 0)) for need in needs)
 
 
 def test_explicit_end_date_from_previous_clause_is_preserved() -> None:
     # TC-0780
     question, _ = _question_and_needs("TC-0780")
-    analysis = _a1_analyze(question)
-    producer = _a1_request(analysis, "communications", "첫 통신 시각")
-    consumer = _a1_request(analysis, "dlq", "DLQ")
-    period = _a1_period(analysis, consumer, (producer, consumer))
-    assert period.start.dependency == dep(producer, Selector.EARLIEST)
-    assert (period.end.source, period.end.value) == (Source.EXPLICIT, at(2, 14))
+    producer, consumer = graph(question, TC, row(question, "communications", "SORT-CORAL", times=("T1",)),
+                               row("이 시각부터 14시까지", "dlq", "BURN-SHELL", times=("앞결과",))).needs
+    assert consumer.period.start.dependency == Dependency(producer.id, "occurredAt", Selector.EARLIEST, 0)
+    assert (consumer.period.end.source, consumer.period.end.value) == (Source.EXPLICIT, at(2, 14))
 
 
-@pytest.mark.parametrize(("question", "intent", "focus", "start", "end"), [
-    # TC-0568
-    (_question_and_needs("TC-0568")[0], "investigate", "공통 배포 결과", at(11, 9, 16), at(11, 9, 45)),
-    # TC-0583
-    (_question_and_needs("TC-0583")[0], "investigate", "당시 상황", at(13, 12, 55), at(13, 13, 11)),
-    # TC-0596
-    (_question_and_needs("TC-0596")[0], "investigate", "같은 구간", at(14, 12, 55), at(14, 13, 20)),
-    # TC-0599
-    (_question_and_needs("TC-0599")[0], "investigate", "서로 다른 기록", at(14, 16), at(14, 16, 30)),
-    ("11월 10일 08:36부터 08:48까지 LINE-NEON에서 오류가 났고 잠시 뒤 정상이 됐습니다. "
-     "당시 현상의 원인을 조사해 주세요.", "investigate", "당시 현상", at(10, 8, 36), at(10, 8, 48)),
-    ("11월 9일 09:36부터 09:48까지 LINE-NEON이 멈췄고 곧 다시 시작했습니다. "
-     "LINE-CEDAR의 같은 구간 통신 기록도 확인해 주세요.",
-     "communications", "같은 구간", at(9, 9, 36), at(9, 9, 48)),
-    ("11월 10일 08:36부터 08:48까지 LINE-NEON이 멈췄고 다시 시작했습니다. "
-     "별도로 11월 11일 09:00부터 10:00까지 LINE-CEDAR의 통신 기록을 보여 주세요.",
-     "communications", "LINE-CEDAR", at(11, 9), at(11, 10)),
-])
-def test_a2_background_interval_keeps_the_original_window(
-    question: str, intent: str, focus: str, start: datetime, end: datetime,
-) -> None:
-    analysis = _a1_analyze(question)
-    draft = _a1_request(analysis, intent, focus)
-    peers = tuple(item.draft for item in analysis.candidates if item.draft.id != draft.id)
-    period = _a1_period(analysis, draft, (draft, *peers))
-    assert (period.start.source, period.end.source) == (Source.EXPLICIT, Source.EXPLICIT)
-    assert (period.start.value, period.end.value) == (start, end)
-
-
-@pytest.mark.parametrize(("question", "focus", "selector"), [
+@pytest.mark.parametrize(("question", "target", "selector"), [
     # TC-0202
-    (_question_and_needs("TC-0202")[0], "첫 발생 시각", Selector.EARLIEST),
-    ("LINE-NEON의 어제 통신 기록에 S2F41이 있다면 마지막 발생 시각을 알려 주세요.",
-     "마지막 발생 시각", Selector.LATEST),
-    ("어제 LINE-CEDAR의 통신 로그에 S1F1이 있다면 최초 발생 시각을 확인해 주세요.",
-     "최초 발생 시각", Selector.EARLIEST),
+    (_question_and_needs("TC-0202")[0], "EQP-L731", Selector.EARLIEST),
+    ("LINE-NEON의 어제 통신 기록에 S2F41이 있다면 마지막 발생 시각을 알려 주세요.", "LINE-NEON", Selector.LATEST),
+    ("어제 LINE-CEDAR의 통신 로그에 S1F1이 있다면 최초 발생 시각을 확인해 주세요.", "LINE-CEDAR", Selector.EARLIEST),
+    ("LINE-NEON의 어제 통신 기록이 없으면 없다고 표시하고, 있으면 첫 발생 시각을 알려 주세요.", "LINE-NEON", Selector.EARLIEST),
 ])
-def test_a2_same_result_existence_preserves_query_and_selector(
-    question: str, focus: str, selector: Selector,
-) -> None:
-    analysis = _a1_analyze(question)
-    draft = _a1_request(analysis, "communications", focus)
-    peers = tuple(item.draft for item in analysis.candidates if item.draft.id != draft.id)
-    drafts = (draft, *peers)
-    period = _a1_period(analysis, draft, drafts)
-    assert (period.start.value, period.end.value) == (_december(13, 0), _december(14, 0))
-    assert tuple(item.value for item in resolve_selectors(draft, analysis.text, TC)) == (selector,)
-    assert resolve_conditions(draft, drafts, analysis.text, TC) == ()
+def test_own_result_existence_preserves_query_and_selector(question: str, target: str, selector: Selector) -> None:
+    need, = graph(question, TC, row(question, "communications", target)).needs
+    assert _window(need) == (_december(13, 0), _december(14, 0))
+    assert tuple(item.value for item in need.selectors) == (selector,)
+    assert need.conditions == ()
 
 
-def test_a2_a_separate_registered_predicate_still_gates_an_instant_read() -> None:
-    question = "LINE-NEON이 연결됨으로 확인되면 어제 첫 통신 시각을 알려 주세요."
-    analysis = _a1_analyze(question)
-    producer = _a1_request(analysis, "connection", "연결됨으로 확인되면", "producer")
-    consumer = _a1_request(analysis, "communications", "첫 통신 시각")
-    (condition,) = resolve_conditions(consumer, (producer, consumer), analysis.text, TC)
-    assert (condition.producer, condition.equals, condition.status) == (producer.id, "ONLINE", SlotStatus.HELD)
-
-
-@pytest.mark.parametrize("question", [
+@pytest.mark.parametrize(("question", "asked"), [
     # TC-0862
-    _question_and_needs("TC-0862")[0],
-    "LINE-NEON의 오늘 운영 상태와 통신 건수가 필요하지만 어느 기간으로 볼지는 아직 정하지 않았어요. 알려 주세요.",
-    "LINE-CEDAR의 오늘 작업 번호와 통신 기록이 필요하지만 조회 시간대는 아직 미정입니다. 먼저 확인해 주세요.",
+    (_question_and_needs("TC-0862")[0], (("operational", "HEAT-PALM의", "HEAT-PALM"), ("communications", "통신 기록이 둘 다", "HEAT-PALM"))),
+    ("LINE-NEON의 오늘 운영 상태와 통신 건수가 필요하지만 어느 기간으로 볼지는 아직 정하지 않았어요. 알려 주세요.",
+     (("operational", "LINE-NEON의", "LINE-NEON"), ("communications", "통신 건수가 필요", "LINE-NEON"))),
 ])
-def test_a2_today_snapshot_does_not_supply_an_undecided_window(question: str) -> None:
-    analysis = _a1_analyze(question)
-    drafts = tuple(item.draft for item in analysis.candidates)
-    (snapshot,) = (item for item in drafts if item.intent == "operational")
-    (read,) = (item for item in drafts if item.intent == "communications")
-    snapshot_period, read_period = (_a1_period(analysis, item, drafts) for item in (snapshot, read))
-    assert snapshot_period.start.status == snapshot_period.end.status == SlotStatus.ABSENT
-    assert read_period.start.status == read_period.end.status == SlotStatus.UNRESOLVED
+def test_today_snapshot_does_not_supply_an_undecided_window(question: str, asked: tuple[Asked, ...]) -> None:
+    snapshot, read = graph(question, TC, *_asked(*asked)).needs
+    assert snapshot.period.start.status == snapshot.period.end.status == SlotStatus.ABSENT
+    assert read.period.start.status == read.period.end.status == SlotStatus.UNRESOLVED
 
 
-def test_a2_header_reads_share_a_genuine_explicit_time_window() -> None:
-    header = workflow("header")
-    question = "오늘 오전 7시부터 8시까지 DEVICE-ALPHA의 통신 기록과 DLQ 항목을 알려 주세요."
-    analysis = _a1_analyze(question, header)
-    drafts = tuple(item.draft for item in analysis.candidates)
-    assert {draft.intent for draft in drafts} == {"communications", "dlq"}
-    for draft in drafts:
-        period = _a1_period(analysis, draft, drafts, header)
-        assert (period.start.value, period.end.value) == (_december(14, 7), _december(14, 8))
-
-
-@pytest.mark.parametrize(("question", "selector"), [
-    # TC-0200
-    (_question_and_needs("TC-0200")[0], Selector.EARLIEST),
-    ("LINE-NEON의 어제 통신 기록이 없으면 없다고 표시하고, 있으면 첫 발생 시각을 알려 주세요.",
-     Selector.EARLIEST),
-    ("그제 LINE-CEDAR의 통신 로그가 없으면 비었다고 표시해 주고, 있으면 마지막 발생 시각을 적어 주세요.",
-     Selector.LATEST),
-])
-def test_a2_conditional_display_selector_follows_the_output_anchor(question: str, selector: Selector) -> None:
-    analysis = _a1_analyze(question)
-    text = analysis.text
-    (value,) = (item for item in text.of_type(MentionType.VALUE)
-                if isinstance(item.payload, ValueTerm) and item.payload.selector == selector)
-    condition = text.clauses[0]
-    draft = Draft("conditional-display", "communications", (value.id,), condition.id, condition.span, Origin.TERM)
-    (slot,) = resolve_selectors(draft, text, TC)
-    assert (slot.value, slot.evidence) == (selector, (value.id,))
-
-
-def test_a2_header_boundary_selector_is_not_a_display_output() -> None:
+def test_header_boundary_selector_is_not_a_display_output() -> None:
     header = workflow("header")
     question = "DEVICE-ALPHA의 첫 통신 시각부터 9시까지 통신 건수를 보여 주세요."
-    analysis = _a1_analyze(question, header)
-    text = analysis.text
+    text = analyze_text(question, header, ZONE, _REFERENCE)
     (value,) = text.of_type(MentionType.VALUE)
     assert isinstance(value.payload, ValueTerm) and value.payload.edge == ValueEdge.FROM
     draft = Draft("count", "communications", (value.id,), value.clause, text.clause(value.clause).span, Origin.TERM)

@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 
-from classification_support import verdict
+from classification_support import needs
 from test_host_protocol1 import run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, stage, submit, typed_host
@@ -49,10 +49,11 @@ def test_retention_positive_or_blocks_dependent_transmission_and_keeps_independe
         with launch(revision=registration, phase_one_admission=False) as api:
             assert api.run(activate_workflow(receiver, registration), timeout=30)
 
-            requested = {"communications": ("occurredAt", "communications")}
+            requested = [(f"{equipment}의 {START}", "communications", (equipment,), ("T1",)),
+                         ("그때부터", "communications", (equipment,), ("앞결과",))]
             if not is_header:
-                requested["connection"] = ("connectionState",)
-            receiver.structured = lambda payload: verdict(payload, **requested)
+                requested.append((f"{equipment} 연결 상태", "connection", (equipment,)))
+            receiver.structured = lambda payload: needs(payload, *requested)
             permissions = ["DEMO_READ", "DEMO_INCIDENT_READ"] if is_header else ["COMM_LOG_READ", "EQP_READ"]
             accepted = submit(api, signer, {"query": question}, permissions)
             assert api.run(run_job(api.app.state.jobs, egress), timeout=30)["id"] == UUID(accepted["jobId"])

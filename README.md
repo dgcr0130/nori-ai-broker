@@ -177,6 +177,8 @@ helm template broker $chart @values
 
 운영 revision은 [RuntimeConfig](src/nori_ai_broker/model_contract.py)의 JSON 스키마를 따릅니다. 전체·시스템 실행/대기 한도, 시스템별 역할 후보, 모델 프로필, endpoint, 서버 풀, 물리 그룹 및 라우팅 관측 설정을 등록합니다. 물리 장치는 이름·주소·프로필 변경에도 동일한 `physical_identity`를 유지합니다. 모델측 제어자는 모델의 호출 ID별 수신과 실제 종료, 세대별 신원 차단, 입력 토큰 상한을 독립 시험으로 입증한 뒤 revision JSON 지문에 서명합니다. 각 그룹의 증거는 해당 제어자의 공개키로 검증합니다. 서버, 자격 또는 종료 증거가 준비되기 전에는 운영 revision을 활성화할 수 없습니다.
 
+질문 분류의 지시문과 기능 목록은 이미지의 코드와 등록 파일에서 만들며 모든 질문에 같습니다. 모델 서버의 앞부분 재사용(vLLM `--enable-prefix-caching`)이 계산을 줄이도록 `classification` 프로필의 `prompt`는 빈 문자열로 둡니다. `instruction_tokens`에는 그 지시문을 등록 모델의 tokenizer로 잰 토큰 수 이상을 적습니다. 입력 상한은 이 값에 질문별 입력의 UTF-8 바이트 수와 `template_token_overhead`를 더해 확인합니다. 값을 적지 않으면 지시문도 바이트 수로 세므로 분류가 입력 상한을 넘습니다. 지시문이 바뀐 이미지를 배포할 때는 이미지와 운영 revision을 같은 작업에서 바꾸고, 되돌릴 때도 함께 되돌립니다. `instruction_tokens`를 적은 revision은 이 항목을 모르는 이전 이미지에서 읽지 못합니다.
+
 Kubernetes에서는 승인된 설정과 증거를 `nori-ai-broker-runtime` Secret의 `runtime.json`, `evidence.json` 키에 둡니다. 보호된 배포 잡에 `BROKER_ACTIVATE_RUNTIME=true`를 지정하면 마이그레이션과 세 Deployment의 롤아웃을 확인한 뒤 별도 Job을 실행합니다. Job은 마이그레이션 DB 역할과 API와 동일한 등록 ConfigMap·참조 파일을 사용합니다. 등록 revision은 운영 설정과 일치해야 하며 대상 시스템의 `admissionEnabled`가 켜져 있어야 합니다. 모델 자격은 집행기에만 연결합니다.
 
 활성화 Job이 실패하면 배포 잡도 실패로 종료되며 이미 완료된 Helm 릴리스는 유지됩니다. Helm 롤백 후에도 DB 활성 revision은 유지되므로 복구 시 DB의 활성 판본과 `runtime_change`를 확인해야 합니다. 문서 원천 또는 계약의 문서 구획 권한이 바뀌면 시스템 등록을 갱신한 뒤 기존에 서명된 `runtime.json`과 `evidence.json`으로 활성화 Job을 다시 실행합니다. 임베딩 공간 변경으로 등록이 `RAG_PREPARING`에 들어가면 기존 색인 전환 절차에서 활성 판본을 확인합니다.

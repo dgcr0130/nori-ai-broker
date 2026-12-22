@@ -14,7 +14,6 @@ from langchain_core.runnables import Runnable, RunnableConfig
 
 from .json_codec import canonical_json, read_json
 from .model_contract import TEXT_LIMIT, ModelInputError, ModelProfile, ModelResponseError, StructuredResponseError, _local_schema
-from .understanding.model_io import POLICY
 
 RESPONSE_ERROR = "등록된 모델 응답 계약을 충족하지 않습니다"
 RESPONSE_EXCEPTIONS = (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError, RecursionError)
@@ -98,13 +97,16 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         if classification and profile.role != "classification":
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
-        allowed = {"text", "classification", "schema"} if classification else {"text", "evidence"}
+        allowed = {"instructions", "text", "classification", "schema"} if classification else {"text", "evidence"}
         if writing:
             allowed.add("writing")
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - allowed:
             raise ModelInputError("모델 입력을 확인해 주세요")
         if classification:
-            prompt += f"\n\n{POLICY}"
+            instructions = data.get("instructions")
+            if not isinstance(instructions, str) or not instructions.strip():
+                raise ModelInputError("분류 지시문이 필요합니다")
+            prompt = f"{prompt}\n\n{instructions}" if prompt else instructions
             schema = data.get("schema")
             if not isinstance(schema, dict):
                 raise ModelInputError("분류 결과 스키마가 필요합니다")
@@ -120,8 +122,10 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
         content = text if not evidence else f"{text}\n\n{evidence}"
-        # 등록 증거가 확인한 UTF-8 바이트 상한과 템플릿 특수 토큰 최대치를 적용합니다.
-        bound = len((prompt + content).encode("utf-8")) + profile.template_token_overhead
+        # 등록 증거가 확인한 UTF-8 바이트 상한과 템플릿 특수 토큰 최대치를 적용합니다. 질문과 상관없이 같은 분류 지시문은
+        # 모델에서 잰 토큰 수를 등록했으면 그 값으로 셉니다.
+        measured = profile.instruction_tokens if classification else 0
+        bound = (measured or len(prompt.encode("utf-8"))) + len(content.encode("utf-8")) + profile.template_token_overhead
         if bound > profile.input_tokens:
             raise ModelInputError("모델 입력 토큰 한도를 넘었습니다")
         body = {

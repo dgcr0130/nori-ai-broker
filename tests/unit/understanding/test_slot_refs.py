@@ -6,10 +6,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from classified import graph, only, row
 from conftest import workflow
 
-from nori_ai_broker.understanding.candidates import analyze
 from nori_ai_broker.understanding.mentions import analyze_text
+from nori_ai_broker.understanding.needs import ReadNeed
 from nori_ai_broker.understanding.slot_refs import (
     cancelled_resumes,
     resolve_outputs,
@@ -18,14 +19,12 @@ from nori_ai_broker.understanding.slot_refs import (
     resolve_target,
 )
 from nori_ai_broker.understanding.types import (
-    NONE_OPTION,
     ApprovedContext,
     Clause,
     ClauseMood,
     ConditionTerm,
     ContextRef,
     DecidedBy,
-    DecisionType,
     DocMarker,
     DocTerm,
     Draft,
@@ -102,33 +101,28 @@ def test_request_target_requires_unique_approved_ref() -> None:
     wrong_type = _ref("r2", RefTag.TARGET, kind=RefKind.REQUEST, target="X", target_type="OTHER")
     duplicate = _ref("r3", RefTag.TARGET, kind=RefKind.REQUEST, target="EQP-2", target_type="EQP")
     for context in (_context(wrong_type), _context(approved, duplicate)):
-        result = resolve_target(draft, (draft, explicit), text, context, registration, {})
-        assert result.slot.status == SlotStatus.UNRESOLVED
-        assert not result.points
-    result = resolve_target(draft, (draft, explicit), text, _context(approved, wrong_type), registration, {})
-    assert (result.slot.value, result.slot.source, result.slot.ref) == ("EQP-1", Source.REQUEST, "r1")
-    assert result.slot.status == SlotStatus.FIXED
-    assert resolve_target(explicit, (draft, explicit), text, _context(), registration, {}).slot.evidence == ("m2",)
+        result = resolve_target(draft, (draft, explicit), text, context, registration)
+        assert result.status == SlotStatus.UNRESOLVED
+    result = resolve_target(draft, (draft, explicit), text, _context(approved, wrong_type), registration)
+    assert (result.value, result.source, result.ref) == ("EQP-1", Source.REQUEST, "r1")
+    assert result.status == SlotStatus.FIXED
+    assert resolve_target(explicit, (draft, explicit), text, _context(), registration).evidence == ("m2",)
     unpartitioned = _draft(text, "communications", "m1", "m2")
-    result = resolve_target(unpartitioned, (unpartitioned,), text, _context(), registration, {})
-    assert result.slot.status == SlotStatus.UNRESOLVED
+    result = resolve_target(unpartitioned, (unpartitioned,), text, _context(), registration)
+    assert result.status == SlotStatus.UNRESOLVED
 
 
-def test_explicit_choice_round_trip() -> None:
+def test_two_explicit_targets_without_a_choice_are_unresolved() -> None:
     text = _text("EQP-1과 EQP-2 포트 알려줘", _target("EQP-1", TargetKind.EXPLICIT, "EQP-1"),
                  _target("EQP-2", TargetKind.EXPLICIT, "EQP-2"))
     draft = _draft(text, "registration")
     registration = workflow("tc")
-    result = resolve_target(draft, (draft,), text, _context(), registration, {})
-    point, = result.points
-    assert (point.key, point.type, point.multiple) == ("S1/target", DecisionType.REFERENCE, False)
-    assert tuple(option.value for option in point.options) == ("m1", "m2", NONE_OPTION)
-    result = resolve_target(draft, (draft,), text, _context(), registration, {point.key: ("m2",)})
-    assert not result.points
-    assert (result.slot.value, result.slot.source, result.slot.evidence) == ("EQP-2", Source.EXPLICIT, ("m2",))
-    assert (result.slot.status, result.slot.decided_by) == (SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
-    result = resolve_target(draft, (draft,), text, _context(), registration, {point.key: (NONE_OPTION,)})
-    assert result.slot.status == SlotStatus.UNRESOLVED
+    result = resolve_target(draft, (draft,), text, _context(), registration)
+    assert (result.status, result.value) == (SlotStatus.UNRESOLVED, None)
+    chosen = _draft(text, "registration", "m2")
+    result = resolve_target(chosen, (chosen, _draft(text, "registration", "m1", id_="S2")), text, _context(), registration)
+    assert (result.value, result.source, result.evidence) == ("EQP-2", Source.EXPLICIT, ("m2",))
+    assert (result.status, result.decided_by) == (SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
 
 
 @pytest.mark.parametrize("intent", ["permissions", "howTo", "CLARIFY"])
@@ -136,10 +130,10 @@ def test_intents_without_target(intent: str) -> None:
     registration = workflow("tc")
     text = _text("확인해 줘")
     draft = _draft(text, intent)
-    assert resolve_target(draft, (draft,), text, _context(), registration, {}).slot.status == SlotStatus.ABSENT
+    assert resolve_target(draft, (draft,), text, _context(), registration).status == SlotStatus.ABSENT
     text = _text("EQP-1 확인해 줘", _target("EQP-1", TargetKind.EXPLICIT, "EQP-1"))
     draft = _draft(text, intent, "m1")
-    assert resolve_target(draft, (draft,), text, _context(), registration, {}).slot.status == SlotStatus.ABSENT
+    assert resolve_target(draft, (draft,), text, _context(), registration).status == SlotStatus.ABSENT
 
 
 @pytest.mark.parametrize(("question", "producer", "output", "consumer", "identifier", "anaphor", "own"), [
@@ -163,16 +157,16 @@ def test_producer_output_cannot_supply_target(question: str, producer: str, outp
     independent = _draft(text, "registration" if producer == "connection" else "operational", "m4", id_="S3")
     drafts = source, use, independent
     registration = workflow("tc")
-    result = resolve_target(use, drafts, text, _context(), registration, {})
-    assert (result.slot.status, result.slot.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
+    result = resolve_target(use, drafts, text, _context(), registration)
+    assert (result.status, result.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
     for draft in (source, independent):
-        assert resolve_target(draft, drafts, text, _context(), registration, {}).slot.value == identifier
+        assert resolve_target(draft, drafts, text, _context(), registration).value == identifier
     # 현재 등록은 두 산출물의 matches가 비어 있어 의도 언급만 있을 수 있습니다.
     token = "DLQ" if producer == "dlq" else output
     intent_mention = Mention("m2", MentionType.INTENT, _span(question, token), "c1", IntentTerm((producer,)))
     text = replace(text, mentions=(text.mentions[0], intent_mention, *text.mentions[2:]))
-    result = resolve_target(use, drafts, text, _context(), registration, {})
-    assert (result.slot.status, result.slot.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
+    result = resolve_target(use, drafts, text, _context(), registration)
+    assert (result.status, result.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
 
 
 def test_anaphor_prefers_prior_explicit_and_requires_unique_history_fallback() -> None:
@@ -182,30 +176,29 @@ def test_anaphor_prefers_prior_explicit_and_requires_unique_history_fallback() -
     text = _text("EQP-1 상태와 그 설비 포트를 알려줘", _target("EQP-1", TargetKind.EXPLICIT, "EQP-1"),
                  _target("그 설비", TargetKind.ANAPHOR))
     draft = _draft(text, "registration", "m2")
-    result = resolve_target(draft, (draft,), text, _context(*refs), registration, {})
-    assert (result.slot.value, result.slot.source) == ("EQP-1", Source.EXPLICIT)
+    result = resolve_target(draft, (draft,), text, _context(*refs), registration)
+    assert (result.value, result.source) == ("EQP-1", Source.EXPLICIT)
     text = _text("그 설비 포트를 알려줘", _target("그 설비", TargetKind.ANAPHOR))
     draft = _draft(text, "registration", "m1")
-    result = resolve_target(draft, (draft,), text, _context(refs[0]), registration, {})
-    assert (result.slot.value, result.slot.source, result.slot.ref) == ("EQP-2", Source.HISTORY, "h1")
-    assert resolve_target(draft, (draft,), text, _context(*refs), registration, {}).slot.status == SlotStatus.UNRESOLVED
+    result = resolve_target(draft, (draft,), text, _context(refs[0]), registration)
+    assert (result.value, result.source, result.ref) == ("EQP-2", Source.HISTORY, "h1")
+    assert resolve_target(draft, (draft,), text, _context(*refs), registration).status == SlotStatus.UNRESOLVED
 
 
-def test_history_target_requires_a_discriminator_before_emitting_point() -> None:
+def test_history_target_with_two_references_is_unresolved() -> None:
     refs = tuple(_ref(f"h{index}", RefTag.TARGET, target=f"EQP-{index}", target_type="EQP") for index in (1, 2))
     context = _context(*refs)
     registration = workflow("tc")
     text = _text("이전에 조회한 설비 포트를 알려줘", _target("이전에 조회한 설비", TargetKind.HISTORY))
     draft = _draft(text, "registration")
-    result = resolve_target(draft, (draft,), text, context, registration, {})
-    assert not result.points and result.slot.status == SlotStatus.UNRESOLVED
+    result = resolve_target(draft, (draft,), text, context, registration)
+    assert result.status == SlotStatus.UNRESOLVED
     text = _text("직전 조회한 설비 포트를 알려줘", _target("직전 조회한 설비", TargetKind.HISTORY))
     draft = _draft(text, "registration")
-    result = resolve_target(draft, (draft,), text, context, registration, {})
-    point, = result.points
-    assert tuple(option.value for option in point.options) == ("h1", "h2", NONE_OPTION)
-    result = resolve_target(draft, (draft,), text, context, registration, {point.key: ("h2",)})
-    assert (result.slot.value, result.slot.ref, result.slot.status) == ("EQP-2", "h2", SlotStatus.CHOSEN)
+    result = resolve_target(draft, (draft,), text, context, registration)
+    assert result.status == SlotStatus.UNRESOLVED
+    result = resolve_target(draft, (draft,), text, _context(refs[1]), registration)
+    assert (result.value, result.ref, result.status) == ("EQP-2", "h2", SlotStatus.FIXED)
 
 
 @pytest.mark.parametrize(("question", "intent", "terms", "expected"), [
@@ -238,10 +231,9 @@ def test_fixed_outputs(question: str, intent: str, terms: tuple[tuple[str, str, 
                        expected: tuple[str, ...]) -> None:
     text = _text(question, *(_output(token, intent, output, state) for token, output, state in terms))
     draft = _draft(text, intent)
-    result = resolve_outputs(draft, (draft,), text, workflow("tc"), {})
-    assert not result.points
-    assert tuple(item.name for item in result.slot) == expected
-    assert all((item.status, item.decided_by) == (SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for item in result.slot)
+    result = resolve_outputs(draft, (draft,), text, workflow("tc"))
+    assert tuple(item.name for item in result) == expected
+    assert all((item.status, item.decided_by) == (SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for item in result)
 
 
 def test_outputs_are_scoped_to_intent() -> None:
@@ -251,38 +243,30 @@ def test_outputs_are_scoped_to_intent() -> None:
     drafts = _draft(text, "connection"), _draft(text, "registration", id_="S2")
     registration = workflow("tc")
     for draft, expected in zip(drafts, ("connectionState", "port"), strict=True):
-        result = resolve_outputs(draft, drafts, text, registration, {})
-        assert tuple(item.name for item in result.slot) == (expected,)
+        result = resolve_outputs(draft, drafts, text, registration)
+        assert tuple(item.name for item in result) == (expected,)
 
 
-@pytest.mark.parametrize(("question", "intent", "terms", "chosen"), [
+@pytest.mark.parametrize(("question", "intent", "terms", "expected"), [
     # TC-0037
     ("EQP-O213은 운영 상태가 조회되더라도 진행 작업이 비어 있을 수 있는데, 현재 두 항목이 각각 어떻게 나오나요?",
      "operational", (("운영 상태", "operationalState", OutputState.CONCESSIVE),
                      ("진행 작업", "activeWorks", OutputState.POSITIVE)), ("operationalState", "activeWorks")),
     # TC-0148
     ("설비 EQP-F604의 모델에 등록된 워크플로와 대응 메시지를 쌍으로 확인해 주실래요?", "flows",
-     (("워크플로", "", OutputState.UNMATCHED_COORDINATE), ("대응 메시지", "messageName", OutputState.POSITIVE)),
+     (("워크플로", "workflowName", OutputState.POSITIVE), ("대응 메시지", "messageName", OutputState.POSITIVE)),
      ("workflowName", "messageName")),
-    # NP30B
-    ("LATCH-88 설비 지금 가동 중이야?", "operational", (), ("operationalState",)),
+    ("LATCH-88 설비 지금 어때?", "operational", (), ("activeWorks", "lotStatus", "operationalState")),
 ])
-def test_output_choices_round_trip(question: str, intent: str, terms: tuple[tuple[str, str, OutputState], ...],
-                                   chosen: tuple[str, ...]) -> None:
+def test_unnamed_outputs_use_the_registered_rows(question: str, intent: str,
+                                                 terms: tuple[tuple[str, str, OutputState], ...],
+                                                 expected: tuple[str, ...]) -> None:
     registration = workflow("tc")
     text = _text(question, *(_output(token, intent, output, state) for token, output, state in terms))
     draft = _draft(text, intent)
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    point, = result.points
-    assert (point.key, point.type, point.multiple) == ("S1/outputs", DecisionType.OUTPUTS, True)
-    assert tuple(option.value for option in point.options) == (*registration.intents[intent].outputs, NONE_OPTION)
-    accepted = resolve_outputs(draft, (draft,), text, registration, {point.key: chosen})
-    assert not accepted.points
-    assert tuple(item.name for item in accepted.slot) == chosen
-    assert all((item.status, item.decided_by) == (SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE) for item in accepted.slot)
-    unresolved = resolve_outputs(draft, (draft,), text, registration, {point.key: (NONE_OPTION,)})
-    assert not unresolved.points
-    assert {item.status for item in unresolved.slot} == {SlotStatus.UNRESOLVED}
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert set(item.name for item in result) == set(expected)
+    assert all((item.status, item.decided_by) == (SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for item in result)
 
 
 def test_concessive_clause_can_supply_candidates_to_plural_request() -> None:
@@ -295,11 +279,9 @@ def test_concessive_clause_can_supply_candidates_to_plural_request() -> None:
     clauses = (Clause("c1", _span(question, first), ClauseMood.CONDITION),
                Clause("c2", _span(question, request), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=(text.mentions[0], replace(text.mentions[1], clause="c2")))
-    draft = Draft("S1", "operational", (), "c2", clauses[1].span, Origin.UNCOVERED)
-    result = resolve_outputs(draft, (draft,), text, workflow("tc"), {})
-    point, = result.points
-    assert point.type == DecisionType.OUTPUTS
-    assert "operationalState" in {option.value for option in point.options}
+    draft = Draft("S1", "operational", (), "c2", clauses[1].span, Origin.TERM)
+    result = resolve_outputs(draft, (draft,), text, workflow("tc"))
+    assert {item.name for item in result} == {"operationalState", "activeWorks"}
 
 
 def test_concessive_background_supplies_equipment_to_work_request() -> None:
@@ -314,8 +296,8 @@ def test_concessive_background_supplies_equipment_to_work_request() -> None:
         NonRequest(clauses[0].span, NonRequestReason.CONCESSIVE, "c1", ("m1",)),
     ))
     draft = Draft("S1", "operational", (), "c2", clauses[1].span, Origin.TERM)
-    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"), {})
-    assert (result.slot.value, result.slot.status) == ("EQP-O222", SlotStatus.FIXED)
+    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"))
+    assert (result.value, result.status) == ("EQP-O222", SlotStatus.FIXED)
 
 
 @pytest.mark.parametrize(("values", "separator", "expected"), [
@@ -348,18 +330,11 @@ def test_header_omitted_target_uses_nearest_request_clause(
     preceding = Draft("S1", intent, ("m2", "m3"), "c2", clauses[1].span, Origin.TERM)
     current = Draft("S2", intent, (), "c3", clauses[2].span, Origin.TERM)
     drafts = (preceding, current)
-    result = resolve_target(current, drafts, text, _context(), registration, {})
+    result = resolve_target(current, drafts, text, _context(), registration)
     if expected is not None:
-        assert (result.slot.value, result.slot.source, result.slot.evidence) == (expected, Source.EXPLICIT, ("m2",))
-        assert not result.points
-    elif separator == ". ":
-        assert result.slot.status == SlotStatus.UNRESOLVED
-        assert not result.points
+        assert (result.value, result.source, result.evidence) == (expected, Source.EXPLICIT, ("m2",))
     else:
-        point, = result.points
-        assert tuple(option.value for option in point.options) == ("m2", "m3", NONE_OPTION)
-        chosen = resolve_target(current, drafts, text, _context(), registration, {point.key: ("m3",)})
-        assert (chosen.slot.value, chosen.slot.source, chosen.slot.status) == ("NODE-3", Source.EXPLICIT, SlotStatus.CHOSEN)
+        assert result.status == SlotStatus.UNRESOLVED
 
 
 def test_target_owned_by_split_sibling_does_not_trigger_inheritance() -> None:
@@ -373,9 +348,8 @@ def test_target_owned_by_split_sibling_does_not_trigger_inheritance() -> None:
     text = replace(text, clauses=clauses, mentions=(text.mentions[0], replace(text.mentions[1], clause="c2")))
     current = Draft("S1", "registration", (), "c2", clauses[1].span, Origin.TERM)
     sibling = replace(current, id="S2", anchors=("m2",))
-    result = resolve_target(current, (current, sibling), text, _context(), workflow("tc"), {})
-    assert result.slot.status == SlotStatus.UNRESOLVED
-    assert not result.points
+    result = resolve_target(current, (current, sibling), text, _context(), workflow("tc"))
+    assert result.status == SlotStatus.UNRESOLVED
 
 
 @pytest.mark.parametrize(("word", "name"), [("기록", "communications"), ("건수", "count")])
@@ -391,31 +365,19 @@ def test_header_background_output_is_eligible_only_with_plural_reference(word: s
                    Clause("c2", _span(question, request), ClauseMood.REQUEST))
         text = replace(text, clauses=clauses, mentions=(text.mentions[0], replace(text.mentions[1], clause="c2")))
         draft = Draft("S1", intent, ("m2",), "c2", clauses[1].span, Origin.TERM)
-        result = resolve_outputs(draft, (draft,), text, registration, {})
-        if plural:
-            point, = result.points
-            assert point.type == DecisionType.OUTPUTS
-            assert {option.value for option in point.options} == {*registration.intents[intent].outputs, NONE_OPTION}
-            chosen = resolve_outputs(draft, (draft,), text, registration, {point.key: (name, "occurredAt")})
-            assert {slot.name for slot in chosen.slot} == {name, "occurredAt"}
-            assert all(slot.status == SlotStatus.CHOSEN for slot in chosen.slot)
-        else:
-            assert not result.points
-            assert tuple(slot.name for slot in result.slot) == ("occurredAt",)
+        result = resolve_outputs(draft, (draft,), text, registration)
+        assert {slot.name for slot in result} == ({name, "occurredAt"} if plural else {"occurredAt"})
 
 
-def test_excluded_output_is_never_a_model_option() -> None:
+def test_excluded_output_is_never_returned() -> None:
     # NP27A
     text = _text("URN-60 등록 IP 말고 페어와 포트를 알려줘",
                  _output("IP", "registration", "ip", OutputState.EXCLUDED),
                  _output("페어", "registration", "", OutputState.UNMATCHED_COORDINATE),
                  _output("포트", "registration", "port"))
     draft = _draft(text, "registration")
-    result = resolve_outputs(draft, (draft,), text, workflow("tc"), {})
-    point, = result.points
-    assert tuple(option.value for option in point.options) == ("port", NONE_OPTION)
-    result = resolve_outputs(draft, (draft,), text, workflow("tc"), {point.key: ("ip",)})
-    assert {(item.name, item.status) for item in result.slot} == {("port", SlotStatus.UNRESOLVED)}
+    result = resolve_outputs(draft, (draft,), text, workflow("tc"))
+    assert {(item.name, item.status) for item in result} == {("port", SlotStatus.FIXED)}
 
 
 def test_resume_ordinal_is_chronological_and_stable_within_turn() -> None:
@@ -430,16 +392,16 @@ def test_resume_ordinal_is_chronological_and_stable_within_turn() -> None:
         first = _ref("n1", RefTag.RESUME, intent="connection", missing=("target",), order=order)
         second = _ref("n2", RefTag.RESUME, intent="registration", missing=("target",))
         refs = (first, second) if order == 1 else (second, first)
-        result = resolve_resume(draft, text, _context(*refs), {}, registration=workflow("tc"))
-        assert (result.slot.value, result.slot.ref, result.slot.status) == ("n2", "n2", SlotStatus.FIXED)
+        result = resolve_resume(draft, text, _context(*refs), workflow("tc"))
+        assert (result.value, result.ref, result.status) == ("n2", "n2", SlotStatus.FIXED)
     ambiguous_intent = replace(first, intent="registration")
     start, continuation = question.split(". ")
     clauses = (Clause("c1", _span(question, start), ClauseMood.BACKGROUND),
                Clause("c2", _span(question, continuation), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=(*text.mentions[:2], replace(text.mentions[2], clause="c2")))
     draft = replace(draft, clause="c2", span=clauses[1].span)
-    result = resolve_resume(draft, text, _context(ambiguous_intent, second), {}, registration=workflow("tc"))
-    assert (result.slot.value, result.slot.ref, result.slot.status) == ("n2", "n2", SlotStatus.FIXED)
+    result = resolve_resume(draft, text, _context(ambiguous_intent, second), workflow("tc"))
+    assert (result.value, result.ref, result.status) == ("n2", "n2", SlotStatus.FIXED)
 
 
 def test_resume_missing_target_and_short_reply() -> None:
@@ -449,14 +411,14 @@ def test_resume_missing_target_and_short_reply() -> None:
     question = "빠진 설비는 BAKE-HELIUM이에요. 그 설비로 마저 확인해 주시겠어요?"
     text = _text(question, _target("BAKE-HELIUM", TargetKind.EXPLICIT, "BAKE-HELIUM"),
                  ("마저 확인", MentionType.REFERENCE, ReferenceTerm(ReferenceKind.RESUME, None, None)))
-    result = resolve_resume(_draft(text, "CLARIFY"), text, _context(first, second), {}, registration=workflow("tc"))
-    assert (result.slot.status, result.points) == (SlotStatus.UNRESOLVED, ())
+    result = resolve_resume(_draft(text, "CLARIFY"), text, _context(first, second), workflow("tc"))
+    assert result.status == SlotStatus.UNRESOLVED
     text = _text("EQP-1이요", _target("EQP-1", TargetKind.EXPLICIT, "EQP-1"))
-    result = resolve_resume(_draft(text, "connection"), text, _context(first), {}, registration=workflow("tc"))
-    assert (result.slot.value, result.slot.decided_by) == ("n1", DecidedBy.SERVER_UNIQUE)
+    result = resolve_resume(_draft(text, "connection"), text, _context(first), workflow("tc"))
+    assert (result.value, result.decided_by) == ("n1", DecidedBy.SERVER_UNIQUE)
 
 
-def test_resume_topic_choice_round_trip() -> None:
+def test_resume_topic_with_two_matches_is_unresolved() -> None:
     question = "앞에서 못 끝낸 설비 건을 이어서 확인해 주세요"
     topic = _span(question, "설비")
     text = _text(question, ("못 끝낸 설비 건", MentionType.REFERENCE, ReferenceTerm(ReferenceKind.RESUME, None, topic)))
@@ -464,18 +426,10 @@ def test_resume_topic_choice_round_trip() -> None:
     context = _context(_ref("n1", RefTag.RESUME, intent="connection", missing=("target",)),
                        _ref("n2", RefTag.RESUME, intent="registration", missing=("target",)),
                        _ref("n3", RefTag.RESUME, intent="communications", missing=("period",)))
-    result = resolve_resume(draft, text, context, {}, registration=workflow("tc"))
-    point, = result.points
-    assert (point.key, point.type) == ("S1/resume", DecisionType.REFERENCE)
-    assert tuple(option.value for option in point.options) == ("n1", "n2", NONE_OPTION)
-    result = resolve_resume(draft, text, context, {point.key: ("n2",)}, registration=workflow("tc"))
-    assert (result.slot.value, result.slot.status, result.slot.decided_by) == (
-        "n2", SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
-    assert not result.points
-    result = resolve_resume(draft, text, context, {point.key: (NONE_OPTION,)}, registration=workflow("tc"))
-    assert (result.slot.status, result.slot.decided_by) == (SlotStatus.UNRESOLVED, DecidedBy.MODEL_CHOICE)
-    result = resolve_resume(draft, text, _context(*context.refs[:2]), {}, registration=workflow("tc"))
-    assert (result.slot.status, result.points) == (SlotStatus.UNRESOLVED, ())
+    result = resolve_resume(draft, text, context, workflow("tc"))
+    assert result.status == SlotStatus.UNRESOLVED
+    result = resolve_resume(replace(draft, intent="registration"), text, context, workflow("tc"))
+    assert (result.value, result.status, result.decided_by) == ("n2", SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE)
 
 
 def test_cancelled_resume_does_not_attach_to_new_request() -> None:
@@ -488,8 +442,8 @@ def test_cancelled_resume_does_not_attach_to_new_request() -> None:
                                                   NonRequestReason.CANCELLED, "c1", ("m1", "m2")),))
     context = _context(_ref("n1", RefTag.RESUME, intent="operational"))
     assert cancelled_resumes(text, context) == ("n1",)
-    result = resolve_resume(_draft(text, "permissions"), text, context, {}, registration=workflow("tc"))
-    assert (result.slot.source, result.slot.status) == (Source.NONE, SlotStatus.ABSENT)
+    result = resolve_resume(_draft(text, "permissions"), text, context, workflow("tc"))
+    assert (result.source, result.status) == (Source.NONE, SlotStatus.ABSENT)
     text = _text("두 번째는 건너뛰고 권한만 알려줘", ("두 번째는 건너뛰고", MentionType.REFERENCE,
                                                    ReferenceTerm(ReferenceKind.SKIP_RESUME, 2, None)))
     context = _context(context.refs[0], _ref("n2", RefTag.RESUME, intent="registration"))
@@ -503,16 +457,16 @@ def test_pure_format_change_selects_previous_answer() -> None:
                             ReferenceTerm(ReferenceKind.ANSWER, 1, None)),
                  ("글머리표 목록", MentionType.FORMAT, FormatTerm(FormatKind.LIST)))
     context = _context(_ref("a2", RefTag.ANSWER), _ref("a1", RefTag.ANSWER, order=2))
-    result = resolve_presentation(text, context, (), {}, registration=workflow("tc"))
-    assert result.slot.pure and result.slot.kind == FormatKind.LIST
-    assert (result.slot.answer.value, result.slot.answer.source, result.slot.answer.status) == (
+    result = resolve_presentation(text, context, False, workflow("tc"))
+    assert result.pure and result.kind == FormatKind.LIST
+    assert (result.answer.value, result.answer.source, result.answer.status) == (
         "a1", Source.HISTORY, SlotStatus.FIXED)
-    result = resolve_presentation(_text("권한을 알려줘"), context, (), {}, registration=workflow("tc"))
-    assert result.slot.kind is None and not result.slot.pure
-    assert result.slot.answer.status == SlotStatus.ABSENT
+    result = resolve_presentation(_text("권한을 알려줘"), context, False, workflow("tc"))
+    assert result.kind is None and not result.pure
+    assert result.answer.status == SlotStatus.ABSENT
 
 
-def test_answer_topic_round_trip() -> None:
+def test_answer_topic_selects_one_previous_answer() -> None:
     # TC-0646
     question = "앞의 답들 중 DLQ 조회 방법을 설명한 답만 골라 세 줄 이내로 줄여 주시겠어요?"
     topic = "DLQ 조회 방법을 설명한"
@@ -525,23 +479,13 @@ def test_answer_topic_round_trip() -> None:
     how = _ref("a1", RefTag.ANSWER, answer_intents=("howTo",))
     unrelated = _ref("a2", RefTag.ANSWER, answer_intents=("registration",))
     explain = _ref("a3", RefTag.ANSWER, answer_intents=("explain",))
-    result = resolve_presentation(text, _context(how, unrelated), (), {}, registration=workflow("tc"))
-    assert result.slot.pure and result.slot.answer.value == "a1"
-    assert not resolve_presentation(text, _context(how), (_draft(text, "permissions"),), {},
-                                    registration=workflow("tc")).slot.pure
-    assert resolve_presentation(text, _context(unrelated), (), {},
-                                registration=workflow("tc")).slot.answer.status == SlotStatus.UNRESOLVED
+    result = resolve_presentation(text, _context(how, unrelated), False, workflow("tc"))
+    assert result.pure and result.answer.value == "a1"
+    assert not resolve_presentation(text, _context(how), True, workflow("tc")).pure
+    assert resolve_presentation(text, _context(unrelated), False, workflow("tc")).answer.status == SlotStatus.UNRESOLVED
     context = _context(how, unrelated, explain)
-    result = resolve_presentation(text, context, (), {}, registration=workflow("tc"))
-    point, = result.points
-    assert (point.key, point.type, point.multiple) == ("presentation/answer", DecisionType.REFERENCE, False)
-    assert tuple(option.value for option in point.options) == ("a1", "a3", NONE_OPTION)
-    result = resolve_presentation(text, context, (), {point.key: ("a3",)}, registration=workflow("tc"))
-    assert (result.slot.answer.value, result.slot.answer.status, result.slot.answer.decided_by) == (
-        "a3", SlotStatus.CHOSEN, DecidedBy.MODEL_CHOICE)
-    assert not result.points
-    result = resolve_presentation(text, context, (), {point.key: (NONE_OPTION,)}, registration=workflow("tc"))
-    assert result.slot.answer.status == SlotStatus.UNRESOLVED
+    result = resolve_presentation(text, context, False, workflow("tc"))
+    assert result.answer.status == SlotStatus.UNRESOLVED
 
 
 @pytest.mark.parametrize(("topic", "intent"), [("건수", "communications"), ("데드레터 큐", "dlq")])
@@ -551,9 +495,9 @@ def test_header_answer_topic_uses_registered_mentions(topic: str, intent: str) -
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
     context = _context(_ref("a1", RefTag.ANSWER, answer_intents=("communications",)),
                        _ref("a2", RefTag.ANSWER, answer_intents=("dlq",)))
-    result = resolve_presentation(text, context, (), {}, registration=registration)
-    assert result.slot.pure
-    assert (result.slot.answer.status, result.slot.answer.ref) == (
+    result = resolve_presentation(text, context, False, registration)
+    assert result.pure
+    assert (result.answer.status, result.answer.ref) == (
         SlotStatus.FIXED, "a1" if intent == "communications" else "a2")
 
 
@@ -563,9 +507,8 @@ def test_header_answer_topic_ignores_unregistered_word() -> None:
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
     context = _context(_ref("a1", RefTag.ANSWER, answer_intents=("registration",)),
                        _ref("a2", RefTag.ANSWER, answer_intents=("communications",)))
-    result = resolve_presentation(text, context, (), {}, registration=registration)
-    assert result.slot.answer.status == SlotStatus.UNRESOLVED
-    assert not result.points
+    result = resolve_presentation(text, context, False, registration)
+    assert result.answer.status == SlotStatus.UNRESOLVED
 
 
 def test_header_resume_uses_output_topic_without_treating_it_as_a_reply() -> None:
@@ -580,8 +523,8 @@ def test_header_resume_uses_output_topic_without_treating_it_as_a_reply() -> Non
     draft = _draft(text, "CLARIFY")
     context = _context(_ref("n1", RefTag.RESUME, intent="communications", missing=("period",)),
                        _ref("n2", RefTag.RESUME, intent="dlq", missing=("period",)))
-    result = resolve_resume(draft, text, context, {}, registration=registration)
-    assert (result.slot.status, result.slot.ref) == (SlotStatus.FIXED, "n1")
+    result = resolve_resume(draft, text, context, registration)
+    assert (result.status, result.ref) == (SlotStatus.FIXED, "n1")
 
 
 @pytest.mark.parametrize(("marker", "action"), [
@@ -598,10 +541,10 @@ def test_topic_doc_marker_uses_registration_action(marker: DocMarker, action: st
                  ("짧게", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
     context = _context(_ref("a1", RefTag.ANSWER, answer_intents=("guide",)),
                        _ref("a2", RefTag.ANSWER, answer_intents=("communications",)))
-    assert resolve_presentation(text, context, (), {}, registration=registration).slot.answer.status == SlotStatus.UNRESOLVED
+    assert resolve_presentation(text, context, False, registration).answer.status == SlotStatus.UNRESOLVED
     registration = replace(registration, intents={**registration.intents, "guide": rule})
-    result = resolve_presentation(text, context, (), {}, registration=registration)
-    assert (result.slot.answer.status, result.slot.answer.ref) == (SlotStatus.FIXED, "a1")
+    result = resolve_presentation(text, context, False, registration)
+    assert (result.answer.status, result.answer.ref) == (SlotStatus.FIXED, "a1")
 
 
 def test_topic_document_variant_requires_intent_evidence() -> None:
@@ -614,12 +557,11 @@ def test_topic_document_variant_requires_intent_evidence() -> None:
                  ("짧게", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
     normal = _ref("a1", RefTag.ANSWER, answer_intents=("howTo",))
     admin = _ref("a2", RefTag.ANSWER, answer_intents=("adminHowTo",))
-    result = resolve_presentation(text, _context(normal, admin), (), {}, registration=registration)
-    assert (result.slot.answer.status, result.slot.answer.ref) == (SlotStatus.FIXED, "a1")
+    result = resolve_presentation(text, _context(normal, admin), False, registration)
+    assert (result.answer.status, result.answer.ref) == (SlotStatus.FIXED, "a1")
     actual = analyze_text(question, registration, _SEOUL, _REFERENCE)
-    result = resolve_presentation(actual, _context(normal, admin), (), {}, registration=registration)
-    assert (result.slot.answer.status, result.slot.answer.ref) == (SlotStatus.FIXED, "a2")
-    assert not result.points
+    result = resolve_presentation(actual, _context(normal, admin), False, registration)
+    assert (result.answer.status, result.answer.ref) == (SlotStatus.FIXED, "a2")
 
 
 def test_resume_doc_topic_uses_registration_action() -> None:
@@ -632,8 +574,8 @@ def test_resume_doc_topic_uses_registration_action() -> None:
     registration = replace(registration, intents={**registration.intents, "guide": tc.intents["howTo"]})
     context = _context(_ref("n1", RefTag.RESUME, intent="guide", missing=("outputs",)),
                        _ref("n2", RefTag.RESUME, intent="dlq", missing=("outputs",)))
-    result = resolve_resume(_draft(text, "CLARIFY"), text, context, {}, registration=registration)
-    assert (result.slot.status, result.slot.ref) == (SlotStatus.FIXED, "n1")
+    result = resolve_resume(_draft(text, "CLARIFY"), text, context, registration)
+    assert (result.status, result.ref) == (SlotStatus.FIXED, "n1")
 
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -674,9 +616,7 @@ def _original_draft(text: TextAnalysis, id_: str, intent: str, clause_id: str,
     assert all(any(region.covers(item.span) for item in mentions) for region in regions)
     span = (Span(min(m.span.start for m in mentions), max(m.span.end for m in mentions))
             if mentions else scope)
-    origin = (Origin.TERM if any(isinstance(m.payload, IntentTerm) and intent in m.payload.intents for m in mentions)
-              else Origin.UNCOVERED)
-    return Draft(id_, intent, tuple(item.id for item in mentions), clause_id, span, origin)
+    return Draft(id_, intent, tuple(item.id for item in mentions), clause_id, span, Origin.TERM)
 
 
 def _read_needs(expected: dict[str, str]) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
@@ -686,20 +626,19 @@ def _read_needs(expected: dict[str, str]) -> tuple[tuple[str, str, tuple[str, ..
 
 
 # TC-0048, TC-0065, TC-0037, TC-0148, NP27A, NP27B, NP30B, NP21A, NP22A, NP23A
-@pytest.mark.parametrize(("case_id", "scopes", "model_outputs"), [
-    ("TC-0048", (("c3", ("EQP-O222", "진행 중인 작업 ID")),), False),
-    ("TC-0065", (("c2", ("EQP-R313", "등록 포트")),), False),
-    ("TC-0037", (("c3", ("EQP-O213", "운영 상태", "진행 작업")),), True),
-    ("TC-0148", (("c1", ("EQP-F604", "워크플로와 대응 메시지")),), True),
-    ("NP27A", (("c1", ("URN-60 등록 IP 말고 포트",)),), False),
-    ("NP27B", (("c1", ("URN-60 등록 포트 말고 IP",)),), False),
-    ("NP30B", (("c1", ("LATCH-88 설비 지금 가동 중",)),), True),
-    ("NP21A", (("c1", ("PRISM-9 등록 IP랑 포트",)),), False),
-    ("NP22A", (("c1", ("NOZZLE-14 운영 상태하고 현재 LOT",)),), False),
-    ("NP23A", (("c1", ("JIG-05", "연결 상태")), ("c1", ("JIG-05", "등록 포트"))), False),
+@pytest.mark.parametrize(("case_id", "scopes"), [
+    ("TC-0048", (("c3", ("EQP-O222", "진행 중인 작업 ID")),)),
+    ("TC-0065", (("c2", ("EQP-R313", "등록 포트")),)),
+    ("TC-0037", (("c3", ("EQP-O213", "운영 상태", "진행 작업")),)),
+    ("TC-0148", (("c1", ("EQP-F604", "워크플로와 대응 메시지")),)),
+    ("NP27A", (("c1", ("URN-60 등록 IP 말고 포트",)),)),
+    ("NP27B", (("c1", ("URN-60 등록 포트 말고 IP",)),)),
+    ("NP30B", (("c1", ("LATCH-88 설비 지금 가동 중",)),)),
+    ("NP21A", (("c1", ("PRISM-9 등록 IP랑 포트",)),)),
+    ("NP22A", (("c1", ("NOZZLE-14 운영 상태하고 현재 LOT",)),)),
+    ("NP23A", (("c1", ("JIG-05", "연결 상태")), ("c1", ("JIG-05", "등록 포트")))),
 ])
-def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tuple[str, ...]], ...],
-                                     model_outputs: bool) -> None:
+def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
     question, expected = _original_case(case_id)
     registration = workflow("tc")
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
@@ -708,19 +647,12 @@ def test_original_registered_outputs(case_id: str, scopes: tuple[tuple[str, tupl
                    for number, ((intent, _, _), (clause, anchors)) in enumerate(zip(needs, scopes, strict=True), 1))
     context = ApprovedContext((), _SEOUL, _REFERENCE)
     for draft, (_, target, outputs) in zip(drafts, needs, strict=True):
-        target_slot = resolve_target(draft, drafts, text, context, registration, {}).slot
+        target_slot = resolve_target(draft, drafts, text, context, registration)
         assert (target_slot.status, target_slot.source, target_slot.value) == (
             SlotStatus.FIXED, Source.EXPLICIT, target.removeprefix("EXPLICIT:"))
-        result = resolve_outputs(draft, drafts, text, registration, {})
-        if model_outputs:
-            point, = result.points
-            assert (point.key, point.type, point.multiple) == (f"{draft.id}/outputs", DecisionType.OUTPUTS, True)
-            assert {option.value for option in point.options} == {*registration.intents[draft.intent].outputs, NONE_OPTION}
-            result = resolve_outputs(draft, drafts, text, registration, {point.key: outputs})
-        assert not result.points
-        assert set(slot.name for slot in result.slot) == set(outputs)
-        status = SlotStatus.CHOSEN if model_outputs else SlotStatus.FIXED
-        assert all(slot.status == status for slot in result.slot)
+        result = resolve_outputs(draft, drafts, text, registration)
+        assert set(slot.name for slot in result) == set(outputs)
+        assert all(slot.status == SlotStatus.FIXED for slot in result)
 
 
 # TC-0760, TC-0882, NP18A, NP18B, NP19B
@@ -735,10 +667,10 @@ def test_original_omitted_target_uses_preceding_request(case_id: str) -> None:
     assert not text.of_type(MentionType.TARGET, second.id)
     source = Draft("S1", first_intent, (mention.id,), first.id, first.span, Origin.TERM)
     consumer = Draft("S2", second_intent, (), second.id, second.span, Origin.TERM)
-    result = resolve_target(consumer, (source, consumer), text, _context(), registration, {})
-    assert (result.slot.value, result.slot.source, result.slot.evidence) == (
+    result = resolve_target(consumer, (source, consumer), text, _context(), registration)
+    assert (result.value, result.source, result.evidence) == (
         target.removeprefix("EXPLICIT:"), Source.EXPLICIT, (mention.id,))
-    assert result.slot.status == SlotStatus.FIXED
+    assert result.status == SlotStatus.FIXED
 
 
 def test_original_approved_request_target() -> None:
@@ -761,19 +693,19 @@ def test_original_approved_request_target() -> None:
     drafts = (*operands, port)
     for context, first_status in ((ApprovedContext((target, period), _SEOUL, _REFERENCE), SlotStatus.FIXED),
                                   (ApprovedContext((period,), _SEOUL, _REFERENCE), SlotStatus.UNRESOLVED)):
-        first = resolve_target(operands[0], drafts, text, context, registration, {}).slot
+        first = resolve_target(operands[0], drafts, text, context, registration)
         assert (first.status, first.value, first.ref) == (
             first_status, target.target if first_status == SlotStatus.FIXED else None,
             target.id if first_status == SlotStatus.FIXED else None)
         if first_status == SlotStatus.FIXED:
             assert first.source == Source(pairs[0][0])
-        second = resolve_target(operands[1], drafts, text, context, registration, {}).slot
+        second = resolve_target(operands[1], drafts, text, context, registration)
         assert (second.status, second.source, second.value) == (SlotStatus.FIXED, Source(pairs[1][0]), pairs[1][1])
         for draft, (_, _, output) in zip(operands, pairs, strict=True):
-            assert tuple(slot.name for slot in resolve_outputs(draft, drafts, text, registration, {}).slot) == (output,)
-        independent = resolve_target(port, drafts, text, context, registration, {}).slot
+            assert tuple(slot.name for slot in resolve_outputs(draft, drafts, text, registration)) == (output,)
+        independent = resolve_target(port, drafts, text, context, registration)
         assert (independent.status, independent.value) == (SlotStatus.FIXED, needs[1][1].removeprefix("EXPLICIT:"))
-        assert tuple(slot.name for slot in resolve_outputs(port, drafts, text, registration, {}).slot) == needs[1][2]
+        assert tuple(slot.name for slot in resolve_outputs(port, drafts, text, registration)) == needs[1][2]
 
 
 # TC-0878, TC-0879
@@ -792,18 +724,18 @@ def test_original_produced_target_is_invalid(case_id: str, scopes: tuple[tuple[s
                    for number, ((intent, _, _), (clause, anchors)) in enumerate(zip(needs, scopes, strict=True), 1))
     context = ApprovedContext((), _SEOUL, _REFERENCE)
     for draft, (_, target, outputs) in zip(drafts, needs, strict=True):
-        resolved = resolve_target(draft, drafts, text, context, registration, {})
+        resolved = resolve_target(draft, drafts, text, context, registration)
         if target == "DEPENDENCY":
-            assert (resolved.slot.status, resolved.slot.source, resolved.slot.value) == (
+            assert (resolved.status, resolved.source, resolved.value) == (
                 SlotStatus.INVALID, Source.DEPENDENCY, None)
-            produced, consumer = (text.mention(id_) for id_ in resolved.slot.evidence)
+            produced, consumer = (text.mention(id_) for id_ in resolved.evidence)
             assert isinstance(produced.payload, IntentTerm)
             assert drafts[0].intent in produced.payload.intents
             assert consumer.id in draft.anchors and consumer.type == MentionType.TARGET
         else:
-            assert (resolved.slot.status, resolved.slot.source, resolved.slot.value) == (
+            assert (resolved.status, resolved.source, resolved.value) == (
                 SlotStatus.FIXED, Source.EXPLICIT, target.removeprefix("EXPLICIT:"))
-        assert tuple(slot.name for slot in resolve_outputs(draft, drafts, text, registration, {}).slot) == outputs
+        assert tuple(slot.name for slot in resolve_outputs(draft, drafts, text, registration)) == outputs
 
 
 # TC-0696, TC-0697, TC-0698
@@ -825,19 +757,18 @@ def test_original_resume(case_id: str, clause: str, anchors: tuple[str, ...], st
         refs = (_ref("n1", RefTag.RESUME, intent="connection", missing=("target",), order=2),
                 replace(_ref("n2", RefTag.RESUME, intent="registration", missing=("target",)), outputs=("port",)))
     context = ApprovedContext(refs, _SEOUL, _REFERENCE)
-    result = resolve_resume(draft, text, context, {}, registration=registration)
-    assert (result.slot.status, result.slot.ref, result.slot.value) == (status, retained, retained)
-    assert not result.points
+    result = resolve_resume(draft, text, context, registration)
+    assert (result.status, result.ref, result.value) == (status, retained, retained)
     assert cancelled_resumes(text, context) == cancelled
     if retained:
-        assert result.slot.source == Source.HISTORY
+        assert result.source == Source.HISTORY
         resumed = next(ref for ref in refs if ref.id == retained)
         assert (resumed.intent, resumed.outputs) == (intent, outputs)
-        resolved = resolve_target(draft, (draft,), text, context, registration, {}).slot
+        resolved = resolve_target(draft, (draft,), text, context, registration)
         assert (resolved.status, resolved.value) == (SlotStatus.FIXED, target.removeprefix("EXPLICIT:"))
     if cancelled:
-        assert resolve_target(draft, (draft,), text, context, registration, {}).slot.status == SlotStatus.ABSENT
-        assert tuple(slot.name for slot in resolve_outputs(draft, (draft,), text, registration, {}).slot) == outputs
+        assert resolve_target(draft, (draft,), text, context, registration).status == SlotStatus.ABSENT
+        assert tuple(slot.name for slot in resolve_outputs(draft, (draft,), text, registration)) == outputs
 
 
 # TC-0644, TC-0646
@@ -854,11 +785,10 @@ def test_original_pure_presentation(case_id: str) -> None:
         intent_ids = {item.id for item in text.of_type(MentionType.INTENT)}
         assert intent_ids and intent_ids <= {id_ for record in text.non_requests
                                             if record.reason == NonRequestReason.SELECTOR for id_ in record.mentions}
-    result = resolve_presentation(text, context, (), {}, registration=registration)
-    assert result.slot.pure and result.slot.kind == FormatKind(expected["presentation"])
-    assert (result.slot.answer.status, result.slot.answer.source, result.slot.answer.ref) == (
+    result = resolve_presentation(text, context, False, registration)
+    assert result.pure and result.kind == FormatKind(expected["presentation"])
+    assert (result.answer.status, result.answer.source, result.answer.ref) == (
         SlotStatus.FIXED, Source.HISTORY, older.id)
-    assert not result.points
 
 
 @pytest.mark.parametrize(("first", "second", "wanted"), [
@@ -871,9 +801,8 @@ def test_header_output_source_and_coordinate(first: str, second: str, wanted: st
     text = _text(f"{first} {second}를 알려 주세요", _output("기록", "communications", "communications"),
                  _output(second, "communications", other))
     draft = _draft(text, "communications")
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == set(wanted.split(","))
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert {slot.name for slot in result} == set(wanted.split(","))
 
 
 @pytest.mark.parametrize(("kind", "word", "question", "expected"), [
@@ -885,7 +814,7 @@ def test_header_output_source_and_coordinate(first: str, second: str, wanted: st
 def test_format_has_a_presentation_role(kind: FormatKind, word: str, question: str,
                                         expected: FormatKind | None) -> None:
     text = _text(question, (word, MentionType.FORMAT, FormatTerm(kind)))
-    assert resolve_presentation(text, _context(), (), {}, registration=workflow("header")).slot.kind == expected
+    assert resolve_presentation(text, _context(), False, workflow("header")).kind == expected
 
 
 @pytest.mark.parametrize(("background", "followup", "values", "expected"), [
@@ -905,9 +834,9 @@ def test_target_carries_only_with_cross_sentence_evidence(
                Clause("c2", _span(question, followup), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses)
     draft = Draft("S1", intent, (), "c2", clauses[1].span, Origin.TERM)
-    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"), {})
-    assert result.slot.value == expected
-    assert result.slot.source == (Source.EXPLICIT if expected else Source.NONE)
+    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"))
+    assert result.value == expected
+    assert result.source == (Source.EXPLICIT if expected else Source.NONE)
 
 
 @pytest.mark.parametrize(("kind", "approved"), [
@@ -922,10 +851,10 @@ def test_approved_selection_does_not_fill_an_explicit_target(
     draft = _draft(text, "connection")
     refs = tuple(_ref(f"r{i}", RefTag.TARGET, kind=RefKind.REQUEST, target=value, target_type="EQP")
                  for i, value in enumerate(approved))
-    result = resolve_target(draft, (draft,), text, _context(*refs), workflow("tc"), {})
+    result = resolve_target(draft, (draft,), text, _context(*refs), workflow("tc"))
     expected = ((Source.EXPLICIT, "EQP-1") if kind == TargetKind.EXPLICIT else
                 (Source.REQUEST, approved[0]) if len(approved) == 1 else (Source.NONE, None))
-    assert (result.slot.source, result.slot.value) == expected
+    assert (result.source, result.value) == expected
 
 
 @pytest.mark.parametrize(("question", "other", "target_value"), [
@@ -938,9 +867,9 @@ def test_registered_output_label_is_not_an_equipment_target(question: str, other
     items = (_target("EQP-1", TargetKind.EXPLICIT, "EQP-1"), _target(other, TargetKind.EXPLICIT, other))
     text = _text(question, *items, *([_output("기록", "communications", "communications")] if "기록" in question else []))
     draft = _draft(text, "registration")
-    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"), {})
-    assert result.slot.value == target_value
-    assert bool(result.points) == (target_value is None)
+    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"))
+    assert result.value == target_value
+    assert result.status == (SlotStatus.UNRESOLVED if target_value is None else SlotStatus.FIXED)
 
 
 @pytest.mark.parametrize(("word", "expected"), [("방금", "a2"), ("마지막", "a2"), ("이전", None)])
@@ -949,8 +878,8 @@ def test_answer_recency_requires_an_explicit_selector(word: str, expected: str |
                   ReferenceTerm(ReferenceKind.ANSWER, None, None)), ("짧게", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
     previous = _ref("a1", RefTag.ANSWER, order=2)
     recent = _ref("a2", RefTag.ANSWER, order=1)
-    result = resolve_presentation(text, _context(previous, recent), (), {}, registration=workflow("header"))
-    assert result.slot.answer.ref == expected
+    result = resolve_presentation(text, _context(previous, recent), False, workflow("header"))
+    assert result.answer.ref == expected
 
 
 @pytest.mark.parametrize(("prefix", "expected"), [("등록 항목이", {"ip", "port"}), ("다른 장치의 등록 항목이", {"port"})])
@@ -969,9 +898,8 @@ def test_background_coordinate_requires_a_shared_subject(prefix: str, expected: 
                Clause("c2", _span(question, second), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=tuple(replace(m, clause="c2") if m.id=="m2" else m for m in text.mentions))
     draft = Draft("S1", "registration", ("m2",), "c2", clauses[1].span, Origin.TERM)
-    result = resolve_outputs(draft, (draft,), text, workflow("tc"), {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == expected
+    result = resolve_outputs(draft, (draft,), text, workflow("tc"))
+    assert {slot.name for slot in result} == expected
 
 
 @pytest.mark.parametrize(("verb", "expected"), [("정정해", "n1"), ("바로잡아", "n1"), ("확인해", None)])
@@ -984,8 +912,8 @@ def test_resume_can_correct_an_already_known_slot(verb: str, expected: str | Non
     draft = _draft(text, "registration")
     pending = replace(_ref("n1", RefTag.RESUME, intent="registration", missing=("outputs",)),
                       period=(_REFERENCE, _REFERENCE.replace(hour=4)))
-    result = resolve_resume(draft, text, _context(pending), {}, registration=workflow("tc"))
-    assert result.slot.ref == expected
+    result = resolve_resume(draft, text, _context(pending), workflow("tc"))
+    assert result.ref == expected
 
 
 @pytest.mark.parametrize(("condition", "expected"), [(None, "count"), ("ONLINE", "communications")])
@@ -1002,8 +930,8 @@ def test_conditional_background_passes_only_unbound_output_request(condition: st
                Clause("c2", _span(question, second), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=(*text.mentions[:2], replace(text.mentions[2], clause="c2")))
     draft = Draft("S1", "communications", (), "c1", clauses[0].span, Origin.TERM)
-    result = resolve_outputs(draft, (draft,), text, workflow("header"), {})
-    assert tuple(slot.name for slot in result.slot) == (expected,)
+    result = resolve_outputs(draft, (draft,), text, workflow("header"))
+    assert tuple(slot.name for slot in result) == (expected,)
 
 
 def test_answer_topic_recency_word_describes_the_topic_only() -> None:
@@ -1014,9 +942,8 @@ def test_answer_topic_recency_word_describes_the_topic_only() -> None:
                  ("짧게", MentionType.FORMAT, FormatTerm(FormatKind.BRIEF)))
     old = _ref("a1", RefTag.ANSWER, order=2, answer_intents=("communications",))
     new = _ref("a2", RefTag.ANSWER, order=1, answer_intents=("communications",))
-    result = resolve_presentation(text, _context(old, new), (), {}, registration=workflow("header"))
-    point, = result.points
-    assert {option.value for option in point.options} == {"a1", "a2", NONE_OPTION}
+    result = resolve_presentation(text, _context(old, new), False, workflow("header"))
+    assert result.pure and result.answer.status == SlotStatus.UNRESOLVED
 
 
 @pytest.mark.parametrize(("mood", "expected"), [
@@ -1034,8 +961,8 @@ def test_followup_condition_uses_same_sentence_target(mood: ClauseMood, expected
     text = replace(text, clauses=clauses)
     source = Draft("S1", "connection", ("m1",), "c1", clauses[0].span, Origin.TERM)
     consumer = Draft("S2", "communications", (), "c2", clauses[1].span, Origin.TERM)
-    result = resolve_target(consumer, (source, consumer), text, _context(), workflow("tc"), {})
-    assert result.slot.value == expected
+    result = resolve_target(consumer, (source, consumer), text, _context(), workflow("tc"))
+    assert result.value == expected
 
 
 @pytest.mark.parametrize(("intent", "question", "status"), [
@@ -1046,26 +973,39 @@ def test_followup_condition_uses_same_sentence_target(mood: ClauseMood, expected
 def test_target_slot_follows_registered_requirement(intent: str, question: str, status: SlotStatus) -> None:
     text = _text(question, _target("EQP-7", TargetKind.EXPLICIT, "EQP-7"))
     draft = _draft(text, intent)
-    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"), {})
-    assert result.slot.status == status
-    assert result.slot.evidence == (("m1",) if status == SlotStatus.FIXED else ())
+    result = resolve_target(draft, (draft,), text, _context(), workflow("tc"))
+    assert result.status == status
+    assert result.evidence == (("m1",) if status == SlotStatus.FIXED else ())
 
 
-# TC-0153, TC-0157, TC-0622, TC-0729, TC-0178, TC-0199
-@pytest.mark.parametrize(("case_id", "intent"), [
-    ("TC-0153", "flows"), ("TC-0157", "flows"), ("TC-0622", "flows"),
-    ("TC-0729", "flows"), ("TC-0178", "communications"), ("TC-0199", "communications"),
+@pytest.mark.parametrize(("case_id", "intent", "rows"), [
+    ("TC-0153", "flows", (row("EQP-F609 장비의", "flows", "EQP-F609"),)),
+    ("TC-0157", "flows", (row("EQP-F613 장비의", "flows", "EQP-F613"),)),
+    ("TC-0622", "flows", (row("ETCH-Y4의 현재", "flows", "ETCH-Y4"),)),
+    ("TC-0729", "flows", (row("FEED-CIRRUS의", "registration", "FEED-CIRRUS"),
+                          row("진행 중인 작업", "operational", "FEED-CIRRUS"),
+                          row("정의된 SECS 메시지", "modelDefinition", "FEED-CIRRUS"),
+                          row("모델 Flow에서 각", "flows", "FEED-CIRRUS"))),
+    ("TC-0178", "communications", (row("설비 EQP-L709의", "communications", "EQP-L709"),)),
+    ("TC-0199", "communications", (row("설비 EQP-L728", "communications", "EQP-L728", times=("T1",)),)),
+    ("TC-0196", "communications", (row("EQP-L725 장비가", "communications", "EQP-L725", times=("T1",)),)),
+    ("TC-0606", "communications", (row("2026년 11월 8일", "communications", "HEAT-N12", times=("T1",)),)),
+    ("TC-0721", "demoScenario", (row("VENT-ELM의 등록", "registration", "VENT-ELM"),
+                                 row("모델 메시지 정의", "modelDefinition", "VENT-ELM"),
+                                 row("실제 데모 실행 기록", "demoScenario", "VENT-ELM"),
+                                 row("현재 작업 번호", "operational", "VENT-ELM"))),
+    ("TC-1138", "demoScenario", (row("ETC_071이 속한", "demoScenario", "ETC_071"),
+                                 row("여행 경비 계산표", "OUT_OF_SCOPE"))),
+    ("TC-0642", "operational", (row("COAT-YELLOW의", "connection", "COAT-YELLOW"),
+                                row("운영 상태는 현재", "operational", "COAT-YELLOW"))),
+    ("TC-0141", "demoScenario", (row("설비 EQP-D523이", "demoScenario", "EQP-D523"),)),
+    ("TC-0264", "communications", (row("설비 EQP-L806의", "communications", "EQP-L806"),)),
 ])
-def test_original_preserves_distinct_requested_outputs(case_id: str, intent: str) -> None:
+def test_original_preserves_distinct_requested_outputs(case_id: str, intent: str, rows: tuple[ReadNeed, ...]) -> None:
     question, expected = _original_case(case_id)
-    registration = workflow("tc")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = tuple(item for item in drafts if item.intent == intent)
     _, _, outputs = next(need for need in _read_needs(expected) if need[0] == intent)
-    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
-    assert not result.points
-    assert {slot.name for slot in result.slot if slot.status == SlotStatus.FIXED} == set(outputs)
+    need = only(graph(question, workflow("tc"), *rows), intent)
+    assert {slot.name for slot in need.outputs if slot.status == SlotStatus.FIXED} == set(outputs)
 
 
 @pytest.mark.parametrize(("question", "scope"), [
@@ -1076,8 +1016,8 @@ def test_distributed_relationship_preserves_paired_fields(question: str, scope: 
     registration = workflow("tc")
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
     draft = _draft(text, "flows")
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    assert {slot.name for slot in result.slot} == set(scope)
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert {slot.name for slot in result} == set(scope)
 
 
 @pytest.mark.parametrize(("phrase", "expected"), [
@@ -1089,9 +1029,8 @@ def test_header_rows_and_timestamps_preserve_both_roles(phrase: str, expected: s
     text = _text(question, _output("기록", "communications", "communications"),
                  _output("발생 시각", "communications", "occurredAt"))
     draft = _draft(text, "communications")
-    result = resolve_outputs(draft, (draft,), text, workflow("header"), {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == expected
+    result = resolve_outputs(draft, (draft,), text, workflow("header"))
+    assert {slot.name for slot in result} == expected
 
 
 # TC-0748
@@ -1110,8 +1049,8 @@ def test_target_history_cue_does_not_use_current_selection(
     history = _ref("h1", RefTag.TARGET, target="EQP-OLD", target_type="EQP")
     current = _ref("r1", RefTag.TARGET, kind=RefKind.REQUEST, target="EQP-NOW", target_type="EQP")
     context = _context(current, history) if include_history else _context(current)
-    result = resolve_target(draft, (draft,), text, context, registration, {})
-    assert (result.slot.source, result.slot.value) == (source, value)
+    result = resolve_target(draft, (draft,), text, context, registration)
+    assert (result.source, result.value) == (source, value)
 
 
 def test_original_targets_approved_history_with_a_competing_request_ref() -> None:
@@ -1125,8 +1064,8 @@ def test_original_targets_approved_history_with_a_competing_request_ref() -> Non
     draft = Draft("S1", intent, (mention.id,), clause.id, clause.span, Origin.TERM)
     history = _ref("h1", RefTag.TARGET, target="TCFIX-0748-HISTORY", target_type="EQP")
     current = _ref("r1", RefTag.TARGET, kind=RefKind.REQUEST, target="TCFIX-0748-REQUEST", target_type="EQP")
-    result = resolve_target(draft, (draft,), text, _context(current, history), registration, {})
-    assert (result.slot.source, result.slot.ref, result.slot.value) == (source, history.id, history.target)
+    result = resolve_target(draft, (draft,), text, _context(current, history), registration)
+    assert (result.source, result.ref, result.value) == (source, history.id, history.target)
 
 
 # TC-0184, TC-0603, NP12A와 같은 형식 구조
@@ -1142,7 +1081,7 @@ def test_original_targets_approved_history_with_a_competing_request_ref() -> Non
 def test_format_uses_grammatical_attachment(question: str, marker: str, kind: FormatKind,
                                            expected: FormatKind | None) -> None:
     text = _text(question, (marker, MentionType.FORMAT, FormatTerm(kind)))
-    assert resolve_presentation(text, _context(), (), {}, registration=workflow("header")).slot.kind == expected
+    assert resolve_presentation(text, _context(), False, workflow("header")).kind == expected
 
 
 # TC-1079
@@ -1153,7 +1092,7 @@ def test_format_uses_grammatical_attachment(question: str, marker: str, kind: Fo
 def test_write_value_modifier_is_not_answer_presentation(question: str) -> None:
     registration = workflow("tc")
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
-    assert resolve_presentation(text, _context(), (), {}, registration=registration).slot.kind is None
+    assert resolve_presentation(text, _context(), False, registration).kind is None
 
 
 @pytest.mark.parametrize(("question", "mood", "expected"), [
@@ -1168,8 +1107,8 @@ def test_header_conditional_subject_is_not_an_additional_output(
                  _output("이력", "communications", "communications"))
     text = replace(text, clauses=(replace(text.clauses[0], mood=mood),))
     draft = _draft(text, "communications")
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    assert {slot.name for slot in result.slot} == expected
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert {slot.name for slot in result} == expected
 
 
 @pytest.mark.parametrize(("alternative", "expected"), [
@@ -1187,7 +1126,7 @@ def test_missing_result_branch_keeps_the_output_of_the_presence_branch(alternati
                     for index, part in enumerate(parts, 1))
     text = replace(text, clauses=clauses, mentions=(text.mentions[0], replace(text.mentions[1], clause="c4")))
     draft = _draft(text, "communications")
-    assert tuple(slot.name for slot in resolve_outputs(draft, (draft,), text, registration, {}).slot) == (expected,)
+    assert tuple(slot.name for slot in resolve_outputs(draft, (draft,), text, registration)) == (expected,)
 
 
 def test_empty_result_description_does_not_set_overall_format() -> None:
@@ -1197,24 +1136,7 @@ def test_empty_result_description_does_not_set_overall_format() -> None:
                Clause("c2", _span(question, "빈 목록으로 표시하고"), ClauseMood.REQUEST),
                Clause("c3", _span(question, "기록이 있으면 건수를 알려 주세요"), ClauseMood.REQUEST))
     text = replace(text, clauses=clauses, mentions=(replace(text.mentions[0], clause="c2"),))
-    assert resolve_presentation(text, _context(), (), {}, registration=workflow("header")).slot.kind is None
-
-
-# TC-0606, TC-0721, TC-1138, TC-0642
-@pytest.mark.parametrize(("case_id", "intent"), [
-    ("TC-0606", "communications"), ("TC-0721", "demoScenario"),
-    ("TC-1138", "demoScenario"), ("TC-0642", "operational"),
-])
-def test_a2_original_output_attachment_and_scope(case_id: str, intent: str) -> None:
-    question, expected = _original_case(case_id)
-    registration = workflow("tc")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = (item for item in drafts if item.intent == intent)
-    _, _, outputs = next(need for need in _read_needs(expected) if need[0] == intent)
-    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == set(outputs)
+    assert resolve_presentation(text, _context(), False, workflow("header")).kind is None
 
 
 @pytest.mark.parametrize(("phrase", "outputs"), [
@@ -1225,13 +1147,8 @@ def test_a2_original_output_attachment_and_scope(case_id: str, intent: str) -> N
     ("데모 실행 기록에서 모드만 보여 주세요", {"mode"}),
 ])
 def test_record_noun_requests_registered_row_fields(phrase: str, outputs: set[str]) -> None:
-    registration = workflow("tc")
-    analysis = analyze(f"EQP-13의 {phrase}", registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = (item for item in drafts if item.intent == "demoScenario")
-    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == outputs
+    need = only(graph(f"EQP-13의 {phrase}", workflow("tc"), row("EQP-13의", "demoScenario", "EQP-13")), "demoScenario")
+    assert {slot.name for slot in need.outputs} == outputs
 
 
 @pytest.mark.parametrize(("phrase", "outputs"), [
@@ -1243,9 +1160,8 @@ def test_output_exclusion_preserves_requested_coordinates(phrase: str, outputs: 
     registration = workflow("tc")
     text = analyze_text(f"EQP-21에서 {phrase}", registration, _SEOUL, _REFERENCE)
     draft = _draft(text, "operational")
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == outputs
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert {slot.name for slot in result} == outputs
 
 
 @pytest.mark.parametrize(("phrase", "outputs"), [
@@ -1258,66 +1174,47 @@ def test_header_selected_value_only_joins_a_requested_output(phrase: str, output
     registration = workflow("header")
     text = analyze_text(f"DEVICE-6의 어제 오전 8시부터 9시까지 {phrase}", registration, _SEOUL, _REFERENCE)
     draft = _draft(text, "communications")
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    assert not result.points
-    assert {slot.name for slot in result.slot} == outputs
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert {slot.name for slot in result} == outputs
 
 
-# TC-0711, TC-0842, TC-0864
-@pytest.mark.parametrize(("case_id", "intent", "value"), [
-    ("TC-0711", "connection", "ETCH-VINE"), ("TC-0842", "registration", "PUNCH-GREEN"),
-    ("TC-0864", "connection", None),
+# 모델이 대상을 고르지 않은 요구는 서버가 원문에서 이어받을 대상을 찾습니다.
+@pytest.mark.parametrize(("case_id", "intent", "rows", "value"), [
+    ("TC-0711", "connection", (row("ETCH-VINE에서", "dlq", "ETCH-VINE", times=("T1",)),
+                               row("데모 실행 결과가", "demoScenario", "ETCH-VINE"), row("연결 여부와", "connection"),
+                               row("지금 처리하는 작업", "operational")), "ETCH-VINE"),
+    ("TC-0842", "registration", (row("PUNCH-GREEN의", "registration"), row("마지막 연결 상태", "connection")),
+     "PUNCH-GREEN"),
+    ("TC-0864", "connection", (row("모델에 정의된 MES", "modelDefinition", "LENS-HALO"), row("연결 상태는 설비를", "connection")),
+     None),
+    ("TC-0599", "investigate", (row("서로 다른 기록의", "investigate"),), "EQP-IM11"),
+    ("TC-0838", "dlq", (row("ETCH-RILL이", "communications", "ETCH-RILL", times=("T1", "T2")),
+                        row("첫 시각의 5분 전부터", "dlq", times=("앞결과",))), "ETCH-RILL"),
+    ("TC-0884", "communications", (row("2026년 11월 24일", "investigate", "DRY-EMBER", times=("T1",)),
+                                   row("그 시간의 통신 내역", "communications", times=("T1",))), "DRY-EMBER"),
+    ("TC-0884", "modelDefinition", (row("2026년 11월 24일", "investigate", "DRY-EMBER", times=("T1",)),
+                                    row("현재 모델의 SOCKET", "modelDefinition")), "DRY-EMBER"),
 ])
-def test_a2_original_target_scope(case_id: str, intent: str, value: str | None) -> None:
+def test_original_target_scope(case_id: str, intent: str, rows: tuple[ReadNeed, ...], value: str | None) -> None:
     question, _ = _original_case(case_id)
-    registration = workflow("tc")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = (item for item in drafts if item.intent == intent)
-    result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
-    assert result.slot.value == value
-    assert result.slot.source == (Source.EXPLICIT if value else Source.NONE)
+    need = only(graph(question, workflow("tc"), *rows), intent)
+    assert need.target.value == value
+    assert need.target.source == (Source.EXPLICIT if value else Source.NONE)
 
 
-# TC-0141, TC-0264, TC-0763, TC-0877
-@pytest.mark.parametrize(("case_id", "intent", "outputs"), [
-    ("TC-0141", "demoScenario", {"mode", "runState", "runId"}),
-    ("TC-0264", "communications", {"communications", "occurredAt"}),
-    ("TC-0763", "communications", {"occurredAt"}),
-    ("TC-0877", "communications", {"occurredAt"}),
+# TC-0763, TC-0877
+@pytest.mark.parametrize(("case_id", "rows", "count"), [
+    ("TC-0763", (row("2026년 11월 25일", "communications", "PACK-ORANGE", "PACK-PEACH", times=("T1",)),
+                 row("PACK-ORANGE의 첫", "communications", "PACK-PEACH", times=("앞결과",))), 2),
+    ("TC-0877", (row("2026년 11월 27일", "communications", "RINSE-WREN", times=("T1",)),
+                 row("그 뒤 20분 동안", "dlq", "RINSE-WREN", times=("앞결과",)),
+                 row("지금 등록 IP도", "registration", "RINSE-WREN")), 1),
 ])
-def test_a3_original_outputs(case_id: str, intent: str, outputs: set[str]) -> None:
+def test_original_producer_returns_only_the_instant(case_id: str, rows: tuple[ReadNeed, ...], count: int) -> None:
     question, _ = _original_case(case_id)
-    registration = workflow("tc")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    relevant = [draft for draft in drafts if draft.intent == intent and
-                (case_id not in {"TC-0763", "TC-0877"} or draft.origin == Origin.PRODUCER)]
-    assert len(relevant) == (2 if case_id == "TC-0763" else 1)
-    for draft in relevant:
-        result = resolve_outputs(draft, drafts, analysis.text, registration, {})
-        assert not result.points
-        assert {item.name for item in result.slot} == outputs
-
-
-# TC-0599, TC-0781, TC-0838, TC-0884
-@pytest.mark.parametrize(("case_id", "intent", "clause", "expected"), [
-    ("TC-0599", "investigate", "c3", "EQP-IM11"),
-    ("TC-0781", "communications", "c1", "LASER-GRANITE"),
-    ("TC-0838", "dlq", "c2", "ETCH-RILL"),
-    ("TC-0884", "communications", "c2", "DRY-EMBER"),
-    ("TC-0884", "modelDefinition", "c2", "DRY-EMBER"),
-])
-def test_a3_original_target(case_id: str, intent: str, clause: str, expected: str) -> None:
-    question, _ = _original_case(case_id)
-    registration = workflow("tc")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = (item for item in drafts if item.intent == intent and item.clause == clause
-              and item.origin == Origin.TERM)
-    result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
-    assert result.slot.source == Source.EXPLICIT
-    assert result.slot.value == expected
+    needs = graph(question, workflow("tc"), *rows).needs
+    assert all({slot.name for slot in need.outputs} == {"occurredAt"} for need in needs[:count])
+    assert needs[count].period.start.dependency is not None
 
 
 @pytest.mark.parametrize(("question", "answer"), [
@@ -1331,25 +1228,26 @@ def test_header_resume_topic_narrows_approved_target(question: str, answer: str 
     draft = _draft(text, "communications")
     refs = tuple(_ref(f"r{index}", RefTag.RESUME, target=f"DEVICE-{60 + index}",
                       intent="communications", missing=("period",)) for index in (1, 2))
-    result = resolve_resume(draft, text, _context(*refs), {}, registration=registration)
-    assert result.slot.ref == answer
-    assert result.slot.status == (SlotStatus.FIXED if answer else SlotStatus.UNRESOLVED)
+    result = resolve_resume(draft, text, _context(*refs), registration)
+    assert result.ref == answer
+    assert result.status == (SlotStatus.FIXED if answer else SlotStatus.UNRESOLVED)
 
 
-@pytest.mark.parametrize(("question", "value"), [
-    ("LINE-6의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.", "LINE-6"),
-    ("DLQ 말고 통신 기록을 보고 싶어요. LINE-6의 통신 기록을 펼쳐 주세요.", "LINE-6"),
-    ("DLQ 말고 통신 기록을 보고 싶어요. LINE-6의 DLQ를 펼쳐 주세요.", None),
-    ("LINE-6의 어제 DLQ를 보여 주세요. 장비를 아직 정하지 못했지만 통신 건수도 보여 주세요.", None),
-    ("LINE-6과 LINE-7의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.", None),
+@pytest.mark.parametrize(("question", "requests", "value"), [
+    ("LINE-6의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.",
+     (("LINE-6의", "dlq", "LINE-6"), ("어제 통신 건수도", "communications")), "LINE-6"),
+    ("DLQ 말고 통신 기록을 보고 싶어요. LINE-6의 통신 기록을 펼쳐 주세요.",
+     (("통신 기록을 보고", "communications"),), "LINE-6"),
+    ("LINE-6의 어제 DLQ를 보여 주세요. 장비를 아직 정하지 못했지만 통신 건수도 보여 주세요.",
+     (("LINE-6의", "dlq", "LINE-6"), ("통신 건수도 보여", "communications")), None),
+    ("LINE-6과 LINE-7의 어제 DLQ를 보여 주세요. 어제 통신 건수도 보여 주세요.",
+     (("LINE-6과", "dlq", "LINE-6", "LINE-7"), ("어제 통신 건수도", "communications")), None),
 ])
-def test_header_target_carries_only_with_matching_scope(question: str, value: str | None) -> None:
-    registration = workflow("header")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft = next(item for item in drafts if item.intent == "communications")
-    result = resolve_target(draft, drafts, analysis.text, _context(), registration, {})
-    assert result.slot.value == value
+def test_header_target_carries_only_with_matching_scope(
+    question: str, requests: tuple[tuple[str, ...], ...], value: str | None,
+) -> None:
+    result = graph(question, workflow("header"), *(row(*item) for item in requests))
+    assert only(result, "communications").target.value == value
 
 
 @pytest.mark.parametrize(("phrase", "token", "outputs"), [
@@ -1364,7 +1262,7 @@ def test_relational_request_preserves_the_queried_field(
         phrase = f"모드가 {phrase}"
     text = _text(phrase, _output(token, "demoScenario", "runId"), _output("모드", "demoScenario", "mode"))
     draft = _draft(text, "demoScenario")
-    assert {item.name for item in resolve_outputs(draft, (draft,), text, workflow("tc"), {}).slot} == outputs
+    assert {item.name for item in resolve_outputs(draft, (draft,), text, workflow("tc"))} == outputs
 
 
 @pytest.mark.parametrize(("phrase", "expected"), [
@@ -1379,9 +1277,8 @@ def test_header_timestamp_equality_preserves_row_and_time_evidence(phrase: str, 
         labels.append(_output("건수", "communications", "count"))
     text = _text(question, *labels)
     draft = _draft(text, "communications")
-    result = resolve_outputs(draft, (draft,), text, workflow("header"), {})
-    assert not result.points
-    assert {item.name for item in result.slot} == expected
+    result = resolve_outputs(draft, (draft,), text, workflow("header"))
+    assert {item.name for item in result} == expected
 
 
 @pytest.mark.parametrize(("lead", "suffix", "expected"), [
@@ -1393,24 +1290,22 @@ def test_header_producer_uses_registered_value_output(lead: str, suffix: str, ex
     text = analyze_text(f"{lead} {suffix}을 알려 주세요.", registration, _SEOUL, _REFERENCE)
     value, = text.of_type(MentionType.VALUE)
     draft = replace(_draft(text, "communications", value.id), origin=Origin.PRODUCER)
-    result = resolve_outputs(draft, (draft,), text, registration, {})
-    assert not result.points
-    assert {item.name for item in result.slot} == expected
+    result = resolve_outputs(draft, (draft,), text, registration)
+    assert {item.name for item in result} == expected
 
 
-@pytest.mark.parametrize(("query", "value"), [
-    ("그때부터 오전 11시까지 DLQ 항목을 보여 주세요.", "DEVICE-24"),
-    ("첫 시각의 3분 전부터 오전 11시까지 DLQ 항목을 보여 주세요.", "DEVICE-24"),
-    ("그때부터 오전 11시까지 DEVICE-25의 DLQ 항목을 보여 주세요.", "DEVICE-25"),
-    ("오전 10시부터 11시까지 DLQ 항목을 보여 주세요.", None),
+@pytest.mark.parametrize(("query", "times", "value"), [
+    ("그때부터 오전 11시까지 DLQ 항목을 보여 주세요.", ("앞결과",), "DEVICE-24"),
+    ("첫 시각의 3분 전부터 오전 11시까지 DLQ 항목을 보여 주세요.", ("앞결과",), "DEVICE-24"),
+    ("그때부터 오전 11시까지 DEVICE-25의 DLQ 항목을 보여 주세요.", ("앞결과",), "DEVICE-25"),
+    ("오전 10시부터 11시까지 DLQ 항목을 보여 주세요.", ("T2",), None),
 ])
-def test_header_consumer_requires_a_link_to_share_the_producer_target(query: str, value: str | None) -> None:
-    registration = workflow("header")
+def test_header_consumer_requires_a_link_to_share_the_producer_target(query: str, times: tuple[str, ...],
+                                                                      value: str | None) -> None:
     question = f"DEVICE-24의 어제 오전 9시부터 10시 사이에 처음 통신한 시각을 알려 주세요. {query}"
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = (item for item in drafts if item.intent == "dlq")
-    assert resolve_target(draft, drafts, analysis.text, _context(), registration, {}).slot.value == value
+    result = graph(question, workflow("header"), row("DEVICE-24의", "communications", "DEVICE-24", times=("T1",)),
+                   row(query, "dlq", times=times))
+    assert only(result, "dlq").target.value == value
 
 
 @pytest.mark.parametrize(("lead", "question", "expected"), [
@@ -1431,28 +1326,36 @@ def test_investigation_inherits_only_a_unique_target_in_the_report(
                      for item in text.of_type(MentionType.TARGET))
     text = replace(text, clauses=clauses, mentions=mentions, non_requests=())
     draft = Draft("S1", "investigate", (), "c3", clauses[2].span, Origin.TERM)
-    assert resolve_target(draft, (draft,), text, _context(), workflow("tc"), {}).slot.value == expected
+    assert resolve_target(draft, (draft,), text, _context(), workflow("tc")).value == expected
 
 
 # TC-0860
 def test_original_resume_targets_the_named_open_requirement() -> None:
     question, _ = _original_case("TC-0860")
-    registration = workflow("tc")
     refs = tuple(_ref(id_, RefTag.RESUME, target=value, intent="communications", missing=("period",))
                  for id_, value in (("r1", "VENT-ASH"), ("r2", "VENT-COPPER")))
-    context = _context(*refs)
-    analysis = analyze(question, registration, context, frozenset(DecisionType))
-    draft, = (item.draft for item in analysis.candidates if item.draft.intent == "communications")
-    assert resolve_resume(draft, analysis.text, context, {}, registration=registration).slot.ref == "r1"
+    result = graph(question, workflow("tc"), row("VENT-ASH의", "communications", "VENT-ASH", times=("T1",)),
+                   approved=_context(*refs))
+    assert only(result, "communications").resume.ref == "r1"
 
 
-# TC-0196
-def test_selected_value_can_modify_an_event_instead_of_replacing_its_outputs() -> None:
-    question, _ = _original_case("TC-0196")
-    registration = workflow("tc")
-    analysis = analyze(question, registration, _context(), frozenset(DecisionType))
-    drafts = tuple(item.draft for item in analysis.candidates)
-    draft, = (item for item in drafts if item.intent == "communications")
-    result = resolve_outputs(draft, drafts, analysis.text, registration, {})
-    assert not result.points
-    assert {item.name for item in result.slot} == {"communications", "occurredAt"}
+@pytest.mark.parametrize(("question", "answer"), [
+    ("어제 14시부터 15시까지예요. 그 시간으로 이어서 봐 주실래요?", "r1"),
+    ("어제 14시부터 15시까지예요. 그 시간의 통신 이력을 이어서 봐 주실래요?", "r1"),
+    ("EQP-2의 어제 14시부터 15시까지 DLQ를 보고 통신 이력을 이어서 봐 주실래요?", None),
+    ("어제 14시부터 15시까지예요.", "r1"),
+])
+def test_continuation_word_with_the_missing_value_resumes_the_open_requirement(question: str, answer: str | None) -> None:
+    # TC-0694, TC-0775
+    pending = _ref("r1", RefTag.RESUME, target="EQP-1", intent="communications", missing=("period",))
+    result = graph(question, workflow("tc"), *((row("EQP-2의", "dlq", "EQP-2", times=("T1",)),) if "DLQ" in question else ()),
+                   row(question if answer else "통신 이력을", "communications", *(() if answer else ("EQP-2",)), times=("T1",)),
+                   approved=_context(pending))
+    need = only(result, "communications")
+    assert (need.resume.ref, need.target.value) == (answer, "EQP-1" if answer else "EQP-2")
+
+
+def test_continuation_word_without_an_open_requirement_is_a_new_request() -> None:
+    # TC-0775
+    need, = graph("EQP-1의 현재 작업 번호를 이어서 확인해 주세요", workflow("tc"), row("EQP-1의", "operational", "EQP-1")).needs
+    assert (need.resume.status, need.target.value) == (SlotStatus.ABSENT, "EQP-1")

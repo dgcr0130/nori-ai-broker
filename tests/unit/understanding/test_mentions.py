@@ -738,9 +738,18 @@ def test_output_states(cases: dict[str, str], key: str, name: str, state: Output
 def test_output_gaps(cases: dict[str, str]) -> None:
     # TC-0148, NP30B
     result = _analyze(cases["TC-0148"])
-    assert any(item.payload == OutputTerm((), OutputState.UNMATCHED_COORDINATE)
+    assert any(item.payload == OutputTerm((("flows", "workflowName"),), OutputState.POSITIVE)
                and item.span.text(result.question) == "워크플로" for item in result.of_type(MentionType.OUTPUT))
-    assert not _analyze(cases["NP30B"]).of_type(MentionType.OUTPUT)
+    result = _analyze(cases["NP30B"])
+    assert [item.payload for item in result.of_type(MentionType.OUTPUT)] == [
+        OutputTerm((("operational", "operationalState"),), OutputState.POSITIVE),
+    ]
+    # 등록되지 않은 값은 추측하지 않고 맞는 산출물이 없다고 남깁니다.
+    result = _analyze("EQP-C1의 등록 IP와 게이트웨이를 보여 주세요")
+    assert [(item.span.text(result.question), item.payload.state) for item in result.of_type(MentionType.OUTPUT)
+            if isinstance(item.payload, OutputTerm)] == [
+        ("IP", OutputState.POSITIVE), ("게이트웨이를", OutputState.UNMATCHED_COORDINATE),
+    ]
 
 
 def test_two_registered_outputs_with_modifier_are_not_unmatched() -> None:

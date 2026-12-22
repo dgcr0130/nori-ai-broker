@@ -15,7 +15,7 @@ from ..registration import IntentRule, WorkflowRegistration
 from ..wire import EPOCH
 from .types import (
     Dependency, JsonValue, Need, NeedKind, OperandRole, PeriodSlots, RefTag, RequirementGraph, Selector,
-    SlotStatus, SlotValue, Source, Span, TextAnalysis,
+    SlotStatus, SlotValue, Source, Span,
 )
 
 
@@ -189,14 +189,9 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
 
     conditions: list[JsonValue] = []
     for condition in need.conditions:
-        producer = positions.get(condition.producer) if condition.producer is not None else None
-        if producer is not None:
-            dependencies.add(producer)
-        if (condition.registered and condition.status in _RESOLVED and producer is not None
-                and condition.output is not None and condition.equals is not None):
-            conditions.append(_binding(producer, condition.output, Selector.ONLY, 0) | {"equals": condition.equals})
-        else:
-            statuses.add(SlotStatus.HELD)
+        producer = positions[condition.producer]
+        dependencies.add(producer)
+        conditions.append(_binding(producer, condition.output, Selector.ONLY, 0) | {"equals": condition.equals})
 
     item.update({
         "outputs": outputs, "missingOutputs": list(dict.fromkeys(missing_outputs)), "dependsOn": sorted(dependencies),
@@ -217,7 +212,7 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
     return item
 
 
-def to_plan(graph: RequirementGraph, text: TextAnalysis, registration: WorkflowRegistration,
+def to_plan(graph: RequirementGraph, registration: WorkflowRegistration,
             references: dict[str, dict[str, JsonValue]], blocked: dict[str, list[str]],
             blocked_unknown: dict[str, list[str]], job_id: UUID, options: dict[str, bool]) -> dict[str, JsonValue]:
     """references는 준비 단계가 저장한 승인 참조(ID → 저장 행)이고, blocked·blocked_unknown은 대상 유형별 차단 식별자 지문입니다."""
@@ -230,23 +225,11 @@ def to_plan(graph: RequirementGraph, text: TextAnalysis, registration: WorkflowR
     if graph.overflow is not None:
         return {"requirements": [], "presentation": presentation, "answer": None, "error": "PLAN_INVALID", "overflow": True}
 
-    spans = {part.id: part.span for part in (*text.clauses, *text.mentions)}
-    omitted = [spans[identifier] for identifier in graph.unanswered]
-    ordered = sorted(enumerate([*(need.span for need in graph.needs), *omitted]), key=lambda entry: entry[1].start)
-    count = len(graph.needs)
-    # 실행기는 정렬된 계획의 위치로 선행 결과를 찾고, index는 원래 그래프에서 참조를 확인할 때 씁니다.
-    positions = {graph.needs[index].id: position for position, (index, _) in enumerate(ordered) if index < count}
-    requirements: list[JsonValue] = []
-    for index, span in ordered:
-        if index < count:
-            requirements.append(_requirement(graph.needs[index], index, job_id, positions, references,
-                                             registration, blocked, blocked_unknown, options))
-        else:
-            requirements.append({
-                "id": str(uuid5(NAMESPACE_URL, f"{job_id}/omitted/{index - count}")), "index": None,
-                "intent": "CLARIFY", "span": _span(span), "outputs": [], "missingOutputs": [],
-                "inputs": [], "dependsOn": [], "error": "PLAN_INVALID",
-            })
+    positions = {need.id: index for index, need in enumerate(graph.needs)}
+    requirements: list[JsonValue] = [
+        _requirement(need, index, job_id, positions, references, registration, blocked, blocked_unknown, options)
+        for index, need in enumerate(graph.needs)
+    ]
     blocked_option = any(
         _option_blocked(rule, options) for need in graph.needs if (rule := registration.intents.get(need.intent)) is not None
     )
