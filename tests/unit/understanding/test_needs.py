@@ -170,6 +170,23 @@ def test_words_about_the_earlier_answer_are_not_a_need(last: str, intent: str, k
     assert [name for name, _, _ in counted(last, row(last, intent))] == [intent]
 
 
+@pytest.mark.parametrize(("background", "intent", "kept"), [
+    # 다음 요구의 배경만 적은 구절입니다(TC-0078, TC-0091, TC-0160, TC-0849).
+    ("EQP-A1의 모델 정의에 S1F1이 있더라도", "modelDefinition", False),
+    ("외부 시스템의 발생 기록은 따로 볼 테니", "OUT_OF_SCOPE", False),
+    ("시뮬레이터 실행 목록을 보기 전에", "demoScenario", False),
+    ("EQP-A1이 데모에 포함됐는지보다", "demoScenario", False),
+    # 같은 구절에서 이미 부탁했으면 요구입니다.
+    ("EQP-A1의 모델 정의를 보여 주시고 값을 바꾸기 전에", "modelDefinition", True),
+])
+def test_clause_that_only_sets_the_scene_is_not_a_need(background: str, intent: str, kept: bool) -> None:
+    question = f"{background} EQP-A1의 등록 포트를 확인해 줘"
+    rows = (row(background, intent), row("EQP-A1의 등록 포트를", "registration", "EQP-A1"))
+    assert [name for name, _, _ in counted(question, *rows)] == [*([intent] if kept else []), "registration"]
+    # 요구가 그 구절뿐이면 그대로 둡니다.
+    assert [name for name, _, _ in counted(background, row(background, intent))] == [intent]
+
+
 def test_explanation_with_a_period_is_the_read_it_names() -> None:
     # 문서 설명은 기간을 받지 않습니다(TC-0207).
     question = "EQP-A1의 어제 통신 기록이 일부만 보인다면 최초 통신 시각을 확정할 수 있는지도 알려 줘"
@@ -217,6 +234,12 @@ def test_same_target_and_period_is_counted_once() -> None:
 def test_period_is_ignored_for_features_without_one() -> None:
     question = "어제와 오늘 EQP-A1의 연결 상태"
     assert counted(question, row(question, "connection", "EQP-A1", times=("T1", "T2"))) == [("connection", ("EQP-A1",), ())]
+
+
+def test_target_is_ignored_for_features_without_one() -> None:
+    # 권한 코드를 설비 이름으로 적은 실제 답입니다(TC-0108). 내 권한 조회는 대상을 받지 않습니다.
+    question = "제 권한 목록에서 EQP_READ나 DLQ_READ 중 부여된 코드만 보여 줘"
+    assert counted(question, row("제 권한 목록에서", "permissions", "EQP_READ", "DLQ_READ")) == [("permissions", (), ())]
 
 
 def test_period_from_an_earlier_result_replaces_the_named_one() -> None:
@@ -310,6 +333,19 @@ def test_consecutive_refusals_are_one_need(intent: str) -> None:
     question = "가계부에 식비를 더하고 EQP-A1의 등록 IP를 보여 준 뒤 달력에 일정을 넣어 줘"
     rows = (row("가계부에 식비를", intent), row("EQP-A1의 등록", "registration", "EQP-A1"), row("달력에 일정을", intent))
     assert [need.intent for need in settled(question, *rows)] == [intent, "registration", intent]
+
+
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    # 앞 구절에 이름만 있으면 한 번 물은 것입니다(TC-0360, TC-0637).
+    ("데모 시나리오와", "모델에 정의한 Flow는 각각 무엇을 기술하나요?", ["explain"]),
+    ("모델의 메시지 정의 화면과", "통신 로그 화면에서 각각 무엇을 볼 수 있는지 알려 줘", ["explain"]),
+    # 앞 구절에서 이미 물었으면 따로 셉니다.
+    ("데모를 실행하는 방법과", "모델 Flow를 여는 메뉴를 알려 줘", ["explain", "explain"]),
+    ("상태값이 무슨 뜻인지와", "모델 Flow를 여는 메뉴를 알려 줘", ["explain", "explain"]),
+])
+def test_two_names_in_one_question_are_one_need(first: str, second: str, expected: list[str]) -> None:
+    rows = (row(first, "explain"), row(second, "explain"))
+    assert [intent for intent, _, _ in counted(f"{first} {second}", *rows)] == expected
 
 
 def test_documents_with_different_topics_stay_separate() -> None:

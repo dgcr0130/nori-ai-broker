@@ -47,6 +47,14 @@ _LISTED = re.compile(r"\W*(?:위|이|그)?\s*(?:두|세|네)\s*(?:항목|값|가
 _ASKED = re.compile(r"^[^,.?!]{0,20}?(?:보여|알려|조회해|정리해|찾아|가져|뽑아|나열|목록|설명|뭐|무엇|뭔|궁금"
                     r"|(?:봐|확인해|체크해|살펴|점검해|세어)\s*(?:줘|주|줄))")
 
+# "모델 정의에 있더라도", "기록은 따로 볼 테니", "목록을 보기 전에", "데모에 들었는지보다"처럼 다음 요구의 배경으로 끝나는 구절입니다.
+_SETTING = re.compile(r"(?:더라도|\s테니까?|기\s*전에|(?:[는은인]지|것|기)보다)$")
+_REQUESTING = re.compile(rf"{_REQUEST_ENDING.pattern}|가요|알려|보여|궁금")
+# "모델 화면과 통신 로그 화면에서 각각 무엇을 보나요"의 "모델 화면과"처럼 묻는 말 없이 다음 말로 이어지는 구절을 찾습니다. "조회 방법과"에는 묻는 말이 있습니다.
+_CONTINUED = re.compile(r"(?:와|과|랑|및|[·/])$")
+_QUESTIONED = re.compile(r"방법|절차|경로|순서|뜻|의미|차이|이유|원인|규칙|기준|설명|왜|언제|누가|무엇|뭐|뭔|무슨|어떻|어떤|어디|어느|몇|얼마|란(?!\w)"
+                         r"|[는은인할]지|까요|나요|가요|세요|\?")
+
 
 @dataclass(frozen=True)
 class ReadNeed:
@@ -111,6 +119,22 @@ def locate(question: str, rows: tuple[ReadNeed, ...]) -> tuple[ReadNeed, ...]:
     for start in starts:
         places.append(start if start is not None else places[-1] if places else 0)
     return tuple(result[index] for index in sorted(range(len(result)), key=places.__getitem__))
+
+
+def _one_question(question: str, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[ReadNeed, ...]:
+    """모델이 두 이름을 한꺼번에 물은 설명을 둘로 나눠 적었으면 하나로 되돌립니다. 앞 구절에는 이름만 있고 묻는 말은 뒤 구절에 있습니다."""
+    documented = {name for name, rule in registration.intents.items() if rule.action in {"EXPLAIN", "HOW_TO"}}
+    result: list[ReadNeed] = []
+    for row in rows:
+        last = result[-1] if result else None
+        if (last is not None and last.span is not None and row.span is not None and last.span.end <= row.span.start
+                and {last.intent, row.intent} <= documented
+                and _CONTINUED.search(last.text) is not None and _QUESTIONED.search(last.text) is None):
+            span = Span(last.span.start, row.span.end)
+            result[-1] = replace(row, text=span.text(question), span=span)
+        else:
+            result.append(row)
+    return tuple(result)
 
 
 def _reads(registration: WorkflowRegistration) -> dict[str, tuple[re.Pattern[str], ...]]:
@@ -210,12 +234,18 @@ def _asked(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
     return any(_ASKED.match(text[match.end():]) for pattern in patterns for match in pattern.finditer(text))
 
 
+def _setting(row: ReadNeed) -> bool:
+    return row.span is not None and _SETTING.search(row.text) is not None and _REQUESTING.search(row.text) is None
+
+
 def _attached(row: ReadNeed, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration,
               reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> bool:
     """다른 요구에 딸린 말인지 봅니다.
 
-    답을 보여 주는 방식, 빼 달라는 기능, 앞 항목들만 가리킨 안내, 조사에 쓰는 자료, 지난 조회를 가리킨 말, 조회를 안내로 한 번 더 적은 것입니다.
+    배경만 적은 구절, 답을 보여 주는 방식, 빼 달라는 기능, 앞 항목들만 가리킨 안내, 조사에 쓰는 자료, 지난 조회를 가리킨 말, 조회를 안내로 한 번 더 적은 것입니다.
     """
+    if _setting(row) and not all(_setting(other) for other in rows):
+        return True
     if row.intent == OUT_OF_SCOPE:
         return row is not rows[0] and _ARRANGED.fullmatch(row.text) is not None
     rule = registration.intents.get(row.intent)
@@ -315,13 +345,15 @@ def _joined_refusals(counted: list[CountedNeed]) -> tuple[CountedNeed, ...]:
 
 
 def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
-    """기능·대상·기간이 같으면 요구 하나, 등록된 계산은 하나, 등록되지 않은 합계·차이는 범위 밖 하나로 셉니다."""
+    """기능·대상·기간이 같으면 요구 하나, 등록된 계산은 하나, 등록되지 않은 합계·차이는 범위 밖 하나로 셉니다. 대상을 받지 않는 기능은 대상으로 나누지 않습니다."""
     result: list[CountedNeed] = []
     for row in rows:
         rule = registration.intents.get(row.intent)
         if rule is None or rule.action not in {"READ", "INVESTIGATE"}:
             result.append(CountedNeed(row, row.intent, row.subjects, ()))
             continue
+        if rule.target_type is None:
+            row = replace(row, subjects=())
         times = row.times if rule.period_required else ()
         if rule.action == "READ" and row.calculation is not None:
             if row.calculation.value in rule.operations:
@@ -348,5 +380,6 @@ def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tup
 
 def settle(text: TextAnalysis, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
     reads = _reads(registration)
-    read = _conditioned(_completed(_restored(locate(text.question, rows), registration, reads), reads), text, reads)
+    located = _one_question(text.question, locate(text.question, rows), registration)
+    read = _conditioned(_completed(_restored(located, registration, reads), reads), text, reads)
     return count(tuple(row for row in read if not _attached(row, read, registration, reads)), registration)
