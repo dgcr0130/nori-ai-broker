@@ -72,9 +72,12 @@ class Protocol1Client:
         except (ValueError, TypeError, OSError, OverflowError, RecursionError):
             return QueryResult("SOURCE_UNAVAILABLE")
         slot = self.slots[identity.system_id]
-        if slot.locked():
+        try:
+            # 한꺼번에 보낸 조회가 정원보다 많으면 앞 조회가 끝날 때까지 기한 안에서 기다립니다.
+            async with asyncio.timeout((deadline - datetime.now(UTC)).total_seconds()):
+                await slot.acquire()
+        except TimeoutError:
             return QueryResult("SOURCE_UNAVAILABLE")
-        await slot.acquire()
         started = False
         try:
             digest = sha256(body).hexdigest()

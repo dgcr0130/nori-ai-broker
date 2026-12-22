@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import socket
+from concurrent.futures import wait
 from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -201,10 +202,10 @@ def submit(api, signer, subject, delegation=None):
     return job
 
 
-def run_query(api, job, attempt=None):
+def run_query(api, job, attempt=None, *, timeout=10):
     return asyncio.run_coroutine_threadsafe(
         api.app.state.jobs.hosts.query(ExecutionIdentity.from_job(job), TOOL, {"resource": "EQP"},
-                                       [{"type": "EQP", "ref": "EQP"}], attempt or uuid4()),
+                                       [{"type": "EQP", "ref": "EQP"}], attempt or uuid4(), timeout=timeout),
         api.loop,
     )
 
@@ -250,6 +251,25 @@ def test_protocol1_cancellation_releases_only_local_place_and_other_host_stays_r
             recovered = submit(api, a, "recovered")
             assert run_query(api, recovered).result(5).status == "SUCCESS"
             assert len(first.calls) == 2
+
+
+def test_protocol1_queries_beyond_the_host_limit_wait_for_a_place(launch, registration_files, receiver, signers):
+    a, _ = signers
+    with run_host() as host:
+        registration = register(registration_files, {a.system: (host, "a:string,b:string", 1)})
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate(registration, receiver))
+            job = submit(api, a, "three-reads")
+            host.complete.clear()
+            queries = [run_query(api, job)]
+            assert host.received.wait(4)
+            queries += [run_query(api, job), run_query(api, job)]
+            # 기한 안에 자리가 나지 않은 조회는 보내지 않고 끝냅니다.
+            assert run_query(api, job, timeout=0.5).result(4).status == "SOURCE_UNAVAILABLE"
+            assert not wait(queries, timeout=0).done and len(host.calls) == 1
+            host.complete.set()
+            assert [query.result(5).status for query in queries] == ["SUCCESS"] * 3
+            assert len(host.calls) == 3
 
 
 @pytest.mark.parametrize("mode", ["delayed", "refused"])
