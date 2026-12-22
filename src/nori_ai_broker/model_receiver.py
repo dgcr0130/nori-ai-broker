@@ -190,7 +190,16 @@ class ModelReceiver:
                 *((token, "upstream") for token in upstream_tokens),
             ]
         }
-        identity = fingerprint({
+        self.ledger = ReceiverLedger(state, self._identity(config))
+        # 프로세스 메모리의 관측 상태입니다. 재기동하면 원장의 미종결 호출은 모두 분리 상태가 됩니다.
+        self.active = {}
+        self.detached = {}
+        self.admission_locks = {group: asyncio.Lock() for group in config.groups}
+        self.observation_lock = Lock()
+        self.loss_epochs = dict.fromkeys(config.groups, 0)
+
+    def _identity(self, config):
+        return fingerprint({
             "base_url": config.base_url, "controller_key": self.public_key,
             "groups": {name: group.model_dump(exclude={"limit"}) for name, group in config.groups.items()},
             "endpoints": {
@@ -198,13 +207,17 @@ class ModelReceiver:
                 for name, endpoint in config.endpoints.items()
             },
         })
-        self.ledger = ReceiverLedger(state, identity)
-        # 프로세스 메모리의 관측 상태입니다. 재기동하면 원장의 미종결 호출은 모두 분리 상태가 됩니다.
-        self.active = {}
-        self.detached = {}
-        self.admission_locks = {group: asyncio.Lock() for group in config.groups}
-        self.observation_lock = Lock()
-        self.loss_epochs = dict.fromkeys(config.groups, 0)
+
+    def replace_models(self, raw):
+        """같은 물리 경계에서 허용 모델만 바꾼 구성으로 기존 원장을 잇습니다. 새 구성으로 재기동할 때까지 수신은 닫힙니다."""
+        config = ReceiverConfig.model_validate(raw)
+        current, following = self.config.model_dump(), config.model_dump()
+        for name in current["endpoints"].keys() & following["endpoints"].keys():
+            for item in (current, following):
+                item["endpoints"][name]["operations"] = sorted(item["endpoints"][name]["operations"])
+        if current != following:
+            raise ValueError("허용 모델 외의 구성이 다르면 기존 원장을 이을 수 없습니다")
+        self.ledger.replace_identity(self._identity(config))
 
     def sign(self, body):
         return {"body": body, "signature": encode_base64url(self._signer.sign(canonical(body)))}
@@ -645,11 +658,15 @@ def main():
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--initialize-state", action="store_true", help="신규 물리 경계의 영속 원장을 초기화합니다")
     operation.add_argument("--registration", type=Path, help="수신기와 대조할 후보 runtime JSON")
+    operation.add_argument("--replace-models", type=Path, help="기존 원장을 이을, 허용 모델만 바꾼 수신기 구성 JSON")
     args = parser.parse_args()
     try:
         receiver = from_environment()
         if args.initialize_state:
             receiver.ledger.initialize(receiver.config.groups)
+            return
+        if args.replace_models:
+            receiver.replace_models(read_json(args.replace_models.read_bytes()))
             return
         if args.registration:
             if not receiver.ledger.ready():

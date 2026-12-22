@@ -199,3 +199,5 @@ Kubernetes에서는 승인된 설정과 증거를 `nori-ai-broker-runtime` Secre
 대사는 그룹, 세대, 남은 보류와 경보를 JSON 한 줄로 기록합니다. `alertAfterSeconds`(기본 360초)를 넘긴 보류, 제어 응답 오류, 종료 증거 거절, 다음 세대 키 누락, 현 세대 종료 증거 부재, 차단 미완료는 종료 코드 1과 CronJob 실패 이력에서 확인합니다.
 
 OPS-3에 따라 수신기 `sender_generations`와 집행기 `modelEgress.senderKeys`에 3~8세대를 미리 준비합니다. 수신기 설정은 백업하고 ConfigMap을 갱신한 뒤 수신기를 재시작합니다. 기존 수신 원장을 계속 사용합니다. 집행기에 장착할 키 이름 목록은 CronJob의 `--sender-keys`에도 전달되며, CronJob은 수신 제어용 키만 장착합니다. 수신기와 집행기에 준비한 세대가 일치하는지 키 이름으로 대조합니다.
+
+수신기의 허용 모델 이름(`operations`)은 원장 신원에 포함됩니다. 같은 서버에서 모델만 바꿀 때는 진행 중인 호출이 없는지 확인하고, 실행 중인 수신기에서 `python -m nori_ai_broker.model_receiver --replace-models <새 구성 JSON>`으로 기존 원장을 새 구성에 이은 다음 ConfigMap을 갱신하고 재시작합니다. 허용 모델 외의 항목이 다르거나 종료하지 않은 호출이 있으면 거부합니다. 되돌릴 때는 새 구성으로 실행 중인 수신기에서 이전 구성으로 같은 명령을 실행합니다.

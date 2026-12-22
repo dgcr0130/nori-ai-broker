@@ -728,6 +728,69 @@ def test_drain_probe_config_keeps_ledger_identity(receivers):
         assert client.get("/health/ready").status_code == 204
 
 
+def _with_models(receiver, *models):
+    raw = receiver.config.model_dump()
+    raw["endpoints"]["qwen"]["operations"]["chat/completions"] = list(models)
+    return raw
+
+
+def test_model_replacement_keeps_ledger_and_closes_previous_configuration(receivers):
+    receiver, upstream = receivers
+    first, headers, body = receiver.call()
+    with receiver.run() as (client, _):
+        assert client.post(PATH, content=body, headers=headers).status_code == 200
+    previous, following = receiver.config, ReceiverConfig.model_validate(_with_models(receiver, "another-model"))
+    receiver.config = following
+    assert not receiver.new_receiver().ledger.ready()
+
+    receiver.config = previous
+    serving = receiver.new_receiver()
+    receiver.new_receiver().replace_models(following.model_dump())
+    # 새 구성으로 재기동하기 전의 수신기는 호출을 받지 않습니다.
+    assert not serving.ledger.ready()
+    with pytest.raises(sqlite3.DatabaseError):
+        serving.ledger.unterminated()
+
+    receiver.config = following
+    with receiver.run() as (client, _):
+        assert client.get("/health/ready").status_code == 204
+        saved = receiver.terminal(client, first)
+        assert saved.status_code == 200 and saved.json()["body"]["state"] == "ended"
+        _, headers, body = receiver.call()
+        assert client.post(PATH, content=body, headers=headers).status_code == 400
+    assert len(upstream.requests) == 1
+
+    receiver.new_receiver().replace_models(previous.model_dump())
+    receiver.config = previous
+    with receiver.run() as (client, _):
+        _, headers, body = receiver.call()
+        assert client.post(PATH, content=body, headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize("change", [
+    {"upstream_url": "http://127.0.0.1:9/v1"}, {"server_identity": "another-server"}, {"timeout_seconds": 6},
+    {"operations": {"chat/completions": ["another-model"]}},
+])
+def test_model_replacement_rejects_other_changes(receivers, change):
+    receiver, _ = receivers
+    raw = _with_models(receiver, "another-model")
+    raw["endpoints"]["qwen"].update(change)
+    with pytest.raises(ValueError):
+        receiver.new_receiver().replace_models(raw)
+    assert receiver.new_receiver().ledger.ready()
+
+
+def test_model_replacement_waits_for_open_calls(receivers):
+    receiver, _ = receivers
+    binding, _, _ = receiver.call()
+    instance = receiver.new_receiver()
+    call = CallBinding.model_validate({key: value for key, value in binding.items() if key != "sender"})
+    assert instance.ledger.accept(call, binding["deadline"], 1, "qwen", lambda pending: True)
+    with pytest.raises(sqlite3.DatabaseError):
+        instance.replace_models(_with_models(receiver, "another-model"))
+    assert instance.ledger.ready() and instance.ledger.unterminated()
+
+
 @pytest.mark.parametrize("limit", [1, 2, 3, 7, 100_000])
 def test_registration_requires_drain_probe_and_respects_group_limit(receivers, limit):
     receiver, _ = receivers

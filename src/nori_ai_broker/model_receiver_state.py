@@ -89,6 +89,13 @@ class ReceiverLedger:
                 if saved["principal"] != principal:
                     raise sqlite3.DatabaseError("이전 송신 세대 또는 다른 권한의 자격을 재사용할 수 없습니다")
 
+    def replace_identity(self, identity):
+        # 진행 중인 호출의 종료 증거를 잃지 않도록 미종결 호출이 없을 때만 바꿉니다.
+        with self._transaction() as db:
+            if db.execute("SELECT count(*) FROM receiver_call WHERE terminal IS NULL").fetchone()[0]:
+                raise sqlite3.DatabaseError("종료하지 않은 모델 호출이 있어 수신 원장을 바꿀 수 없습니다")
+            db.execute("UPDATE receiver_identity SET fingerprint = ?", (identity,))
+
     @contextmanager
     def _transaction(self):
         # 프로세스와 연결을 넘는 송신·차단 순서입니다. 원격 I/O 전에 커밋합니다.
