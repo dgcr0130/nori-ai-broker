@@ -251,11 +251,13 @@ async def _send_model(pool, remote, call):
 
     try:
         classification = call["input"].get("classification") is True
+        # 분류와 확인은 보낸 요청마다 응답 스키마가 다릅니다.
+        own_schema = classification or call["input"].get("check") is True
         result = await invoke_approved_model(profile, ApprovedModelCall(
             call_id=call["call_id"], receive=receive, classification=classification,
             writing=call["input"].get("writing") is True,
             items=tuple(payload["body"].get("input", ())),
-            response_schema=payload["body"]["response_format"]["json_schema"]["schema"] if classification else None,
+            response_schema=payload["body"]["response_format"]["json_schema"]["schema"] if own_schema else None,
         ))
         error = None
     except StructuredResponseError as invalid:

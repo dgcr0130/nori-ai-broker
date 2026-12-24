@@ -1,3 +1,4 @@
+import asyncio
 from typing import TypedDict
 from uuid import UUID
 
@@ -16,7 +17,12 @@ from .knowledge.workflow import QUERY_PREFIX, authorize_query
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
-from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, current_time, latest_calls, optional_query_stage, owned_job, reserve_stages, yield_job
+from .scheduler import (
+    ANSWER_WAITS, CHECK_STAGE, CHECK_WAIT_SECONDS, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, current_time, latest_calls, optional_query_stage,
+    owned_job, reserve_stages, yield_job,
+)
+
+CHECK_POLL_SECONDS = 1
 
 
 class Execution(TypedDict, total=False):
@@ -68,6 +74,8 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                             await retire_call(db, call, now)
                             await _fail_rag(db, job, call["stage"], "RAG_UNAVAILABLE")
                     return {"approval": None, "continue_execution": True}
+            else:
+                return {"approval": None, "waiting": True}
             return {"approval": None}
 
         stages = {entry["stage"] for entry in incomplete}
@@ -80,8 +88,8 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 await requeue_call(db, call, now)
                 return {"approval": None, "continue_execution": True}
             if call["state"] == "UNCERTAIN":
-                if call["stage"] == WRITING_STAGE:
-                    await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
+                if call["stage"] in ANSWER_WAITS:
+                    await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)
                     return {"approval": None}
                 if optional_query_stage(call["stage"]):
                     await _fail_rag(db, job, call["stage"], "LLM_UNAVAILABLE" if call["stage"] == PRECEDENT_QUERY_STAGE else "RAG_UNAVAILABLE")
@@ -101,12 +109,13 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 )
                 pinned = await runtime(db, job["runtime_revision"])
                 remaining = (job["expires_at"] - now).total_seconds()
-                if call["stage"] == WRITING_STAGE:
-                    # 작성이 늦어도 작업이 끝나기 전에 서버 문장과 목록으로 답을 확정합니다.
+                if call["stage"] in ANSWER_WAITS:
+                    # 작성이나 확인이 늦어도 작업이 끝나기 전에 서버 문장과 목록으로 답을 확정합니다.
+                    late = remaining < CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE else remaining <= FINISH_SECONDS
                     remaining -= FINISH_SECONDS
-                    if remaining <= 0:
+                    if late:
                         await retire_call(db, call, now)
-                        await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
+                        await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)
                         return {"approval": None}
                 timeout = min(
                     remaining,
@@ -132,8 +141,8 @@ async def _confirm_stage(db, store, job, call, now, config) -> bool:
         if optional_query_stage(call["stage"]):
             await _fail_rag(db, job, call["stage"], "LLM_UNAVAILABLE" if call["stage"] == PRECEDENT_QUERY_STAGE else "RAG_UNAVAILABLE")
             return True
-        if call["stage"] == WRITING_STAGE:
-            await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE", "model": call["response"]}, failed=True)
+        if call["stage"] in ANSWER_WAITS:
+            await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE", "model": call["response"]}, failed=True)
             return False
         error = "CONTRACT_INVALID" if call["error"] == "CONTRACT_INVALID" and call["input"].get("classification") else "LLM_UNAVAILABLE"
         if call["input"].get("classification"):
@@ -167,12 +176,12 @@ async def confirm_dispatch(store, state: Execution) -> bool:
             return False
         if row["state"] == "COMPLETED":
             return await _confirm_stage(db, store, job, row, now, config)
-        if row["stage"] == WRITING_STAGE:
+        if row["stage"] in ANSWER_WAITS:
             if row["state"] == "NOT_SENT":
                 await requeue_call(db, row, now)
                 return True
             await retire_call(db, row, now)
-            await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
+            await _save(db, job, row["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)
             return False
         if optional_query_stage(row["stage"]):
             await retire_call(db, row, now)
@@ -322,22 +331,26 @@ def build_graph(store: JobStore, egress: EgressClient):
             async with store.pool.connection() as db:
                 saved = await _stage(db, job, GATHER)
             current, draft, result = await compose_answer(store, job, saved["result"], registration,
-                                                          phase["result"]["question"], state, drive_writing)
+                                                          phase["result"]["question"], state, drive_answer)
             if current is not None:
                 await finish_workflow(store, job, current, draft, result, registration)
         elif job:
             return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
         return {"next_node": END, "continue_execution": False}
 
-    async def drive_writing(state, job, scopes, documents, sources, data):
+    async def drive_answer(state, job, name, scopes, documents, sources, data):
         async with store.pool.connection() as db:
-            stage = await _stage(db, job, WRITING_STAGE)
+            stage = await _stage(db, job, name)
         if stage["state"] in {"CONFIRMED", "FAILED"}:
             return
         while True:
-            step = await next_step(store, state, writing=True)
+            # 확인할 때는 답이 이미 있으므로 실행 자리를 내놓지 않습니다. 내놓은 자리를 제때 되찾지 못하면 그 답까지 잃습니다.
+            step = await next_step(store, state, writing=True, allow_yield=name != CHECK_STAGE)
             approval = step.get("approval")
             if approval is None:
+                if step.get("waiting"):
+                    await asyncio.sleep(CHECK_POLL_SECONDS)
+                    continue
                 if step.get("continue_execution"):
                     continue
                 return
@@ -356,7 +369,7 @@ def build_graph(store: JobStore, egress: EgressClient):
                         if call is not None and call["ownership"] == approval.ownership:
                             await retire_call(db, call, await current_time(db))
                             error = permission_error(verdict) if input_matches else "LLM_UNAVAILABLE"
-                            await _save(db, job, WRITING_STAGE, {"error": error}, failed=True)
+                            await _save(db, job, name, {"error": error}, failed=True)
             return
 
     graph.add_node("classify", classify)

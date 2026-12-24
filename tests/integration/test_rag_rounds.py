@@ -314,7 +314,8 @@ def test_tc_document_requests_only_use_the_registered_area_and_admin_requires_bo
             admin = ask(admin_question, rag_support.ADMIN_READ)
             assert admin["status"] == "SUCCESS"
             assert {row["location"]["objectKey"] for row in admin["payload"]["answer"]["citations"]} == {rag_support.ADMIN}
-            assert approvals == [{"document.user"}, {"document.user"}, {"document.admin"}, {"document.admin"}]
+            # 문서마다 검색과 작성을 보냅니다. 시험용 문장이 관리자 문서에는 근거가 없어, 그 문장의 확인을 한 번 더 보냅니다.
+            assert approvals == [{"document.user"}] * 2 + [{"document.admin"}] * 3
 
 
 def test_permitted_sources_precheck_runs_once_per_query_stage(

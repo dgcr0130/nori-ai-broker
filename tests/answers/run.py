@@ -1,12 +1,12 @@
 """문항을 실제 broker 코드로 이해·계획·조회·답 쓰기까지 이어 돌립니다. DB와 네트워크를 쓰지 않습니다.
 
     python tests/answers/run.py --out 폴더 [--ids TC-0001,TC-0002] [--responses 응답.jsonl …] [--profiles 프로필.json]
-        [--config 등록.yaml] [--server-only]
+        [--config 등록.yaml] [--server-only] [--no-check]
 
-모델 응답은 `{"id", "stage", "content"}` 줄로 넣습니다. stage는 embedding(벡터), classification, writing(모델이 쓴 JSON 문자열)이고
+모델 응답은 `{"id", "stage", "content"}` 줄로 넣습니다. stage는 embedding(벡터), classification, writing, check(모델이 쓴 JSON 문자열)이고
 없으면 classification으로 봅니다. 아직 없는 응답은 보낼 요청문을 `requests.jsonl`에 적으므로, 밖에서 모델에 보낸 뒤 응답을 더해 다시
 돌리면 이어집니다. 답까지 만든 문항은 `answers.jsonl`에 적고 `score.py`로 채점합니다.
-`--server-only`는 작성 모델 없이 서버가 만든 글만으로 답을 냅니다.
+`--server-only`는 작성 모델 없이 서버가 만든 글만으로 답을 냅니다. `--no-check`는 버린 문서 문장을 모델에 다시 묻지 않고 답을 냅니다.
 
 DB가 없어 여기서 돌지 않는 부분과 그 부분을 덮는 통합 시험(tests/integration)입니다.
 - 권한 판정과 응답 뒤 권한 재확인: test_access_decisions.py, test_result_access_v1.py
@@ -61,6 +61,8 @@ BROKER = SimpleNamespace(
     settle=settle, graph=build_graph, plan=to_plan, classification_input=execution._classification_input, gather=execution.gather_requirements,
     execute=execution._execute_need, document_result=document_result, query_result=host.QueryResult, host_response=host._response,
     draft=answers.answer_draft, needs_writing=answers.needs_writing, writing_input=answers.writing_input, sent_count=answers._sent_count, accepted=answers.accepted_sentences,
+    sent_facts=answers.sent_facts, to_check=answers.sentences_to_check, fitted_check=answers.fitted_check, check_input=answers.check_input,
+    supported=answers.supported_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
@@ -71,7 +73,7 @@ SYSTEM = "TC"
 JOBS = UUID("00000000-0000-4000-8000-00000000a115")
 CONTRACT = X.ROOT / "tests" / "fixtures" / "protocol-v2" / "contract-tc.json"
 CONFIG = X.ROOT / "config" / "systems" / "tc.yaml"
-STAGES = ("embedding", "classification", "writing")
+STAGES = ("embedding", "classification", "writing", "check")
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,7 @@ class Options:
     profiles: Mapping[str, ModelProfile]
     server_only: bool
     config: Path
+    check: bool
 
 
 @lru_cache(maxsize=1)
@@ -346,7 +349,14 @@ def run(question: X.Question, options: Options) -> Outcome:
             written = options.responses.get((question.id, "writing"))
             if written is None:
                 return Outcome(question.id, "PENDING", request=Request(question.id, "writing", BROKER.writing_input(draft, count)), **seen)
-            accepted, rejected = BROKER.accepted(written, draft, draft)
+            supported = frozenset()
+            asked = BROKER.to_check(written, draft, BROKER.sent_facts(draft, count)) if options.check else []
+            if asked := BROKER.fitted_check(draft, asked, [profile] if profile else [], ModelInputError):
+                checked = options.responses.get((question.id, "check"))
+                if checked is None:
+                    return Outcome(question.id, "PENDING", request=Request(question.id, "check", BROKER.check_input(draft, asked)), **seen)
+                supported = BROKER.supported(checked, asked)
+            accepted, rejected = BROKER.accepted(written, draft, draft, supported)
     result = BROKER.result(gathered, draft, accepted)
     answer = result.payload.get("answer") if result.payload else None
     snapshot = gathered | {"snapshot": {"answer": answer, "evidence": list(result.evidence), "dependencies": result.source_dependencies}} if answer else None
@@ -394,7 +404,7 @@ def load_responses(paths) -> dict[tuple[str, str], object]:
 
 def exported(request: Request, profiles: Mapping[str, ModelProfile]) -> dict:
     """프로필이 있으면 모델 서버에 그대로 보낼 본문을, 없으면 본문을 만들기 전 입력을 적습니다."""
-    profile = profiles.get("query_embedding" if request.stage == "embedding" else request.stage)
+    profile = profiles.get({"embedding": "query_embedding", "check": "writing"}.get(request.stage, request.stage))
     row = {"id": request.id, "stage": request.stage}
     if profile is None:
         return row | {"data": request.data}
@@ -425,6 +435,7 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--profiles", type=Path)
     parser.add_argument("--config", type=Path, default=CONFIG, help="등록 설정 파일")
     parser.add_argument("--server-only", action="store_true")
+    parser.add_argument("--no-check", action="store_true", help="버린 문서 문장을 다시 묻지 않습니다")
     given = parser.parse_args(arguments)
     questions = X.load_questions()
     names = given.ids.split(",") if given.ids else list(questions)
@@ -432,7 +443,7 @@ def main(arguments: list[str]) -> int:
         raise ValueError(f"모르는 문항입니다: {unknown[:5]}")
     profiles = {name: ModelProfile.model_validate(value) for name, value in
                 (json.loads(given.profiles.read_text(encoding="utf-8")) if given.profiles else {}).items()}
-    options = Options(load_responses(given.responses), profiles, given.server_only, given.config)
+    options = Options(load_responses(given.responses), profiles, given.server_only, given.config, not given.no_check)
     outcomes = [_guarded(questions[name], options) for name in names]
     given.out.mkdir(parents=True, exist_ok=True)
     _write(given.out / "requests.jsonl", [exported(outcome.request, profiles) for outcome in outcomes if outcome.request])

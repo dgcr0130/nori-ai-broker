@@ -266,6 +266,8 @@ def test_a_heading_from_an_earlier_value_needs_its_approval(monkeypatch: pytest.
 @pytest.mark.parametrize(("stage", "left", "ready", "failed"), [
     ("answer.write", scheduler.WRITING_WAIT_SECONDS, True, True),
     ("answer.write", scheduler.WRITING_WAIT_SECONDS + 1, False, False),
+    ("answer.check", scheduler.CHECK_WAIT_SECONDS, True, True),
+    ("answer.check", scheduler.CHECK_WAIT_SECONDS + 1, False, False),
     ("classification", 1, False, False),
 ])
 def test_waiting_for_the_writer_ends_before_the_job_expires(monkeypatch: pytest.MonkeyPatch, stage: str, left: int, ready: bool, failed: bool) -> None:
@@ -293,3 +295,5 @@ def test_waiting_for_the_writer_ends_before_the_job_expires(monkeypatch: pytest.
     assert asyncio.run(scheduler.reserve_stages(SimpleNamespace(execute=execute), job, SimpleNamespace(endpoints={}), now)) == (ready, None)
     assert (saved, retired) == (([({"error": "LLM_UNAVAILABLE"}, stage)], [stage]) if failed else ([], []))
     assert scheduler.WRITING_WAIT_SECONDS > answers.FINISH_SECONDS
+    # 실제 확인에서 가장 오래 걸린 21.8초를 다 써도 답을 확정할 시간이 남아야 합니다.
+    assert scheduler.CHECK_WAIT_SECONDS >= answers.FINISH_SECONDS + 21.8

@@ -322,12 +322,13 @@ def test_a_sentence_the_document_itself_says_is_not_a_missing_answer() -> None:
     assert reasons == [] and built.result_status == "SUCCESS"
 
 
-def test_a_quote_follows_the_sentences_written_from_the_same_text() -> None:
+def test_a_quote_stays_where_the_first_dropped_sentence_was() -> None:
+    """문장과 인용을 모델이 쓴 순서대로 두므로, 같은 원문으로 쓴 문장이 뒤에 있어도 인용을 뒤로 옮기지 않습니다."""
     body = "「등록」 카드를 누른다. 설비를 체크한다. 「배포」를 누른다."
     results, draft = drafted(document(body), document=True)
     built, reasons = answered(results, draft, ("「삭제」를 누릅니다.", [1]), ("「등록」 카드를 누릅니다.", [1]), ("「초기화」를 누릅니다.", [1]), ("「배포」를 누릅니다.", [1]))
     assert len(reasons) == 2
-    assert built.assistant_text == f"「등록」 카드를 누릅니다.\n「배포」를 누릅니다.\n문서에는 ‘{body}’라고 적혀 있습니다.[1]"
+    assert built.assistant_text == f"문서에는 ‘{body}’라고 적혀 있습니다.\n「등록」 카드를 누릅니다.\n「배포」를 누릅니다.[1]"
 
 
 # 14. 목록 모양

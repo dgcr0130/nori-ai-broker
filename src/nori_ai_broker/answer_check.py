@@ -1670,5 +1670,17 @@ def rejection(text: str, cited: list[Fact], question: str, facts: list[Fact]) ->
     return _data(text, cited, support, question, facts)
 
 
+def traceable(text: str, support: str, question: str) -> bool:
+    """「」 안의 이름이 모두 문서에 있고 숫자가 모두 문서나 질문에 있는지 봅니다. 이름은 띄어쓰기와 대소문자를 가리지 않습니다."""
+    def flat(part):
+        return "".join(part.split()).casefold()
+
+    def numbers(part):
+        return set(re.findall(r"\d+(?:\.\d+)*", re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", part)))
+
+    source = flat(support)
+    return all(flat(name) in source for name in re.findall(r"「([^」]*)」", text)) and numbers(text) <= numbers(f"{support}\n{question}")
+
+
 def covers(text: str, values: tuple[str, ...]) -> bool:
     return all(_contains(text, value) for value in values)

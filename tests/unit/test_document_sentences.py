@@ -295,7 +295,9 @@ def test_sentences_in_one_text_are_judged_one_by_one() -> None:
     assert reasons == [] and built.assistant_text == f"{first}\n{second}[1][2]"
     assert [item["text"] for item in built.payload["answer"]["sentences"]] == [first, second]
     built, reasons = reply(f"{first} 「담당자」 칸에서 이름을 삭제합니다. {second}", 1, 2)
-    assert reasons == ["PREDICATE"] and "삭제" not in built.assistant_text and built.assistant_text.startswith(f"{first}\n{second}")
+    # 버린 가운데 문장의 자리에는 그 문장이 가리킨 원문을 둡니다.
+    quotes = [f"문서에는 ‘{step}’라고 적혀 있습니다." for step in STEPS]
+    assert reasons == ["PREDICATE"] and [item["text"] for item in built.payload["answer"]["sentences"]] == [first, *quotes, second]
 
 
 def test_the_end_cut_by_the_length_limit_is_dropped() -> None:

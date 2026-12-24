@@ -302,6 +302,8 @@ class ModelReceiver:
         self.drop_response = False
         self.response_mode = "valid"
         self.structured = None
+        self.written = ["확인한 결과입니다."]
+        self.supported = False
         self.latency = {}
         self.control_mode = "valid"
         self.clock_offset_seconds = 0
@@ -446,10 +448,14 @@ class ModelReceiver:
                         "markdown_json": '```json\n{"decision":"confirmed"}\n```',
                     }.get(mode, '{"decision":"confirmed"}')
                     schema = data["response_format"]["json_schema"]
-                    if mode == "valid" and schema["name"] == "writing" and "sentences" in schema["schema"]["properties"]:
-                        # 값이 없는 문장이라 서버가 버리고, 답은 서버 문장과 목록으로 정해집니다.
+                    fields = schema["schema"]["properties"]
+                    if mode == "valid" and "verdicts" in fields:
+                        content = canonical({"verdicts": [{"id": number, "supported": receiver.supported}
+                                                          for number in fields["verdicts"]["items"]["properties"]["id"]["enum"]]}).decode("utf-8")
+                    elif mode == "valid" and schema["name"] == "writing" and "sentences" in fields:
+                        # 기본 문장은 값이 없어 서버가 버리고, 답은 서버 문장과 목록으로 정해집니다.
                         fact = next(fact for group in json.loads(data["messages"][-1]["content"])["groups"] for fact in group["facts"])
-                        content = canonical({"sentences": [{"text": "확인한 결과입니다.", "facts": [fact["id"]]}]}).decode("utf-8")
+                        content = canonical({"sentences": [{"text": text, "facts": [fact["id"]]} for text in receiver.written]}).decode("utf-8")
                     elif receiver.structured is not None and mode == "valid":
                         content = canonical(receiver.structured(data)).decode("utf-8")
                     value = {

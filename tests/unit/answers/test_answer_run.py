@@ -24,8 +24,8 @@ GUIDE_READING = {"needs": [{"request": GUIDE.text[:R.REQUEST_LENGTH], "intent": 
 WRITTEN = "「권한 그룹」 행의 방패 「권한 관리」를 누릅니다."
 
 
-def _run(responses, *, server_only, question=QUESTION, profiles=None):
-    options = R.Options({(question.id, stage): value for stage, value in responses.items()}, profiles or {}, server_only, R.CONFIG)
+def _run(responses, *, server_only, question=QUESTION, profiles=None, check=True):
+    options = R.Options({(question.id, stage): value for stage, value in responses.items()}, profiles or {}, server_only, R.CONFIG, check)
     return R.run(question, options)
 
 
@@ -42,6 +42,21 @@ def test_missing_responses_are_exported_one_stage_at_a_time():
     outcome = _run(given, server_only=False, question=GUIDE)
     assert outcome.status == "ANSWERED" and outcome.answer == f"{WRITTEN}[1]" and outcome.rejected == ()
     assert _graded(outcome.answer, GUIDE) == "PASS"
+
+
+def test_a_dropped_document_sentence_is_asked_again():
+    told = "「권한 그룹」 행에서 방패 「권한 관리」로 넘어갑니다."
+    given = {"embedding": VECTOR, "classification": GUIDE_READING, "writing": {"sentences": [{"text": told, "facts": [2]}]}}
+    outcome = _run(given, server_only=False, question=GUIDE)
+    assert (outcome.status, outcome.request.stage, outcome.request.data["check"]) == ("PENDING", "check", True)
+    assert [row["text"] for row in json.loads(outcome.request.data["text"])["sentences"]] == [told]
+    kept = _run(given | {"check": {"verdicts": [{"id": 1, "supported": True}]}}, server_only=False, question=GUIDE)
+    assert kept.answer == f"{told}[1]" and kept.rejected == ()
+    dropped = _run(given | {"check": {"verdicts": [{"id": 1, "supported": False}]}}, server_only=False, question=GUIDE)
+    assert told not in dropped.answer and len(dropped.rejected) == 1
+    for reply in ({"verdicts": []}, "깨진 응답"):
+        assert _run(given | {"check": reply}, server_only=False, question=GUIDE).answer == dropped.answer
+    assert _run(given, server_only=False, question=GUIDE, check=False).answer == dropped.answer
 
 
 def test_a_question_of_values_ends_without_a_writing_request():
@@ -69,7 +84,7 @@ def test_server_only_needs_no_writing_response():
 def test_missing_ranges_are_reported_with_the_call():
     question = X.load_questions()["TC-0227"]
     reading = {"needs": [{"request": question.text[:R.REQUEST_LENGTH], "intent": "communications", "subjects": ["EQP-L754"]}]}
-    outcome = R.run(question, R.Options({(question.id, "classification"): reading}, {}, True, R.CONFIG))
+    outcome = R.run(question, R.Options({(question.id, "classification"): reading}, {}, True, R.CONFIG, True))
     assert [call["missing"] for call in outcome.calls] == [(("2026-12-13T15:00:00Z", "2026-12-13T19:00:00Z"),)]
 
 
@@ -101,8 +116,10 @@ def test_exported_bodies_are_in_the_order_the_model_server_gets(tmp_path):
     profiles = tmp_path / "profiles.json"
     profiles.write_text(json.dumps({role: profile | {"role": role} for role in ("classification", "writing")}), encoding="utf-8")
     given = [{"id": GUIDE.id, "stage": "embedding", "content": VECTOR}]
-    order = {"classification": ["intent", "request", "subjects"], "writing": ["facts", "text"]}
-    for stage, listed in (("classification", "needs"), ("writing", "sentences")):
+    order = {"classification": ["intent", "request", "subjects"], "writing": ["facts", "text"], "check": ["id", "supported"]}
+    written = {"sentences": [{"text": "「권한 그룹」 행에서 방패 「권한 관리」로 넘어갑니다.", "facts": [2]}]}
+    replies = {"classification": GUIDE_READING, "writing": written, "check": None}
+    for stage, listed in (("classification", "needs"), ("writing", "sentences"), ("check", "verdicts")):
         responses = tmp_path / "responses.jsonl"
         responses.write_text("".join(json.dumps(row) + "\n" for row in given), encoding="utf-8")
         assert R.main(["--out", str(tmp_path), "--ids", GUIDE.id, "--responses", str(responses), "--profiles", str(profiles)]) == 0
@@ -110,7 +127,7 @@ def test_exported_bodies_are_in_the_order_the_model_server_gets(tmp_path):
         assert row["stage"] == stage
         assert list(row["body"]["response_format"]["json_schema"]["schema"]["properties"][listed]["items"]["properties"]) == order[stage]
         assert json.dumps(row["body"], ensure_ascii=False, separators=(",", ":")).encode() == canonical(row["body"])
-        given.append({"id": GUIDE.id, "stage": "classification", "content": GUIDE_READING})
+        given.append({"id": GUIDE.id, "stage": stage, "content": replies[stage]})
 
 
 def test_unknown_questions_and_stages_are_refused(tmp_path):

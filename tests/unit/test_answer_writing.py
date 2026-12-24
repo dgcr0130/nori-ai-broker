@@ -3,7 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -245,10 +245,19 @@ def test_calculation_without_every_value_is_not_made() -> None:
 GUIDE = ("1. 「등록」 카드를 누른다.", "2. 결과 표에서 설비를 체크하고 「선택에 추가」를 누른다.", "3. 「배포」를 누른다.")
 
 
-def test_document_steps_follow_the_source_order() -> None:
+def test_document_steps_stay_in_the_order_the_model_wrote() -> None:
+    """사실의 번호는 문서의 차례가 아니라 검색 순위라, 번호대로 놓으면 모델이 바르게 쓴 절차가 뒤집힙니다."""
+    results, draft = drafted(document("설비 화면을 연다.", "먼저 라인을 고른다."), document=True)
+    built, reasons = answered(results, draft, ("먼저 라인을 고릅니다.", [2]), ("설비 화면을 엽니다.", [1]))
+    assert reasons == [] and built.assistant_text == "먼저 라인을 고릅니다.[2]\n설비 화면을 엽니다.[1]"
+
+
+def test_a_quote_takes_the_place_of_the_dropped_sentence() -> None:
     results, draft = drafted(document(*GUIDE), document=True)
-    built, reasons = answered(results, draft, ("이어서 「배포」를 누릅니다.", [3]), ("「등록」 카드를 누릅니다.", [1]))
-    assert reasons == [] and built.assistant_text == "「등록」 카드를 누릅니다.[1]\n이어서 「배포」를 누릅니다.[2]"
+    built, reasons = answered(results, draft, ("이어서 「배포」를 누릅니다.", [3]), ("「삭제」를 누릅니다.", [1]), ("「선택에 추가」를 누릅니다.", [2]))
+    assert reasons == ["QUOTE"]
+    assert [line.partition("[")[0] for line in built.assistant_text.splitlines()] == [
+        "이어서 「배포」를 누릅니다.", f"문서에는 ‘{GUIDE[0]}’라고 적혀 있습니다.", "「선택에 추가」를 누릅니다."]
 
 
 def test_unknown_button_is_replaced_by_the_source_text() -> None:
@@ -474,12 +483,14 @@ class Database:
     transaction = connection
 
 
-def compose(monkeypatch: pytest.MonkeyPatch, results: dict, rules, reply: dict, *, queued: bool = True, **profile: object) -> tuple:
+def compose(monkeypatch: pytest.MonkeyPatch, results: dict, rules, reply: dict, *, queued: bool = True, check: dict | None = None,
+            left: float = 180, question: str = "EQP-A 실행 상태", saved: dict | None = None, **profile: object) -> tuple:
+    """`check`는 확인 단계에서 받은 결과이고 None이면 확인 단계를 세우지 못합니다. `saved`는 앞서 저장한 단계입니다."""
     from test_answer_verification import _profile
 
     from nori_ai_broker import runtime, scheduler
 
-    sent, stage = [], {}
+    sent, stages, now = [], {} if saved is None else saved, datetime(2026, 12, 24, 3, tzinfo=UTC)
 
     async def same(*args: object, **_: object) -> object:
         return args[-1]
@@ -488,27 +499,38 @@ def compose(monkeypatch: pytest.MonkeyPatch, results: dict, rules, reply: dict, 
         return SimpleNamespace(profiles={"w": _profile(**profile)}, systems={"tc": SimpleNamespace(routes={"writing": ["w"]})})
 
     async def queue(*args: object) -> bool:
-        stage.update(input=args[-1], state="PENDING")
+        name, _, data = args[-3:]
+        if name in stages:
+            return stages[name]["input"] == data
+        if name == "answer.check" and check is None:
+            return False
+        stages[name] = {"input": data, "state": "PENDING"}
         return queued
 
-    async def staged(*_: object) -> dict:
-        return stage
+    async def staged(_db: object, _job: object, name: str) -> dict | None:
+        return stages.get(name)
 
-    async def current(*_: object) -> bool:
-        return True
+    async def current(*_: object) -> dict:
+        return {"expires_at": now + timedelta(seconds=left)}
 
-    async def drive(_state: object, _job: object, scopes: list, documents: list, sources: list, data: dict) -> None:
-        sent.append((scopes, documents, sources, data))
-        stage["result"] = reply
+    async def clock(*_: object) -> datetime:
+        return now
+
+    async def drive(_state: object, _job: object, name: str, scopes: list, documents: list, sources: list, data: dict) -> None:
+        if stages[name]["state"] == "PENDING":
+            sent.append((scopes, documents, sources, data))
+            result = check if name == "answer.check" else reply
+            stages[name].update(result=result, state="FAILED" if "error" in result else "CONFIRMED")
 
     monkeypatch.setattr(execution, "_current_results", same)
     monkeypatch.setattr(execution, "_stage", staged)
     monkeypatch.setattr(execution, "_current", current)
     monkeypatch.setattr(runtime, "runtime", config)
     monkeypatch.setattr(scheduler, "queue_stage", queue)
+    monkeypatch.setattr(scheduler, "current_time", clock)
     job = JOB | {"owner_system": "tc", "runtime_revision": "r", "worker_id": None, "ownership": 1, "attempt": 1,
                  "request_fields": {}, "created_at": datetime(2026, 12, 24, 3, tzinfo=UTC)}
-    composed = asyncio.run(answers.compose_answer(SimpleNamespace(pool=Database()), job, results, rules, "EQP-A 실행 상태", {}, drive))
+    composed = asyncio.run(answers.compose_answer(SimpleNamespace(pool=Database()), job, results, rules, question, {}, drive))
     return composed, sent
 
 

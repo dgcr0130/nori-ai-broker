@@ -13,12 +13,23 @@ LEASE = timedelta(seconds=12)
 # 작성 차례를 기다리는 작업을 서버 답으로 끝내기 시작하는 남은 시간입니다. 워커가 1초마다 대기열을 보고 다시 맡아 권한을 확인하기까지
 # 몇 초가 들므로, 답을 확정하는 데 남겨 두는 시간(answers.FINISH_SECONDS, 8초)에 4초를 더했습니다.
 WRITING_WAIT_SECONDS = 12
+# 버린 문장을 다시 확인하기 시작하는 데 필요한 남은 시간입니다. 답을 확정하는 데 남겨 두는 8초에, 세 건을 동시에 보낸 확인 141건
+# (2026-12-25, 중앙 9.5초) 가운데 가장 오래 걸린 21.8초를 더했습니다.
+CHECK_WAIT_SECONDS = 30
+CHECK_STAGE = "answer.check"
+# 답을 쓰는 모델 단계와, 차례를 기다리다 포기하는 남은 시간입니다. 이 단계가 실패해도 서버 답으로 작업을 끝냅니다.
+ANSWER_WAITS = {"answer.write": WRITING_WAIT_SECONDS, CHECK_STAGE: CHECK_WAIT_SECONDS}
 PRECEDENT_QUERY_STAGE = "classification.precedent-query"
 PRECEDENT_SELECTION_STAGE = "workflow.precedent-selection"
 
 
 def optional_query_stage(stage: str) -> bool:
     return stage == PRECEDENT_QUERY_STAGE or stage.startswith("rag.query/")
+
+
+def optional_stage(stage: str) -> bool:
+    """보낸 호출의 결과를 받지 못해도 작업을 이어 갈 수 있는 단계인지입니다."""
+    return stage == CHECK_STAGE or optional_query_stage(stage)
 
 
 FAIR_JOBS = """
@@ -154,13 +165,13 @@ async def reserve_stages(db, job, config, now):
             state = call["state"]
         if state == "PENDING":
             state = await reserve_call(db, call, config, now)
-        if (state == "WAITING" and call["stage"] == "answer.write"
-                and (job["expires_at"] - now).total_seconds() <= WRITING_WAIT_SECONDS):
+        if (state == "WAITING" and call["stage"] in ANSWER_WAITS
+                and (job["expires_at"] - now).total_seconds() <= ANSWER_WAITS[call["stage"]]):
             state = "EXPIRING"
         if state in {"RESERVED", "CONSUMED", "COMPLETED", "UNCERTAIN", "NOT_SENT"}:
             ready = True
         elif state != "WAITING":
-            if call["stage"] == "answer.write":
+            if call["stage"] in ANSWER_WAITS:
                 await retire_call(db, call, now)
                 await db.execute("""
                     UPDATE broker.job_stage SET state = 'FAILED', result = %s WHERE job_id = %s AND stage = %s

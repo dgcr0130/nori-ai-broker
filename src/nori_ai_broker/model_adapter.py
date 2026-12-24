@@ -83,6 +83,20 @@ def _writing_groups(text):
     return groups
 
 
+def _check_count(text):
+    try:
+        document = read_json(text.encode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ModelInputError("확인 입력을 확인해 주세요") from None
+    documents, sentences = (document.get("documents"), document.get("sentences")) if isinstance(document, dict) else (None, None)
+    if (not isinstance(documents, list) or not documents or any(not isinstance(item, str) for item in documents)
+            or not isinstance(sentences, list) or not sentences
+            or any(not isinstance(item, dict) or item.keys() != {"id", "text"} or not isinstance(item["text"], str) for item in sentences)
+            or [item["id"] for item in sentences] != list(range(1, len(sentences) + 1))):
+        raise ModelInputError("확인 입력을 확인해 주세요")
+    return len(sentences)
+
+
 def _writing_size(text):
     """작성 입력의 토큰 상한입니다. ASCII와 한글 음절은 한 글자를 1로, 나머지는 UTF-8 바이트로 셉니다.
 
@@ -101,19 +115,21 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         writing = data.get("writing") is True
         prompt = profile.prompt
         if writing:
-            from .answers import GUIDE_PROMPT, WRITING_PROMPT, guide_schema, writing_schema
+            from .answers import CHECK_PROMPT, GUIDE_PROMPT, WRITING_PROMPT, check_schema, guide_schema, writing_schema
 
             if profile.role != "writing" or classification:
                 raise ModelInputError("등록한 작성 역할이 필요합니다")
             # 문서만으로 답하는 입력에는 `guide`가 적혀 있습니다. 적기 전에 저장한 입력은 저장할 때의 지시문으로 읽습니다.
-            guide = data.get("guide") is True
-            prompt += f"\n\n{GUIDE_PROMPT if guide else WRITING_PROMPT}"
+            guide, check = data.get("guide") is True, data.get("check") is True
+            if guide and check:
+                raise ModelInputError("작성과 확인 가운데 하나만 맡길 수 있습니다")
+            prompt += f"\n\n{CHECK_PROMPT if check else GUIDE_PROMPT if guide else WRITING_PROMPT}"
         if classification and profile.role != "classification":
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
         allowed = {"instructions", "text", "classification", "schema"} if classification else {"text", "evidence"}
         if writing:
-            allowed |= {"writing", "guide"}
+            allowed |= {"writing", "guide", "check"}
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - allowed:
             raise ModelInputError("모델 입력을 확인해 주세요")
         if classification:
@@ -130,7 +146,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             except (ValueError, SchemaError) as error:
                 raise ModelInputError("분류 결과 스키마를 확인해 주세요") from error
         elif writing:
-            schema = (guide_schema if guide else writing_schema)(_writing_groups(text))
+            schema = check_schema(_check_count(text)) if check else (guide_schema if guide else writing_schema)(_writing_groups(text))
         else:
             schema = profile._schema(classification, writing)
         size = _writing_size if profile.role == "writing" else lambda part: len(part.encode("utf-8"))
