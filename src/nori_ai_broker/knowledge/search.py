@@ -9,10 +9,12 @@ from kiwipiepy import Kiwi
 
 MAX_REQUIREMENTS = 4
 MAX_ROUNDS = 2
-TOP_K = 20
-RRF_K = 60
-MAX_PARENTS = 6
-MIN_COSINE = .35
+MAX_PARENTS = 12
+EVIDENCE_BYTES = 7_000
+SUPPLEMENT_LIMIT = {"parents": 6, "bytes": 2_688}  # 조사에 딸린 문서가 로그·추적·코드를 밀어내지 않는 크기입니다
+KEYWORD_WEIGHT = .4
+IDENTIFIER_WEIGHT = 1.0
+MIN_COSINE = .35  # 낱말도 식별자도 맞지 않는 절은 이보다 가까울 때만 찾은 것으로 봅니다
 TOKEN = compile(r"[a-z0-9_.-]+")
 CODE_SHAPE = compile(r"[a-z0-9]+(?:[_.-][a-z0-9]+)+")
 LOWER_ASCII = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -30,7 +32,7 @@ def identifiers(text, targets=()):
 
 
 def contains_exact(text, value):
-    return compile(r"(?<![a-z0-9_.-])" + escape(value) + r"(?![a-z0-9_.-])").search(text) is not None
+    return value in text and compile(r"(?<![a-z0-9_.-])" + escape(value) + r"(?![a-z0-9_.-])").search(text) is not None
 
 
 @lru_cache(maxsize=1)
@@ -75,7 +77,16 @@ def prepare_candidates(rows):
     return prepared
 
 
-def rank_parents(candidates, query, vector, targets=(), *, top_k=TOP_K, parent_limit=MAX_PARENTS, min_cosine=MIN_COSINE):
+def _standardized(scores, sections):
+    """조각 점수를 절마다 가장 큰 값의 평균 0, 표준편차 1로 맞춥니다. 모든 절이 같으면 절의 점수는 0입니다."""
+    best = [max(scores[idx] for idx in rows) for rows in sections]
+    if min(best) == max(best):
+        return [score - best[0] for score in scores]
+    mean, spread = float(np.mean(best)), float(np.std(best))
+    return [(score - mean) / spread for score in scores]
+
+
+def rank_parents(candidates, query, vector, targets=(), *, parent_limit=MAX_PARENTS):
     ordered = sorted(prepare_candidates(candidates) if candidates and "terms" not in candidates[0] else candidates, key=_stable)
     words = set(_terms(query))
     exact = identifiers(query, targets)
@@ -83,19 +94,16 @@ def rank_parents(candidates, query, vector, targets=(), *, top_k=TOP_K, parent_l
     lengths = [row["wordCount"] for row in ordered]
     average = sum(lengths) / len(lengths) if lengths else 0
     counts = Counter(word for freq in frequencies for word in words.intersection(freq))
-    keyword, identifier = [], []
+    keyword, identifier = [0.0] * len(ordered), []
     for idx, row in enumerate(ordered):
         hits = words.intersection(frequencies[idx])
         if hits:
             length_factor = 1.2 * (.25 + .75 * lengths[idx] / average)
-            score = sum(log(1 + (len(ordered) - counts[word] + .5) / (counts[word] + .5))
-                        * frequencies[idx][word] * 2.2 / (frequencies[idx][word] + length_factor)
-                        for word in sorted(hits))
-            keyword.append((score, idx))
-        if any(contains_exact(row["normalized"], token) for token in exact):
-            identifier.append(idx)
-    keyword.sort(key=lambda hit: (-hit[0], hit[1]))
-    semantic = []
+            keyword[idx] = sum(log(1 + (len(ordered) - counts[word] + .5) / (counts[word] + .5))
+                               * frequencies[idx][word] * 2.2 / (frequencies[idx][word] + length_factor)
+                               for word in sorted(hits))
+        identifier.append(any(contains_exact(row["normalized"], token) for token in exact))
+    similarity = [0.0] * len(ordered)
     if vector is not None:
         validate_vector(vector, len(vector))
         if ordered:
@@ -103,20 +111,24 @@ def rank_parents(candidates, query, vector, targets=(), *, top_k=TOP_K, parent_l
             value = np.asarray(vector, dtype=np.float64)
             if matrix.shape[1] != len(value):
                 raise ValueError("질의와 문서 벡터 공간이 다릅니다")
-            similarity = matrix @ (value / np.linalg.norm(value))
-            semantic = sorted((idx for idx, score in enumerate(similarity) if score >= min_cosine),
-                              key=lambda idx: (-similarity[idx], idx))
-    ranks = defaultdict(list)
-    for path in ([idx for _, idx in keyword], identifier, semantic):
-        for rank, idx in enumerate(path[:top_k], start=1):
-            ranks[idx].append(rank)
-    parents = {}
-    for idx in sorted(ranks, key=lambda item: (-sum(1 / (RRF_K + rank) for rank in sorted(ranks[item])), item)):
-        row = ordered[idx]
-        parents.setdefault(_parent_key(row), row)
-        if len(parents) == parent_limit:
-            break
-    return list(parents.values())
+            # 같은 벡터의 계산 오차가 표준화로 커져 순서를 바꾸지 않게 합니다.
+            similarity = np.round(matrix @ (value / np.linalg.norm(value)), 12).tolist()
+    sections = defaultdict(list)
+    for idx, row in enumerate(ordered):
+        sections[_parent_key(row)].append(idx)
+    if not sections:
+        return []
+    meaning, wording = _standardized(similarity, sections.values()), _standardized(keyword, sections.values())
+    ranked = []
+    for rows in sections.values():
+        if not any(keyword[idx] or identifier[idx] or similarity[idx] >= MIN_COSINE for idx in rows):
+            continue
+        score = (max(meaning[idx] for idx in rows) + KEYWORD_WEIGHT * max(wording[idx] for idx in rows)
+                 + IDENTIFIER_WEIGHT * any(identifier[idx] for idx in rows))
+        closest = max(rows, key=lambda idx: meaning[idx] + KEYWORD_WEIGHT * wording[idx] + IDENTIFIER_WEIGHT * identifier[idx])
+        ranked.append((score, ordered[closest]))
+    ranked.sort(key=lambda hit: -hit[0])
+    return [row for _, row in ranked[:parent_limit]]
 
 
 def sufficient(query, targets, parents):
@@ -130,7 +142,7 @@ def sufficient(query, targets, parents):
     ) >= min(2, len(words))
 
 
-def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=2688):
+def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=EVIDENCE_BYTES):
     if len(queries) > MAX_REQUIREMENTS:
         raise ValueError("문서 라운드의 질의 상한을 확인해 주세요")
     ranked = []
@@ -144,27 +156,37 @@ def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=2688):
             certified = {tuple(location[name] for name in location_keys) for location in hints.get("locations", [])}
             if certified:
                 preferred = [row for row in candidates if tuple(row[name] for name in location_keys) in certified]
-                hits = list({_parent_key(row): row for row in [*preferred, *hits]}.values())[:parent_limit]
+                # 순위에도 든 절은 승인된 조각이 그대로 대표합니다.
+                first = {_parent_key(row): row for row in preferred}
+                hits = [*first.values(), *(row for row in hits if _parent_key(row) not in first)][:parent_limit]
         except (ValueError, TypeError, KeyError):
             hits = None
         ranked.append(hits)
-    selected = {}
+    selected, attached = {}, {}
     for position in range(parent_limit):
-        for parents in ranked:
-            if not parents or position >= len(parents) or len(selected) >= parent_limit:
+        for (request, *_), parents in zip(queries, ranked, strict=True):
+            if not parents or position >= len(parents):
                 continue
             row = parents[position]
             key = _parent_key(row)
-            if key in selected:
-                continue
             # 송신 토큰 상한에서 사용한 UTF-8 보수적 계산을 근거에도 적용합니다.
             cost = len((row["title"] + row["section"] + row["parentBody"]).encode("utf-8"))
-            if cost <= evidence_budget:
+            # 작은 한도는 그 한도를 담은 요청이 함께 쓰며, 다른 요구가 고른 절을 같이 볼 때도 셉니다.
+            limit = request.get("evidenceLimit")
+            if limit and key not in attached and (
+                    len(attached) >= limit["parents"] or sum(attached.values()) + cost > limit["bytes"]):
+                continue
+            if key not in selected:
+                if len(selected) >= parent_limit or cost > evidence_budget:
+                    continue
                 selected[key] = row
                 evidence_budget -= cost
+            if limit:
+                attached[key] = cost
     results = []
     for (request, vector, _, _), hits in zip(queries, ranked, strict=True):
-        parents = [selected[_parent_key(row)] for row in (hits or []) if _parent_key(row) in selected]
+        available = attached if request.get("evidenceLimit") else selected
+        parents = [selected[_parent_key(row)] for row in (hits or []) if _parent_key(row) in available]
         hints = request.get("reviewHints", {})
         preferred = {tuple(location[name] for name in location_keys) for location in hints.get("locations", [])}
         certified = any(tuple(row[name] for name in location_keys) in preferred for row in parents)

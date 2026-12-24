@@ -45,7 +45,7 @@ def build_input(corpus_path, query_path, root):
         documents.append({**record, "title": parsed.title, "parents": parents})
     return {
         "documents": documents, "queries": safe_json(query_path), "rejected": rejected,
-        "warmup": 5, "repeats": 12, "topK": 20, "parents": 6, "rrf": 60, "minCosine": 0.35,
+        "warmup": 5, "repeats": 12, "parents": 12, "keywordWeight": 0.4, "identifierWeight": 1.0, "minCosine": 0.35,
     }
 
 

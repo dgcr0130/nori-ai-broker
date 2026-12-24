@@ -3,7 +3,9 @@ from time import perf_counter, process_time
 
 import pytest
 
-from nori_ai_broker.knowledge.search import MIN_COSINE, MAX_PARENTS, TOP_K, RRF_K, prepare_candidates, rank_parents
+from nori_ai_broker.knowledge.search import (
+    IDENTIFIER_WEIGHT, KEYWORD_WEIGHT, MAX_PARENTS, MIN_COSINE, prepare_candidates, rank_parents,
+)
 
 from _comparison import _percentile, safe_json, write_json
 
@@ -16,8 +18,8 @@ def fixture_from_environment(variable="NORI_RAG_BENCH_FIXTURE"):
 
 
 def observations(fixture, semantic=True):
-    assert (fixture["topK"], fixture["parents"], fixture["rrf"], fixture["minCosine"]) == (
-        TOP_K, MAX_PARENTS, RRF_K, MIN_COSINE,
+    assert (fixture["parents"], fixture["keywordWeight"], fixture["identifierWeight"], fixture["minCosine"]) == (
+        MAX_PARENTS, KEYWORD_WEIGHT, IDENTIFIER_WEIGHT, MIN_COSINE,
     )
     start = perf_counter()
     candidates = []

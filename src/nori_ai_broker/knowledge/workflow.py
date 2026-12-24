@@ -14,7 +14,7 @@ from ..runtime import lock_gate, one
 from ..scheduler import latest_calls, queue_stage
 from ..wire import mask_text
 from .index import index_for_job, load_candidates, reference, references_current
-from .search import MAX_REQUIREMENTS, normalize
+from .search import MAX_REQUIREMENTS, SUPPLEMENT_LIMIT, normalize
 
 ROUND_PREFIX = "rag.round/"
 QUERY_PREFIX = "rag.query/"
@@ -313,7 +313,7 @@ def observation_request(item, rule, record):
     scopes = list({Scope.load(scope): scope for row in selected for scope in row["scopes"]}.values())
     return {"id": item["id"], "query": normalize(mask_text(rule.description + " " + " ".join(terms))),
             "targets": terms, "tools": [item["optionalDocument"]], "scopes": scopes,
-            "dependencies": record.get("documents", [])}
+            "dependencies": record.get("documents", []), "evidenceLimit": SUPPLEMENT_LIMIT}
 
 
 def supplemental_result(result, observation_scopes=()):
