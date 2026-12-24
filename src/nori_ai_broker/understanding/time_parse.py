@@ -389,6 +389,7 @@ def find_periods(question: str, zone: ZoneInfo | timezone, reference: datetime) 
         raise ValueError("기준 시각에 시간대가 필요합니다")
     periods: list[ParsedPeriod] = []
     previous: tuple[int, _Boundary | None] | None = None
+    same_day: tuple[int, tuple[int, _Boundary | None]] | None = None  # 바로 앞 "같은 날"의 끝 위치와, 기준 항목·날짜
     reference = reference.astimezone(UTC)
     tokens = sorted((match for pattern in (_TOKEN, _REFERENCE, _SPAN) for match in pattern.finditer(question)),
                     key=lambda match: match.start())
@@ -411,7 +412,10 @@ def find_periods(question: str, zone: ZoneInfo | timezone, reference: datetime) 
         if (base is None and match["day"] == "당시" and not (match["hour"] or match["special"])
                 and not _EDGE.match(question, match.end())):
             continue
+        if same_day and match["day"] is None and question[same_day[0]:match.start()].isspace():
+            base = same_day[1]  # "같은 날 UTC 04시까지"의 04시는 바로 앞에 적은 날과 시간대의 시각입니다.
         period, boundary = _explicit_period(question, match, zone, reference, base)
+        same_day = (period.span.end, (base[0], boundary)) if base and _RELATIVE_DAY.fullmatch(match["day"] or "") else None
         if match["iso"] or (match["day"] and not _RELATIVE_DAY.fullmatch(match["day"])):
             previous = len(periods), boundary
         periods.append(period)

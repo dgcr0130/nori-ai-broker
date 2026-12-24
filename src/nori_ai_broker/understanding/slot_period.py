@@ -35,7 +35,18 @@ _SCOPE_CONNECTIVE = re.compile(r"[,;]|\S+(?:해서|아서|어서|면서|하고|[
 _LOCAL_TIME = re.compile(
     r"(?<!\w)(?:그때|(?:이|그|같은|해당)\s*(?:시간대|시간|기간|구간))(?:에(?:서)?|의|을|를|은|는)?(?!\w)"
 )
-_TIME_EQUALITY = re.compile(r"(?<!\w)(?:그|이|해당)\s*(?:시각|시점)[과와]\s+[^.!?\n]*?같(?:은|을)")
+_SAME = r"(?:(?:정확히|완전히|서로)\s*)?(?:똑?같은|동일한|일치(?:하는|한))"
+# "같은 시각 이후", "같은 항목은 빼고"처럼 그 시각 하나를 묻지 않는 말입니다.
+_SAME_ONLY = r"(?!\s*(?:부터|까지|이후|이전|전후|앞뒤|무렵|쯤|경|대(?![가-힣])|전|후|뒤))(?![^,.?!]{0,16}?(?:빼고|빼\s*줘|제외|말고|아닌))"
+# 시각 바로 뒤에 "과 발생 시각이 같은", "과 같은 시각의", "과 정확히 일치하는"이 이어지는 자리입니다. "과 같은 날"은 아닙니다.
+_SAME_MOMENT = re.compile(
+    rf"\s*(?:과|와|이?랑|하고)\s+(?:(?:[가-힣A-Za-z]+\s+){{0,2}}?[가-힣]*(?:시각|시점|시간)(?:이|도)?\s+{_SAME}(?!\s*(?:날|시간|기간|구간))"
+    rf"|{_SAME}\s*(?:시각|시점)|(?:정확히|완전히)\s*(?:똑?같은|동일한|일치(?:하는|한))(?!\s*(?:날|시간|기간|구간))){_SAME_ONLY}"
+)
+_COMPARED_TIME = re.compile(r"(?:시각|시점|시간)이\s+$")
+_SAME_AS_COMPARED = re.compile(rf"\s*(?:과|와|이?랑|하고)\s+{_SAME}{_SAME_ONLY}")
+# 비교할 시각을 따로 적지 않고 앞에서 찾은 시각을 가리키는 "같은 시각에"입니다. "어제와 같은 시각"은 아닙니다.
+_SAME_TIME = re.compile(rf"(?<![가-힣])(?<![과와랑]\s)(?<!정확히\s)(?:정확히\s*)?(?:똑?같은|동일한)\s*(?:시각|시점)(?=에|의|\s|$){_SAME_ONLY}")
 _CONCESSION_END = re.compile(r"(?:더라도|[아어]도|돼도|해도)$")
 _OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|후)\s*까지$")
 _PERIOD_NOUN = re.compile(r"(?:기간|시간대?|구간|범위)")
@@ -63,6 +74,9 @@ _PERIOD_WORD = re.compile("|".join((
     r"(?<![A-Za-z])(?:today|yesterday|tonight|last|past|previous|since|during|between|before|after|ago|hours?|minutes?|days?"
     r"|weeks?|months?|morning|afternoon|evening)(?![A-Za-z])",
 )), re.I)
+# "5시까지"처럼 오전인지 오후인지 말하지 않은 시각입니다.
+_HALF_DAY_UNSAID = re.compile(r"(?<![\d:])(?:[1-9]|1[0-2])\s*시(?!간)")
+_HALF_DAY_SAID = re.compile(r"새벽|아침|오전|낮|오후|저녁|밤")
 _TWO_INSTANTS = re.compile(r"(?:두|2\s*개의)\s*(?:시각|시점|시간)\s*사이")
 
 
@@ -458,6 +472,17 @@ def _narrowed_windows(periods: tuple[Mention, ...], text: TextAnalysis,
     return tuple(item for item in periods if item.id not in bases)
 
 
+def _without_split_days(periods: tuple[Mention, ...], text: TextAnalysis) -> tuple[Mention, ...]:
+    """"같은 날 한국 시간 오후 1시까지"처럼 날 바로 뒤에 그 날의 시각을 적었으면, 날은 조회 구간이 아니라 그 시각의 날짜입니다."""
+    def dates(day: Mention, item: Mention) -> bool:
+        base, term = _period_term(day), _period_term(item)
+        return (term.kind == PeriodKind.EXPLICIT and term.status == ParseStatus.VALUE and term.relative_to is not None
+                and term.relative_to in {day.id, base.relative_to} and day.span.end < item.span.start
+                and text.question[day.span.end:item.span.start].isspace())
+
+    return tuple(day for day in periods if not (_complete_window(day, text) and any(dates(day, item) for item in periods)))
+
+
 def _attached_periods(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
                       registration: WorkflowRegistration) -> tuple[Mention, ...]:
     rule = registration.intents.get(draft.intent)
@@ -726,19 +751,12 @@ def _referenced_window(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
                             if item.clause in background and _complete_window(item, text))
         if len(windows) == 1:
             return windows[0]
-    # 시각 등식은 결과에서 비교할 값을 가리키며, 조회에는 앞의 완결 구간이 필요합니다.
-    if values and _TIME_EQUALITY.search(text.question, start, end):
-        previous = _recent_clauses(clause.span.start, text)[:1]
-        windows = tuple(item for item in text.of_type(MentionType.PERIOD)
-                        if any(item.clause == part.id for part in previous) and _complete_window(item, text))
-        if len(windows) == 1:
-            return windows[0]
     return None
 
 
 def _sources(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
              context: ApprovedContext, registration: WorkflowRegistration) -> tuple[tuple[Mention, ...], tuple[Mention, ...]]:
-    periods = _narrowed_windows(_attached_periods(draft, drafts, text, registration), text, context.zone)
+    periods = _narrowed_windows(_without_split_days(_attached_periods(draft, drafts, text, registration), text), text, context.zone)
     if _independent(draft, drafts, text):
         return periods, ()
     values = _boundary_mentions(draft, drafts, text, registration)
@@ -804,6 +822,33 @@ def _period_slots(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, c
                          for edge in (PeriodEdge.FROM, PeriodEdge.TO)))
 
 
+def compares_moment(mention: Mention, span: Span, text: TextAnalysis) -> bool:
+    """구간 안에서 이 시각과 같은 시각만 묻는지 봅니다. "그 시각과 발생 시각이 같은", "발생 시각이 그 시각과 같은"입니다."""
+    if _value_term(mention).edge not in {ValueEdge.POINT, ValueEdge.NONE}:
+        return False
+    patterns = [_SAME_MOMENT]
+    if _COMPARED_TIME.search(text.question, 0, mention.span.start) is not None:
+        patterns.append(_SAME_AS_COMPARED)
+    matches = (pattern.match(text.question, mention.span.end) for pattern in patterns)
+    return any(match is not None and span.start < match.end() <= span.end for match in matches)
+
+
+def _same_moment(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration,
+                 rule: IntentRule) -> SlotValue[datetime] | None:
+    """"그 시각과 발생 시각이 같은 DLQ"처럼 앞 조회의 시각 하나만 묻는 요구의 그 시각입니다."""
+    produced = _produced_values(draft, text, registration)
+    for item in text.of_type(MentionType.VALUE):
+        if item not in produced and _usable(item, text) and compares_moment(item, draft.span, text):
+            return _dependency_boundary(item, PeriodEdge.FROM, draft, drafts, text, registration, rule.max_offset)
+    if _SAME_TIME.search(text.question, draft.span.start, draft.span.end) is None:
+        return None
+    earlier = [value for producer in drafts if producer.id != draft.id
+               for value in _produced_values(producer, text, registration) if value.span.end <= draft.span.start]
+    if len(earlier) != 1:
+        return None
+    return _dependency_boundary(earlier[0], PeriodEdge.FROM, draft, drafts, text, registration, rule.max_offset)
+
+
 def _bounds(slot: SlotValue[datetime], drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
             registration: WorkflowRegistration) -> tuple[datetime, datetime] | None:
     if slot.value is not None:
@@ -821,6 +866,17 @@ def _bounds(slot: SlotValue[datetime], drafts: tuple[Draft, ...], text: TextAnal
     return start + shift, end + shift
 
 
+def _reads_as_afternoon(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
+                        registration: WorkflowRegistration) -> bool:
+    """"오후 3시~5시 사이의 마지막 시각부터 5시까지"처럼, 그대로는 반드시 뒤집히고 오후로 읽으면 맞는 끝 시각입니다. 어느 쪽인지 되묻습니다."""
+    lower = _bounds(period.start, drafts, text, context, registration)
+    end = period.end
+    if lower is None or end.value is None or end.source != Source.EXPLICIT or not end.value <= lower[0] < end.value + timedelta(hours=12):
+        return False
+    said = text.mention(end.evidence[0]).span.text(text.question)
+    return _HALF_DAY_UNSAID.search(said) is not None and _HALF_DAY_SAID.search(said) is None
+
+
 def _invalid_window(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
                     registration: WorkflowRegistration, max_minutes: int) -> PeriodSlots:
     start, end = period.start, period.end
@@ -829,6 +885,10 @@ def _invalid_window(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAn
             return PeriodSlots(replace(start, status=SlotStatus.INVALID), replace(end, status=SlotStatus.INVALID))
         return period
     beginning, ending = start.dependency, end.dependency
+    if start.value is not None or end.value is not None:
+        # 한쪽을 질문에 적었으면, 앞 조회의 시각을 읽은 뒤 두 시각을 견주어 조회하지 않는 이유를 답합니다.
+        return period if not _reads_as_afternoon(period, drafts, text, context, registration) else (
+            PeriodSlots(replace(start, status=SlotStatus.INVALID), end))
     if beginning is not None and ending is not None and (beginning.producer, beginning.output) == (
         ending.producer, ending.output
     ):
@@ -849,11 +909,13 @@ def _invalid_window(period: PeriodSlots, drafts: tuple[Draft, ...], text: TextAn
 
 def resolve_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
                    registration: WorkflowRegistration) -> PeriodSlots:
-    """6.5·6.6. 이 요구에 붙는 기간과 시작·끝 경계의 출처를 정합니다."""
+    """6.5·6.6. 이 요구에 붙는 기간과 시작·끝 경계의 출처를 정합니다. 시작과 끝이 같은 선행값이면 그 시각 하나입니다."""
     rule = None if draft.intent in SPECIAL_INTENTS else registration.intents[draft.intent]
     if rule is None or "period" not in rule.fields:
         absent: SlotValue[datetime] = _empty(SlotStatus.ABSENT)
         return PeriodSlots(absent, absent)
+    if (moment := _same_moment(draft, drafts, text, registration, rule)) is not None:
+        return PeriodSlots(moment, moment)
     return _invalid_window(_period_slots(draft, drafts, text, context, registration, rule),
                            drafts, text, context, registration, rule.max_minutes)
 

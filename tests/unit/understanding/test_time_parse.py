@@ -366,6 +366,17 @@ def test_separated_day_respects_clause_boundary(question: str, day: int) -> None
     assert window.start and window.start.astimezone(ZONE).day == day
 
 
+@pytest.mark.parametrize(("question", "edge", "utc"), [
+    ("어제 기록을 보고 그날 UTC 04시까지", PeriodEdge.TO, datetime(2026, 12, 23, 4, tzinfo=UTC)),
+    ("어제 기록을 확인하고, 같은 날 UTC 03시부터", PeriodEdge.FROM, datetime(2026, 12, 23, 3, tzinfo=UTC)),
+    ("어제 기록을 확인하고, 같은 날 한국 시간 오후 1시까지", PeriodEdge.TO, datetime(2026, 12, 23, 4, tzinfo=UTC)),
+    ("UTC 12월 23일 03시 기록과 같은 날 한국 시간 오후 1시까지", PeriodEdge.TO, datetime(2026, 12, 23, 4, tzinfo=UTC)),
+])
+def test_clock_written_apart_from_its_day_keeps_the_zone(question: str, edge: PeriodEdge, utc: datetime) -> None:
+    found = find_periods(question, ZONE, datetime(2026, 12, 24, 1, 30, tzinfo=UTC))
+    assert (found[-1].edge, found[-1].start or found[-1].end, found[-1].relative_to) == (edge, utc, 0)
+
+
 def test_dependent_start_preserves_date_of_explicit_end() -> None:
     # TC-0760
     question = "2026년 11월 21일 07시부터 08시까지의 최초 시각을 찾아 주시고, 그때부터 08시까지 기록도 알려 주세요."

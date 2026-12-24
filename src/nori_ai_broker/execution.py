@@ -7,7 +7,7 @@ from uuid import UUID, uuid4, uuid5
 from psycopg.types.json import Jsonb
 
 from .answer_check import asked_names, asked_values, pointed_labels, question_words, row_by_row, shown_labels, told_when_empty
-from .answers import calculated_values, last_row_is_read, matched_rows, named_values
+from .answers import _exact_time, calculated_values, last_row_is_read, matched_rows, named_values
 from .authorization import (
     ExecutionIdentity, Purpose, Scope, active_source_scopes, aggregate, approve_use, decide_scopes,
     permission_error, select_source_scopes, source_candidates,
@@ -18,7 +18,7 @@ from .jobs import CommitResult, Outcome, PARTIAL_PERMISSION_TEXT, access_failure
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
 from .model_contract import ModelInputError, ModelProfile, fingerprint
-from .references import ContractError, _canonical_time, _valid_window, resolve_references
+from .references import MOMENT, ContractError, _canonical_time, _valid_window, resolve_references
 from .registration import WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, _add_stage, current_time, owned_job
@@ -863,9 +863,10 @@ def _selected(bind, completed, question, rule):
     minutes = bind.get("offsetMinutes")
     if type(minutes) is not int or abs(minutes) > rule.max_offset:
         return None
-    if minutes:
+    if minutes or bind.get("through"):
         seconds, nanos = _time(value, UTC)
-        value = _canonical_time((seconds + minutes * 60, nanos))
+        nanos += MOMENT if bind.get("through") else 0
+        value = _canonical_time((seconds + minutes * 60 + nanos // 10**9, nanos % 10**9))
     return value, chosen["scopes"] + protected, {
         "producer": producer["id"], "output": bind["output"], "selector": selector,
         "row": chosen["row"], "source": fact["source"], "unit": fact["unit"], "kind": fact["kind"],
@@ -894,6 +895,35 @@ def _unmet(item, completed, question, rule, registration):
     return (unmet, list({Scope.load(scope): scope for scope in scopes}.values())) if unmet else None
 
 
+def _period_edges(period, completed, question, rule):
+    """앞 조회의 값으로 정하는 기간의 (시작과 끝, 보호 범위, 결속)입니다. 값을 확정하지 못하면 None입니다."""
+    edges, scopes, bindings = [], [], {}
+    for label in ("from", "to"):
+        edge = period[label]
+        if isinstance(edge, dict):
+            selected = _selected(edge["binding"], completed, question, rule)
+            if selected is None:
+                return None
+            edge, protected, bindings[label] = selected
+            scopes.extend(protected)
+        edges.append(edge)
+    return edges, scopes, bindings
+
+
+def _unusable_period(values, completed, question, rule):
+    """앞 조회의 값을 확정했지만 그 값으로는 조회할 구간이 되지 않는 이유입니다. 끝이 시작보다 늦지 않거나 등록된 길이를 넘습니다."""
+    found = _period_edges(values["period"], completed, question, rule) if isinstance(values["period"], dict) else None
+    if found is None:
+        return None
+    (start, end), scopes, _ = found
+    first, last = _time(start, UTC), _time(end, UTC)
+    if first < last:
+        return None if _valid_window([start, end], rule.max_minutes) else ([], [])
+    compared = f"끝 시각({_exact_time(end)})보다 늦은" if first > last else "끝 시각과 같은"
+    shown = f"{compared} {_exact_time(start)}"
+    return [{"label": "조회 시작 시각", "value": shown, "shown": None}], list({Scope.load(scope): scope for scope in scopes}.values())
+
+
 def _call_inputs(item, values, rule, completed, question):
     scopes = list(values["refScopes"])
     bindings = {}
@@ -912,17 +942,12 @@ def _call_inputs(item, values, rule, completed, question):
         target, protected, bindings["target"] = selection
         scopes.extend(protected)
     if isinstance(period, dict):
-        edges = []
-        for label in ("from", "to"):
-            edge = period[label]
-            if isinstance(edge, dict):
-                selected = _selected(edge["binding"], completed, question, rule)
-                if selected is None:
-                    return None
-                edge, protected, bindings[label] = selected
-                scopes.extend(protected)
-            edges.append(edge)
-        period = edges
+        found = _period_edges(period, completed, question, rule)
+        if found is None:
+            return None
+        period, protected, edges = found
+        scopes.extend(protected)
+        bindings.update(edges)
     if not _valid_window(period, rule.max_minutes):
         return None
     arguments = {rule.resource_argument: target} if rule.resource_argument else {}
@@ -1077,9 +1102,11 @@ async def _execute_need(store, job, registration, item, completed, question):
                 "status": error, "target": values["target"], "period": values["period"], "facts": {}, "scopes": [], **_default_sources(values)}}
         request = _call_inputs(item, values, rule, completed, question)
         if request is None:
-            unmet, scopes = _unmet(item, completed, question, rule, registration) or (None, [])
+            unmet, scopes = (_unmet(item, completed, question, rule, registration) or _unusable_period(values, completed, question, rule)
+                             or (None, []))
+            # 확정한 시각으로 정한 기간이 너무 길면 기간을 직접 적었을 때처럼 다시 묻습니다.
             return nothing | {"target": None, "operand": {
-                "status": "CONDITION_UNMET" if unmet else "DEPENDENCY_UNVERIFIED", "target": None, "period": None, "facts": {}, "scopes": scopes,
+                "status": "CONDITION_UNMET" if unmet else "DEPENDENCY_UNVERIFIED" if unmet is None else "TIME_WINDOW_REQUIRED", "target": None, "period": None, "facts": {}, "scopes": scopes,
                 **({"unmet": unmet, "inputScopes": scopes} if unmet else {})}}
         result = await _execute_call(store, job, registration, item, position, request)
         primary = result["status"]
@@ -1253,6 +1280,12 @@ def public_requirement_status(error):
     return {"PERMISSION_UNAVAILABLE": "SOURCE_UNAVAILABLE", "OUT_OF_SCOPE": "UNSUPPORTED"}.get(error, error or "SUCCESS")
 
 
+def _clarification_text(needs, question):
+    """되묻는 말에, 함께 요청한 실행이나 범위 밖의 일은 할 수 없다는 안내를 붙입니다."""
+    refused = UNSUPPORTED_TEXT if any(need["error"] == "UNSUPPORTED" for need in needs) else None
+    return outside_scope_notice(needs, "\n".join(part for part in (question, refused) if part))
+
+
 def outside_scope_notice(needs, text=None):
     if any(need["error"] == "OUT_OF_SCOPE" for need in needs):
         return "\n".join(part for part in (text, OUT_OF_SCOPE_TEXT) if part)
@@ -1325,7 +1358,7 @@ def public_outcome(gathered):
         else:
             text = OVERFLOW_QUESTION if gathered.get("overflow") else CLARIFICATION_QUESTION
         followup = {"reason": code, "fields": list(dict.fromkeys(clarification)) or ["requirement"]}
-        text = outside_scope_notice(needs, text)
+        text = _clarification_text(needs, text)
         answer = payload("PARTIAL" if gathered["hasFacts"] else "NO_EVIDENCE", text)
         if gathered["hasFacts"]:
             return Outcome("PARTIAL", "PARTIAL", payload=answer, clarification=followup,

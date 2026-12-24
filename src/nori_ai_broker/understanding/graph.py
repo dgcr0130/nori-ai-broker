@@ -10,7 +10,7 @@ from .needs import CLARIFY, FOLLOWING, CountedNeed, ReadNeed
 from .operations import OperationDraft, build_operations, requested_operation, resolve_operation, usable_mentions
 from .reading import Choices
 from .slot_period import (
-    default_period, resolve_conditions, resolve_period, resolve_selectors, undecided_periods, until_now,
+    compares_moment, default_period, resolve_conditions, resolve_period, resolve_selectors, undecided_periods, until_now,
 )
 from .slot_refs import (
     default_target, resolve_outputs, resolve_presentation, resolve_resume, resolve_target, unnamed_target,
@@ -171,6 +171,35 @@ def _produces(index: int, counted: tuple[CountedNeed, ...], registration: Workfl
     return any(index == max((i for i in range(consumer) if instants(counted[i])), default=None) for consumer in consumers)
 
 
+def _values_read_before(index: int, counted: tuple[CountedNeed, ...], spans: tuple[Span, ...], targets: tuple[tuple[Mention, ...], ...],
+                        text: TextAnalysis, active: tuple[Mention, ...]) -> dict[str, int]:
+    """이 요구의 구간에 적혔지만 앞 요구가 읽는 시각과, 그 시각을 읽는 요구의 자리입니다.
+
+    "어제 A의 | 마지막 통신 시각부터 10시까지 B의 DLQ"처럼 모델이 앞 조회의 시각부터를 뒤 요구로 나눈 자리입니다.
+    앞 요구가 그 시각을 이미 말했으면 그 말을 따릅니다.
+    """
+    found: dict[str, int] = {}
+    if FOLLOWING not in counted[index].times:
+        return found
+    for mention in active:
+        term = mention.payload
+        if not isinstance(term, ValueTerm) or term.anaphor or term.selector is None or not spans[index].covers(mention.span):
+            continue
+        if term.edge == ValueEdge.NONE and not compares_moment(mention, spans[index], text):
+            continue
+        if any(isinstance(other.payload, ValueTerm) and other.payload.selector == term.selector and other.payload.edge == ValueEdge.NONE
+               and other.span.end <= mention.span.start and set(other.payload.outputs) & set(term.outputs) for other in active):
+            continue
+        owner = text.mention(term.target_modifier) if term.target_modifier else None
+        readers = [position for position in range(index)
+                   if any(intent == counted[position].intent for intent, _ in term.outputs) and not spans[position].covers(mention.span)
+                   and (owner is None or any(_explicit(item) == _explicit(owner) for item in targets[position]))]
+        if readers:
+            found.update((item.id, readers[-1]) for item in active if item.span.overlaps(mention.span) and (
+                item.id == mention.id or isinstance(item.payload, OutputTerm) and _names_intent(item, counted[readers[-1]].intent)))
+    return found
+
+
 def _drafts(counted: tuple[CountedNeed, ...], found: Choices, text: TextAnalysis, active: tuple[Mention, ...],
             context: ApprovedContext, registration: WorkflowRegistration) -> tuple[Draft, ...]:
     result = []
@@ -179,16 +208,18 @@ def _drafts(counted: tuple[CountedNeed, ...], found: Choices, text: TextAnalysis
     targets = tuple(_subject_mentions(need, span, active, registration) for need, span in zip(counted, spans, strict=True))
     periods = tuple(_window_mentions(need, span, found, text, active, context, registration)
                     for need, span in zip(counted, spans, strict=True))
+    before = tuple(_values_read_before(index, counted, spans, targets, text, active) for index in range(len(counted)))
     for index, (need, span) in enumerate(zip(counted, spans, strict=True)):
         producer = _produces(index, counted, registration)
         subjects, windows = targets[index], periods[index]
         others = frozenset(identifier for marks in (targets, periods) for identifier in _others_values(
             index, counted, span, tuple(mentions[0] if len(mentions) == 1 else None for mentions in marks), active,
         ))
-        own = (item for item in active if span.covers(item.span) and item.id not in others
+        own = (item for item in active if span.covers(item.span) and item.id not in others and item.id not in before[index]
                and _belongs(item, need, subjects, windows, producer, any(map(span.covers, undecided))))
+        lent = (item for item in active if any(values.get(item.id) == index for values in before))
         strays = () if subjects else _strays(need, span, active, registration)
-        anchors = sorted(dict.fromkeys((*own, *subjects, *strays, *windows)), key=lambda item: item.span)
+        anchors = sorted(dict.fromkeys((*own, *lent, *subjects, *strays, *windows)), key=lambda item: item.span)
         origin = Origin.OPERATION if need.operands else Origin.PRODUCER if producer else Origin.TERM
         result.append(Draft(f"n{index + 1}", need.intent, tuple(item.id for item in anchors),
                             _clause(span, need.intent, text, active).id, span, origin))
@@ -219,10 +250,6 @@ def _empty[T](status: SlotStatus, evidence: tuple[str, ...] = ()) -> SlotValue[T
     return SlotValue(None, Source.NONE, status, None, evidence, None, None)
 
 
-def _unusable(evidence: tuple[str, ...]) -> SlotStatus:
-    return SlotStatus.INVALID if evidence else SlotStatus.ABSENT
-
-
 def _ignored_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration
                     ) -> PeriodSlots:
     """기간을 받지 않는 조회는 기간 없이 실행하고, 그 구절에 적힌 기간을 적용하지 못한 근거로 남깁니다."""
@@ -244,16 +271,6 @@ def _ignored_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
         item.id for item in own if item.type == MentionType.PERIOD and not belongs_elsewhere(item))
     slot = _empty(SlotStatus.ABSENT, evidence)
     return PeriodSlots(slot, slot)
-
-
-def _unusable_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration
-                     ) -> SlotValue[str]:
-    """대상을 받지 않는 조회에 다른 요구가 쓰지 않는 대상이 적혀 있으면 확인이 필요합니다."""
-    used = {anchor for other in drafts if other.id != draft.id and (rule := registration.intents.get(other.intent)) is not None
-            and rule.target_type is not None for anchor in other.anchors}
-    evidence = tuple(anchor for anchor in draft.anchors
-                     if anchor not in used and text.mention(anchor).type == MentionType.TARGET)
-    return _empty(_unusable(evidence), evidence)
 
 
 def _referred_target(target: SlotValue[str], need: CountedNeed, target_type: str, context: ApprovedContext) -> SlotValue[str]:
@@ -340,7 +357,8 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
         if not unnamed:
             target = _referred_target(target, counted, rule.target_type, context)
     else:
-        target = _unusable_target(draft, drafts, text, registration) if reads else absent
+        # 대상을 받지 않는 조회는 이름이 적혀 있어도 그대로 읽습니다. 그 이름은 읽은 값에서 찾아 답합니다.
+        target = absent
     need = replace(need, target=target, period=ignored or resolve_period(draft, drafts, text, context, registration))
     if ref is not None:
         need = _resumed(need, ref, text, registration)

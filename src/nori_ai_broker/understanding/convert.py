@@ -126,6 +126,10 @@ def _period(slots: PeriodSlots, references: References, positions: dict[str, int
         return None, None
     start = _edge(slots.start, references, positions, 0)
     end = _edge(slots.end, references, positions, 1)
+    if (moment := _dependency(slots.end)) is not None and moment == _dependency(slots.start):
+        # 조회 구간은 끝을 담지 않으므로, 앞 조회의 시각 하나만 물은 기간은 끝에 그 시각까지라고 표시합니다.
+        end = {"kind": "DEPENDENCY", "binding": _binding(
+            positions[moment.producer], moment.output, moment.selector, moment.offset_minutes) | {"through": True}}
     if start is None or end is None:
         return None, "TIME_WINDOW_REQUIRED"
     if isinstance(start, str) and isinstance(end, str):

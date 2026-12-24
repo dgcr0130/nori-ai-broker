@@ -18,6 +18,7 @@ from .answer_check import CONFIRMED_NONE, CUT, NO_VALUE, NOTHING, UNDISCLOSED, U
 from .authorization import Scope
 from .investigation import LONG_ID, READ_STATES
 from .json_codec import canonical_json
+from .references import MOMENT
 from .wire import TIME, ApiProblem, _time, mask_text
 
 WRITING_STAGE = "answer.write"
@@ -303,6 +304,9 @@ def _length(minutes):
 
 def _between(period):
     start, end = map(_exact_time, period)
+    (first, nanos), (last, following) = (_time(value, UTC) for value in period)
+    if (last - first) * 10**9 + following - nanos == MOMENT:
+        return f"{start}에"  # 앞 조회의 시각 하나만 조회한 구간입니다
     return f"{start}부터 {end} 전까지"
 
 

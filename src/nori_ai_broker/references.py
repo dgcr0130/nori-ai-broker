@@ -8,6 +8,10 @@ from .registration import WorkflowRegistration
 from .wire import EPOCH, _time, _timezone
 
 
+# 끝을 담지 않는 조회 구간에 시각 하나를 넣을 때의 나노초 길이입니다. 마이크로초까지만 가리는 원천에서도 구간이 비지 않습니다.
+MOMENT = 1_000
+
+
 class ContractError(ValueError):
     pass
 

@@ -379,7 +379,7 @@ def test_offset_cap():
     assert case.resolve(other).end.status == SlotStatus.ABSENT
 
 
-def test_certain_reversal_uses_exclusive_producer_end():
+def test_certain_reversal_is_left_for_the_answer_to_explain():
     # TC-0882
     case = Case("2026년 11월 7일 09시부터 10시까지 MIX-SPINDLE의 통신 첫 시각을 알아보고, 그 시각을 종료로 같은 날 10시를 시작으로 설정해 DLQ를 조회해 주시겠어요?")
     initial = case.period("2026년 11월 7일 09시부터 10시까지", at(7, 9), at(7, 10))
@@ -390,7 +390,8 @@ def test_certain_reversal_uses_exclusive_producer_end():
     consumer = case.draft("dlq", "그 시각을 종료로 같은 날 10시를 시작으로 설정해 DLQ", start, end)
     slots = case.resolve(consumer)
     assert slots.start.status == SlotStatus.FIXED
-    assert (slots.end.status, slots.end.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
+    # 확실히 뒤집힌 기간도 앞 조회의 시각을 읽어 이유를 답합니다. 조회하지 않는 것은 실행 단계가 지킵니다.
+    assert (slots.end.status, slots.end.dependency) == (SlotStatus.FIXED, dep(producer, Selector.EARLIEST))
     assert case.resolve(producer).end.status == SlotStatus.FIXED
 
 
@@ -673,7 +674,7 @@ _CORPUS_NEEDS = {
         CorpusNeed("communications", "MIX-SPINDLE의 통신 첫 시각", (at(7, 9), at(7, 10)),
                    (Selector.EARLIEST,)),
         CorpusNeed("dlq", "그 시각을 종료로 같은 날 10시를 시작으로 설정해 DLQ",
-                   (at(7, 10), (Source.DEPENDENCY, SlotStatus.INVALID, _earliest()))),
+                   (at(7, 10), _earliest())),
     ),
     "TC-0750": (
         CorpusNeed("communications", "MILL-SORREL이 이 기간에 마지막으로 통신한 시각",
