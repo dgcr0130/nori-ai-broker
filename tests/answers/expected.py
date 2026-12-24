@@ -433,6 +433,21 @@ class Expectation:
     pointed: tuple[str, str] | None = None  # 질문이 이름 대신 쓴 가리킴 말(정규식)과, 화면이나 앞 대화가 정한 그 설비입니다
     now: datetime = NOW
     periods: tuple[tuple[datetime, datetime], ...] = ()  # 물은 구간입니다. 기준 시각을 넘지 않습니다
+    plan: _Plan | None = field(default=None, compare=False, repr=False)  # 조사가 이어서 한 조회를 같은 가상 공장에 다시 묻는 데 씁니다
+
+
+@dataclass(frozen=True)
+class Read:
+    """조사하며 실제로 한 조회 하나를 가상 공장에 그대로 다시 물은 결과입니다."""
+
+    tool: str
+    asked: str  # 조회한 대상이나 값
+    rows: tuple[Item, ...]
+    total: int | None  # 원천이 알려 준 전체 건수
+    whole: bool  # 아니면 못 읽은 행이 있어, 여기에 없다고 자료에 없는 것은 아닙니다
+    owners: frozenset[str]  # 어느 조사 대상의 조회인지
+    followed: bool  # 문항이 물은 조회가 아니라 앞에서 본 값으로 이어서 한 조회입니다
+    period: tuple[datetime, datetime] | None = None
 
 
 # ---------------------------------------------------------------- 문항과 조건
@@ -987,16 +1002,19 @@ class _Plan:
             if operand.ask or operand.blocked:
                 results.append(Result(operand, None))
                 continue
-            inputs = TOOLS[tool][0]
-            arguments = {inputs[0]: operand.target} if inputs else {}
-            if operand.period:
-                arguments |= {"from": utc_text(operand.period.start), "to": utc_text(operand.period.end)}
+            arguments = _arguments(tool, operand)
             response = self.world.respond(tool, arguments)
             read = response.status in {"SUCCESS", "EMPTY", "PARTIAL"}
             whole = response.status == "SUCCESS" or response.missing == ("truncatedItems",)
             seen = tuple(item for item in response.items if item.ref != SUMMARY)
             results.append(Result(operand, response, seen if read else (), self.world.complete(tool, arguments) if whole else seen))
         return tuple(results)
+
+
+def _arguments(tool, operand):
+    inputs = TOOLS[tool][0]
+    window = {"from": utc_text(operand.period.start), "to": utc_text(operand.period.end)} if operand.period else {}
+    return ({inputs[0]: operand.target} if inputs else {}) | window
 
 
 def _instant(text):
@@ -1874,6 +1892,25 @@ def _records(plan: _Plan, subjects):
                  for result in results if result.response and result.response.status in {"SUCCESS", "EMPTY", "PARTIAL"} and result.operand.target in subjects)
 
 
+def _values_of(items):
+    """행에 적힌 (글, 수, 시각)입니다."""
+    texts, numbers, times = [], set(), set()
+    for value in (value for item in items for value in item.values.values() if not isinstance(value, bool)):
+        if isinstance(value, int):
+            numbers.add(value)
+        elif isinstance(value, list):
+            texts += value
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}T[\d:.]+Z", value):
+            times.add(_local(value))
+        else:
+            texts.append(value)
+    return texts, numbers, times
+
+
+def _reasons_of(rows):
+    return [" ".join(item.values[path] for path in _REASONED if path in item.values) for item in rows]
+
+
 def _known(plan: _Plan, extra: Iterable[Result]) -> Known:
     setting = plan.setting
     texts, numbers, times = [plan.question.text], {0, 50, 99, 100}, {setting.now.astimezone(KST).replace(tzinfo=None)}
@@ -1892,20 +1929,11 @@ def _known(plan: _Plan, extra: Iterable[Result]) -> Known:
             dates |= {start.date() + timedelta(days=index) for index in range(length.days + 2)}
             numbers |= {int(length.total_seconds()) // size for size in (1, 60, 3_600, 86_400, 604_800)}
         rows = tuple({item.ref: item for item in (*result.every, *result.rows)}.values())
-        reasons += [" ".join(item.values[path] for path in _REASONED if path in item.values) for item in rows]
-        for item in (*rows, *(result.response.items if result.response else ())):
-            for path, value in item.values.items():
-                if isinstance(value, bool):
-                    continue
-                if isinstance(value, int):
-                    numbers.add(value)
-                elif isinstance(value, list):
-                    texts += value
-                elif re.fullmatch(r"\d{4}-\d{2}-\d{2}T[\d:.]+Z", value):
-                    times.add(_local(value))
-                else:
-                    texts.append(value)
-        numbers |= _numbers_of(rows) | _numbers_of(result.rows)
+        reasons += _reasons_of(rows)
+        said, counted, dated = _values_of((*rows, *(result.response.items if result.response else ())))
+        texts += said
+        times |= dated
+        numbers |= counted | _numbers_of(rows) | _numbers_of(result.rows)
         total = _summary(result)
         counts.append(total["total.count"] if total else len(rows))
     numbers |= {sum(counts), *(abs(left - right) for left in counts for right in counts), len(plan.needs)}
@@ -1921,6 +1949,8 @@ def _known(plan: _Plan, extra: Iterable[Result]) -> Known:
 _RELATED = (("tc.dlq.list", "eqp"), ("tc.logs.equipment", "eqp"), ("tc.eqp.getConnectionState", "eqp"), ("tc.eqp.getOperationalSnapshot", "eqp"),
             ("tc.eqp.readRegistration", "eqp"), ("tc.model.read", "eqp"), ("tc.deploys.history", "scope"), ("tc.eqp.quarantine", "scope"),
             ("tc.eqp.repairTasks", "scope"))
+# 조사가 앞에서 본 기간이나 값으로 이어서 볼 수 있는 자료입니다
+FOLLOWED = frozenset(tool for tool, _ in _RELATED if "from" in TOOLS[tool][0]) | {"tc.traces.read", "tc.code.search"}
 
 
 def _related(plan: _Plan):
@@ -1945,6 +1975,59 @@ def _related(plan: _Plan):
                  for found_code in (plan.world.complete("tc.code.search", {"symbol": symbol}),)]
         found += seen
     return found
+
+
+# ---------------------------------------------------------------- 조사가 이어서 한 조회
+
+# 문제를 기록한 행을 알아보는 칸과 값입니다. 값이 없으면 그 칸이 있는 행이 모두 문제입니다
+_TROUBLES = (("entry.occurredAt", None), ("level", {"ERROR", "FATAL"}), ("exceptionType", None), ("status", {"ERROR"}), ("errorMessage", None))
+_MOMENTS = ("occurredAt", "entry.occurredAt", "createdAt", "startedAt")
+
+
+def troubled(item: Item) -> bool:
+    return any(path in item.values and (values is None or item.values[path] in values) for path, values in _TROUBLES)
+
+
+def moment(item: Item) -> datetime | None:
+    return next((_local(item.values[path]) for path in _MOMENTS if path in item.values), None)
+
+
+def replayed(expectation: Expectation, calls: Iterable[Mapping]) -> tuple[Read, ...]:
+    """`calls`를 같은 가상 공장에 그대로 다시 물은 결과입니다. 물은 대상도, 앞 조회에서 나온 값도 아닌 것을 조회했으면 넣지 않습니다."""
+    plan, found = expectation.plan, []
+    if plan is None:
+        return ()
+    asked = Counter((OUTPUTS[need.intent][0], tuple(sorted(_arguments(OUTPUTS[need.intent][0], result.operand).items())))
+                    for need, results in zip(plan.needs, plan.results, strict=True) for result in results if result.response)
+    targets = {result.operand.target for results in plan.results for result in results}
+    for call in calls:
+        tool, arguments = call["tool"], dict(call["arguments"])
+        value, key = next(iter(arguments.values()), ""), (tool, tuple(sorted(arguments.items())))
+        followed, asked[key] = not asked[key], max(0, asked[key] - 1)
+        owners = {value} & targets or {owner for read in found if any(value in text for text in _values_of(read.rows)[0]) for owner in read.owners}
+        if followed and not owners:
+            continue
+        response = plan.world.respond(tool, arguments)
+        rows = tuple(item for item in response.items if item.ref != SUMMARY) if response.status in {"SUCCESS", "EMPTY", "PARTIAL"} else ()
+        total = next((item.values["total.count"] for item in response.items if item.ref == SUMMARY), None)
+        period = (_local(arguments["from"]), _local(arguments["to"])) if "from" in arguments else None
+        found.append(Read(tool, value, rows, total, response.status in {"SUCCESS", "EMPTY"} or total is not None and total == len(rows),
+                          frozenset(owners), followed, period))
+    return tuple(found)
+
+
+def known_from(plan: _Plan, reads: Iterable[Read]) -> Known:
+    """문항이 물은 자료와 이어서 조회한 자료에 있는 값입니다. 조회하지 않은 관련 자료는 넣지 않습니다."""
+    known = _known(plan, ())
+    texts, numbers, times, reasons = list(known.texts), set(known.numbers), set(known.times), list(known.reasons)
+    for read in reads:
+        said, counted, dated = _values_of(read.rows)
+        texts += [read.asked, *said]
+        numbers |= counted
+        times |= dated | set(read.period or ())
+        reasons += _reasons_of(read.rows)
+    return Known(tuple(dict.fromkeys(texts)), frozenset(numbers), frozenset(times), known.dates | {value.date() for value in times},
+                 tuple(dict.fromkeys(filter(None, reasons))))
 
 
 # ---------------------------------------------------------------- 문항 전체
@@ -1997,7 +2080,7 @@ def _expect(question):
         any(need.intent in {"investigate", "investigateService"} for need in data), True, question.presentation,
         _line_limit(question), subjects, _pointed(question, data), question.setting.now,
         tuple(dict.fromkeys((entry.operand.period.start, min(entry.operand.period.end, question.setting.now))
-                            for results in plan.results for entry in results if entry.operand.period)))
+                            for results in plan.results for entry in results if entry.operand.period)), plan)
 
 
 _POINTING = re.compile(r"(?<![가-힣])(이|그|저|해당|선택한|선택된|고른)\s*(설비|장비)")

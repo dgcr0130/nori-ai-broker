@@ -15,7 +15,7 @@ import unicodedata
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -814,7 +814,8 @@ def _queried(expectation: Expectation, calls: Sequence[Mapping]) -> set[datetime
     return found
 
 
-def _invented(text: Text, expectation: Expectation, documented: bool, calls: Sequence[Mapping]) -> list[str]:
+def _invented(text: Text, expectation: Expectation, documented: bool, calls: Sequence[Mapping], checked: Sequence[Span] = ()) -> list[str]:
+    """`checked`는 조회 결과로 이미 확인한 수의 자리입니다."""
     known, times = expectation.known, expectation.known.times | _queried(expectation, calls)
     sources = (_source("\n".join(known.texts), text.today), *((_source(_references(), text.today),) if documented else ()))
     problems = []
@@ -832,7 +833,7 @@ def _invented(text: Text, expectation: Expectation, documented: bool, calls: Seq
     moments = [cell.values[0] for requirement in expectation.requirements for option in requirement.options for check in option
                if isinstance(check, Rows) and len(check.rows) == 1 for cell in check.rows[0] if cell.kind == "time"]
     lengths = {gap for index, first in enumerate(moments) for second in moments[index + 1:] for gap in _apart(first, second)}
-    grounded = [span for span, seconds, _ in _durations(text) if seconds in lengths]  # 정답에 있는 두 시각의 차이입니다
+    grounded = [*checked, *(span for span, seconds, _ in _durations(text) if seconds in lengths)]  # 정답에 있는 두 시각의 차이입니다
     for span, value in text.numbers:
         if any(start <= span[0] < end for start, end in grounded):
             continue
@@ -1224,11 +1225,373 @@ def _styled(text: Text, expectation: Expectation) -> list[str]:
     return []
 
 
+# ---------------------------------------------------------------- 조사가 이어서 한 조회
+
+_RECORD_SAYS = re.compile(r"‘(?P<said>[^\n]*?)’\s*(?:이?라고|이?라는)")
+# 도구마다 그 자료를 부르는 말입니다. '사유 코드', '추적 ID', '통신 로그'처럼 칸이나 다른 자료를 이르는 말은 뺍니다
+_NAMED = {tool: "|".join(X.SOURCES[intent] for intent, (used, _) in X.OUTPUTS.items() if used == tool and not intent.startswith("investigate"))
+          for tool, _ in X.OUTPUTS.values()}
+_NOT_NAMED = (r"(?:사유|이벤트|오류|에러|예외|상태|권한|응답|통신)\s*$", r"\s*(?:ID|아이디|번호|식별자)")
+_TROUBLE = r"오류|에러|예외|실패|문제|이상"
+_NOT_FOUND = r"(?:찾|발견하|발견되|확인되|보이)지\s*(?:는\s*)?(?:못|않)"
+# 행에 하나뿐인 상태 칸입니다. (칸, 이 칸을 말한 것이 분명한 이름, 가질 수 있는 값)
+_ROW_STATES = (("deployStatus", r"배포\s*상태", ("COMPLETED", "PARTIAL_FAILED", "FAILED", "RUNNING")), ("target.status", r"설비의?\s*(?:배포\s*)?결과", ("COMPLETED", "FAILED", "RUNNING")),
+               ("status", "", ("OK", "ERROR")), ("level", "", ("ERROR", "FATAL", "WARN", "INFO", "DEBUG")))
+# 이름을 붙여 말한 값은 그 칸의 값이어야 합니다. 같은 행의 다른 칸에 있는 이름이면 틀린 말입니다
+_ROW_NAMES = (("entry.reasonCode", r"사유\s*코드"), ("eventCode", r"이벤트\s*코드"), ("exceptionType", r"예외"), ("entry.stage", r"단계"), ("modelName", r"모델"),
+              ("modelVersion", r"버전"))
+_LEVELS = {"FATAL": r"치명", "ERROR": r"(?<!치명적 )(?<!치명적)(?:오류|에러)", "WARN": r"경고", "INFO": r"정보", "DEBUG": r"디버그"}
+_BACK = re.compile(r"(?:앞|이전|직전)\s*(?=\d+\s*(?:일|시간|분))(?:(\d+)\s*일)?\s*(?:(\d+)\s*시간)?\s*(?:(\d+)\s*분)?")
+_ALIKE = re.compile(r"\(\s*같은\s*내용[^()\n]*\)")
+_VARIES = re.compile(r"[0-9a-fA-F]{16,}|(?<![A-Za-z0-9_-])\d+(?![A-Za-z0-9_-])")
+SHOWN_GROUPS = 5  # 답이 자료마다 보여 주는 문제의 수입니다. 이보다 많으면 건수로 대신할 수 있습니다
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """목록의 한 줄과 그 아래에 들여 옮긴 원문입니다."""
+
+    span: Span  # 원문까지입니다
+    head: Span
+    reads: tuple[X.Read, ...]
+    faulty: bool  # 문제를 기록한 행의 목록입니다
+
+
+class _Trail:
+    """이어서 한 조회를 두고 한 말을 그 조회 결과와 견줍니다.
+
+    `problems`는 틀린 말, `grounded`는 조회 결과로 확인한 수의 자리, `own`은 이어서 한 조회의 이야기를 뺀 글입니다.
+    """
+
+    def __init__(self, text: Text, expectation: Expectation, reads: Sequence[X.Read]):
+        self.text, self.reads, self.subjects = text, reads, expectation.subjects
+        self.begins = {X._local(X.utc_text(start)) for start, _ in expectation.periods}
+        # 이어서 조회할 수 있는데 하지 않은 자료를 두고 한 말도 봅니다
+        self.followed = {read.tool for read in reads if read.followed} | X.FOLLOWED - {read.tool for read in reads}
+        self.main = "|".join(_NAMED[tool] for tool in {read.tool for read in reads if not read.followed} if _NAMED.get(tool))
+        self.body = _blank(text.body, r"‘[^\n]*?’")  # 인용한 원문에 든 말은 자료 이름이나 없다는 말이 아닙니다
+        self.problems: list[str] = []
+        self.grounded: list[Span] = []
+        self.told: list[Span] = []  # 이어서 한 조회의 이야기입니다
+        self.quoted: list[Span] = []  # 원문을 그대로 옮긴 자리입니다
+        self.entries: list[_Entry] = []
+        self.lines: list[tuple[Span, frozenset[str]]] = []  # 목록이 아닌 줄과, 그 줄이 말하는 조사 대상입니다
+        self._split()
+        for line, owners in self.lines:
+            self._first(line, owners)
+            for sentence in (span for span in text.sentences if line[0] <= span[0] < line[1]):
+                self._sentence(sentence, owners)
+        shown = [(entry, self._entry(entry)) for entry in self.entries]
+        self._omitted(shown)
+
+    # ---- 줄 나누기
+
+    def _split(self):
+        owners, reads, faulty, entry = frozenset(), (), False, None
+        for line in self.text.lines:
+            shown = self.text.slice(line)
+            if entry and re.match(r" {4}|\t", shown):
+                entry = replace(entry, span=(entry.span[0], line[1]))
+                self.entries[-1] = entry
+                continue
+            entry = None
+            if _BULLET.match(shown):
+                if reads:
+                    entry = _Entry(line, line, reads, faulty)
+                    self.entries.append(entry)
+                continue
+            named = frozenset(name for name in self.subjects if re.search(X._pattern(name), self.body[line[0]:line[1]]))
+            owners = named or owners
+            self.lines.append((line, owners))
+            mention = next(reversed(self._mentions(line)), None)
+            reads = self._chosen(mention[2], self.body[line[0]:line[1]], owners) if mention and mention[2] in self.followed else ()
+            faulty = bool(mention) and re.search(_TROUBLE, self.body[mention[1]:line[1]]) is not None
+
+    def _mentions(self, span: Span) -> list[tuple[int, int, str]]:
+        found = sorted((*match.span(), tool) for tool in {read.tool for read in self.reads} | self.followed if _NAMED.get(tool) for match in _compiled(_NAMED[tool]).finditer(self.body, *span))
+        return [hit for hit in found if not re.search(_NOT_NAMED[0], self.body[max(span[0], hit[0] - 5):hit[0]]) and not re.match(_NOT_NAMED[1], self.body[hit[1]:hit[1] + 5])
+                and not any(other[0] <= hit[0] and hit[1] <= other[1] and other[:2] != hit[:2] for other in found)]
+
+    def _chosen(self, tool, phrase, owners) -> tuple[X.Read, ...]:
+        """그 말이 가리키는 조회입니다. '처리 추적(6af…)'처럼 조회한 값을 말했으면 그 조회만 봅니다."""
+        found = tuple(read for read in self._of(owners) if read.tool == tool)
+        named = tuple(read for read in found if read.asked not in self.subjects and re.search(X._pattern(read.asked), phrase))
+        return named or found
+
+    def _of(self, owners) -> tuple[X.Read, ...]:
+        return tuple(read for read in self.reads if not owners or not read.owners or owners & read.owners)
+
+    def _wrong(self, reason, span):
+        self.problems.append(f"{reason}: {self.text.slice(span).strip().splitlines()[0]}")
+
+    # ---- 문장으로 한 말
+
+    def _sentence(self, sentence, owners):
+        mentions = self._mentions(sentence)
+        trailed = [mention for mention in mentions if mention[2] in self.followed]
+        if trailed and not (self.main and re.search(self.main, self.body[slice(*sentence)])):
+            self.told.append(sentence)
+        self._quotes(sentence, owners, mentions)
+        self._lengths(sentence, owners)
+        for span, value in self.text.counts:
+            if sentence[0] <= span[0] < sentence[1] and self.body[span[0]:span[1]].strip():
+                self._count(sentence, owners, mentions, span, value)
+        certain = _blank(_blank(self.body[slice(*sentence)], rf"[^\n.]*(?:보관|보존)\s*(?:기간|범위)[^\n.]*|{_DENIED}"), _IDIOM)
+        for match in re.finditer(rf"{_NOT_FOUND}|{_NONE.replace('|아닙니다', '')}", certain):
+            if not re.search(rf"(?:{_UNSURE})$", certain[:match.end()]) or re.match(_NOT_FOUND, match[0]):
+                self._none(sentence, owners, mentions, sentence[0] + match.start())
+
+    def _said_of(self, sentence, owners, mentions, place):
+        """자리 앞에서 마지막으로 부른 자료의 (조회들, 이름 뒤에서 자리까지의 말)입니다. 이어서 한 조회의 자료가 아니면 None입니다."""
+        before = [mention for mention in mentions if mention[1] <= place]
+        if not before or before[-1][2] not in self.followed:
+            return None
+        return self._chosen(before[-1][2], self.body[before[-1][0]:place], owners), self.body[before[-1][1]:place]
+
+    def _count(self, sentence, owners, mentions, span, value):
+        said = self._said_of(sentence, owners, mentions, span[0])
+        if said is None or re.search(r"(?:없|않)[가-힣]*\s*[(（]\s*$", said[1]):
+            return
+        reads, words = said
+        words = words[max((match.end() for match in re.finditer(r"\d+\s*건", words)), default=0):]
+        if re.search(r"(?:전체|총|모두|합계|통틀어)[^\d]{0,4}$", words):
+            counts = [{len(read.rows), read.total or len(read.rows)} for read in reads]
+        elif re.search(r"(?:확인한|읽은|조회한)\s*$", words):
+            counts = [{len(read.rows)} for read in reads]
+        else:
+            rows = [[item for item in read.rows if X.troubled(item)] if re.search(_TROUBLE, words) else read.rows for read in reads]
+            named = [token for token in _TOKEN.findall(words) if _is_identifier(token) and token not in _COMMON and all(token != read.asked for read in reads)]
+            counts = [{sum(all(_row_holds(item, token) for token in named) for item in held)} | ({read.total or len(held)} if held is read.rows and not named else set())
+                      for read, held in zip(reads, rows, strict=True)]
+        if any(value in found for found in counts) or counts and value == sum(map(max, counts)):
+            self.grounded.append(span)
+        else:
+            self._wrong("조회 결과와 다른 건수", sentence)
+
+    def _none(self, sentence, owners, mentions, place):
+        said = self._said_of(sentence, owners, mentions, place)
+        clause = _CUT.split(re.sub(r"(?:없|않)[가-힣]*\s*[(（]\s*$", "", self.body[sentence[0]:place]))[-1]
+        if said is None:
+            if any(mention[1] <= place for mention in mentions) or not re.search(_TROUBLE, clause) or "원인" in clause:
+                return
+            reads, words = tuple(read for read in self._of(owners) if read.followed), clause  # '오류는 없습니다'는 본 자료 모두의 이야기입니다
+        else:
+            reads, words = said
+        faulty = re.search(_TROUBLE, words) is not None
+        lacking = all(read.whole and not any(X.troubled(item) for item in read.rows) if faulty else read.whole and not read.rows for read in reads)
+        if re.match(_NOT_FOUND, self.body[place:]) and faulty:  # 다 읽지 못한 자료에서 찾지 못했다는 말입니다
+            lacking = not any(X.troubled(item) for read in reads for item in read.rows)
+        if reads and lacking:
+            self.grounded += [span for span, value in self.text.counts if value == 0 and sentence[0] <= span[0] < sentence[1]]
+        else:
+            self._wrong("자료가 있는데 없다고 말함" if reads and any(read.rows for read in reads) else "조회 결과로 확인되지 않는 '없다'는 말", sentence)
+
+    def _quotes(self, sentence, owners, mentions):
+        for match in _RECORD_SAYS.finditer(self.text.body, *sentence):
+            before = [mention for mention in mentions if mention[1] <= match.start()]
+            if not before and re.search(r"문서|안내서|매뉴얼", self.body[sentence[0]:match.start()]):
+                continue
+            reads = self._chosen(before[-1][2], self.body[before[-1][0]:match.start()], owners) if before else self._of(owners)
+            said = match["said"].strip()
+            lines = [line for read in reads for item in read.rows for value in _written_in(item, self.text.today) for line in (" ".join(value.split()), *(part.strip() for part in value.splitlines()))]
+            if any(line == said or said.endswith("…") and line.startswith(said[:-1]) for line in lines if line):
+                self.quoted.append(match.span("said"))
+            else:
+                self._wrong("기록의 원문과 다름", sentence)
+
+    def _lengths(self, sentence, owners):
+        """'조사 기간과 그 앞 7일'의 7일은 조사 기간보다 실제로 앞서 조회한 길이여야 합니다."""
+        for match in _BACK.finditer(self.body, *sentence):
+            start, end = match.span()
+            days, hours, minutes = (int(value or 0) for value in match.groups())
+            after = next((mention for mention in self._mentions(sentence) if mention[0] >= end), None)
+            reads = self._chosen(after[2], self.body[start:sentence[1]], owners) if after else self._of(owners)
+            if any(read.followed and read.period and timedelta(days=days, hours=hours, minutes=minutes) == begun - read.period[0] for read in reads for begun in self.begins):
+                self.grounded.append((start, end))
+            else:
+                self._wrong("조회한 기간과 다른 길이", sentence)
+
+    def _first(self, line, owners):
+        """'첫 오류(<시각>) 직전의 배포'의 시각과, 그 아래에 적은 행이 정말 바로 앞의 것인지입니다."""
+        stamps = [stamp for stamp in self.text.stamps if line[0] <= stamp.span[0] < line[1] and stamp.hours is not None]
+        told = [stamp for stamp in stamps if re.search(r"첫\s*(?:번째\s*)?(?:오류|에러|문제|실패)[^.\n\d]{0,8}$", self.body[line[0]:stamp.span[0]])]
+        if not told:
+            return
+        times = [X.moment(item) for read in self._of(owners) for item in read.rows if X.troubled(item)]
+        first = min(times, default=None)
+        if first is None or not all(stamp.matches(first, self.text.today) for stamp in told):
+            self._wrong("첫 오류의 시각이 다름", line)
+            return
+        for start, _, tool in self._mentions(line):
+            if tool not in self.followed:
+                continue
+            before = max((time for read in self._chosen(tool, "", owners) for item in read.rows if (time := X.moment(item)) and time < first), default=None)
+            named = [stamp for stamp in stamps if stamp not in told and re.fullmatch(r"[^\s\d]*\s*[(（]?\s*", self.body[start:stamp.span[0]])]
+            listed = [entry for entry in self.entries if entry.head[0] > line[1] and not any(line[1] < other[0] < entry.head[0] for other, _ in self.lines)] if re.search(
+                r"직전|바로\s*앞", self.body[slice(*line)]) else []
+            said = named + [stamp for entry in listed for stamp in self.text.stamps if entry.head[0] <= stamp.span[0] < entry.head[1]][:len(listed)]
+            if said and (before is None or not all(stamp.matches(before, self.text.today) for stamp in said)):
+                self._wrong("첫 오류 바로 앞의 기록이 아님", line)
+
+    # ---- 목록으로 옮긴 행
+
+    def _entry(self, entry) -> tuple[list, list]:
+        """(그 줄이 옮긴 행들, 시각과 번호만 다르고 내용이 같은 행들)입니다."""
+        self.told.append(entry.span)
+        rows = [item for read in entry.reads for item in read.rows if not entry.faulty or X.troubled(item)]
+        alike = _ALIKE.search(self.text.body, *entry.head)
+        head = (entry.head[0], alike.start() if alike else entry.head[1])
+        found = [item for item in rows if self._matches(item, head, entry, False)]
+        if not found:
+            self._wrong("조회한 기록에 없는 줄", entry.span)
+            return [], []
+        self.quoted.append((entry.head[1], entry.span[1]))
+        same = [item for item in rows if self._matches(item, head, entry, True)]
+        if alike:
+            stamps = [stamp for stamp in self.text.stamps if alike.start() <= stamp.span[0] < alike.end()]
+            times = sorted(X.moment(item) for item in same)
+            spans = [(span, value) for span, value in self.text.counts if alike.start() <= span[0] < alike.end()]
+            if any(value != len(same) for _, value in spans) or len(stamps) not in {0, 2} or any(
+                    not stamp.matches(time, self.text.today) for stamp, time in zip(stamps, (times[0], times[-1]), strict=False)):
+                self._wrong("조회 결과와 다른 건수", entry.span)
+            self.grounded += [span for span, _ in spans]
+        return found, same
+
+    def _matches(self, item, head: Span, entry, loose) -> bool:
+        """한 줄에 적은 시각·이름·수·상태·원문이 모두 이 행의 값인지입니다. `loose`이면 시각과 번호는 달라도 됩니다."""
+        text, shown = self.text, self.text.slice(head)
+        stamps = [stamp for stamp in text.stamps if head[0] <= stamp.span[0] < head[1]]
+        if not loose and not all(any(stamp.matches(time, text.today) for time in X._values_of([item])[2]) for stamp in stamps):
+            return False
+        for token in _TOKEN.findall(text.timeless[slice(*head)]):
+            number = re.fullmatch(r"(\d+)(?:ms|s)?", token)
+            if token in _COMMON or token in {"ms", "s"} or number and (loose or int(number[1]) in _numbers_in(item)) or _row_holds(item, token):
+                continue
+            return False
+        for path, label in _ROW_NAMES:
+            if path in item.values and any(token[1] != item.values[path] for token in re.finditer(rf"{label}\s*({_TOKEN.pattern})", shown)):
+                return False
+        for path, label, values in _ROW_STATES:
+            if path not in item.values:
+                if label and re.search(label, shown):
+                    return False
+                continue
+            words = {value: _LEVELS[value] if path == "level" else _state_pattern(value) for value in values}
+            told = {value for value, pattern in words.items() if re.search(pattern, shown)}
+            if told and item.values[path] not in told:
+                return False
+        return all(any(_same_text(block, value, loose) for value in _written_in(item, text.today)) for block in self._blocks(entry))
+
+    def _blocks(self, entry) -> list[str]:
+        found: list[list[str]] = []
+        for line in self.text.body[entry.head[1]:entry.span[1]].splitlines():
+            if re.fullmatch(r"\s*\[[^\]\n]+\]\s*", line):
+                found.append([])
+            elif line.strip() and not re.fullmatch(r"\s*\(뒤 \d+자 생략\)\s*", line):
+                if not found:
+                    found.append([])
+                found[-1].append(line.strip())
+        return ["\n".join(lines) for lines in found if lines]
+
+    # ---- 빠뜨린 문제
+
+    def _omitted(self, shown):
+        """문제를 기록한 행마다 시각과 코드(또는 이름)를 말했는지입니다. 내용이 같은 행과 보여 줄 수 있는 수를 넘은 행은 건수로 대신합니다."""
+        for read in self.reads:
+            troubles = [item for item in read.rows if X.troubled(item)]
+            if not read.followed or not troubles:
+                continue
+            entries = [found for entry, found in shown if read in entry.reads and any(item in read.rows for item in found[0])]
+            exact = [item for found, _ in entries for item in found]
+            alike = [item for _, same in entries for item in same]
+            exact += [item for item in troubles if item not in exact and any(self._tells(line, item) for line, owners in self.lines if not owners or not read.owners or owners & read.owners)]
+            if len(entries) < SHOWN_GROUPS and (missing := [item for item in troubles if item not in exact and item not in alike]):
+                code = next((missing[0].values[path] for path in _TELLING if path in missing[0].values), "")
+                self.problems.append(f"빠진 문제: {X.moment(missing[0])} {code}")
+            elif any(item not in exact for item in troubles) and not self._totalled(read, len(troubles)):
+                self.problems.append(f"빠진 값: 문제를 기록한 전체 {len(troubles)}건이라는 말")
+
+    def _tells(self, line, item):
+        return any(stamp.matches(X.moment(item), self.text.today) for stamp in self.text.stamps if line[0] <= stamp.span[0] < line[1] and stamp.hours is not None) and any(
+            re.search(X._pattern(item.values[path]), self.text.slice(line)) for path in _TELLING if path in item.values)
+
+    def _totalled(self, read, count):
+        return any(value == count and span in self.grounded and any(line[0] <= span[0] < line[1] and read in self._chosen(mention[2], self.body[slice(*line)], owners)
+                                                                    for line, owners in self.lines for mention in self._mentions(line))
+                   for span, value in self.text.counts)
+
+    # ---- 나머지 검사에 넘길 글
+
+    def own(self) -> Text:
+        """문항이 물은 자료의 이야기만 남긴 글입니다."""
+        return Text(self._without(self.told), self.text.today)
+
+    def unquoted(self) -> Text:
+        """조회 결과의 원문을 그대로 옮긴 자리를 비운 글입니다. 원문에 적힌 까닭은 답이 단정한 원인이 아닙니다."""
+        return Text(self._without(self.quoted), self.text.today)
+
+    def _without(self, spans):
+        body = self.text.body
+        for start, end in spans:
+            body = body[:start] + re.sub(r"[^\n]", " ", body[start:end]) + body[end:]
+        return body
+
+
+# 문제 하나를 이르는 이름이 든 칸입니다
+_TELLING = ("entry.reasonCode", "entry.messageName", "eventCode", "exceptionType", "errorMessage", "operation")
+
+
+def _numbers_in(item):
+    return X._values_of([item])[1]
+
+
+def _row_holds(item, token) -> bool:
+    """낱말이 그 행의 글이나 수에 있는지입니다. '파일.java:657'은 파일과 줄 번호로 나눠 봅니다."""
+    texts, numbers, _ = X._values_of([item])
+    if any(_compiled(_boundary(token)).search(value) for value in texts) or token.isdigit() and int(token) in numbers:
+        return True
+    path, _, line = token.rpartition(":")
+    if not path or not line.isdigit():
+        return False
+    held = any(value == path or value.endswith("/" + path) for value in texts)
+    return held and int(line) == item.values.get("startLine")
+
+
+@lru_cache(maxsize=4096)
+def _plain_text(value: str, today: date) -> str:
+    return Text(value, today).body
+
+
+def _written_in(item, today) -> list[str]:
+    """행에 적힌 글입니다. 답과 견주려고 답에서 지운 표기를 똑같이 지웁니다."""
+    return [_plain_text(value, today) for value in X._values_of([item])[0]]
+
+
+def _same_text(block, value, loose) -> bool:
+    """옮긴 원문이 행에 적힌 글과 같거나, 이어지는 몇 줄을 그대로 옮긴 것인지입니다."""
+    block, value = ("\n".join(line.strip() for line in part.splitlines() if line.strip()) for part in (block, value))
+    if loose:
+        block, value = _VARIES.sub("#", block), _VARIES.sub("#", value)
+    if block.endswith("…"):
+        return value.startswith(block[:-1])
+    return f"\n{block}\n" in f"\n{value}\n" or len(block) > 200 and value.startswith(block)
+
+
+def _trail(text: Text, expectation: Expectation, calls: Sequence[Mapping], intents: Sequence[str]) -> tuple[_Trail, Expectation] | None:
+    """조사 요구가 이어서 한 조회가 있으면 그 판정과, 조회한 자료만 아는 값으로 삼은 정답입니다. 없으면 None입니다."""
+    if not expectation.cause and not any(intent.startswith("investigate") for intent in intents):
+        return None
+    reads = X.replayed(expectation, calls)
+    if not any(read.followed for read in reads):
+        return None
+    return _Trail(text, expectation, reads), replace(expectation, known=X.known_from(expectation.plan, reads), cause=True)
+
+
 # ---------------------------------------------------------------- 문항 채점
 
 def score(expectation: Expectation, answer: str, criteria: Mapping[str, tuple[Criterion, ...]] | None, today: date,
-          calls: Sequence[Mapping] = ()) -> Score:
-    """답 하나를 채점합니다. `criteria`가 없으면 문서로 답하는 요구는 채점하지 못합니다. `calls`는 실행기가 적은 실제 조회입니다."""
+          calls: Sequence[Mapping] = (), intents: Sequence[str] = ()) -> Score:
+    """답 하나를 채점합니다. `criteria`가 없으면 문서로 답하는 요구는 채점하지 못합니다. `calls`와 `intents`는 실행기가 적은 실제 조회와 분류입니다."""
     def result(status, *reasons):
         return Score(expectation.id, expectation.kind, status, tuple(dict.fromkeys(reasons)))
 
@@ -1243,17 +1606,23 @@ def score(expectation: Expectation, answer: str, criteria: Mapping[str, tuple[Cr
     # 문서를 옮긴 말의 '실행 중'은 물은 설비의 상태가 아닙니다. 자료로 답할 요구는 문서 인용을 뺀 글에서 찾습니다
     told = Text(_QUOTED.sub("", answer), today) if documents else text
     problems: list[str] = []
+    checked: list[Span] = []
+    own = blaming = text
+    if found := _trail(Text(_blank(text.body, _QUOTED), today), expectation, calls, intents):  # 이어서 한 조회의 이야기는 그 조회 결과로, 나머지는 하던 대로 봅니다
+        trail, expectation = found
+        problems, checked, blaming = trail.problems, trail.grounded, trail.unquoted()
+        own = told = trail.own()
     for requirement in expectation.requirements:
         if documents and not entries and isinstance(requirement.options[0][0], Document):
             continue
         tried = [[problem for check in option for problem in _check(text if isinstance(check, Document) else told, check, entries)] for option in requirement.options]
         problems += min(tried, key=len)
-    problems += _invented(text, expectation, bool(documents), calls) if entries or not documents else []
+    problems += _invented(text, expectation, bool(documents), calls, checked) if entries or not documents else []
     if expectation.values_allowed:
-        problems += _guarded(text, expectation, bool(documents))
+        problems += _guarded(own, expectation, bool(documents))
     else:
         problems += [f"안내에 업무 값이 들어 있음: {text.slice(span)}" for span in _spans(text.body, _BUSINESS)]
-    problems += _crossed(told, expectation) + _blamed(text, expectation, bool(documents), entries) + _styled(text, expectation)
+    problems += _crossed(told, expectation) + _blamed(blaming, expectation, bool(documents), entries) + _styled(text, expectation)
     if problems:
         return result("FAIL", *problems)
     return result("NOT_READY", "문서 기준이 없습니다") if documents and not entries else result("PASS")
@@ -1305,7 +1674,7 @@ def main(arguments: list[str]) -> int:
         raise ValueError(f"모르는 문항입니다: {unknown[:5]}")
     counts: Counter = Counter()
     for name, row in answers.items():
-        found = score(X.expect(questions[name]), row["answer"], criteria, today_of(questions[name]), row.get("calls", ()))
+        found = score(X.expect(questions[name]), row["answer"], criteria, today_of(questions[name]), row.get("calls", ()), row.get("intents", ()))
         counts[found.kind, found.status] += 1
         print(f"{found.id}\t{found.kind}\t{found.status}\t{' / '.join(found.reasons)}")
     print(json.dumps({f"{kind} {status}": count for (kind, status), count in sorted(counts.items())}, ensure_ascii=False), file=sys.stderr)
