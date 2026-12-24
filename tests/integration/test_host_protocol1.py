@@ -25,7 +25,7 @@ from nori_ai_broker.runtime import activate_runtime
 from nori_ai_broker.db import open_pool
 from nori_ai_broker.worker import claim_job
 
-from classification_support import verdict
+from classification_support import needs, verdict
 pytestmark = pytest.mark.postgres
 TOOL = "example.read"
 PERMISSIONS = ["EQP_READ", "MODEL_READ"]
@@ -819,10 +819,9 @@ def test_header_postgres_proxy_browser_and_current_permissions(
                 question = (f"LINE_1의 {initial_period} 마지막 통신 시각을 알려 주세요. "
                             f"그때부터 {end}까지 LINE_1 {output} 보여 주세요")
 
-                requested = {"communications": ("occurredAt", "communications")}
-                if dlq:
-                    requested = {"communications": ("occurredAt",), "dlq": ("entries",)}
-                receiver.structured = lambda payload: verdict(payload, **requested)
+                requested = [(f"LINE_1의 {START}", "communications", ("LINE_1",), ("T1",)),
+                             ("그때부터", "dlq" if dlq else "communications", ("LINE_1",), ("앞결과",))]
+                receiver.structured = lambda payload: needs(payload, *requested)
                 before = len(receiver.accepted)
                 sent = client.post(frontend + "/prefix/api/ai/v1/query", headers=auth | {"Idempotency-Key": str(uuid4())},
                                    json={"query": question})
