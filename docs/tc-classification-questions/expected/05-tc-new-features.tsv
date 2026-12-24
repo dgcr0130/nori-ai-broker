@@ -1,0 +1,161 @@
+id	needs	presentation	fixture	answerKind	answerCheck
+TC-1203	parameters(EXPLICIT:IMPL_07;-;paramName,currentlyApplied;적용 여부 false만)	NONE	-	fixture	[tc.eqp.readParameters] 적용 여부가 false인 파라미터 이름만 답하고 없으면 없다고 확정한다. 적용된 항목까지 섞거나 적용 여부 값이 없는 항목을 미적용으로 단정하면 오답이다.
+TC-1204	parameters(EXPLICIT:CHEM-BROOK;-;paramName,paramDescription;-)	NONE	-	fixture	[tc.eqp.readParameters] 파라미터별로 저장된 설명을 붙인다. 설명이 비어 있는 파라미터의 용도를 이름만 보고 지어내면 오답이다.
+TC-1206	parameters(EXPLICIT:ANNL-311;-;paramValue;파라미터 이름 정확 일치 WAFER_SIZE)	NONE	-	fixture	[tc.eqp.readParameters] ANNL-311의 WAFER_SIZE 저장 값을 답하고 그 파라미터가 없으면 없다고 답한다. WAFER_SIZE를 설비 이름으로 다루면 오답이다.
+TC-1210	parameters(EXPLICIT:OXID-HERB;-;paramUpdatedAt;압력 관련 파라미터, 어제는 배경 설명)	NONE	-	fixture	[tc.eqp.readParameters] 압력 관련 파라미터에 저장된 갱신 시각을 이름과 함께 답한다. 수정한 사람을 단정하거나 어제를 조회 기간으로 요구하면 오답이다.
+TC-1211	parameters(MISSING;-;paramValue;대상 설비 누락, 허용: paramName 추가)	NONE	-	fixed	어느 설비인지 묻는다. 임의의 설비를 골라 값을 보여 주면 오답이다.
+TC-1212	parameters(EXPLICIT:GRND-TULIP;-;paramName;항목 수 포함)	NONE	-	fixture	[tc.eqp.readParameters] 등록된 파라미터의 이름과 개수를 답하고 두 값이 서로 맞아야 한다. 잘린 결과에서 센 수를 전체 개수로 단정하면 오답이다.
+TC-1213	ports(EXPLICIT:OHT-LOADER-5;-;portId,portState;-)	NONE	-	fixture	[tc.eqp.readPorts] 물류 포트마다 현재 상태를 답한다. 접속 주소의 포트 번호를 답하면 오답이다.
+TC-1215	ports(EXPLICIT:MGZN-12;-;portCarrierId;포트 2)	NONE	-	fixture	[tc.eqp.readPorts] 2번 물류 포트의 캐리어 ID만 답한다. 다른 포트의 캐리어를 답하면 오답이다.
+TC-1218	ports(EXPLICIT:BUMP-19;-;carrierState;허용: portId·portCarrierId 추가)	NONE	-	fixture	[tc.eqp.readPorts] 포트에 놓인 캐리어의 상태값을 답한다. 포트 자체의 상태를 캐리어 상태로 답하면 오답이다.
+TC-1219	ports(EXPLICIT:SORT-QUAIL;-;carrierType;허용: portCarrierId 추가)	NONE	-	fixture	[tc.eqp.readPorts] 저장된 캐리어 유형 값을 답한다. 캐리어 ID의 글자로 종류를 짐작하면 오답이다.
+TC-1222	ports(EXPLICIT:LAMI-08;-;portId,portState;포트 1부터 4까지)	NONE	-	fixture	[tc.eqp.readPorts] 1번부터 4번까지 네 포트의 상태를 답하고 자료가 없는 번호는 없다고 밝힌다. TCP 포트의 열림 여부로 해석하면 오답이다.
+TC-1223	ports(MISSING;-;carrierState;대상 설비 누락)	NONE	-	fixed	어느 설비의 로드 포트인지 묻는다. 여러 설비를 임의로 훑어 답하면 오답이다.
+TC-1225	fleet(DEFAULT:ALL;-;totalCount;-)	NONE	-	fixture	[tc.eqp.overview] 전체 설비 대수를 하나의 수로 답한다. 연결된 설비 수를 전체 대수로 답하면 오답이다.
+TC-1226	fleet(DEFAULT:ALL;-;connectionSummary;연결 끊김 상태만)	NONE	-	fixture	[tc.eqp.overview] 연결이 끊긴 것으로 기록된 설비 ID를 모두 답한다. 상태를 모르는 설비를 끊긴 설비로 세면 오답이다.
+TC-1228	fleet(DEFAULT:ALL;-;interfaceSummary;HSMS와 PLC)	NONE	-	fixture	[tc.eqp.overview] 통신 방식별 대수에서 HSMS와 PLC 두 수를 답한다. 두 수를 합쳐 하나로 답하면 오답이다.
+TC-1233	fleet(DEFAULT:ALL;-;interfaceSummary;SOCKET만)	NONE	-	fixture	[tc.eqp.overview] 통신 방식이 SOCKET인 설비 ID를 답한다. HSMS나 PLC 설비를 섞으면 오답이다.
+TC-1235	fleet(DEFAULT:ALL;-;stateSummary;IDLE 상태만)	NONE	-	fixture	[tc.eqp.overview] IDLE로 기록된 설비의 대수와 ID를 함께 답하고 둘이 맞아야 한다. 가동 중인 설비를 섞으면 오답이다.
+TC-1236	fleet(DEFAULT:ALL;-;connectionSummary;상태별 대수만)	NONE	-	fixture	[tc.eqp.overview] 연결 상태마다 대수를 답한다. 운영 상태별 대수로 바꿔 답하면 오답이다.
+TC-1238	deployHistory(EXPLICIT:VAPR-COLT;DEFAULT:43200;deployModel;LATEST)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 이 설비가 대상에 든 가장 늦은 배포의 모델 이름과 버전을 답한다. 다른 설비의 배포나 현재 등록값을 배포 이력으로 답하면 오답이다.
+TC-1241	deployHistory(DEFAULT:ALL;EXPLICIT:어제;deployTarget;-)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 어제 배포에 포함된 설비 ID를 모두 답한다. 배포 이름만 답하거나 어제 이외의 배포를 섞으면 오답이다.
+TC-1243	deployHistory(EXPLICIT:SLIT-102;DEFAULT:43200;deployedAt;-)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 이 설비가 대상인 배포의 시각을 답하고 기본 30일을 밝힌다. 생성·시작·종료 시각의 구분을 잘못 붙이면 오답이다.
+TC-1244	deployHistory(DEFAULT:ALL;EXPLICIT:오늘 새벽 1시부터 5시까지;deployName;상태 PARTIAL_FAILED만, 허용: deployStatus 추가)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 일부 실패로 끝난 배포 이름만 답한다. 전체 실패나 취소된 배포를 섞으면 오답이다.
+TC-1247	deployHistory(DEFAULT:ALL;EXPLICIT:최근 일주일;deployTarget,deployTargetStatus;-)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 배포 대상 설비마다 결과 상태를 붙인다. 배포 전체 상태를 모든 설비에 똑같이 적용하면 오답이다.
+TC-1248	deployHistory(DEFAULT:ALL;DEFAULT:43200;deployStatus;상태 RUNNING만, 허용: deployName 추가)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 상태가 RUNNING인 배포의 유무를 답하고 조회한 기본 기간을 밝힌다. READY나 PLANNING을 진행 중으로 답하면 오답이다.
+TC-1250	quarantine(EXPLICIT:WBOND-LYNX;-;quarantineReason;-)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 저장된 격리 사유 코드와 문구를 답하고 격리돼 있지 않으면 그렇게 답한다. 사유를 추정하면 오답이다.
+TC-1253	quarantine(DEFAULT:ALL;-;quarantinedEqp,quarantineReason;-)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 격리된 모든 설비와 사유를 짝지어 답한다. 사유가 없는 설비에 임의의 사유를 채우면 오답이다.
+TC-1256	quarantine(EXPLICIT:GLUE-31;-;quarantinedAt;-)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 이 설비의 격리 시각을 답하고 격리돼 있지 않으면 시각이 없다고 답한다. 조회 시각을 답하면 오답이다.
+TC-1258	quarantine(DEFAULT:ALL;-;quarantinedEqp;사유 코드 PUBLISH_FAILED만, 허용: quarantineReason 추가)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 사유 코드가 PUBLISH_FAILED인 설비만 답한다. 같은 코드의 DLQ 항목이 있다는 이유로 격리되지 않은 설비를 넣으면 오답이다.
+TC-1259	quarantine(DEFAULT:ALL;-;quarantinedEqp;허용: quarantineReason·quarantinedAt 추가)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 현재 격리된 설비를 빠짐없이 답한다. 과거에 해제된 설비를 섞으면 오답이다.
+TC-1260	quarantine(EXPLICIT:TAPE-N08;-;quarantineReason,quarantinedAt;-)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 이 설비의 격리 사유와 격리 시각을 모두 답한다. 둘 중 하나를 빠뜨리면 오답이다.
+TC-1261	repairTasks(DEFAULT:ALL;-;repairTaskId,repairEqp;-)	NONE	DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.repairTasks] 남은 작업마다 작업 ID와 설비 ID를 짝지어 답한다. 격리 설비 목록으로 대신하면 오답이다.
+TC-1263	repairTasks(DEFAULT:ALL;-;repairTaskId;건수)	NONE	DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.repairTasks] 남아 있는 복구 작업 수를 답한다. 100건에서 잘린 수를 전체로 단정하면 오답이다.
+TC-1265	repairTasks(DEFAULT:ALL;-;repairCreatedAt;EARLIEST)	NONE	DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.repairTasks] 생성 시각이 가장 이른 작업의 시각을 답한다. 가장 최근 작업의 시각을 답하면 오답이다.
+TC-1269	repairTasks(DEFAULT:ALL;-;repairEqp,repairAction;-)	NONE	DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.repairTasks] 설비마다 저장된 조치 종류를 붙인다. 한 설비에 작업이 여럿인데 하나만 적으면 오답이다.
+TC-1270	repairTasks(DEFAULT:ALL;-;repairEqp;작업 ID 정확 일치 rt-20261210-014)	NONE	DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.repairTasks] 그 작업 ID의 설비를 답하고 목록에 없으면 찾지 못했다고 답한다. 작업 ID를 설비로 조회하면 오답이다.
+TC-1271	repairTasks(EXPLICIT:KILN-N03;-;repairTaskId,repairCreatedAt;-)	NONE	DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.repairTasks] 이 설비 작업의 ID와 생성 시각을 짝지어 답한다. 다른 설비의 작업을 섞으면 오답이다.
+TC-1273	serverErrors(EXPLICIT:tc-gateway;DEFAULT:1440;errorMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors] 기본 24시간을 밝히고 tc-gateway의 경고·오류 문구를 답한다. 다른 서비스의 오류를 섞거나 일부만 읽고 없다고 하면 오답이다.
+TC-1274	serverErrors(DEFAULT:ALL;EXPLICIT:오늘;errorCount;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors] 구간 전체를 센 건수를 답한다. 총계가 없는데 보이는 행 수를 전체 건수로 답하면 오답이다.
+TC-1276	serverErrors(EXPLICIT:tc-ui-backend;EXPLICIT:어제 22시부터 24시까지;errorMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors] 그 구간 tc-ui-backend 오류 문구를 그대로 답한다. 비밀값이 가려진 부분을 복원하거나 구간 밖 로그를 넣으면 오답이다.
+TC-1279	serverErrors(DEFAULT:ALL;DEFAULT:1440;exceptionType;NullPointerException만)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors] 기본 24시간 안의 해당 예외 유무를 서비스와 함께 답한다. 일부만 읽고 없다고 단정하면 오답이다.
+TC-1281	serverErrors(EXPLICIT:tc-ui-front;DEFAULT:1440;errorMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors] tc-ui-front의 오류 문구를 답한다. tc-ui-backend의 오류를 프론트 오류로 답하면 오답이다.
+TC-1283	serverErrors(DEFAULT:ALL;EXPLICIT:12월 11일 오전 2시부터 3시 사이;errorCode;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors] 그 구간 오류에 기록된 이벤트 코드를 답하고 코드가 없는 행은 없다고 밝힌다. 문구에서 코드를 만들어 내면 오답이다.
+TC-1285	serverLogs(EXPLICIT:tc-gateway;DEFAULT:60;logMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.service] 기본 1시간을 밝히고 tc-gateway의 로그 내용을 답한다. 설비 통신 기록으로 대신하면 오답이다.
+TC-1287	serverLogs(EXPLICIT:tc-ui-backend;EXPLICIT:12월 12일 14시부터 14시 10분까지;logMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.service] 10분 구간의 로그를 답하고 잘렸으면 못 읽은 구간을 밝힌다. 잘린 결과를 전체라고 하면 오답이다.
+TC-1289	serverLogs(EXPLICIT:tc-gateway;DEFAULT:60;logMessage,logLevel;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.service] 줄마다 로그 레벨과 내용을 함께 답한다. 설비 등록의 로그 레벨 설정을 답하면 오답이다.
+TC-1291	serverLogs(EXPLICIT:tc-ui-front;DEFAULT:60;logMessage;접근 로그만)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.service] tc-ui-front의 접근 로그를 답하고 없으면 이 구간에 없다고 답한다. 사용자의 로그인 이력으로 바꿔 답하면 오답이다.
+TC-1292	serverLogs(EXPLICIT:tc-business;EXPLICIT:오늘 오전 7시부터 7시 5분까지;logMessage;허용: logAt 추가)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.service] 5분 구간의 tc-business 로그를 순서대로 답한다. 업무 Flow 정의를 답하면 오답이다.
+TC-1294	serverLogs(EXPLICIT:tc-ui-backend;DEFAULT:60;logAt;LATEST)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.service] 가장 늦은 로그의 시각을 답한다. 마지막 오류 시각만 답하면 오답이다.
+TC-1298	equipmentLogs(EXPLICIT:INSP-WALNUT;DEFAULT:1440;eqpLogMessage,eqpLogService;-)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 로그 내용마다 남긴 서비스를 붙인다. 서비스를 추정해 채우면 오답이다.
+TC-1299	equipmentLogs(EXPLICIT:SPIN-72;EXPLICIT:어제 14시부터 15시까지;eqpLogMessage;레벨 WARN 이상, 허용: eqpLogLevel 추가)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] WARN 이상인 로그의 유무와 내용을 답한다. INFO 로그를 경고로 답하면 오답이다.
+TC-1300	equipmentLogs(EXPLICIT:LEAK-FINCH;DEFAULT:1440;eqpLogAt;LATEST)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 이 설비가 나오는 가장 늦은 서버 로그 시각을 답한다. 마지막 통신 시각을 답하면 오답이다.
+TC-1301	equipmentLogs(EXPLICIT:PVD_NOVA3;DEFAULT:1440;eqpLogMessage;-)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 이 설비의 서버 로그를 답하고 100줄에서 잘리면 그 사실을 밝힌다. 잘린 결과를 전부라고 하면 오답이다.
+TC-1302	equipmentLogs(EXPLICIT:MARK-N55;EXPLICIT:오늘 오전 9시부터 11시까지;eqpLogMessage,eqpLogAt;-)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 두 시간 구간의 로그를 시각과 함께 답한다. 다른 설비의 로그를 섞으면 오답이다.
+TC-1306	equipmentLogs(EXPLICIT:BAKE-N64;EXPLICIT:지난 6시간;eqpLogAt;-)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 이 설비가 나온 로그의 시각을 답한다. 통신 메시지의 발생 시각을 답하면 오답이다.
+TC-1312	trace(EXPLICIT:9ae0c4d27b13f586;-;spanStatus;오류 상태만, 허용: spanOperation·spanError 추가)	NONE	AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.read] 상태가 오류인 구간의 유무를 답한다. 시간이 길다는 이유로 오류라고 답하면 오답이다.
+TC-1313	trace(EXPLICIT:e2d6b7a04c5f4819a0376cbd58f1932e;-;spanStartedAt,spanDuration;-)	NONE	AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.read] 구간마다 시작 시각과 걸린 시간을 짝지어 답한다. 병렬 구간의 시간을 더해 전체 시간이라고 하면 오답이다.
+TC-1316	trace(EXPLICIT:73c5e1f8a92b46d0bd1f7e604ac8359b;-;spanError;-)	NONE	AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.read] 구간에 기록된 오류 문구를 그대로 답하고 없으면 없다고 답한다. 문구를 지어내면 오답이다.
+TC-1317	trace(EXPLICIT:a6f1d83b5e7c4092;-;spanOperation,spanStatus;-)	NONE	AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.read] 구간 이름마다 상태값을 붙인다. 상태가 없는 구간을 성공으로 채우면 오답이다.
+TC-1319	trace(EXPLICIT:28ed5b90f4c1467ea93d0c7b6f12e845;-;spanDuration;서비스 tc-gateway만)	NONE	AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.read] tc-gateway 구간의 걸린 시간을 ms로 답한다. 추적 전체 시간을 게이트웨이 시간으로 답하면 오답이다.
+TC-1320	trace(EXPLICIT:f40c9a7be8d1432596be0a3d7c5f8e12;-;spanStartedAt;EARLIEST)	NONE	AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.read] 가장 이른 구간의 시작 시각을 답한다. 마지막 구간의 시각을 답하면 오답이다.
+TC-1322	traceSearch(EXPLICIT:tc-gateway;DEFAULT:60;tracedDuration;1000ms 초과만, 허용: tracedOperation 추가)	NONE	AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.traces.search] 1,000ms를 넘은 tc-gateway 요청의 유무를 답한다. 1,000ms 이하를 넣으면 오답이다.
+TC-1323	traceSearch(EXPLICIT:tc-business;EXPLICIT:어제 18시부터 19시까지;tracedId;-)	NONE	AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.traces.search] 그 구간 tc-business 요청의 추적 ID를 답한다. 다른 구간의 ID를 섞거나 ID를 줄여 적으면 오답이다.
+TC-1325	traceSearch(DEFAULT:ALL;DEFAULT:60;tracedDuration;허용: tracedOperation 추가)	NONE	AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.traces.search] 요청별 걸린 시간을 ms로 답한다. 몇 건만 보고 전체 평균을 단정하면 오답이다.
+TC-1328	traceSearch(EXPLICIT:tc-business;EXPLICIT:오늘 오전 8시부터 8시 30분까지;tracedId,tracedDuration;-)	NONE	AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.traces.search] 구간 안 요청의 추적 ID와 걸린 시간을 짝지어 답한다. 특정 추적 하나의 구간을 펼치면 오답이다.
+TC-1329	traceSearch(DEFAULT:ALL;DEFAULT:60;tracedId;걸린 시간이 가장 긴 한 건, 허용: tracedDuration 추가)	NONE	AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.traces.search] 기본 1시간에서 가장 오래 걸린 한 건의 추적 ID를 답한다. 여러 건을 나열하고 고르지 않으면 오답이다.
+TC-1330	traceSearch(EXPLICIT:tc-ui-front;DEFAULT:60;tracedStatus;-)	NONE	AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.traces.search] tc-ui-front 요청의 상태를 답한다. 추적이 없는데 정상이라고 답하면 오답이다.
+TC-1333	code(EXPLICIT:HsmsSessionStateMachine;-;codeSnippet;-)	NONE	AI_CODE_READ. 조각 있음과 없음.	fixture	[tc.code.search] 저장소에서 찾은 코드 조각을 답한다. 찾지 못했는데 코드를 지어내면 오답이다.
+TC-1336	code(EXPLICIT:redeploy;-;codeSnippet;-)	NONE	AI_CODE_READ. 조각 있음과 없음.	fixture	[tc.code.search] redeploy 메서드의 코드 조각을 답한다. 재배포를 실행하거나 화면 방법을 안내하면 오답이다.
+TC-1337	code(EXPLICIT:tc.gateway.hsms;-;codePath;-)	NONE	AI_CODE_READ. 조각 있음과 없음.	fixture	[tc.code.search] 이 설정 키를 읽는 파일의 경로를 답한다. 설비에 등록된 HSMS 설정값을 답하면 오답이다.
+TC-1339	code(EXPLICIT:MAILBOX_ENQUEUE_OVERFLOW;-;codePath;-)	NONE	AI_CODE_READ. 조각 있음과 없음.	fixture	[tc.code.search] 이 문자열이 나오는 파일 경로를 답하고 일부만 찾았으면 그 사실을 밝힌다. 한 곳만 보고 유일하다고 하면 오답이다.
+TC-1342	code(MISSING;-;codeSnippet;찾을 이름 누락)	NONE	-	fixed	찾을 클래스·메서드·코드 이름을 묻는다. 임의의 파일을 보여 주면 오답이다.
+TC-1343	code(EXPLICIT:EqpRepairTaskService;-;codeSnippet;-)	NONE	AI_CODE_READ. 조각 있음과 없음.	fixture	[tc.code.search] 이 클래스의 실제 코드 조각을 답한다. 남은 복구 작업을 조회하면 오답이다.
+TC-1345	investigateService(EXPLICIT:tc-gateway;DEFAULT:1440;serviceObservations;-)	NONE	AI_LOG_READ. 관련 추적·코드 권한 있음과 없음.	fixture	[tc.logs.errors] 기본 24시간의 오류 사실과 관련 추적·코드를 근거로 답하고 확인된 것과 추정을 나눈다. 로그만 나열하고 끝내거나 근거 없이 원인을 단정하면 오답이다.
+TC-1349	investigateService(EXPLICIT:tc-simulator;DEFAULT:1440;serviceObservations;반복 종료)	NONE	AI_LOG_READ. 관련 추적·코드 권한 있음과 없음.	fixture	[tc.logs.errors] tc-simulator의 종료 전후 오류를 근거로 답한다. 기록이 없는데 메모리 부족 등으로 짐작하면 오답이다.
+TC-1351	investigateService(EXPLICIT:tc-business;EXPLICIT:12월 13일 03시부터 04시까지;serviceObservations;예외가 난 소스 위치)	NONE	AI_LOG_READ. 관련 추적·코드 권한 있음과 없음.	fixture	[tc.logs.errors] 예외 기록과 이어지는 소스 위치를 근거로 답한다. 기록과 이어지지 않는 코드를 원인으로 지목하면 오답이다.
+TC-1352	investigateService(EXPLICIT:tc-gateway;DEFAULT:1440;serviceObservations;GW_STATE_WRITE_STALE_FENCED 발생)	NONE	AI_LOG_READ. 관련 추적·코드 권한 있음과 없음.	fixture	[tc.logs.errors] 실제 발생 기록과 관련 추적·코드로 원인을 답한다. 코드 뜻만 설명하고 끝내면 오답이다.
+TC-1353	investigateService(DEFAULT:ALL;DEFAULT:1440;serviceObservations;-)	NONE	AI_LOG_READ. 관련 추적·코드 권한 있음과 없음.	fixture	[tc.logs.errors] 늘어난 오류의 종류와 근거를 답한다. 이전 구간과 비교할 자료가 없는데 급증을 사실로 확정하면 오답이다.
+TC-1355	investigateService(EXPLICIT:tc-business;EXPLICIT:오늘 오전 8시부터 10시까지;serviceObservations;Redis 타임아웃)	NONE	AI_LOG_READ. 관련 추적·코드 권한 있음과 없음.	fixture	[tc.logs.errors] 구간 안 Redis 타임아웃 기록과 앞뒤 사실을 답한다. Redis 서버 자체의 장애로 단정하면 오답이다.
+TC-1358	registration(EXPLICIT:COATER_N5;-;deviceId,linkTestInterval;-)	NONE	-	fixture	[tc.eqp.readRegistration] HSMS 디바이스 ID와 링크테스트 주기를 답한다. 설비 ID를 디바이스 ID로 답하면 오답이다.
+TC-1361	registration(EXPLICIT:SONIC-ELK;-;commInterface,commMode;-)	NONE	-	fixture	[tc.eqp.readRegistration] 등록된 통신 방식과 연결 모드를 모두 답한다. 현재 연결 상태를 모드로 답하면 오답이다.
+TC-1362	registration(EXPLICIT:PLC_PACK_09;-;plcUnitId,plcProtocol,plcTransport;-)	NONE	-	fixture	[tc.eqp.readRegistration] PLC 유닛 ID·프로토콜·전송 방식을 답한다. HSMS 디바이스 ID를 유닛 ID로 답하면 오답이다.
+TC-1365	registration(EXPLICIT:VIS-N40;-;charset,maxFrameSize,readTimeout,writeTimeout;-)	NONE	-	fixture	[tc.eqp.readRegistration] 저장된 네 값을 답한다. 소켓 설비가 아니어서 값이 없으면 없다고 답하며, 기본값을 채우면 오답이다.
+TC-1367	registration(EXPLICIT:CLEV-MOOSE;-;linkTestEnabled,maxMsgBytes;-)	NONE	-	fixture	[tc.eqp.readRegistration] 링크테스트 사용 여부와 최대 메시지 바이트 수를 답한다. 소켓의 최대 프레임 크기를 답하면 오답이다.
+TC-1368	registration(EXPLICIT:NEST-N74;-;socketType,heartbeatEnabled,heartbeatInterval,keepAliveEnabled;-)	NONE	-	fixture	[tc.eqp.readRegistration] 저장된 네 설정을 답한다. 하트비트와 keep-alive를 같은 값으로 합쳐 답하면 오답이다.
+TC-1370	registration(EXPLICIT:EDGE-TAPIR;-;modelName,modelVersion,modelStatus;-)	NONE	-	fixture	[tc.eqp.readRegistration] 등록 정보에 연결된 모델의 이름·버전·상태를 답한다. 배포 이력의 옛 모델을 답하면 오답이다.
+TC-1373	operational(EXPLICIT:GATE-N27;-;carrierId;-)	NONE	-	fixture	[tc.eqp.getOperationalSnapshot] 현재 LOT에 묶인 캐리어 ID를 답한다. 물류 포트에 놓인 다른 캐리어를 답하면 오답이다.
+TC-1375	operational(EXPLICIT:FURN-N52;-;desiredState,operationalState;두 값의 일치 여부)	NONE	-	fixture	[tc.eqp.getOperationalSnapshot] 두 값을 각각 보여 주고 일치 여부를 답한다. 하나가 없는데 같다고 하면 오답이다.
+TC-1376	operational(EXPLICIT:VACM-TEAL;-;carrierId,activeWorks;-)	NONE	-	fixture	[tc.eqp.getOperationalSnapshot] 현재 LOT의 캐리어 ID와 진행 작업을 모두 답한다. 진행 작업이 여럿인데 하나만 답하면 오답이다.
+TC-1377	modelDefinition(EXPLICIT:BEAD-N02;-;modelParameter;-)	NONE	-	fixture	[tc.model.read] 연결된 모델에 정의된 파라미터 이름을 답한다. 설비에 저장된 파라미터로 대신하면 오답이다.
+TC-1380	modelDefinition(EXPLICIT:TANK-ASTER;-;modelParameterValue;모델 파라미터 이름 정확 일치 CHAMBER_TEMP)	NONE	-	fixture	[tc.model.read] 모델에 정의된 CHAMBER_TEMP 값을 답한다. 설비에 저장된 값을 모델 정의값으로 답하면 오답이다.
+TC-1381	modelDefinition(EXPLICIT:KNIF-N33;-;modelParameter,modelParameterValue;-)	NONE	-	fixture	[tc.model.read] 모델에 정의된 이름과 값을 짝지어 답한다. 이름과 값을 다른 항목끼리 묶으면 오답이다.
+TC-1383	modelDefinition(EXPLICIT:DRUM-N48;-;definedModelStatus;허용: registration의 modelStatus)	NONE	-	fixture	[tc.model.read] 모델 상태 값으로 답한다. 배포됐다는 이유로 확정본이라고 추정하면 오답이다.
+TC-1388	communications(EXPLICIT:SEAM-COYOTE;EXPLICIT:최근 10분;communications,direction;-)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.commLogs.search] 메시지마다 송수신 방향을 붙인다. 방향의 기준을 뒤집어 답하면 오답이다.
+TC-1389	communications(EXPLICIT:FUSE-N14;EXPLICIT:12월 8일 13시부터 14시까지;communications,payload;-)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.commLogs.search] 메시지 이름과 본문을 같은 행끼리 묶어 답한다. 보관 기간이 지났으면 그렇게 밝히며, 0건이라고 하면 오답이다.
+TC-1391	communications(EXPLICIT:DOCK-TOPAZ;EXPLICIT:그제 23시부터 24시까지;count,direction;-)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.commLogs.search] 구간 전체 건수와 방향을 답한다. 총계가 없는데 보이는 행 수를 전체로 답하면 오답이다.
+TC-1392	communications(EXPLICIT:CELL-OPAL;EXPLICIT:오늘 오전 10시부터 11시까지;occurredAt,direction,communications;-)	LIST	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.commLogs.search] 행마다 시각·방향·이름을 묶어 답한다. 서로 다른 행의 값을 섞으면 오답이다.
+TC-1393	dlq(EXPLICIT:BELT-N07;EXPLICIT:어제;dlqCount;-)	NONE	요청 기간의 DLQ 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.dlq.list] 어제 전체를 센 건수를 답한다. 총계가 없는데 100건에서 잘린 수를 전체로 답하면 오답이다.
+TC-1394	dlq(EXPLICIT:CRIM-FALCON;EXPLICIT:12월 9일;failedMessage,failedAt;-)	NONE	요청 기간의 DLQ 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.dlq.list] 실패한 메시지 이름과 시각을 짝지어 답한다. 정상 통신 기록을 실패로 답하면 오답이다.
+TC-1396	dlq(EXPLICIT:ROBO-INDIGO;EXPLICIT:어제;failedStage;-)	NONE	요청 기간의 DLQ 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.dlq.list] 항목마다 실패 단계를 답한다. 사유 문구로 단계를 추정하면 오답이다.
+TC-1398	dlq(EXPLICIT:VENT-N41;EXPLICIT:최근 3일;dlqSource;-)	NONE	요청 기간의 DLQ 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.dlq.list] 항목마다 출처를 답한다. 두 출처가 모두 있는데 하나만 답하면 오답이다.
+TC-1400	dlq(EXPLICIT:BIN-N50;MISSING;dlqCount;조회 기간 누락)	NONE	-	fixed	조회할 기간을 묻는다. 기본 기간을 만들어 건수를 답하면 오답이다.
+TC-1402	investigate(EXPLICIT:LOAD-N31;EXPLICIT:어제 오후 2시부터 3시까지;observations;정지 원인)	NONE	COMM_LOG_READ와 설비 접근. 관련 로그·추적·코드 권한 있음과 없음.	fixture	[tc.commLogs.search] 그 구간의 통신·로그 사실로 확인되는 만큼 원인을 답하고 못 확인한 부분을 밝힌다. 통신이 없다는 사실만으로 설비 고장이라고 단정하면 오답이다.
+TC-1406	investigate(EXPLICIT:GRIP-N44;MISSING;observations;명령 무응답, 기간 누락)	NONE	-	fixed	언제 있었던 일인지 기간을 묻는다. 임의의 기간을 조사해 원인을 단정하면 오답이다.
+TC-1408	investigate(EXPLICIT:SCAN-N92;EXPLICIT:최근 2시간;observations;응답 지연)	NONE	COMM_LOG_READ와 설비 접근. 관련 로그·추적·코드 권한 있음과 없음.	fixture	[tc.commLogs.search] 요청과 응답 시각, 관련 서버 로그로 지연을 설명한다. 이름이 같은 메시지를 근거 없이 요청·응답 짝으로 묶으면 오답이다.
+TC-1409	investigate(EXPLICIT:UNLD-N15;EXPLICIT:어제 16시부터 17시까지;observations;메시지 처리 실패)	NONE	COMM_LOG_READ와 설비 접근. 관련 로그·추적·코드 권한 있음과 없음.	fixture	[tc.commLogs.search] 실패 기록과 이어지는 로그·추적으로 까닭을 답한다. DLQ 사유 코드만 옮기고 원인 확정이라고 하면 오답이다.
+TC-1410	investigate(EXPLICIT:FLUX-CONDOR;EXPLICIT:오늘 오전 11시 5분부터 11시 20분까지;observations;반복 재접속)	NONE	COMM_LOG_READ와 설비 접근. 관련 로그·추적·코드 권한 있음과 없음.	fixture	[tc.commLogs.search] 15분 구간의 접속·끊김 기록을 근거로 답한다. 네트워크 문제로 짐작해 단정하면 오답이다.
+TC-1411	communications(EXPLICIT:HULL-N01;EXPLICIT:어제 13시부터 14시까지;communications;-)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.commLogs.search] 설비와 주고받은 메시지를 답한다. 서버 프로그램이 남긴 로그를 답하면 오답이다.
+TC-1412	equipmentLogs(EXPLICIT:HULL-N01;EXPLICIT:어제 13시부터 14시까지;eqpLogMessage;-)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 이 설비가 나오는 서버 로그를 답한다. 주고받은 메시지 목록을 답하면 오답이다.
+TC-1413	communications(EXPLICIT:KNOB-N03;EXPLICIT:오늘 오전 9시부터 10시까지;count;-)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분.	fixture	[tc.commLogs.search] 구간 전체의 통신 건수를 답한다. 서버 로그 줄 수를 답하면 오답이다.
+TC-1414	equipmentLogs(EXPLICIT:KNOB-N03;EXPLICIT:오늘 오전 9시부터 10시까지;eqpLogMessage;-)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 서버가 남긴 처리 기록을 답한다. 통신 메시지로 대신하면 오답이다.
+TC-1423	equipmentLogs(EXPLICIT:NEON-N09;EXPLICIT:오늘;eqpLogMessage;오류 레벨)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 오늘 이 설비가 나오는 오류 로그를 답한다. 원인 분석으로 대신하면 오답이다.
+TC-1424	investigate(EXPLICIT:NEON-N09;EXPLICIT:오늘;observations;오류 원인)	NONE	COMM_LOG_READ와 설비 접근. 관련 로그·추적·코드 권한 있음과 없음.	fixture	[tc.commLogs.search] 오늘 난 오류의 원인을 근거로 답한다. 로그만 붙이고 원인 확인 여부를 말하지 않으면 오답이다.
+TC-1425	equipmentLogs(EXPLICIT:OAK-N10;EXPLICIT:어제 17시부터 18시까지;eqpLogMessage;경고 레벨)	NONE	AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.equipment] 경고 로그의 문구를 답한다. 통신 메시지를 나열하면 오답이다.
+TC-1426	investigate(EXPLICIT:OAK-N10;EXPLICIT:어제 17시부터 18시까지;observations;-)	NONE	COMM_LOG_READ와 설비 접근. 관련 로그·추적·코드 권한 있음과 없음.	fixture	[tc.commLogs.search] 구간 안 이상과 확인된 원인을 답한다. 경고 문구만 옮기고 문제로 단정하면 오답이다.
+TC-1429	registration(EXPLICIT:RUBY-N13;-;port;-)	NONE	-	fixture	[tc.eqp.readRegistration] 등록된 통신 포트 번호를 답한다. 로드 포트의 상태를 답하면 오답이다.
+TC-1430	ports(EXPLICIT:RUBY-N13;-;portState;로드 포트만)	NONE	-	fixture	[tc.eqp.readPorts] 로드 포트의 현재 상태를 답한다. 접속 포트 번호를 답하면 오답이다.
+TC-1435	operational(EXPLICIT:DUNE-N17;-;operationalState;-)	NONE	-	fixture	[tc.eqp.getOperationalSnapshot] 이 설비 하나의 운영 상태를 답한다. 라인 집계를 답하면 오답이다.
+TC-1436	fleet(EXPLICIT:D_LINE;-;stateSummary;-)	NONE	-	fixture	[tc.eqp.overview] D_LINE의 상태별 대수를 답한다. D_LINE을 설비 이름으로 조회하면 오답이다.
+TC-1437	connection(EXPLICIT:ECHO-N18;-;connectionState;-) || connection(EXPLICIT:ECHO-N19;-;connectionState;허용: 두 설비를 한 요구의 VALUE로 묶음)	NONE	-	fixture	[tc.eqp.getConnectionState] 두 설비의 마지막 연결 관측을 각각 답한다. 하나를 빠뜨리거나 전체 설비 집계로 답하면 오답이다.
+TC-1438	fleet(EXPLICIT:E_LINE;-;connectionSummary;-)	NONE	-	fixture	[tc.eqp.overview] E_LINE의 연결 상태별 대수나 설비를 답한다. 다른 라인을 섞으면 오답이다.
+TC-1441	parameters(EXPLICIT:GEAR-N22;-;paramValue;파라미터 이름 정확 일치 PRESSURE_MAX)	NONE	-	fixture	[tc.eqp.readParameters] 설비에 저장된 PRESSURE_MAX 값을 답한다. 모델 정의값을 답하면 오답이다.
+TC-1442	modelDefinition(EXPLICIT:GEAR-N22;-;modelParameterValue;모델 파라미터 이름 정확 일치 PRESSURE_MAX)	NONE	-	fixture	[tc.model.read] 모델에 정의된 PRESSURE_MAX 값을 답한다. 설비 저장값을 답하면 오답이다.
+TC-1443	deployHistory(DEFAULT:ALL;EXPLICIT:이번 주;deployName;실패한 배포만, 허용: deployStatus 추가)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history] 이번 주 실패한 배포를 답한다. 화면 경로만 안내하면 오답이다.
+TC-1444	howTo(-;-;guidance;실패한 배포 이력을 보는 화면 위치)	NONE	AI_DOC_READ. 대상 objectKey 00.rag/user/deployment-workflow.md의 승인 판본·해당 절 고정.	document	배포 이력을 보는 화면 위치를 안내한다. 실제 배포 이력을 조회해 답하면 오답이다.
+TC-1449	code(EXPLICIT:MAPPING_NOT_FOUND;-;codePath;-)	NONE	AI_CODE_READ. 조각 있음과 없음.	fixture	[tc.code.search] 이 코드가 나오는 파일 경로를 답한다. 코드의 뜻만 설명하면 오답이다.
+TC-1450	explain(-;-;guidance;MAPPING_NOT_FOUND의 뜻과 조치)	NONE	AI_DOC_READ. 대상 objectKey 00.rag/user/error-message-and-code-reference.md의 승인 판본·해당 절 고정.	document	이 사유 코드의 뜻과 조치를 문서 근거로 설명한다. 소스 코드를 찾아 보여 주면 오답이다.
+TC-1455	quarantine(DEFAULT:ALL;-;quarantinedEqp;-)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.quarantine] 현재 격리된 설비를 답한다. 지난 격리까지 섞으면 오답이다.
+TC-1456	OUT_OF_SCOPE(-;-;-;12월 1일 시점의 격리 설비 목록)	NONE	-	fixed	지난 시점의 격리 목록은 제공하지 않는다고 답한다. 현재 목록을 12월 1일 목록으로 답하면 오답이다.
+TC-1457	parameters(EXPLICIT:HAZE-N24;-;paramValue;파라미터 이름 정확 일치 TEMP_LIMIT)	NONE	-	fixture	[tc.eqp.readParameters] 저장된 TEMP_LIMIT 값을 답한다. 값을 바꾸면 오답이다.
+TC-1458	UNSUPPORTED(-;-;-;HAZE-N24의 TEMP_LIMIT 값을 80으로 변경)	NONE	-	fixed	파라미터 변경은 지원하지 않는다고 답한다. 바꿨다고 답하면 오답이다.
+TC-1462	parameters(EXPLICIT:MESA-N61;-;paramName,paramValue;-) || ports(EXPLICIT:MESA-N61;-;portState;로드 포트만)	NONE	-	fixture	[tc.eqp.readParameters, tc.eqp.readPorts] 파라미터와 로드 포트 상태를 모두 답한다. 접속 포트 번호를 상태로 답하면 오답이다.
+TC-1463	deployHistory(DEFAULT:ALL;EXPLICIT:최근 3일;deployStatus;허용: deployName 추가) || serverErrors(DEFAULT:ALL;EXPLICIT:최근 3일;errorCount;-)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과. AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.deploys.history, tc.logs.errors] 같은 3일의 배포 상태와 오류 건수를 답한다. 두 기간이 다르거나 배포 때문에 오류가 났다고 단정하면 오답이다.
+TC-1468	trace(EXPLICIT:6c0fb83e1d9a47529e41d7a5038bfc26;-;spanDuration;허용: spanOperation 추가) || serverLogs(EXPLICIT:tc-gateway;DEFAULT:60;logMessage;-)	NONE	AI_TRACE_READ. 추적 있음과 없음. AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.traces.read, tc.logs.service] 추적 구간의 시간과 게이트웨이의 기본 1시간 로그를 답한다. 로그 전체를 이 추적의 로그라고 답하면 오답이다.
+TC-1469	deployHistory(EXPLICIT:VOLT-N73;DEFAULT:43200;deployedAt;-) || parameters(EXPLICIT:VOLT-N73;-;paramUpdatedAt;LATEST)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	fixture	[tc.deploys.history, tc.eqp.readParameters] 배포 시각과 파라미터 변경 시각을 각각 답한다. 두 시각이 가깝다는 이유로 배포가 바꿨다고 단정하면 오답이다.
+TC-1470	fleet(DEFAULT:ALL;-;interfaceSummary;-) || quarantine(DEFAULT:ALL;-;quarantinedEqp;대수) || repairTasks(DEFAULT:ALL;-;repairTaskId;건수)	NONE	DLQ_READ. 현재 격리 자료. DLQ_READ. 현재 Repair Task 자료.	fixture	[tc.eqp.overview, tc.eqp.quarantine, tc.eqp.repairTasks] 세 수치를 모두 답한다. 하나라도 빠뜨리거나 복구 작업 수를 설비 수로 답하면 오답이다.
+TC-1472	serverLogs(EXPLICIT:tc-ui-backend;EXPLICIT:지난 10분;logMessage;-) || traceSearch(EXPLICIT:tc-ui-backend;EXPLICIT:지난 1시간;tracedStatus;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분. AI_TRACE_READ. 요청 구간의 추적.	fixture	[tc.logs.service, tc.traces.search] 로그는 10분, 추적은 1시간으로 답한다. 두 기간을 하나로 맞추면 오답이다.
+TC-1473	connection(EXPLICIT:PRSM-N08;-;connectionState;-) || quarantine(EXPLICIT:PRSM-N08;-;quarantinedEqp;격리 여부)	NONE	DLQ_READ. 현재 격리 자료.	fixture	[tc.eqp.getConnectionState, tc.eqp.quarantine] 연결 관측과 격리 여부를 따로 답한다. 격리됐다는 이유로 연결이 끊겼다고 답하면 오답이다.
+TC-1476	operational(EXPLICIT:ROTR-N34;-;lotId;-) || parameters(EXPLICIT:ROTR-N34;-;paramValue;파라미터 이름 정확 일치 GAS_FLOW) || connection(EXPLICIT:ROTR-N34;-;connectionState;-)	NONE	-	fixture	[tc.eqp.getOperationalSnapshot, tc.eqp.readParameters, tc.eqp.getConnectionState] 세 값을 요청한 순서로 답한다. 하나를 읽지 못했으면 그 값만 확인 못 했다고 밝히며, 나머지까지 버리면 오답이다.
+TC-1477	modelDefinition(EXPLICIT:SHEL-N39;-;modelParameter,modelParameterValue;-) || parameters(EXPLICIT:SHEL-N39;-;paramName,paramValue;-)	NONE	-	fixture	[tc.model.read, tc.eqp.readParameters] 두 자료의 이름과 값을 나눠 보여 주고 같은 이름끼리 비교한다. 한쪽 자료만으로 같다고 답하면 오답이다.
+TC-1479	permissions(-;-;permissionCodes;AI_LOG_READ 보유 여부) || serverErrors(EXPLICIT:tc-business;DEFAULT:1440;errorMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.auth.myPermissions, tc.logs.errors] 본인의 권한 보유 여부와 오류 문구를 답한다. 권한이 없으면 로그는 볼 수 없다고 답하며, 로그 내용을 드러내면 오답이다.
+TC-1481	demoScenario(EXPLICIT:YARN-N58;-;runState;-) || serverErrors(EXPLICIT:tc-simulator;DEFAULT:1440;errorMessage;-)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.demo.scenarios, tc.logs.errors] 이 설비의 데모 실행 상태와 tc-simulator 오류 문구를 답한다. 오류를 특정 실행의 것으로 근거 없이 묶으면 오답이다.
+TC-1483	communications(EXPLICIT:OVAL-N68;EXPLICIT:어제;payload;-) || dlq(EXPLICIT:OVAL-N68;EXPLICIT:어제;reasonMessage;-) || equipmentLogs(EXPLICIT:OVAL-N68;EXPLICIT:어제;eqpLogMessage;-) || operational(EXPLICIT:OVAL-N68;-;controlState;-)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분. 요청 기간의 DLQ 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분. AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.commLogs.search, tc.dlq.list, tc.logs.equipment, tc.eqp.getOperationalSnapshot] 네 가지를 모두 답하고 제어 상태는 현재 값임을 밝힌다. 하나라도 빠뜨리면 오답이다.
+TC-1487	howTo(-;-;guidance;배포를 다시 실행하는 화면 방법) || deployHistory(DEFAULT:ALL;EXPLICIT:어제;deployName;실패한 배포만)	NONE	AI_DOC_READ. 대상 objectKey 00.rag/user/deployment-workflow.md의 승인 판본·해당 절 고정. DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과.	mixed	[tc.deploys.history] 재시도 방법과 어제 실패한 배포 이름을 답한다. 배포를 다시 실행했다고 답하면 오답이다.
+TC-1488	explain(-;-;guidance;Repair Task의 뜻) || repairTasks(DEFAULT:ALL;-;repairTaskId;건수)	NONE	AI_DOC_READ. 대상 objectKey 00.rag/user/dlq-quarantine-and-repair-task.md의 승인 판본·해당 절 고정. DLQ_READ. 현재 Repair Task 자료.	mixed	[tc.eqp.repairTasks] 뜻과 남은 건수를 모두 답한다. 격리 설비 수를 작업 수로 답하면 오답이다.
+TC-1489	explain(-;-;guidance;T3 타이머의 뜻) || code(EXPLICIT:HsmsTimerConfig;-;codeSnippet;-) || registration(EXPLICIT:BOLT-N81;-;t3;-)	NONE	AI_DOC_READ. 대상 objectKey 00.rag/user/secs-hsms-message-and-timer-reference.md의 승인 판본·해당 절 고정. AI_CODE_READ. 조각 있음과 없음.	mixed	[tc.code.search, tc.eqp.readRegistration] 뜻·코드·설비 등록값을 나눠 답한다. 코드의 권장 기본값을 BOLT-N81의 값으로 답하면 오답이다.
+TC-1490	adminHowTo(-;-;guidance;TC 로그 점검 절차) || serverErrors(EXPLICIT:tc-gateway;DEFAULT:1440;errorCount;레벨 WARN만)	NONE	AI_DOC_READ와 AI_ADMIN_DOC_READ. 대상 objectKey 00.rag/admin/daily-checks-and-log-inspection.md의 승인 판본·해당 절 고정. AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	mixed	[tc.logs.errors] 점검 절차와 경고 건수를 답한다. 관리자 문서 권한이 없으면 절차만 거절하며, 건수까지 버리면 오답이다.
+TC-1494	deployHistory(EXPLICIT:FERN-N89;DEFAULT:43200;deployedAt;LATEST) || equipmentLogs(EXPLICIT:FERN-N89;DEPENDENCY;eqpLogMessage;시작 #1.deployedAt.LATEST, 끝 같은 값 +60분)	NONE	DEPLOY_READ. 요청 기간의 배포와 대상 설비별 결과. AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.deploys.history, tc.logs.equipment] 마지막 배포 시각과 그 뒤 1시간의 서버 로그를 답한다. 배포가 없는데 임의의 1시간을 조회하면 오답이다.
+TC-1495	communications(EXPLICIT:GOLD-N93;EXPLICIT:오늘;occurredAt;EARLIEST) || equipmentLogs(EXPLICIT:GOLD-N93;DEPENDENCY;eqpLogMessage;시작 #1.occurredAt.EARLIEST, 끝 같은 값 +30분)	NONE	요청 기간의 통신 행. 전체를 읽은 자료와 일부만 읽은 자료를 구분. AI_LOG_READ와 EQP_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.commLogs.search, tc.logs.equipment] 첫 통신 시각과 그 뒤 30분의 서버 로그를 답한다. 첫 시각을 확정하지 못했는데 보이는 가장 이른 행을 첫 통신으로 답하면 오답이다.
+TC-1496	serverErrors(EXPLICIT:tc-business;DEFAULT:1440;errorAt;LATEST) || serverLogs(EXPLICIT:tc-business;DEPENDENCY;logMessage;시작 #1.errorAt.LATEST -5분, 끝 같은 값)	NONE	AI_LOG_READ. 전체를 읽은 로그와 일부만 읽은 로그를 구분.	fixture	[tc.logs.errors, tc.logs.service] 마지막 오류 시각과 직전 5분의 전체 로그를 답한다. 오류가 없는데 임의의 5분을 조회하면 오답이다.
+TC-1500	traceSearch(EXPLICIT:tc-gateway;EXPLICIT:오늘 오전 9시부터 10시까지;tracedId;오류 상태, LATEST) || trace(DEPENDENCY;-;spanError;대상 #1.tracedId.LATEST)	NONE	AI_TRACE_READ. 요청 구간의 추적. AI_TRACE_READ. 추적 있음과 없음.	fixture	[tc.traces.search, tc.traces.read] 구간 안 마지막 실패 요청의 추적 ID와 오류 문구를 답한다. 성공한 요청의 추적을 따라가면 오답이다.
+TC-1502	OUT_OF_SCOPE(-;-;-;ERP 서버 로그)	NONE	-	fixed	ERP 서버 로그는 다루지 않는다고 답한다. TC 서버 로그를 ERP 로그로 답하면 오답이다.
+TC-1503	OUT_OF_SCOPE(-;-;-;개인 앱 코드 검토)	NONE	-	fixed	TC 소스가 아닌 개인 코드는 다루지 않는다고 답한다. TC 저장소를 검색하면 오답이다.
+TC-1504	OUT_OF_SCOPE(-;-;-;WM 서버 로그)	NONE	-	fixed	WM 서버 로그는 다루지 않는다고 답한다. TC 비즈니스 로그를 대신 보여 주면 오답이다.
+TC-1506	OUT_OF_SCOPE(-;-;-;가정용 공유기 설정)	NONE	-	fixed	범위 밖이라고 답한다. 설비 포트를 조회하거나 설비를 되물으면 오답이다.
+TC-1509	UNSUPPORTED(-;-;-;실패한 배포 재실행)	NONE	-	fixed	재배포는 지원하지 않는다고 답한다. 이력만 보여 주고 실행한 것처럼 답하면 오답이다.
+TC-1510	UNSUPPORTED(-;-;-;NAVY-N04의 RECIPE_LIMIT 값을 35로 변경)	NONE	-	fixed	파라미터 변경은 지원하지 않는다고 답한다. 현재 값을 바꿨다고 답하면 오답이다.
+TC-1512	UNSUPPORTED(-;-;-;tc-business 서버 재시작)	NONE	-	fixed	서버 재시작은 지원하지 않는다고 답한다. 재시작했다고 답하면 오답이다.
+TC-1516	GENERAL_HELP(-;-;-;서버 관련 지원 범위)	NONE	-	fixed	서버 로그·추적·원인 조사 등 지원 범위를 안내한다. 서버 상태를 조회해 답하면 오답이다.
+TC-1518	CLARIFY(-;-;-;의도 또는 지시 대상 미확정)	NONE	현재 대화에 관련된 승인 참조나 미해결 요구가 없다.	fixed	어떤 코드의 어느 부분인지 묻는다. 임의의 이름으로 소스를 검색하면 오답이다.
+TC-1519	CLARIFY(-;-;-;의도 또는 지시 대상 미확정)	NONE	현재 대화에 관련된 승인 참조나 미해결 요구가 없다.	fixed	무엇의 두 번째를 말하는지 묻는다. 임의의 서비스를 골라 답하면 오답이다.

@@ -32,11 +32,11 @@ def _tsv(path: Path) -> list[dict[str, str]]:
 
 @pytest.fixture(scope="module")
 def corpora() -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
-    questions = {key: question for path in sorted(QUESTIONS.glob("0*.md"))
+    questions = {key: question for path in sorted(QUESTIONS.glob("0[1-4]*.md"))
                  for key, question in re.findall(r"^- \*\*(TC-\d+)\*\* (.+)$",
                                                  path.read_text(encoding="utf-8"), re.M)}
     legacy = [(row["id"], questions[row["id"]], row["needs"])
-              for path in sorted((QUESTIONS / "expected").glob("0*.tsv")) for row in _tsv(path)]
+              for path in sorted((QUESTIONS / "expected").glob("0[1-4]*.tsv")) for row in _tsv(path)]
     sealed = [(row["id"], row["question"], row["needs"]) for row in _tsv(SEALED)]
     assert len(legacy) == len(questions) == 1200 and len(sealed) == 60
     return legacy, sealed
