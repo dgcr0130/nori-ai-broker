@@ -169,7 +169,7 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
             answer = positive["payload"]["answer"]
             assert positive["status"] == "SUCCESS"
             proven = next(sentence for sentence in answer["sentences"] if "관측의 원인입니다" in sentence["text"])
-            assert "09:01:00Z" in proven["text"] and "09:05:00Z" in proven["text"]
+            assert "2026-12-01 18:01:00" in proven["text"] and "2026-12-01 18:05:00" in proven["text"]
             assert len(proven["citations"]) == 2
             assert {answer["citations"][number - 1]["location"]["rowId"] for number in proven["citations"]} == {"comm:1", "comm:2"}
 
@@ -177,7 +177,9 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
             mixed = ask()
             assert mixed["status"] == "PARTIAL"
             assert all("관측의 원인입니다" not in sentence["text"] for sentence in mixed["payload"]["answer"]["sentences"])
-            assert len(mixed["payload"]["answer"]["citations"]) == 2
+            # 관계가 없는 관측은 조회 하나의 근거로 함께 보여 줍니다.
+            assert len(mixed["payload"]["answer"]["citations"]) == 1
+            assert "S1F1" in mixed["payload"]["answer"]["text"] and "S1F2" in mixed["payload"]["answer"]["text"]
 
 
 @pytest.mark.parametrize("failure", ["length", "budget", "denied"])
@@ -214,11 +216,15 @@ def test_writing_failure_is_separate_from_normal_no_data(launch, registration_fi
             api.run(run_job(api.app.state.jobs, egress), timeout=30)
             job = accepted["jobId"]
             result = api.client.get(f"/v1/analyses/{job}", headers=current_headers(signer, "reader", rights)).json()["result"]
-            status = {"budget": ("FAILED", "INPUT_BUDGET_EXCEEDED"), "length": ("PARTIAL", "LLM_UNAVAILABLE"),
-                      "denied": ("PARTIAL", None)}[failure]
-            assert (result["status"], result["errorCode"]) == status
-            assert result["payload"]["answer"]["kind"] == "NO_EVIDENCE"
-            assert not result["payload"]["answer"]["sentences"] and not result["payload"]["answer"]["citations"]
+            answer = result["payload"]["answer"]
+            assert result["errorCode"] is None
+            if failure == "denied":
+                assert result["status"] == "PARTIAL" and answer["kind"] == "NO_EVIDENCE"
+                assert not answer["sentences"] and not answer["citations"]
+            else:
+                # 모델이 문장을 못 써도 확인한 값은 서버 문장으로 답합니다.
+                assert result["status"] == "SUCCESS" and answer["kind"] == "ANSWER"
+                assert "연결됨" in answer["text"] and len(answer["citations"]) == 1
             event = database.admin.execute("SELECT detail FROM broker.answer_diagnostic WHERE job_id = %s", (job,)).fetchone()["detail"]
             assert event[0]["reason"] == {"length": "OUTPUT_TRUNCATED", "budget": "INPUT_BUDGET_EXCEEDED", "denied": "DENIED"}[failure]
             assert len(receiver.accepted) == (2 if failure == "length" else 1)

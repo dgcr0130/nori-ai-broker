@@ -56,9 +56,10 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
                     return {mask_text(key): masked(item) for key, item in value.items()}
                 return value
 
-            safe = masked(parsed)
-            if not valid or safe != parsed:
-                raise StructuredResponseError(safe)
+            # 가릴 글이 있어도 응답 전체를 버리지 않습니다. 가린 문장은 답을 만들 때 그 문장만 버립니다.
+            parsed = masked(parsed)
+            if not valid:
+                raise StructuredResponseError(parsed)
         elif not valid:
             if self.classification:
                 raise StructuredResponseError(diagnostic={"reason": "OUTPUT_SCHEMA"})
@@ -66,17 +67,20 @@ class StrictChatOutputParser(BaseOutputParser[dict]):
         return {"structured": parsed}
 
 
-def _writing_facts(text):
+def _writing_groups(text):
     try:
         document = read_json(text.encode("utf-8"))
     except (ValueError, RecursionError):
         raise ModelInputError("작성 입력을 확인해 주세요") from None
-    facts = document.get("facts") if isinstance(document, dict) else None
-    if not isinstance(facts, list) or not facts or any(
-            not isinstance(fact, dict) or not {"choice", "requirement", "text", "claim", "number"} <= fact.keys()
-            or fact["choice"] != choice for choice, fact in enumerate(facts, 1)):
+    groups = document.get("groups") if isinstance(document, dict) else None
+    if (not isinstance(groups, list) or not isinstance(document.get("question"), str)
+            or any(not isinstance(group, dict) or not isinstance(group.get("facts"), list) for group in groups)):
         raise ModelInputError("작성 입력을 확인해 주세요")
-    return facts
+    facts = [fact for group in groups for fact in group["facts"]]
+    if not facts or any(not isinstance(fact, dict) or fact.keys() != {"id", "text"} or type(fact["id"]) is not int
+                        or not isinstance(fact["text"], str) for fact in facts) or len({fact["id"] for fact in facts}) != len(facts):
+        raise ModelInputError("작성 입력을 확인해 주세요")
+    return groups
 
 
 class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
@@ -116,7 +120,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             except (ValueError, SchemaError) as error:
                 raise ModelInputError("분류 결과 스키마를 확인해 주세요") from error
         elif writing:
-            schema = writing_schema(_writing_facts(text))
+            schema = writing_schema(_writing_groups(text))
         else:
             schema = profile._schema(classification, writing)
         if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
@@ -139,8 +143,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         }
         if profile.thinking:
             body["thinking_token_budget"] = profile.reasoning_tokens
-        # 분류 v2와 작성은 같은 입력에 같은 선택을 내도록 탐욕 생성합니다. 작성은 보낸 사실을 모두 인용해야 완전한
-        # 답이므로 표본 추출로 사실을 빠뜨리면 같은 질문이 실행마다 부분 답이 됩니다.
+        # 분류 v2와 작성은 같은 입력에 같은 결과를 내도록 탐욕 생성합니다.
         if writing or classification:
             body["temperature"] = 0
         return "/chat/completions", body, bound

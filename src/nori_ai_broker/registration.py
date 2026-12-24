@@ -95,6 +95,7 @@ class IntentRule:
     default_minutes: int | None = None  # 질문이 기간을 말하지 않았을 때 기준 시각에서 거슬러 읽는 길이
     summary: Mapping[str, str] = field(default_factory=dict)  # 구간 전체의 건수·처음·마지막을 담는 요약 항목의 경로
     returns: str | None = None  # 기능 목록에서 출력 설명 대신 쓰는 글
+    companions: tuple[str, ...] = ()  # 행이나 건수를 물었을 때 같은 응답의 같은 행에서 함께 읽는 산출물
 
 
 @dataclass(frozen=True)
@@ -227,7 +228,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             raise ValueError
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
-            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns",
+            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -333,6 +334,10 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         if summary and sum(bool({"EARLIEST", "LATEST"} & output.selectors) for output in outputs.values()) > 1:
             raise ValueError
         _strings([item["description"], item["source"]])
+        # 함께 읽는 칸은 조회한 행에 있는 값이어야 합니다. 건수와 문서에는 행이 없습니다.
+        companions = _strings(item.get("companions", []), outputs.keys())
+        if "companions" in item and (tool is None or not companions or any(outputs[name].path is None for name in companions)):
+            raise ValueError
         conditions = []
         raw_conditions = item.get("conditions", [])
         if not isinstance(raw_conditions, list) or len(raw_conditions) > 4:
@@ -356,7 +361,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             _patterns(item["matches"]), tool, document, item["source"], argument,
             _limit(item["maxMinutes"], 527040), _limit(item["maxOffset"], 10080, 0), MappingProxyType(outputs),
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
-            MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, MappingProxyType(summary), returns,
+            MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, MappingProxyType(summary), returns, companions,
         )
     for intent in intents.values():
         for condition in intent.conditions:
@@ -393,7 +398,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
     precedents = registered_corpus(raw.get("precedents"), intents, owner_system)
     return WorkflowRegistration(
         raw["timezone"], _limit(limits["needs"], 4), _limit(limits["tools"], 12),
-        _limit(limits["perTool"], 3), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
+        _limit(limits["perTool"], 8), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
         MappingProxyType(pairs), documents, MappingProxyType(aliases), precedents,
     ), sha256(data).hexdigest()

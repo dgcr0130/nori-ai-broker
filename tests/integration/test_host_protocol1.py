@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 
+from nori_ai_broker.answers import shown_time
 from nori_ai_broker.authorization import ExecutionIdentity, utc_text
 from nori_ai_broker.contracts import contract_digest
 from nori_ai_broker.json_codec import canonical_json, encode_base64url
@@ -844,8 +845,8 @@ def test_header_postgres_proxy_browser_and_current_permissions(
                 public = client.get(frontend + f"/prefix/api/ai/v1/analyses/{job_id}", headers=auth).json()["result"]
                 answer = public["payload"]["answer"]
                 assert public["status"] == "SUCCESS" and answer["citations"]
-                assert any("마지막" in sentence["text"] and LATEST in sentence["text"] for sentence in answer["sentences"])
-                assert not any("09:15:00Z" in sentence["text"] for sentence in answer["sentences"])
+                assert any("마지막" in sentence["text"] and shown_time(LATEST) in sentence["text"] for sentence in answer["sentences"])
+                assert not any("18:15:00" in sentence["text"] for sentence in answer["sentences"])
                 approved = header_db.execute("""
                     SELECT a.scopes FROM header_ai_approval a JOIN header_ai_consumption c USING (decision_id)
                     WHERE job_id = %s AND purpose = 'QUERY_SEND'

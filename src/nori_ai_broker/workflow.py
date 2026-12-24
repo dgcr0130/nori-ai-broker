@@ -4,7 +4,7 @@ from uuid import UUID
 from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
 
-from .answers import WRITING_STAGE, compose_answer, writing_input
+from .answers import FINISH_SECONDS, WRITING_STAGE, compose_answer
 from .execution import (
     CLASSIFICATION, GATHER, PLAN, PREPARATION, _current, _save, _stage, authorize_classification,
     _stored_scopes, authorize_model_input, finish_workflow, gather_requirements, plan_requirements, prepare_classification,
@@ -100,8 +100,16 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                     """, (job["id"], call["stage"]),
                 )
                 pinned = await runtime(db, job["runtime_revision"])
+                remaining = (job["expires_at"] - now).total_seconds()
+                if call["stage"] == WRITING_STAGE:
+                    # 작성이 늦어도 작업이 끝나기 전에 서버 문장과 목록으로 답을 확정합니다.
+                    remaining -= FINISH_SECONDS
+                    if remaining <= 0:
+                        await retire_call(db, call, now)
+                        await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
+                        return {"approval": None}
                 timeout = min(
-                    (job["expires_at"] - now).total_seconds(),
+                    remaining,
                     pinned.profiles[call["profile"]].timeout_seconds + 2,
                 )
                 return {
@@ -309,18 +317,19 @@ def build_graph(store: JobStore, egress: EgressClient):
         return {"next_node": "finish"}
 
     async def finish(state):
-        job, _, registration = await workflow_state(store, state)
+        job, phase, registration = await workflow_state(store, state)
         if job and registration is not None:
             async with store.pool.connection() as db:
                 saved = await _stage(db, job, GATHER)
-            current, evidence, result = await compose_answer(store, job, saved["result"], state, drive_writing)
+            current, draft, result = await compose_answer(store, job, saved["result"], registration,
+                                                          phase["result"]["question"], state, drive_writing)
             if current is not None:
-                await finish_workflow(store, job, current, evidence, result)
+                await finish_workflow(store, job, current, draft, result, registration)
         elif job:
             return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
         return {"next_node": END, "continue_execution": False}
 
-    async def drive_writing(state, job, scopes, documents, sources, evidence):
+    async def drive_writing(state, job, scopes, documents, sources, data):
         async with store.pool.connection() as db:
             stage = await _stage(db, job, WRITING_STAGE)
         if stage["state"] in {"CONFIRMED", "FAILED"}:
@@ -332,7 +341,7 @@ def build_graph(store: JobStore, egress: EgressClient):
                 if step.get("continue_execution"):
                     continue
                 return
-            input_matches = stage["input"] == writing_input(evidence)
+            input_matches = stage["input"] == data
             verdict = await authorize_model_input(
                 store, job, approval, step["timeout"], _stored_scopes(scopes), documents, sources,
             ) if input_matches else None

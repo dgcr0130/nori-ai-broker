@@ -3,6 +3,8 @@ from uuid import UUID
 
 import pytest
 
+from nori_ai_broker.answers import shown_time
+
 from classification_support import needs
 from test_host_protocol1 import run_host
 from test_model_routing import run_job
@@ -65,10 +67,9 @@ def test_retention_positive_or_blocks_dependent_transmission_and_keeps_independe
                 assert len(host.calls) == 2 and host.calls[0]["arguments"] == {"resource": equipment, "from": START, "to": INITIAL_END}
                 assert host.calls[1]["arguments"] == {"resource": equipment, "from": LATEST, "to": INITIAL_END}
                 assert gathered["requirements"][1]["inputs"][0]["bindings"]["from"]["row"] == "comm:2"
-                writing = json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])["facts"]
-                times = [fact for fact in writing if fact["requirement"] == gathered["requirements"][0]["id"]]
-                assert len(times) == 1 and times[0]["claim"]["value"] == LATEST
-                assert "마지막" in times[0]["text"]
+                writing = json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])["groups"]
+                times = writing[0]["facts"]
+                assert len(times) == 1 and "마지막" in times[0]["text"] and shown_time(LATEST) in times[0]["text"]
             else:
                 assert sorted(call["toolId"] for call in host.calls) == sorted([comm, independent])
                 assert gathered["requirements"][1]["inputs"][0]["status"] == "DEPENDENCY_UNVERIFIED"

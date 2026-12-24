@@ -9,7 +9,7 @@ from test_target_execution import JOB, execute
 from wide import TOOLS, WIDE_DAY, with_failures
 
 from nori_ai_broker import execution
-from nori_ai_broker.answers import build_result, chosen_sentences, verify_answer, writing_evidence
+from nori_ai_broker.answers import answer_draft, build_result, shown_time
 from nori_ai_broker.authorization import Scope
 from nori_ai_broker.host import QueryResult
 from nori_ai_broker.registration import WorkflowRegistration
@@ -57,14 +57,10 @@ def run(monkeypatch: pytest.MonkeyPatch, ask: str, result: QueryResult, registra
     return need
 
 
-def outcome(need: dict) -> tuple[str, str]:
-    """작성 모델이 보낸 사실을 모두 그대로 골랐을 때의 최종 상태와 답입니다."""
+def outcome(need: dict, ask: str = "장애 알려 줘") -> tuple[str, str]:
+    """작성 모델의 문장 없이 서버가 만든 최종 상태와 답입니다."""
     gathered = {"error": None, "requirements": [need], "hasFacts": bool(need["facts"])}
-    evidence = writing_evidence(JOB, gathered)
-    sentences = chosen_sentences({"choices": list(range(1, len(evidence) + 1))}, evidence)
-    verified, rejected = verify_answer(sentences, evidence) if evidence else ([], [])
-    assert not rejected
-    built = build_result(gathered, evidence, verified)
+    built = build_result(gathered, answer_draft(JOB, gathered, FAILURES, ask, "2026-12-03T00:00:00Z"), [])
     return built.result_status, built.assistant_text
 
 
@@ -97,7 +93,7 @@ def test_summary_count_is_the_whole_count(monkeypatch: pytest.MonkeyPatch, count
     assert [(scope["rowId"], scope["fieldId"]) for scope in value["scopes"]] == [("summary", "total.count")]
     assert fact["complete"] and need["error"] is None
     status, text = outcome(need)
-    assert status == "SUCCESS" and f"{count} 건" in text and "확인하지 못한" not in text
+    assert status == "SUCCESS" and f"{count}건" in text and "확인하지 못한" not in text
 
 
 def test_count_without_summary_follows_the_rows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,20 +156,47 @@ def test_summary_time_is_certain(monkeypatch: pytest.MonkeyPatch, ask: str, expe
     protected = {(scope["rowId"], scope["fieldId"]) for scope in value["scopes"]}
     assert protected == {("summary", field), *((ref, "occurredAt") for ref in same)}
     status, text = outcome(need)
-    assert status == "SUCCESS" and expected in text and ("마지막" if ask == WHEN else "첫 번째") in text
+    assert status == "SUCCESS" and f"{'마지막' if ask == WHEN else '첫'} " in text and shown_time(expected) in text
 
 
 def test_first_and_last_together(monkeypatch: pytest.MonkeyPatch) -> None:
     need = run(monkeypatch, BOTH, answer(total(150), *MANY, **CUT))
     fact, = need["facts"].values()
     assert [(value["selector"], value["value"]) for value in fact["values"]] == [("EARLIEST", FIRST), ("LATEST", LAST)]
-    assert fact["complete"] and need["error"] is None and outcome(need)[0] == "SUCCESS"
+    assert fact["complete"] and need["error"] is None
+    status, text = outcome(need)
+    # 처음과 마지막은 값이 뒤바뀌지 않게 문장을 나눕니다.
+    first, last = (next(line for line in text.splitlines() if word in line) for word in ("의 첫 ", "의 마지막 "))
+    assert status == "SUCCESS" and shown_time(FIRST) in first and shown_time(LAST) in last and first != last
+
+
+def test_first_and_last_from_the_whole_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    need = run(monkeypatch, BOTH, answer(*rows(LAST, "2026-12-01T10:00:00Z", FIRST)))
+    fact, = need["facts"].values()
+    assert fact["displaySelectors"] == ["EARLIEST", "LATEST"] and fact["complete"]
+    status, text = outcome(need)
+    first, last = (next(line for line in text.splitlines() if word in line) for word in ("의 첫 ", "의 마지막 "))
+    assert status == "SUCCESS" and shown_time(FIRST) in first and shown_time(LAST) in last
+    # 전체를 읽지 못했으면 처음과 마지막을 확정하지 않습니다.
+    status, text = outcome(run(monkeypatch, BOTH, answer(*MANY, **CUT)))
+    assert status == "PARTIAL" and "의 첫 " not in text and "의 마지막 " not in text and "확정할 수 없습니다" in text
+
+
+def test_evidence_of_a_summary_time_tells_the_whole_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    need = run(monkeypatch, WHEN, answer(total(150), *MANY, **CUT))
+    gathered = {"error": None, "requirements": [need], "hasFacts": True}
+    draft = answer_draft(JOB, gathered, FAILURES, WHEN, "2026-12-03T00:00:00Z")
+    assert "전체 150건을 대조했습니다" in draft.evidence[0]["body"]
+    current = recheck(monkeypatch, need, "total.count")
+    assert "150" not in repr(current["facts"]) and "matched" not in current["facts"]["at"]
 
 
 def test_time_without_summary_follows_the_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     need = run(monkeypatch, WHEN, answer(*rows(LAST, FIRST)))
     fact = need["facts"]["at"]
-    assert len(fact["values"]) == 2 and fact["displaySelector"] == "LATEST" and fact["complete"] and LAST in outcome(need)[1]
+    assert len(fact["values"]) == 2 and fact["displaySelector"] == "LATEST" and fact["complete"]
+    status, text = outcome(need)
+    assert status == "SUCCESS" and shown_time(LAST) in text and shown_time(FIRST) not in text
     need = run(monkeypatch, WHEN, answer(*MANY, **CUT))
     assert not need["facts"]["at"]["complete"] and need["error"] == "PARTIAL"
 
@@ -185,6 +208,8 @@ def test_only_the_cut_list_is_partial(monkeypatch: pytest.MonkeyPatch) -> None:
     assert need["facts"]["count"]["complete"] and need["facts"]["count"]["values"][0]["value"] == 150
     assert not need["facts"]["name"]["complete"] and len(need["facts"]["name"]["values"]) == 99
     assert need["error"] == "PARTIAL"
+    status, text = outcome(need)
+    assert status == "PARTIAL" and "150건입니다" in text and "일부 자료만 확인했습니다" in text
 
 
 def test_whole_list_does_not_count_the_summary_as_a_row(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -10,6 +10,9 @@ from .runtime import effective_runtime, lock_gate, one, runtime
 from .wire import ApiProblem
 
 LEASE = timedelta(seconds=12)
+# 작성 차례를 기다리는 작업을 서버 답으로 끝내기 시작하는 남은 시간입니다. 워커가 1초마다 대기열을 보고 다시 맡아 권한을 확인하기까지
+# 몇 초가 들므로, 답을 확정하는 데 남겨 두는 시간(answers.FINISH_SECONDS, 8초)에 4초를 더했습니다.
+WRITING_WAIT_SECONDS = 12
 PRECEDENT_QUERY_STAGE = "classification.precedent-query"
 PRECEDENT_SELECTION_STAGE = "workflow.precedent-selection"
 
@@ -151,6 +154,9 @@ async def reserve_stages(db, job, config, now):
             state = call["state"]
         if state == "PENDING":
             state = await reserve_call(db, call, config, now)
+        if (state == "WAITING" and call["stage"] == "answer.write"
+                and (job["expires_at"] - now).total_seconds() <= WRITING_WAIT_SECONDS):
+            state = "EXPIRING"
         if state in {"RESERVED", "CONSUMED", "COMPLETED", "UNCERTAIN", "NOT_SENT"}:
             ready = True
         elif state != "WAITING":

@@ -352,8 +352,8 @@ def test_model_unavailable_failure_carries_t5_text(
 @pytest.mark.parametrize(
     "role, stage_pattern, error, text",
     [
-        ("writing", "answer.write", "LLM_UNAVAILABLE", "자료는 확인했지만 답변 작성 또는 검증을 완료할 수 없습니다."),
-        ("query_embedding", "rag.query/%", "RAG_UNAVAILABLE", "문서 검색을 완료할 수 없어 확인된 자료만 표시합니다."),
+        ("writing", "answer.write", "LLM_UNAVAILABLE", "연결됨"),
+        ("query_embedding", "rag.query/%", "RAG_UNAVAILABLE", "문서 검색을 완료할 수 없어 문서 내용은 확인할 수 없습니다."),
     ],
     ids=["writing", "query-embedding"],
 )
@@ -410,7 +410,8 @@ def test_f4_after_classification_preserves_stage_results(
             response = api.client.get(f"/v1/analyses/{job}", headers=current_headers(a, "reader", rights))
             assert response.status_code == 200
             view = response.json()
-            assert view["jobStatus"] == "PARTIAL"
+            # 작성 모델이 없어도 확인한 값은 서버 문장으로 모두 답합니다.
+            assert view["jobStatus"] == ("SUCCEEDED" if role == "writing" else "PARTIAL")
             result = view["result"]
             answer_text = result["payload"]["answer"]["text"]
             assert text in answer_text and T5 not in answer_text
@@ -420,14 +421,13 @@ def test_f4_after_classification_preserves_stage_results(
                 assert requirements[1]["status"] == "RAG_UNAVAILABLE"
                 assert {item["sourceType"] for item in result["payload"]["answer"]["citations"]} == {"SYSTEM"}
             else:
-                assert answer_text == text
                 gathered = db.execute("""
                     SELECT result FROM broker.job_stage WHERE job_id = %s AND stage = 'workflow.gather'
                 """, (job,)).fetchone()["result"]["requirements"]
                 assert len(gathered) == 1 and not gathered[0]["error"] and gathered[0]["scopes"]
                 assert gathered[0]["facts"]["connectionState"]["values"][0]["value"] == "ONLINE"
-                assert result["errorCode"] == "LLM_UNAVAILABLE"
-                assert result["payload"]["missingFields"] == ["answer"]
+                assert result["status"] == "SUCCESS" and result["errorCode"] is None
+                assert "missingFields" not in result["payload"]
 
 
 def test_a_lost_call_blocks_b_only_until_reconcile(
