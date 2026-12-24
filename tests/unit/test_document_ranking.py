@@ -138,6 +138,24 @@ def test_the_request_of_an_investigation_carries_the_small_size(monkeypatch):
     assert json.loads(json.dumps(made)) == observation_request(item, rules.intents["probe"], need)
 
 
+@pytest.mark.parametrize(("body", "found"), [
+    ("POOL_EMPTY 통신 장애가 나면 연결 풀의 크기를 봅니다", True),
+    ("HELLO 통신 장애 안내", False), ("통신 장애 안내", False), ("POOL_EMPTY_2 통신 장애 안내", False),
+])
+def test_a_document_that_names_one_found_problem_is_enough(monkeypatch, body, found):
+    # 오류 코드, 예외, 오류 내용, 메시지 이름을 모두 담은 문서는 없습니다.
+    rules = load()
+    need, item = investigate(monkeypatch, Host(rules)), need_item(rules) | {"optionalDocument": "document.user"}
+    made = observation_request(item, rules.intents["probe"], need)
+    assert made["problems"] == ["POOL_EMPTY", "IllegalStateException", "응답이 없습니다"]
+    result, = search_round([(made, NEAR, [chunk("guide", body, NEAR)], {})])
+    assert result["sufficient"] is found
+    # 문서로 묻는 요구는 부른 이름을 모두 담아야 합니다.
+    asked = {key: value for key, value in made.items() if key != "problems"}
+    result, = search_round([(asked, NEAR, [chunk("guide", body, NEAR)], {})])
+    assert not result["sufficient"]
+
+
 # 4. 승인된 절
 
 def test_an_approved_section_comes_first_and_settles_the_search():

@@ -1,84 +1,31 @@
 """조사가 원장·권한·문서 검색과 함께 끝까지 도는지 실제 작업자로 봅니다."""
 
-import json
-from pathlib import Path
 from uuid import UUID
 
 import pytest
 
 from classification_support import verdict
-from conftest import CONFIG_ROOT, TC_TOOLS
 from rag_support import DOC_READ, KEY, approved_runtime, markdown, process_ingest, process_job, registration_for, stage_file
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, result_item, submit, typed_host
 
 from nori_ai_broker import execution
-from nori_ai_broker.registration import RegistrationRevision, ToolContract
 
 pytestmark = pytest.mark.postgres
 
-WINDOW = ",from:instant,to:instant"
-TOOLS = TC_TOOLS | {
-    "tc.logs.equipment": ToolContract(f"eqp:string{WINDOW}", "eventCode:string,level:string,message:string,occurredAt:instant,traceId:string",
-                                      frozenset({"LOG_READ"})),
-    "tc.traces.read": ToolContract("trace:string", "errorMessage:string,startedAt:instant,status:string", frozenset({"TRACE_READ"})),
-    "tc.code.search": ToolContract("symbol:string", "path:string,repository:string,snippet:string,startLine:integer", frozenset({"CODE_READ"})),
-    "tc.deploys.history": ToolContract(f"scope:string{WINDOW}", "createdAt:instant,deployName:string", frozenset({"DEPLOY_READ"})),
-}
-RIGHTS = [*DOC_READ, "COMM_LOG_READ", "LOG_READ", "TRACE_READ", "CODE_READ", "DEPLOY_READ"]
+RIGHTS = [*DOC_READ, "EQP_READ", "COMM_LOG_READ", "DLQ_READ", "AI_LOG_READ", "AI_TRACE_READ", "AI_CODE_READ", "DEPLOY_READ"]
 TRACE = "0123456789abcdef0123456789abcdef"
 QUESTION = "ETC_001 2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지 통신 장애 원인을 알려 주세요"
-CHAIN = ["tc.commLogs.search", "tc.logs.equipment", "tc.deploys.history", "tc.traces.read", "tc.code.search"]
-
-
-def output(path, label, kind="string", unit=None):
-    return {"path": path, "kind": kind, "unit": unit or kind, "cardinality": "multiple", "selectors": [], "evidence": "row", "description": label, "matches": []}
-
-
-def step(name, tool, argument, description, source, outputs, **extra):
-    return {"id": name, "tool": tool, "source": tool, "resourceArgument": argument, "description": description, "input": source, "limit": 1,
-            "outputs": outputs, **extra}
-
-
-FOLLOW_UPS = [
-    step("logs", "tc.logs.equipment", "eqp", "서버 로그", [{"value": "target"}], {
-        "loggedAt": output("occurredAt", "기록 시각", "instant"), "level": output("level", "수준"), "eventCode": output("eventCode", "이벤트 코드"),
-        "message": output("message", "로그 본문"), "traceId": output("traceId", "추적 ID")}, window={"mode": "request"}, problem={"level": ["ERROR"]}),
-    step("trace", "tc.traces.read", "trace", "처리 추적", [{"step": "logs", "output": "traceId"}], {
-        "startedAt": output("startedAt", "시작 시각", "instant"), "status": output("status", "결과"), "errorMessage": output("errorMessage", "오류 내용")},
-         problem={"status": ["ERROR"]}),
-    step("code", "tc.code.search", "symbol", "관련 코드", [{"step": "logs", "output": "message", "pattern": r"\bat (com\.nori\.[A-Za-z0-9_.$]+)\("}], {
-        "repository": output("repository", "저장소"), "path": output("path", "파일"), "line": output("startLine", "줄 번호", "integer", "줄"),
-        "snippet": output("snippet", "코드")}),
-    step("deploys", "tc.deploys.history", "scope", "배포", [{"value": "target"}], {
-        "name": output("deployName", "배포 이름"), "createdAt": output("createdAt", "배포 시각", "instant")},
-         window={"mode": "request", "beforeMinutes": 1440}),
-]
-
-
-def rules(tmp_path):
-    value = json.loads((Path(CONFIG_ROOT) / "tc.yaml").read_text(encoding="utf-8"))
-    value["intents"]["investigate"]["followUps"] = FOLLOW_UPS
-    path = tmp_path / "investigation.json"
-    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    return path
-
-
-def registered(registration_files, signer, host, tmp_path):
-    registration_for(registration_files, signer, host)
-    path, raw = registration_files
-    system = raw["systems"][signer.system]
-    system["workflowFile"] = str(rules(tmp_path))
-    system["host"]["contractDigest"] = host.publish_contract(signer.system, TOOLS)
-    path.write_text(json.dumps(raw), encoding="utf-8")
-    return RegistrationRevision.from_file(path)
+# 주 조회, 그 대상을 그대로 묻는 조회, 로그에서 얻은 추적 ID·코드 위치·이벤트 코드로 묻는 조회의 차례입니다.
+CHAIN = ["tc.commLogs.search", "tc.dlq.list", "tc.logs.equipment", "tc.deploys.history", "tc.traces.read", "tc.code.search", "tc.code.search"]
 
 
 def answers(**changed):
     message = "연결 풀이 비었습니다\n\tat com.nori.lab.Pool.take(Pool.java:42)"
     found = {
         "tc.commLogs.search": [result_item("comm:1", {"messageName": "S1F1"})],
+        "tc.dlq.list": [],
         "tc.logs.equipment": [result_item("log:1", {"level": "ERROR", "eventCode": "POOL_EMPTY", "message": message, "occurredAt": "2026-12-01T09:10:00Z",
                                                     "traceId": TRACE})],
         "tc.traces.read": [result_item("span:1", {"status": "ERROR", "errorMessage": "응답이 없습니다", "startedAt": "2026-12-01T09:10:00Z"})],
@@ -94,8 +41,8 @@ def stages(database, job):
 
 
 @pytest.fixture
-def investigating(launch, registration_files, signers, receiver, egress, tmp_path):
-    """조사 등록을 켠 broker입니다. 응답과 함께 부르면 (api, 질문하기, 답 읽기)를 줍니다."""
+def investigating(launch, registration_files, signers, receiver, egress):
+    """운영 등록 그대로 조사하는 broker입니다. 응답과 함께 부르면 (api, 질문하기, 답 읽기)를 줍니다."""
     from contextlib import contextmanager
 
     signer = signers[0]
@@ -105,7 +52,7 @@ def investigating(launch, registration_files, signers, receiver, egress, tmp_pat
     def build(**changed):
         with run_host() as host:
             typed_host(host, answers(**changed))
-            registration = registered(registration_files, signer, host, tmp_path)
+            registration = registration_for(registration_files, signer, host)
             with launch(revision=registration, phase_one_admission=False) as api:
                 assert api.run(activate_workflow(receiver, registration, config=approved_runtime(receiver, registration)), timeout=30)
 
@@ -129,10 +76,12 @@ def test_a_chain_is_read_answered_and_used_for_documents(investigating, database
         result = read(job)
         calls = [call["toolId"] for call in host.calls]
         # 같은 바퀴의 조회는 등록에 따라 동시에 나가므로 바퀴 안의 차례는 정하지 않습니다.
-        assert calls[0] == CHAIN[0] and set(calls[1:3]) == set(CHAIN[1:3]) and set(calls[3:]) == set(CHAIN[3:])
+        assert calls[0] == CHAIN[0] and sorted(calls[1:4]) == sorted(CHAIN[1:4]) and sorted(calls[4:]) == sorted(CHAIN[4:])
+        found = [call["arguments"] for call in host.calls if call["toolId"] in CHAIN[4:]]
+        assert sorted(value for sent in found for value in sent.values()) == [TRACE, "POOL_EMPTY", "com.nori.lab.Pool.take"]
         assert next(call for call in host.calls if call["toolId"] == "tc.deploys.history")["arguments"] == {
-            "scope": "ETC_001", "from": "2026-11-30T09:00:00Z", "to": "2026-12-01T09:40:00Z"}
-        assert stages(database, job) == [f"workflow.read/1/{name}" for name in ("0", "code/0", "deploys/0", "logs/0", "trace/0")]
+            "scope": "ETC_001", "from": "2026-11-24T09:00:00Z", "to": "2026-12-01T09:40:00Z"}
+        assert stages(database, job) == [f"workflow.read/0/{name}" for name in ("0", "code/0", "code/1", "deploys/0", "dlq/0", "logs/0", "trace/0")]
         text = result["payload"]["answer"]["text"]
         places = [text.index(word) for word in ("POOL_EMPTY", "응답이 없습니다", "lab-gate src/Pool.java:42", "R-2", "확정할 수는 없습니다", "연결 풀의 크기를 확인합니다")]
         assert places == sorted(places) and result["status"] == "PARTIAL", text
@@ -194,4 +143,4 @@ def test_the_ledger_keeps_the_last_minute_for_writing(investigating, database, e
         job = ask()
         api.run(process_job(api, egress), timeout=40)
         assert [call["toolId"] for call in host.calls] == CHAIN[:1]
-        assert stages(database, UUID(job)) == ["workflow.read/1/0"] and "답을 쓸 시간을 남겨야 해서" in read(job)["payload"]["answer"]["text"]
+        assert stages(database, UUID(job)) == ["workflow.read/0/0"] and "답을 쓸 시간을 남겨야 해서" in read(job)["payload"]["answer"]["text"]

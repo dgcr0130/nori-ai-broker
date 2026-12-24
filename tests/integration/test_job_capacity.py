@@ -148,7 +148,9 @@ def test_rollback_runtime_leaves_no_unsupported_live_references(
             default = approved_runtime(receiver, registration)
             for profile in default["profiles"].values():
                 # 이전 판은 지시문 토큰 수를 모르므로, 그 값이 없는 설정으로 되돌릴 수 있어야 합니다.
-                profile.pop("instruction_tokens", None)
+                if profile.pop("instruction_tokens", None):
+                    # 그 값이 없으면 지시문을 바이트 수로 세므로 입력 한도에 그만큼 잡습니다.
+                    profile.update(input_tokens=40_000, context_tokens=44_000)
             explicit = deepcopy(default)
             explicit["revision"] += "-zero"
             explicit["systems"][a.system].update(reserved_running=0, reserved_waiting=0)

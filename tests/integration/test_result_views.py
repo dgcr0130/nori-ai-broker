@@ -133,14 +133,16 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
     signer = signers[0]
     period = "2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지"
     question = f"ETC_001 {period} 통신 장애 원인을 알려 주세요"
-    rights = ["COMM_LOG_READ", "EQP_READ"]
+    rights = ["COMM_LOG_READ", "EQP_READ", "DLQ_READ", "AI_LOG_READ", "DEPLOY_READ"]
     receiver.structured = lambda payload: verdict(payload, investigate=("observations",))
     rows = [result_item("comm:1", {"messageName": "S1F1", "incidentId": "I_A", "eqpId": "ETC_001",
                                            "observationId": "OBS_1", "occurredAt": "2026-12-01T09:01:00Z"}),
             result_item("comm:2", {"messageName": "S1F2", "incidentId": "I_A", "eqpId": "ETC_001",
                     "observationId": "OBS_2", "occurredAt": "2026-12-01T09:05:00Z", "causeObservationId": "OBS_1"})]
     with run_host() as host:
-        typed_host(host, {"tc.commLogs.search": lambda _: ("SUCCESS", rows, [], EMPTY_META)})
+        # 조사가 이어서 읽는 자료는 모두 읽었고 기록이 없습니다.
+        empty = dict.fromkeys(("tc.dlq.list", "tc.logs.equipment", "tc.deploys.history"), lambda _: ("EMPTY", [], [], EMPTY_META))
+        typed_host(host, {"tc.commLogs.search": lambda _: ("SUCCESS", rows, [], EMPTY_META), **empty})
         hosted(registration_files, signer, host, "tc")
         path, raw = registration_files
         system = raw["systems"][signer.system]

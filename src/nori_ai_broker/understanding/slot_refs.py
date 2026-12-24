@@ -892,26 +892,49 @@ def _names_other_target(draft: Draft, ref: ContextRef, text: TextAnalysis) -> bo
     return bool(named) and ref.target is not None and ref.target.casefold() not in named and not _CORRECTION.search(text.question)
 
 
+def _continued(draft: Draft, refs: tuple[ContextRef, ...], registration: WorkflowRegistration) -> tuple[ContextRef, ...]:
+    """이 요구가 이어받을 수 있는 미해결 요구입니다.
+
+    되물은 대상을 다른 유형으로 답하면 그 유형을 받는 기능이 이어받습니다. 같은 기능의 미해결 요구가 있으면 그것이 먼저입니다.
+    """
+    if draft.intent in SPECIAL_INTENTS:
+        return refs
+    return tuple(ref for ref in refs if ref.intent == draft.intent) or tuple(
+        ref for ref in refs if "target" in ref.missing and ref.intent in registration.intents
+        and draft.intent in registration.intents[ref.intent].by_target.values())
+
+
+def _single_slot(reply_slots: tuple[tuple[Mention, str], ...]) -> tuple[Mention, str] | None:
+    """칸 하나만 채운 답의 그 칸입니다. 이름 하나가 여러 유형의 대상으로 읽히거나 항목 낱말을 품어도 답한 것은 하나입니다."""
+    targets = tuple(item.span for item, slot in reply_slots if slot == "target")
+    given = {(slot, item.span): item for item, slot in reversed(reply_slots)
+             if slot != "outputs" or not any(span.covers(item.span) for span in targets)}
+    if len(given) != 1:
+        return None
+    ((slot, _), mention), = given.items()
+    return mention, slot
+
+
 def _short_reply(draft: Draft, text: TextAnalysis, refs: tuple[ContextRef, ...],
-                 reply_slots: tuple[tuple[Mention, str], ...]) -> SlotValue[str]:
+                 reply_slots: tuple[tuple[Mention, str], ...], registration: WorkflowRegistration) -> SlotValue[str]:
     if _reference_mentions(text, ReferenceKind.SKIP_RESUME):
         return _empty(SlotStatus.ABSENT)
     clause = text.clause(draft.clause)
     supplied = {slot: item.id for item, slot in reply_slots if slot != "outputs"}
     if _CONTINUATION.search(text.question, clause.span.start, clause.span.end) and not _names_intent(draft, text):
         # 빠졌던 대상·기간을 적고 "이어서"만 말한 답입니다.
-        waiting = tuple(ref for ref in refs if supplied.keys() & set(ref.missing)
-                        and (draft.intent in SPECIAL_INTENTS or ref.intent == draft.intent)
-                        and not _names_other_target(draft, ref, text))
+        waiting = _continued(draft, tuple(ref for ref in refs if supplied.keys() & set(ref.missing)
+                                          and not _names_other_target(draft, ref, text)), registration)
         if len(waiting) == 1:
             return _fixed(waiting[0].id, Source.HISTORY, (*supplied.values(), waiting[0].id), waiting[0].id)
-    if len(reply_slots) != 1:
+    given = _single_slot(reply_slots)
+    if given is None:
         return _empty(SlotStatus.ABSENT)
-    mention, slot = reply_slots[0]
+    mention, slot = given
     rest = text.question[:mention.span.start] + text.question[mention.span.end:]
     if not refs or slot == "outputs" or _CLARIFICATION_REPLY.fullmatch(rest) is None:
         return _empty(SlotStatus.ABSENT)
-    if len(refs) == 1 and slot in refs[0].missing and (draft.intent in SPECIAL_INTENTS or refs[0].intent == draft.intent):
+    if len(refs) == 1 and slot in refs[0].missing and _continued(draft, refs, registration):
         return _fixed(refs[0].id, Source.HISTORY, (mention.id, refs[0].id), refs[0].id)
     return _empty(SlotStatus.UNRESOLVED, (mention.id,))
 
@@ -924,7 +947,7 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
     references = tuple((item, term) for item, term in detected if _in_scope(item, draft))
     reply_slots = _reply_slots(text)
     if not references:
-        return _short_reply(draft, text, refs, reply_slots)
+        return _short_reply(draft, text, refs, reply_slots, registration)
 
     ordinals = tuple((item, term) for item, term in references if term.ordinal is not None)
     if not ordinals and any(_CONTINUATION.search(item.span.text(text.question)) for item, _ in references):
@@ -938,9 +961,7 @@ def resolve_resume(draft: Draft, text: TextAnalysis, context: ApprovedContext,
     cancelled = set(cancelled_resumes(text, context))
     matches: dict[str, SlotValue[str]] = {}
     for _, term in references:
-        candidates = tuple(ref for ref in _ordinal(refs, term.ordinal) if ref.id not in cancelled)
-        if draft.intent not in SPECIAL_INTENTS:
-            candidates = tuple(ref for ref in candidates if ref.intent == draft.intent)
+        candidates = _continued(draft, tuple(ref for ref in _ordinal(refs, term.ordinal) if ref.id not in cancelled), registration)
         if term.topic is not None:
             topic = term.topic.text(text.question)
             intents = _topic_intents(text, term.topic, registration)

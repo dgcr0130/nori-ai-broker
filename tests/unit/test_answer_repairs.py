@@ -306,7 +306,7 @@ def test_a_value_is_still_answered_when_the_document_has_no_answer() -> None:
     value = need(operand({"c": fact("연결 상태", rows("ONLINE"))}))
     guide = document(*GUIDE) | {"id": "r2", "intent": "guide"}
     rules = SimpleNamespace(timezone="Asia/Seoul", aliases={}, intents={
-        "sample": SimpleNamespace(outputs={}, target_type="device", document=False, mixed_rows=False),
+        "sample": SimpleNamespace(outputs={}, target_type="device", document=False, mixed_rows=False, companions=()),
         "guide": SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False)})
     results = gathered(value, guide)
     draft = answer_draft(JOB, results, rules, "EQP-A 상태랑 배포 취소 방법", "2026-12-24T03:00:00Z")
@@ -391,7 +391,7 @@ def test_a_document_answer_stays_with_its_need() -> None:
     guide = document(*GUIDE) | {"intent": "guide"}
     value = need(operand({"c": fact("연결 상태", rows("ONLINE"))}), identifier="r2")
     rules = SimpleNamespace(timezone="Asia/Seoul", aliases={}, intents={
-        "sample": SimpleNamespace(outputs={}, target_type="device", document=False, mixed_rows=False),
+        "sample": SimpleNamespace(outputs={}, target_type="device", document=False, mixed_rows=False, companions=()),
         "guide": SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False)})
     results = gathered(guide, value)
     draft = answer_draft(JOB, results, rules, "배포 취소 방법이랑 EQP-A 상태", "2026-12-24T03:00:00Z")

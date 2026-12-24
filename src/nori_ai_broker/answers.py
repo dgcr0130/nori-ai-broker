@@ -501,12 +501,21 @@ def _reason(operand, need_error):
     return "원천에서 일부 항목을 받지 못해"
 
 
+def _in_order(operand, need, rule):
+    """칸을 물은 차례, 등록한 차례로 놓은 조회 결과입니다. DB(jsonb)는 저장한 결과의 칸 차례를 지키지 않습니다."""
+    names = [*need["requested"], *((*rule.companions, *rule.outputs) if rule else ())]
+    place = {name: index for index, name in reversed(list(enumerate(names)))}
+    return operand | {key: dict(sorted(operand[key].items(), key=lambda item: place.get(item[0], len(names))))
+                      for key in ("facts", "companions") if key in operand}
+
+
 class _Table:
     """조회 하나의 결과를 행 단위로 묶은 것입니다."""
 
     def __init__(self, draft, job, need, operand, registration, rule=None):
-        self.draft, self.job, self.need, self.operand = draft, job, need, operand
         self.rule = rule or registration.intents.get(need["intent"])
+        operand = _in_order(operand, need, self.rule)
+        self.draft, self.job, self.need, self.operand = draft, job, need, operand
         self.period = operand.get("period") if isinstance(operand.get("period"), list) else None
         self.target = _target_name(operand.get("target") if isinstance(operand.get("target"), str) else None, self.rule, registration)
         spoken = registration.aliases.get(self.rule.target_type, {}).get(operand.get("target"), ()) if self.rule and self.target else ()
@@ -1824,7 +1833,8 @@ def _research(draft, job, need, registration, rule):
         if times and earliest.seen["whole"] and earliest.period and _time(earliest.period[0], UTC) <= _time(times[0], UTC):
             draft.parts.append(Part(need["id"], f"{table.name}({shown_time(times[0])}) 뒤에 확인된 첫 오류({shown_time(first)})가 기록되어 서로 관련됐을 가능성이 있습니다.",
                                     (table.number, earliest.number)))
-    if any(table.number for table in tables):
+    # 기록이 입증한 인과가 있으면 원인을 확인하지 못했다고 하지 않습니다.
+    if not _events(draft, job, need) and any(table.number for table in tables):
         draft.notices.insert(noticed, "위 기록만으로 장애 원인을 확정할 수는 없습니다." if said else "장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다.")
     _not_looked(draft, need["steps"], bool(found))
     if read:
@@ -2124,8 +2134,7 @@ def answer_draft(job, gathered, registration, question, reference) -> Draft:
                 table.lacks(names)
         if need.get("operation") and not need["clarification"] and tables and not any(table.operand.get("unmet") for table in tables):
             _calculation(draft, need, tables, sum(bool(item.get("operation")) for item in gathered["requirements"]) > 1)
-        caused = _events(draft, job, need)
-        if need.get("investigation") and "steps" not in need and not caused and any(table.number for table in tables):
+        if "steps" not in need and not _events(draft, job, need) and need.get("investigation") and any(table.number for table in tables):
             draft.notice("장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다.")
         if supplement := need.get("supplement"):
             _documents(draft, job, need, [{"scopes": supplement["scopes"], "documents": [

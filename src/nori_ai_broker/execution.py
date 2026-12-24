@@ -1539,9 +1539,11 @@ def public_outcome(gathered):
             for need in needs:
                 report = {"id": need["id"], "intent": need["intent"], "status": public_requirement_status(need["error"])}
                 if need.get("investigation"):
+                    # 이어서 조회한 로그·추적·코드는 답이 가려서 보여 주므로 원문을 따로 싣지 않습니다.
+                    main = need_facts([operand for operand in need["inputs"] if "step" not in operand])
                     report["observations"] = {name: [instant_for_display(value["value"]) if fact["kind"] == "instant" else value["value"]
                                                       for value in fact["values"]]
-                                              for name, fact in need["facts"].items()}
+                                              for name, fact in main.items()}
                     if need.get("supplement"):
                         report["documentStatus"] = public_requirement_status(need["supplement"]["error"])
                 result["requirements"].append(report)

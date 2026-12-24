@@ -296,7 +296,8 @@ def observation_request(item, rule, record):
     if rule.action != "INVESTIGATE" or not item.get("optionalDocument") or record["clarification"]:
         return None
     # 장애 시각이나 새 업무 인수는 문서에서 고르지 않습니다. 확인된 업무 관측의 값만 검색에 사용합니다.
-    found = problem_terms(rule, record["inputs"])
+    problems = problem_terms(rule, record["inputs"])
+    found = list(problems)
     found += [value for operand in record["inputs"] if "step" not in operand for name, fact in operand["facts"].items()
               if fact["kind"] == "string" and name in record["requested"] for value in fact["values"]]
     values = [value for value in found
@@ -310,10 +311,11 @@ def observation_request(item, rule, record):
     if not selected:
         return None
     terms = [row["value"] for row in selected]
+    named = [row["value"] for row in selected if any(row is value for value in problems)]
     scopes = list({Scope.load(scope): scope for row in selected for scope in row["scopes"]}.values())
     return {"id": item["id"], "query": normalize(mask_text(rule.description + " " + " ".join(terms))),
             "targets": terms, "tools": [item["optionalDocument"]], "scopes": scopes,
-            "dependencies": record.get("documents", []), "evidenceLimit": SUPPLEMENT_LIMIT}
+            "dependencies": record.get("documents", []), "evidenceLimit": SUPPLEMENT_LIMIT, **({"problems": named} if named else {})}
 
 
 def supplemental_result(result, observation_scopes=()):

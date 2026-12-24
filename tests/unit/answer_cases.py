@@ -51,7 +51,7 @@ def need(*operands, requested=None, identifier="r1", error=None, **extra):
 
 def registration(labels, *, document=False, aliases=None, mixed_rows=False):
     rule = SimpleNamespace(outputs={name: SimpleNamespace(description=label) for name, label in labels.items()},
-                           target_type="device", document=document, mixed_rows=mixed_rows)
+                           target_type="device", document=document, mixed_rows=mixed_rows, companions=())
     return SimpleNamespace(timezone="Asia/Seoul", intents={"sample": rule}, aliases={"device": aliases or {}})
 
 

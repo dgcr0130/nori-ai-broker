@@ -131,13 +131,16 @@ def rank_parents(candidates, query, vector, targets=(), *, parent_limit=MAX_PARE
     return [row for _, row in ranked[:parent_limit]]
 
 
-def sufficient(query, targets, parents):
+def sufficient(query, targets, parents, problems=()):
+    """찾은 절로 답할 수 있는지입니다. `problems`는 조사에서 확인한 문제를 이르는 값이며, 하나라도 적힌 문서면 그 문제의 문서로 봅니다."""
     exact = identifiers(query, targets)
     words = {word for word, tag in _analyze(normalize(query)) if tag in NOUNS and len(word) >= 2}
     if not exact and not words:
         return False
     signed = "\n".join(normalize(row["parentBody"]) for row in parents)
-    return all(contains_exact(signed, token) for token in exact) and sum(
+    named = (any(contains_exact(signed, normalize(problem)) for problem in problems) if problems
+             else all(contains_exact(signed, token) for token in exact))
+    return named and sum(
         word in signed for word in words
     ) >= min(2, len(words))
 
@@ -190,8 +193,9 @@ def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=EVIDENCE_
         hints = request.get("reviewHints", {})
         preferred = {tuple(location[name] for name in location_keys) for location in hints.get("locations", [])}
         certified = any(tuple(row[name] for name in location_keys) in preferred for row in parents)
-        search_ok = sufficient(request["query"], request["targets"], parents) or (hints.get("words") and
-            sufficient(" ".join(hints["words"]), request["targets"], parents))
+        problems = request.get("problems", ())
+        search_ok = sufficient(request["query"], request["targets"], parents, problems) or (hints.get("words") and
+            sufficient(" ".join(hints["words"]), request["targets"], parents, problems))
         results.append({"id": request["id"], "parents": parents, "searched": vector is not None,
                         "failed": hits is None, "sufficient": bool(certified or search_ok)})
     return results

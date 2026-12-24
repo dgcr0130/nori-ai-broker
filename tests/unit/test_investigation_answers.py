@@ -53,6 +53,49 @@ def test_a_named_cause_that_was_not_recorded_is_told(monkeypatch, name, answers,
     assert said in text if said else "찾지 못했습니다" not in text and f"{name} 기록이 없습니다" not in text
 
 
+@pytest.mark.parametrize(("cause", "logs", "said", "unknown", "status"), [
+    ("OBS-1", [], "OBS-1(2026-12-01 09:01:00) 관측이 OBS-2(2026-12-01 09:05:00) 관측의 원인입니다.", None, "SUCCESS"),
+    ("OBS-1", QueryResult("DENIED", (), ()), "관측의 원인입니다.", None, "PARTIAL"),
+    (None, [], "관측보다 먼저 발생했습니다.", UNKNOWN, "PARTIAL"),
+    (None, LOGS, "관측보다 먼저 발생했습니다.", UNPROVEN, "PARTIAL"),
+])
+def test_a_recorded_cause_is_not_called_unknown(monkeypatch, cause, logs, said, unknown, status):
+    need = investigate(monkeypatch, Host(RULES, logs=logs, deploys=[]))
+    main = need["inputs"][0]
+
+    def event(observation, minute, before):
+        record = {"observation": observation, "target": "B-1", "incident": "I-1", "time": f"2026-12-01T00:{minute}:00Z", "causeObservation": before}
+        return {"record": record, "paths": {name: name for name in record}, "tool": "lab.talk", "row": observation, "scopes": main["scopes"][:1]}
+
+    main["eventRecords"] = [event("OBS-1", "01", None), event("OBS-2", "05", cause)]
+    built = answer(RULES, need)[1]
+    assert built.assistant_text.count(said) == 1 and built.result_status == status, built.assistant_text
+    assert [notice for notice in (UNKNOWN, UNPROVEN) if notice in built.assistant_text] == ([unknown] if unknown else [])
+    if unknown:
+        in_order(built.assistant_text, said, unknown)
+
+
+def test_only_the_main_reading_is_reported_beside_the_answer(monkeypatch):
+    report, = asked(monkeypatch)[2].payload["requirements"]
+    assert report["observations"] == {"names": ["HELLO"]}
+
+
+def stored(value):
+    """DB(jsonb)에 저장했다 읽은 것처럼 객체의 칸을 길이와 글자 순으로 바꿉니다."""
+    if isinstance(value, dict):
+        return {name: stored(value[name]) for name in sorted(value, key=lambda name: (len(name.encode()), name.encode()))}
+    return [stored(item) for item in value] if isinstance(value, (list, tuple)) else value
+
+
+def test_an_answer_does_not_depend_on_the_stored_order_of_columns(monkeypatch):
+    need = investigate(monkeypatch, Host(RULES))
+    saved = stored(need)
+    assert [list(operand["facts"]) for operand in saved["inputs"]] != [list(operand["facts"]) for operand in need["inputs"]]
+    (draft, built), (kept, answered) = answer(RULES, need), answer(RULES, saved)
+    assert answered.assistant_text == built.assistant_text and "- lab-gate src/com/nori/lab/Pool.java:42" in built.assistant_text
+    assert writing_input(kept) == writing_input(draft)
+
+
 def test_code_is_cut_around_the_line_of_the_failure(monkeypatch):
     text = asked(monkeypatch)[2].assistant_text
     assert "line39();" in text and "line45();" in text and "line38();" not in text and "line46();" not in text

@@ -14,6 +14,7 @@ from nori_ai_broker.authorization import Scope
 from nori_ai_broker.jobs import CommitResult, Outcome
 
 from classification_support import verdict
+from conftest import workflow as registered_workflow
 from test_host_protocol1 import (
     TOOL, activate, current_headers, register, run_host, run_query, submit,
 )
@@ -149,7 +150,7 @@ def test_commit_fallback_distinguishes_unknown(protected_job):
     api, _, job, _ = protected_job
     commit = AsyncMock(side_effect=[CommitResult.UNKNOWN, CommitResult.UNKNOWN, CommitResult.COMMITTED])
     store = SimpleNamespace(commit_outcome=commit)
-    assert api.run(finish_workflow(store, job, _gather(), [], None))
+    assert api.run(finish_workflow(store, job, _gather(), None, None, registered_workflow("tc")))
     outcome = commit.await_args.args[2]
     assert outcome.result_status == "SOURCE_UNAVAILABLE"
     assert outcome.assistant_text == PERMISSION_MESSAGE

@@ -1362,3 +1362,59 @@ def test_continuation_word_without_an_open_requirement_is_a_new_request() -> Non
     # TC-0775
     need, = graph("EQP-1의 현재 작업 번호를 이어서 확인해 주세요", workflow("tc"), row("EQP-1의", "operational", "EQP-1")).needs
     assert (need.resume.status, need.target.value) == (SlotStatus.ABSENT, "EQP-1")
+
+
+_ASKED_PERIOD = (datetime(2026, 12, 13, 1, tzinfo=UTC), datetime(2026, 12, 13, 2, tzinfo=UTC))
+
+
+def _asked_again(intent: str, *missing: str, target: str | None = None, order: int = 1) -> ContextRef:
+    period = None if "period" in missing or "period" not in workflow("tc").intents[intent].fields else _ASKED_PERIOD
+    return ContextRef("r1", RefKind.HISTORY, RefTag.RESUME, None, target, period, intent,
+                      tuple(workflow("tc").intents[intent].outputs)[:1], missing, (), order)
+
+
+@pytest.mark.parametrize("order", [1, 2])
+@pytest.mark.parametrize(("asked", "reply", "subject", "intent"), [
+    # 등록한 이름 모양이 겹쳐 설비 이름 하나가 설비·설비 범위·라인·코드 이름으로 함께 읽힙니다.
+    ("connection", "ETC_001이요", "ETC_001", "connection"),
+    ("communications", "ETC_001이요", "ETC_001", "communications"),
+    ("communications", "OAK-N10입니다", "OAK-N10", "communications"),
+    ("investigate", "ETC_001", "ETC_001", "investigate"),
+    ("quarantine", "ETC_001로 변경해 줘", "ETC_001", "quarantine"),
+    ("fleet", "LINE_A이요", "LINE_A", "fleet"),
+    ("fleet", "전체 라인이요", "ALL", "fleet"),
+    ("serverErrors", "게이트웨이요", "tc-gateway", "serverErrors"),
+    ("trace", "0123456789abcdef입니다", "0123456789abcdef", "trace"),
+    ("code", "EqpController요", "EqpController", "code"),
+    # 서버를 되물었는데 설비로 답하면 설비 로그가 앞 요구를 이어받습니다.
+    ("serverErrors", "ETC_001이요", "ETC_001", "equipmentLogs"),
+])
+def test_a_bare_name_answers_the_open_requirement(asked: str, reply: str, subject: str, intent: str, order: int) -> None:
+    pending = _asked_again(asked, "target", order=order)
+    need, = graph(reply, workflow("tc"), row(reply, asked, subject), approved=_context(pending)).needs
+    assert (need.intent, need.resume.ref, need.target.value) == (intent, "r1", subject)
+    # 되묻기 전에 말한 기간을 다시 묻거나 다른 기간으로 바꾸지 않습니다.
+    period = (need.period.start.value, need.period.end.value)
+    assert period == (_ASKED_PERIOD if pending.period else (None, None))
+
+
+@pytest.mark.parametrize(("asked", "target"), [("communications", "ETC_001"), ("investigate", "ETC_001"), ("serverErrors", "tc-gateway")])
+def test_a_bare_period_answers_the_open_requirement(asked: str, target: str) -> None:
+    reply = "어제 10시부터 11시까지요"
+    need, = graph(reply, workflow("tc"), row(reply, asked), approved=_context(_asked_again(asked, "period", target=target))).needs
+    assert (need.resume.ref, need.target.value, need.period.start.status) == ("r1", target, SlotStatus.FIXED)
+
+
+@pytest.mark.parametrize("question", ["ETC_001이요. 이어서 봐 주세요", "앞에서 못 끝낸 것을 ETC_001로 이어서 보여 주세요"])
+@pytest.mark.parametrize(("others", "answered"), [((), "r1"), (("equipmentLogs",), "r2")])
+def test_the_same_feature_is_continued_before_its_counterpart(question: str, others: tuple[str, ...], answered: str) -> None:
+    refs = (_asked_again("serverErrors", "target"), *(replace(_asked_again(intent, "target"), id="r2") for intent in others))
+    need, = graph(question, workflow("tc"), row(question, "equipmentLogs", "ETC_001"), approved=_context(*refs)).needs
+    assert (need.intent, need.resume.ref, need.target.value) == ("equipmentLogs", answered, "ETC_001")
+    assert (need.period.start.value, need.period.end.value) == _ASKED_PERIOD
+
+
+@pytest.mark.parametrize("question", ["ETC_001과 ETC_002요", "ETC_001 등록 정보를 보여 줘"])
+def test_more_than_a_bare_name_is_a_new_request(question: str) -> None:
+    result = graph(question, workflow("tc"), row(question, "registration", "ETC_001"), approved=_context(_asked_again("connection", "target")))
+    assert [need.resume.status for need in result.needs] == [SlotStatus.ABSENT]
