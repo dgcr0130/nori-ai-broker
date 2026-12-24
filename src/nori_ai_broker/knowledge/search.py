@@ -9,8 +9,8 @@ from kiwipiepy import Kiwi
 
 MAX_REQUIREMENTS = 4
 MAX_ROUNDS = 2
-MAX_PARENTS = 12
-EVIDENCE_BYTES = 7_000
+MAX_PARENTS = 24
+EVIDENCE_BYTES = 14_000
 SUPPLEMENT_LIMIT = {"parents": 6, "bytes": 2_688}  # 조사에 딸린 문서가 로그·추적·코드를 밀어내지 않는 크기입니다
 KEYWORD_WEIGHT = .4
 IDENTIFIER_WEIGHT = 1.0
@@ -131,13 +131,25 @@ def rank_parents(candidates, query, vector, targets=(), *, parent_limit=MAX_PARE
     return [row for _, row in ranked[:parent_limit]]
 
 
-def sufficient(query, targets, parents, problems=()):
-    """찾은 절로 답할 수 있는지입니다. `problems`는 조사에서 확인한 문제를 이르는 값이며, 하나라도 적힌 문서면 그 문제의 문서로 봅니다."""
-    exact = identifiers(query, targets)
+def _without_names(query, names):
+    """질의에서 조회 대상의 이름을 뺀 글입니다."""
+    query = normalize(query)
+    for name in sorted(filter(None, map(normalize, names)), key=len, reverse=True):
+        query = sub(r"(?<![a-z0-9_-])" + escape(name) + r"(?![a-z0-9_-])", " ", query)
+    return query
+
+
+def sufficient(query, targets, parents, problems=(), subjects=()):
+    """찾은 절로 답할 수 있는지입니다. `problems`는 조사에서 확인한 문제를 이르는 값이며, 하나라도 적힌 문서면 그 문제의 문서로 봅니다.
+
+    `subjects`는 질문이 부른 설비·라인 같은 조회 대상입니다. 사용법 문서에는 적히지 않으므로 문서에서 찾지 않습니다.
+    """
+    called = {normalize(name) for name in subjects}
+    exact = identifiers(_without_names(query, subjects), [target for target in targets if normalize(target) not in called])
     words = {word for word, tag in _analyze(normalize(query)) if tag in NOUNS and len(word) >= 2}
     if not exact and not words:
         return False
-    signed = "\n".join(normalize(row["parentBody"]) for row in parents)
+    signed = "\n".join(normalize(f"{row['title']}\n{row['section']}\n{row['parentBody']}") for row in parents)
     named = (any(contains_exact(signed, normalize(problem)) for problem in problems) if problems
              else all(contains_exact(signed, token) for token in exact))
     return named and sum(
@@ -194,7 +206,7 @@ def search_round(queries, *, parent_limit=MAX_PARENTS, evidence_budget=EVIDENCE_
         preferred = {tuple(location[name] for name in location_keys) for location in hints.get("locations", [])}
         certified = any(tuple(row[name] for name in location_keys) in preferred for row in parents)
         problems = request.get("problems", ())
-        search_ok = sufficient(request["query"], request["targets"], parents, problems) or (hints.get("words") and
+        search_ok = sufficient(request["query"], request["targets"], parents, problems, request.get("subjects", ())) or (hints.get("words") and
             sufficient(" ".join(hints["words"]), request["targets"], parents, problems))
         results.append({"id": request["id"], "parents": parents, "searched": vector is not None,
                         "failed": hits is None, "sufficient": bool(certified or search_ok)})

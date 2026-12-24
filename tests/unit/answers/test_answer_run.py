@@ -18,30 +18,47 @@ QUESTION = X.load_questions()["TC-0001"]
 VECTOR = [1.0] + [0.0] * (DIMENSIONS - 1)
 READING = {"needs": [{"request": QUESTION.text[:R.REQUEST_LENGTH], "intent": "connection", "subjects": ["EQP-C101"]}]}
 
-
-def _run(responses, *, server_only):
-    options = R.Options({(QUESTION.id, stage): value for stage, value in responses.items()}, {}, server_only, R.CONFIG)
-    return R.run(QUESTION, options)
-
-
-def _graded(answer):
-    return S.score(X.expect(QUESTION), answer, None, S.today_of(QUESTION)).status
+# 모델이 답을 쓰는 단계는 풀어 쓸 글이 있는 문서 문항으로 봅니다.
+GUIDE = X.load_questions()["TC-0427"]
+GUIDE_READING = {"needs": [{"request": GUIDE.text[:R.REQUEST_LENGTH], "intent": "howTo", "subjects": []}]}
+WRITTEN = "「권한 그룹」 행의 방패 「권한 관리」를 누릅니다."
 
 
-def _writing(text):
-    return {"sentences": [{"text": text, "facts": [1]}]}
+def _run(responses, *, server_only, question=QUESTION, profiles=None):
+    options = R.Options({(question.id, stage): value for stage, value in responses.items()}, profiles or {}, server_only, R.CONFIG)
+    return R.run(question, options)
+
+
+def _graded(answer, question=QUESTION):
+    return S.score(X.expect(question), answer, S.load_documents(), S.today_of(question)).status
 
 
 def test_missing_responses_are_exported_one_stage_at_a_time():
     given = {}
-    for stage, value in (("embedding", VECTOR), ("classification", READING), ("writing", _writing("EQP-C101은 마지막 관측에서 연결된 상태였습니다."))):
-        outcome = _run(given, server_only=False)
+    for stage, value in (("embedding", VECTOR), ("classification", GUIDE_READING), ("writing", {"sentences": [{"text": WRITTEN, "facts": [2]}]})):
+        outcome = _run(given, server_only=False, question=GUIDE)
         assert (outcome.status, outcome.request.stage) == ("PENDING", stage)
         given[stage] = value
-    outcome = _run(given, server_only=False)
-    assert outcome.status == "ANSWERED" and "마지막 관측에서 연결된 상태였습니다" in outcome.answer
+    outcome = _run(given, server_only=False, question=GUIDE)
+    assert outcome.status == "ANSWERED" and outcome.answer == f"{WRITTEN}[1]" and outcome.rejected == ()
+    assert _graded(outcome.answer, GUIDE) == "PASS"
+
+
+def test_a_question_of_values_ends_without_a_writing_request():
+    outcome = _run({"embedding": VECTOR, "classification": READING}, server_only=False)
+    assert outcome.status == "ANSWERED" and _graded(outcome.answer) == "PASS"
     assert outcome.calls == ({"tool": "tc.eqp.getConnectionState", "arguments": {"eqp": "EQP-C101"}},)
-    assert _graded(outcome.answer) == "PASS"
+    assert outcome.answer == _run({"classification": READING}, server_only=True).answer
+
+
+def test_text_over_the_limit_ends_without_a_writing_request():
+    class Small:
+        def prepare(self, _data):
+            raise R.ModelInputError("근거 입력 토큰 한도를 넘었습니다")
+
+    given = {"embedding": VECTOR, "classification": GUIDE_READING}
+    outcome = _run(given, server_only=False, question=GUIDE, profiles={"writing": Small()})
+    assert outcome.status == "ANSWERED" and outcome.answer == _run(given, server_only=True, question=GUIDE).answer
 
 
 def test_server_only_needs_no_writing_response():
@@ -83,17 +100,17 @@ def test_exported_bodies_are_in_the_order_the_model_server_gets(tmp_path):
                "output_schema": {"type": "object", "properties": {"decision": {"type": "string"}}, "required": ["decision"], "additionalProperties": False}}
     profiles = tmp_path / "profiles.json"
     profiles.write_text(json.dumps({role: profile | {"role": role} for role in ("classification", "writing")}), encoding="utf-8")
-    given = [{"id": QUESTION.id, "stage": "embedding", "content": VECTOR}]
+    given = [{"id": GUIDE.id, "stage": "embedding", "content": VECTOR}]
     order = {"classification": ["intent", "request", "subjects"], "writing": ["facts", "text"]}
     for stage, listed in (("classification", "needs"), ("writing", "sentences")):
         responses = tmp_path / "responses.jsonl"
         responses.write_text("".join(json.dumps(row) + "\n" for row in given), encoding="utf-8")
-        assert R.main(["--out", str(tmp_path), "--ids", QUESTION.id, "--responses", str(responses), "--profiles", str(profiles)]) == 0
+        assert R.main(["--out", str(tmp_path), "--ids", GUIDE.id, "--responses", str(responses), "--profiles", str(profiles)]) == 0
         row, = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
         assert row["stage"] == stage
         assert list(row["body"]["response_format"]["json_schema"]["schema"]["properties"][listed]["items"]["properties"]) == order[stage]
         assert json.dumps(row["body"], ensure_ascii=False, separators=(",", ":")).encode() == canonical(row["body"])
-        given.append({"id": QUESTION.id, "stage": "classification", "content": READING})
+        given.append({"id": GUIDE.id, "stage": "classification", "content": GUIDE_READING})
 
 
 def test_unknown_questions_and_stages_are_refused(tmp_path):

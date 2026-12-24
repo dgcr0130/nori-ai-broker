@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from conftest import workflow
-from nori_ai_broker.understanding.mentions import analyze_text
+from nori_ai_broker.understanding.mentions import analyze_text, subject_names
 from nori_ai_broker.understanding.types import (
     ClauseMood, ConditionTerm, DistributiveKind, DistributiveTerm, FormatKind, FormatTerm, IntentTerm,
     Mention, MentionType, NonRequestReason, OffsetStatus, OperationKind, OperationTerm, OutputState, OutputTerm,
@@ -1016,6 +1016,18 @@ def test_inflection_comes_from_display_label() -> None:
         result = analyze_text(f"{predicate} 알려 주세요.", registration, ZONE, REFERENCE)
         assert any(item.payload == ConditionTerm(False, ("communications", key), value)
                    for item in result.of_type(MentionType.CONDITION))
+
+
+@pytest.mark.parametrize(("question", "names"), [
+    ("ETCH-07 재시작 방법을 알려 주세요", ("ETCH-07",)),
+    ("ETCH-07과 CMP_001, 그리고 ETCH-07의 통신이 끊겼을 때 조치", ("ETCH-07", "CMP_001")),
+    ("통신이 끊겼을 때 조치", ()),
+    # 문서에 적히는 이름은 조회 대상이 아닙니다.
+    ("HEARTBEAT_TIMEOUT 오류의 뜻", ()), ("S6F11 메시지의 뜻", ()), ("DLQ_READ 권한의 뜻", ()), ("/api/eqps/list 경로의 뜻", ()),
+    ("com.nori.tc.Sender 클래스의 뜻", ()),
+])
+def test_subject_names_are_the_targets_the_question_calls(question: str, names: tuple[str, ...]) -> None:
+    assert subject_names(_analyze(question)) == names
 
 
 def test_existence_predicate_uses_registered_instant(cases: dict[str, str]) -> None:

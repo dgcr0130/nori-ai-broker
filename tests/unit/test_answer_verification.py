@@ -127,6 +127,61 @@ def test_writing_request_is_greedy_so_the_same_facts_get_the_same_answer():
     assert sentence["properties"]["facts"]["items"]["enum"] == [1, 2]
 
 
+def _requested(data):
+    _, body, _ = _profile(input_tokens=11_264, output_tokens=1024, context_tokens=12_288, evidence_tokens=10_300).prepare(data)
+    schema = body["response_format"]["json_schema"]["schema"]["properties"]["sentences"]
+    return body["messages"][0]["content"], schema["maxItems"], schema["items"]["properties"]["text"]["maxLength"]
+
+
+def test_the_input_alone_decides_the_instructions():
+    """문서만으로 답하는 입력은 그 사실을 적어 두며, 적기 전에 저장한 입력은 저장할 때의 지시문과 응답 길이로 다시 읽습니다."""
+    from nori_ai_broker.answers import GUIDE_PROMPT, WRITING_PROMPT
+    from nori_ai_broker.model_contract import ModelInputError
+
+    text = json.dumps({"question": "배포 방법", "groups": [{"about": "문서 안내 > 배포", "state": "확인함", "document": True,
+                                                       "facts": [{"id": 1, "text": "「배포」를 누른다."}]}]}, ensure_ascii=False)
+    saved = json.dumps(json.loads(text) | {"referenceTime": "2026-12-24 12:00:00"}, ensure_ascii=False)
+    prompt = _profile().prompt
+    assert _requested({"writing": True, "guide": True, "text": text}) == (f"{prompt}\n\n{GUIDE_PROMPT}", 8, 200)
+    assert _requested({"writing": True, "text": saved}) == (f"{prompt}\n\n{WRITING_PROMPT}", 6, 150)
+    assert _requested(writing_input(_counts()[1])) == (f"{prompt}\n\n{WRITING_PROMPT}", 4, 150)
+    with pytest.raises(ModelInputError):
+        _profile().prepare({"guide": True, "text": text})
+
+
+def test_a_reply_of_eight_long_sentences_is_read():
+    from nori_ai_broker.answers import _WRITING_OUTPUT
+
+    reply = {"sentences": [{"text": "가" * 200, "facts": [1]}] * 8}
+    assert _WRITING_OUTPUT.is_valid(reply) and not _WRITING_OUTPUT.is_valid({"sentences": reply["sentences"] * 2})
+
+
+@pytest.mark.parametrize(("text", "size"), [
+    ("", 0), ("abc 1.\n", 7), ("한글 abc", 6), ("힣가", 2),
+    ("ㄱ", 3), ("漢字", 6), ("‘따옴표’", 9), ("·…", 5), ("🐱", 4), ("é", 2),  # 근거를 재지 않은 글자는 바이트로 셉니다
+])
+def test_writing_input_counts_letters_and_other_characters_in_bytes(text, size):
+    from nori_ai_broker.model_adapter import _writing_size
+
+    assert _writing_size(text) == size
+
+
+def test_writing_limits_use_that_count():
+    from nori_ai_broker.answers import WRITING_PROMPT
+    from nori_ai_broker.model_adapter import _writing_size
+    from nori_ai_broker.model_contract import ModelInputError
+
+    data = writing_input(_counts()[1])
+    size, prompt = _writing_size(data["text"]), _writing_size(f"{_profile().prompt}\n\n{WRITING_PROMPT}")
+    assert size < len(data["text"].encode())
+    whole = size + prompt + 32
+    for changed in ({"evidence_tokens": size}, {"input_tokens": whole, "context_tokens": whole + 512, "evidence_tokens": size}):
+        assert _profile(**changed).prepare(data)[2] == whole
+    for changed in ({"evidence_tokens": size - 1}, {"input_tokens": whole - 1, "context_tokens": whole + 511, "evidence_tokens": size}):
+        with pytest.raises(ModelInputError):
+            _profile(**changed).prepare(data)
+
+
 def test_writing_reply_can_only_point_to_the_sent_facts():
     from jsonschema import Draft202012Validator
 

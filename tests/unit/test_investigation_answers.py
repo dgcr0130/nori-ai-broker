@@ -200,7 +200,7 @@ def test_long_logs_do_not_push_other_steps_out(monkeypatch):
 
 
 @pytest.mark.parametrize(("text", "words", "kept"), [
-    ("서버 로그의 오류 기록은 2건입니다.", ["서버 로그의 오류"], True), ("장애 원인은 연결 풀 고갈입니다.", ["POOL_EMPTY"], False),
+    ("서비스 lab-gate의 이벤트 코드는 POOL_EMPTY, 예외는 IllegalStateException입니다.", ["POOL_EMPTY"], True), ("장애 원인은 연결 풀 고갈입니다.", ["POOL_EMPTY"], False),
     ("B-1의 장애 원인은 POOL_EMPTY입니다.", ["POOL_EMPTY"], False), ("R-2 배포로 인해 POOL_EMPTY 오류가 발생했습니다.", ["R-2", "POOL_EMPTY"], False),
     ("R-2 배포가 원인일 가능성이 있습니다.", ["R-2"], False), ("장애는 R-2 배포와 관련됐을 가능성이 있습니다.", ["R-2"], False)])
 def test_the_model_cannot_name_a_cause(monkeypatch, text, words, kept):

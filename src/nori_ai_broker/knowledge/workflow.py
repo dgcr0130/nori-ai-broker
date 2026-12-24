@@ -288,9 +288,11 @@ def document_request(item, rule, completed, question, supplementary=False):
     for identifier in identifiers:
         if identifier not in excerpt:
             excerpt += " " + identifier
-    return {"id": item["id"], "query": normalize(mask_text(excerpt)), "targets": identifiers,
+    query = normalize(mask_text(excerpt))
+    subjects = [name for name in item.get("subjects", ()) if normalize(name) in query]
+    return {"id": item["id"], "query": query, "targets": identifiers,
             "tools": [rule.document or item["optionalDocument"]], "scopes": bound["scopes"],
-            "dependencies": bound.get("documents", [])}
+            "dependencies": bound.get("documents", []), **({"subjects": subjects} if subjects else {})}
 
 def observation_request(item, rule, record):
     if rule.action != "INVESTIGATE" or not item.get("optionalDocument") or record["clarification"]:
@@ -401,6 +403,7 @@ def document_result(job, rule, item, result):
     return {"id": item["id"], "intent": item["intent"], "revision": job["revision"], "inputs": [operand],
             "facts": facts, "requested": item["outputs"] + item["missingOutputs"], "scopes": scopes, "error": error,
             "clarification": clarification, "operation": None,
+            **({"dependsOn": [item["requirements"][place]["id"] for place in item["dependsOn"]]} if item.get("dependsOn") else {}),
             "documents": [ref for row in parents for ref in [reference(row), *row.get("reviewDocuments", [])]], "parents": parents}
 
 
@@ -408,7 +411,8 @@ async def gather_documents(store, job, registration, planned, question, drive, r
     from ..execution import _execute_need, registered_sources
 
     completed = {}
-    pending = {idx: item | {"requirements": planned["requirements"]} for idx, item in enumerate(planned["requirements"])}
+    pending = {idx: item | {"requirements": planned["requirements"], "subjects": planned.get("subjects", [])}
+               for idx, item in enumerate(planned["requirements"])}
     insufficient = {}
     optional = {}
     attempted_optional = set()

@@ -171,7 +171,7 @@ def test_pending_clarification_is_retained_without_sending_history_text(
             assert plan["requirements"][0]["resumeNeedId"] == requirement["id"]
             assert submit(api, signer, body, rights, key=key, conversation=conv) == accepted
             assert api.run(claim_job(store, uuid4())) is None
-            assert len(model_invocations) == len(receiver.accepted) == 4 and len(host.calls) == 1
+            assert len(model_invocations) == len(receiver.accepted) == 3 and len(host.calls) == 1
 
             after = submit(api, signer, {"query": "감사합니다"}, rights, conversation=conv)
             api.run(run_job(store, egress), timeout=30)
@@ -221,7 +221,7 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             status = api.client.get("/v1/analyses/" + first["jobId"], headers=current_headers(signer, "reader", permissions)).json()
             assert status["jobStatus"] == "SUCCEEDED"
             assert "연결됨" in status["result"]["payload"]["answer"]["text"]
-            assert len(receiver.accepted) == 2 and len(host.calls) == 1
+            assert len(receiver.accepted) == 1 and len(host.calls) == 1
             assert host.calls[0]["arguments"] == {"eqp": "ETC_001"}
             assert stage(database, row["id"], "workflow.gather")["result"]["hasFacts"]
             assert submit(api, signer, body, permissions, key=key) == first
@@ -229,7 +229,7 @@ def test_masked_classification_once_across_replay_and_reclaim_then_format_only(
             followup = submit(api, signer, {"query": "이전 답변을 목록으로"}, permissions, conversation=first["conversationId"])
             assert api.run(run_job(store, egress), timeout=30)["id"] == UUID(followup["jobId"])
             assert stage(database, followup["jobId"], "workflow.gather")["result"]["restyled"] == "LIST"
-            assert len(receiver.accepted) == 3 and len(host.calls) == 1
+            assert len(receiver.accepted) == 2 and len(host.calls) == 1
 
 
 @pytest.mark.parametrize("mode, code", [

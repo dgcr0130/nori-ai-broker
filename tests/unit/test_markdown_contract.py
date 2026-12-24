@@ -100,7 +100,15 @@ def test_document_requirements_keep_existing_clarification_fields(missing_output
     item = {"id": "doc", "intent": "howTo", "outputs": [], "missingOutputs": missing_outputs}
     result = document_result({"revision": "r1"}, None, item, {"error": reason})
     assert result["error"] == reason
-    assert result["clarification"] == fields
+    assert result["clarification"] == fields and "dependsOn" not in result
+
+
+def test_a_document_result_tells_which_needs_it_took_values_from():
+    from nori_ai_broker.knowledge.workflow import document_result
+
+    item = {"id": "doc", "intent": "howTo", "outputs": [], "missingOutputs": [], "dependsOn": [1], "requirements": [{"id": "a"}, {"id": "b"}, {"id": "doc"}]}
+    assert document_result({"revision": "r1"}, None, item, {"error": None})["dependsOn"] == ["b"]
+
 
 def test_registered_systems_cannot_overlap_source_prefixes_in_the_same_bucket(registration_files):
     import json

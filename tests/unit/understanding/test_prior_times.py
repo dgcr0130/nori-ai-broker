@@ -224,8 +224,12 @@ def test_names_beside_a_targetless_need_are_answered(monkeypatch: pytest.MonkeyP
     text, sent, built = ask(monkeypatch, question, {MINE: mine}, row(question, "permissions", *subjects))
     assert [tool for tool, _, _ in sent] == [MINE] and built.clarification is None
     assert "EQP_READ" in text and "MODEL_READ" in text
-    absent = next((line for line in text.splitlines() if "없습니다" in line), "")
-    assert sorted(name for name in ("DLQ_READ", "COMM_LOG_READ", "EQP_READ", "MODEL_READ") if name in absent) == missing
+    codes = ("DLQ_READ", "COMM_LOG_READ", "EQP_READ", "MODEL_READ")
+    line = next((line for line in text.splitlines() if "없습니다" in line), "")
+    # 있는 이름도 함께 물었으면 한 문장에서 있다고 먼저 말합니다.
+    there, _, absent = line.rpartition("있고 ")
+    assert sorted(name for name in codes if name in absent) == missing
+    assert [name for name in codes if name in there] == [name for name in codes if missing and name in subjects and name not in missing]
 
 
 def test_targetless_need_beside_a_target(monkeypatch: pytest.MonkeyPatch) -> None:

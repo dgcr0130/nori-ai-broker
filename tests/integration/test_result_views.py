@@ -14,9 +14,14 @@ from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, ru
 pytestmark = pytest.mark.postgres
 
 
+# 값만 묻는 질문은 서버가 답하므로, 모델이 쓰는 단계는 로그의 원문이 있는 질문으로 봅니다.
+LOG_QUESTION = "ETC_001 2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지 서버 로그"
+LOG_TEXT = "connection to host lost after 3000ms"
+
+
 def test_writing_once_and_no_writing_without_verified_input(launch, registration_files, signers, receiver, egress, database):
     signer = signers[0]
-    rights = ["EQP_READ"]
+    rights = ["EQP_READ", "AI_LOG_READ"]
     def respond(data):
         prompt = data["messages"][1]["content"]
         question = classification_question(data)
@@ -26,6 +31,8 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
             return verdict(data)
         if question == "ETC_001 등록 포트":
             return verdict(data, registration=("port",))
+        if question == LOG_QUESTION:
+            return verdict(data, equipmentLogs=("eqpLogMessage",))
         return verdict(data, connection=("connectionState",))
 
     receiver.structured = respond
@@ -37,6 +44,7 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
             "tc.eqp.readRegistration": lambda args: ("SUCCESS", [
                 result_item(args["eqp"], {"eqpPort": 59104, "eqpIp": "192.0.2.41"}),
             ], [], EMPTY_META),
+            "tc.logs.equipment": lambda args: ("SUCCESS", [result_item("log:1", {"message": LOG_TEXT})], [], EMPTY_META),
         })
         handler = host.reply
 
@@ -63,8 +71,7 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
                 return accepted, result["result"], roles
 
             original, result, calls = finish("ETC_001 연결 상태")
-            assert [call["role"] for call in calls] == ["writing", "classification"]
-            assert all(call["receipt"] for call in calls)
+            assert [call["role"] for call in calls] == ["classification"]
             answer = result["payload"]["answer"]
             assert result["status"] == "SUCCESS" and "연결 끊김" in answer["text"] and len(answer["sentences"]) == 1
             _, second, _ = finish("ETC_001 등록 포트", original["conversationId"])
@@ -83,6 +90,11 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
                 _, output, calls = finish(query)
                 assert [call["role"] for call in calls] == ["classification"]
                 assert output["status"] == expected and output["payload"]["answer"]["citations"] == []
+
+            _, logged, calls = finish(LOG_QUESTION)
+            assert [call["role"] for call in calls] == ["writing", "classification"]
+            assert all(call["receipt"] for call in calls)
+            assert logged["status"] == "SUCCESS" and LOG_TEXT in logged["payload"]["answer"]["text"]
 
 
 def test_resume_ordinals_use_saved_turn_positions_after_jsonb_round_trip(launch, registration_files, signers, receiver, egress, database):
@@ -187,16 +199,15 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
 @pytest.mark.parametrize("failure", ["length", "budget", "denied"])
 def test_writing_failure_is_separate_from_normal_no_data(launch, registration_files, signers, receiver, egress, database, failure):
     signer = signers[0]
-    question = "ETC_001 연결 상태"
-    rights = ["EQP_READ"]
-    receiver.structured = lambda payload: verdict(payload, connection=("connectionState",))
+    rights = ["EQP_READ", "AI_LOG_READ"]
+    receiver.structured = lambda payload: verdict(payload, equipmentLogs=("eqpLogMessage",))
     with run_host() as host:
-        def facts(arguments):
+        def facts(_arguments):
             if failure == "length":
                 receiver.response_mode = "length"
-            return "SUCCESS", [result_item(arguments["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META
+            return "SUCCESS", [result_item("log:1", {"message": LOG_TEXT})], [], EMPTY_META
 
-        typed_host(host, {"tc.eqp.getConnectionState": facts})
+        typed_host(host, {"tc.logs.equipment": facts})
         original = host.reply
 
         def reply(path, body):
@@ -214,7 +225,7 @@ def test_writing_failure_is_separate_from_normal_no_data(launch, registration_fi
                     profile["evidence_tokens"] = 20
         with launch(revision=registration, phase_one_admission=False) as api:
             assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
-            accepted = submit(api, signer, {"query": question}, rights)
+            accepted = submit(api, signer, {"query": LOG_QUESTION}, rights)
             api.run(run_job(api.app.state.jobs, egress), timeout=30)
             job = accepted["jobId"]
             result = api.client.get(f"/v1/analyses/{job}", headers=current_headers(signer, "reader", rights)).json()["result"]
@@ -226,7 +237,7 @@ def test_writing_failure_is_separate_from_normal_no_data(launch, registration_fi
             else:
                 # 모델이 문장을 못 써도 확인한 값은 서버 문장으로 답합니다.
                 assert result["status"] == "SUCCESS" and answer["kind"] == "ANSWER"
-                assert "연결됨" in answer["text"] and len(answer["citations"]) == 1
+                assert LOG_TEXT in answer["text"] and len(answer["citations"]) == 1
             event = database.admin.execute("SELECT detail FROM broker.answer_diagnostic WHERE job_id = %s", (job,)).fetchone()["detail"]
             assert event[0]["reason"] == {"length": "OUTPUT_TRUNCATED", "budget": "INPUT_BUDGET_EXCEEDED", "denied": "DENIED"}[failure]
             assert len(receiver.accepted) == (2 if failure == "length" else 1)

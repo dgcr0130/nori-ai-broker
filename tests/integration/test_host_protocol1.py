@@ -829,7 +829,7 @@ def test_header_postgres_proxy_browser_and_current_permissions(
                 job_id = UUID(sent.json()["jobId"])
                 assert api.run(run_job(store, egress), timeout=30)["id"] == job_id
                 submitted = receiver.accepted[before:]
-                assert [entry["data"]["response_format"]["json_schema"]["name"] for entry in submitted] == ["classification", "writing"]
+                assert [entry["data"]["response_format"]["json_schema"]["name"] for entry in submitted] == ["classification"]
                 found = stage(database, job_id, "workflow.gather")["result"]
                 source, dependent = found["requirements"]
                 assert source["facts"]["occurredAt"]["complete"]

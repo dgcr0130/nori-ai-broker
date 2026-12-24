@@ -120,6 +120,108 @@ def test_the_last_predicate_comes_from_the_text(sentence: str, kept: bool) -> No
     assert (rejection(sentence, [fact], "방법 알려 줘", [fact]) is None) == kept
 
 
+# 같은 뜻을 다르게 쓴 문장마다, 비슷하지만 원문에 없는 뜻이 된 문장을 함께 둡니다.
+
+STATUS = "변경 조회의 status는 요청한 변경 작업의 결과다. 값=PASS는 저장이 끝난 성공이다."
+REPLY = "저장 실패에서는 표시 문구와 응답의 errorCode를 함께 확인한다. 500 응답이면 운영 담당자에게 서버 처리 오류로 전달한다."
+MENU = "TC 화면은 다음 대상을 관리한다. 메뉴 진입 권한과 각 작업의 권한이 있어야 사용할 수 있다."
+EMPTY = "목록이 비어 있으면 「최근 1시간 내 로그가 없습니다.」가 나온다. 이 영역은 조회 실패 여부를 별도로 표시하지 않으므로 빈 문구만으로 설비 연결 상태를 판단하지 않는다."
+AGAIN = "「진행 중 배포는 다시 실행할 수 없습니다.」이면 원본이 끝난 뒤 「배포 이력」에서 다시 확인한다."
+BACKUP = "DB 백업 파일만으로 Kafka까지 복원하는 절차는 아니다. Redis 자료의 보존 여부를 인계받는다."
+LOST = "Redis 자료를 전부 잃으면 앱 재기동만으로 보관 메시지가 복구되지 않는다."
+TWENTY = "「최근 장애」는 네 범주의 항목을 합쳐 시간 역순으로 최대 20건을 표시한다."
+APPLIED = "대상 설비의 배포가 성공해야 모델 변경이 반영된다."
+MANAGED = "화면=모델 | 지원하는 업무 범위=메시지 정의 관리"
+SORTED = "값=REMOTE | 의미=화면이 연결됨으로 판정하는 값이다. / 값=DOWN | 의미=화면에서 연결 끊김으로 분류한다."
+SENT = "쓰기 제어가 필요하면 설비 ID와 대상 영역을 운영 담당자에게 전달한다. 권한은 운영 관리자가 부여한다."
+KEYS = "설정 변경은 대상 앱의 Secret에서 해당 파일 키를 고친다."
+REFUSED = "설비는 저장 대상 라인에 속해야 한다. 저장 시 존재하지 않는 객체, 다른 라인의 설비는 서버가 거부한다."
+CHECKED = "폐기되지 않은 branch의 상세 탭에서 「Check Out」을 누른다. 서버는 EDIT 작업본을 만든다."
+SELECTED = "목록에서 줄을 누르면 위쪽 「현재 선택」에 배포 번호와 상태가 나타난다."
+TREE = "왼쪽 「Model 정보」 트리에서 작업할 모델명을 누른다."
+
+SAME_MEANING = [
+    (STATUS, "status는 요청한 변경 작업의 결과를 나타냅니다."),
+    (MENU, "TC 화면은 다음 대상을 관리하며 메뉴 진입 권한과 각 작업의 권한이 있어야 사용할 수 있습니다."),
+    (EMPTY, "목록이 비어 있으면 「최근 1시간 내 로그가 없습니다.」라는 문구가 나오지만, 이 영역은 조회 실패 여부를 별도로 표시하지 않습니다."),
+    (AGAIN, "진행 중 배포는 다시 실행할 수 없으므로 원본이 끝난 뒤 배포 이력에서 다시 확인합니다."),
+    (BACKUP, "DB 백업 파일만으로는 Kafka까지 복원되지 않으므로 Redis 자료의 보존 여부를 인계받습니다."),
+    (BACKUP, "DB 백업 파일만으로 Kafka까지 복원하는 절차가 아님을 인지해야 합니다."),
+    (LOST, "Redis 자료를 전부 잃으면 앱 재기동만으로 보관 메시지가 복구되지 않는 점을 고려해야 합니다."),
+    (TWENTY, "「최근 장애」는 네 범주의 항목을 합쳐 시간 역순으로 최대 20건만 표시합니다."),
+    (APPLIED, "배포 성공은 대상 설비의 모델 변경이 반영되었음을 뜻합니다."),
+    (MANAGED, "모델 화면은 메시지 정의 관리를 지원하는 업무 범위를 가지고 있습니다."),
+    (SORTED, "값이 REMOTE인지 DOWN인지로 연결과 연결 끊김을 구별합니다."),
+    (SENT, "쓰기 제어가 필요하면 운영 담당자에게 요청해야 합니다."),
+    (KEYS, "설정 변경은 대상 앱의 Secret에서 해당 파일 키를 고치는 방식으로 진행합니다."),
+    (REFUSED, "설비는 저장 대상 라인에 속해야 하므로 존재하지 않는 객체나 다른 라인의 설비는 서버가 거부합니다."),
+    (CHECKED, "폐기되지 않은 branch의 상세 탭에서 「Check Out」을 누릅니다."),
+]
+OTHER_MEANING = [
+    (STATUS, "status는 설비 전원의 켜짐을 나타냅니다."),
+    (STATUS, "status는 삭제한 변경 작업의 오류를 나타냅니다."),
+    (REPLY, "응답의 errorCode는 서버 처리 오류를 나타냅니다."),
+    (MENU, "TC 화면은 다음 대상을 관리하며 승인 메뉴에서 권한을 사용할 수 있습니다."),
+    (MENU, "TC 화면은 다음 대상을 관리하며 메뉴 진입 권한이 없어도 사용할 수 있습니다."),
+    (EMPTY, "목록이 비어 있으면 「최근 1시간 내 로그가 없습니다.」라는 문구가 나오지 않습니다."),
+    (EMPTY, "이 영역은 조회 실패 여부를 별도로 표시하므로 빈 문구만으로 설비 연결 상태를 판단하지 않습니다."),
+    (EMPTY, "「최근 1시간 내 로그가 없습니다.」가 나오면 빈 문구만으로 설비 연결 상태를 판단합니다."),
+    (AGAIN, "진행 중 배포는 다시 실행할 수 있으므로 배포 이력에서 다시 확인합니다."),
+    (BACKUP, "DB 백업 파일만으로 Kafka까지 복원되므로 Redis 자료의 보존 여부를 인계받습니다."),
+    (BACKUP, "Kafka까지 복원되지 않으므로 Redis 자료의 보존 여부를 인계받지 않습니다."),
+    (BACKUP, "DB 백업 파일만으로 Kafka까지 복원하는 절차인 점을 인지해야 합니다."),
+    (LOST, "Redis 자료를 전부 잃어도 앱 재기동만으로 보관 메시지가 복구되는 점을 고려해야 합니다."),
+    (LOST, "보관 메시지의 용량을 고려해야 합니다."),
+    (TWENTY, "「최근 장애」는 네 범주의 항목을 합쳐 시간 역순으로 최대 10건만 표시합니다."),
+    (TWENTY, "「최근 장애」는 네 범주의 항목만 시간 역순으로 표시합니다."),
+    (APPLIED, "대상 설비의 모델 변경이 반영되었습니다."),
+    (APPLIED, "대상 설비의 모델 변경이 반영되었음을 확인했습니다."),
+    (MANAGED, "모델 화면은 설비 승인과 삭제 권한을 가지고 있습니다."),
+    (SORTED, "값이 REMOTE이면 화면이 설비를 자동으로 복구합니다."),
+    (SENT, "운영 담당자에게 설비 ID와 대상 영역을 전달해 설비 삭제를 요청합니다."),
+    (SENT, "쓰기 제어가 필요하면 운영 관리자에게 요청해야 합니다."),
+    (KEYS, "설정 변경은 대상 앱의 Secret을 삭제하는 방식으로 진행합니다."),
+    (KEYS, "설정 변경은 대상 앱의 Secret에서 해당 파일 키를 고치는 방식으로 진행하지 않습니다."),
+    (MANAGED, "모델 화면은 메시지 정의 관리를 지원하는 업무 범위를 가지고 있지 않습니다."),
+    (REFUSED, "설비는 저장 대상 라인에 속해야 하므로 존재하지 않는 객체나 다른 라인의 설비는 서버가 거부하지 않습니다."),
+    (CHECKED, "폐기되지 않은 branch의 상세 탭에서 「Check Out」을 누르지 않습니다."),
+    (SELECTED, "목록에서 줄을 누르면 위쪽 「현재 선택」에 배포 번호와 상태가 나타나므로 이를 확인하지 않습니다."),
+]
+
+
+def judged_from(body: str, sentence: str, question: str = "방법 알려 줘") -> str | None:
+    fact = Fact(1, "r1", body, f"사용 안내 > 절차\n{body}", document=True, whole=True)
+    return rejection(sentence, [fact], question, [fact])
+
+
+@pytest.mark.parametrize(("body", "sentence"), SAME_MEANING)
+def test_the_same_meaning_in_other_words_is_kept(body: str, sentence: str) -> None:
+    assert judged_from(body, sentence) is None
+
+
+@pytest.mark.parametrize(("body", "sentence"), OTHER_MEANING)
+def test_a_similar_sentence_with_another_meaning_is_dropped(body: str, sentence: str) -> None:
+    assert judged_from(body, sentence) is not None
+
+
+@pytest.mark.parametrize(("question", "sentence", "kept"), [
+    ("TC 모델 Flow 이름을 찾는 메뉴", "TC 모델 Flow 이름을 찾으려면 왼쪽 「Model 정보」 트리에서 작업할 모델명을 누릅니다.", True),
+    ("TC 모델과 WM 모델을 찾는 메뉴", "TC와 WM 모델을 찾으려면 왼쪽 「Model 정보」 트리에서 작업할 모델명을 누릅니다.", False),
+    ("TC 모델이랑 WM 모델을 찾는 메뉴", "WM 모델을 찾으려면 왼쪽 「Model 정보」 트리에서 작업할 모델명을 누릅니다.", False),
+    ("TC 모델 Flow 이름을 찾는 메뉴", "왼쪽 「Model 정보」 트리에서 TC 모델 Flow를 누릅니다.", False),
+])
+def test_names_of_one_topic_are_not_two_systems(question: str, sentence: str, kept: bool) -> None:
+    assert (judged_from(TREE, sentence, question) is None) == kept
+
+
+def test_a_step_for_restoring_is_not_a_step_for_stopping() -> None:
+    """원문이 말하지 않은 확인과, 원문의 준비를 다른 일의 준비로 옮긴 문장입니다."""
+    question = "계획 정지를 승인받은 뒤 서비스 중단 여부를 판단하는 순서는 무엇인가요?"
+    assert judged_from("kubectl -n tc scale deploy/tc-gateway deploy/tc-business --replicas=0", "네 앱의 Pod가 모두 종료됐는지 확인한 뒤 복원 작업을 진행합니다.", question)
+    assert judged_from("운영 중 조정 기능을 처음 켜는 전환은 구 Pod 전체 종료 뒤에 초기 값을 발급한다. Redis 영속 구성과 DB 백업도 먼저 준비한다.",
+                       "서비스 중단 여부를 판단하기 위해 Redis 영속 구성과 DB 백업을 먼저 준비합니다.", question)
+
+
 # 두 줄을 이은 문장. 문서와 이름은 모두 가짜 시스템(민원 창구)의 것입니다.
 
 PLACES = {"가": ("접수 절차", "a.md"), "나": ("접수 취소", "a.md"), "다": ("창구 정지", "b.md")}

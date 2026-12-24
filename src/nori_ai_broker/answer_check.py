@@ -136,8 +136,10 @@ _DENIED_ENDING = re.compile(r"\s*(?:안\s*[함됨]|[하되]지\s*않음)$")
 _DENIED = r"\s*(?:을|를|이|가|은|는)?\s*(?:안\s*[하한할함합했해되된될됐됨돼됩]|[하되]지\s*(?:는\s*)?(?:않|못))"
 _SCREEN_NAME = re.compile(r"([가-힣A-Za-z0-9_-]+)\s*(?:버튼|메뉴|탭|카드|아이콘|체크박스|입력란|검색란)")
 _SOURCE_CLAUSE = re.compile(r"[.,;\n|=]|(?<=[고며])\s+|(?<=지만)\s+|(?<=면)\s+|(?<=[아어해]서)\s+")
-_SOURCE_NEGATION = re.compile(r"없|않|아니|아닙|못\s*[하했합]|못하|불가|금지|마세요|마십시오|말고|(?<![가-힣])안\s|피[하한할합해]")
-_MODIFIER_NEGATION = re.compile(r"(?:없|않|아닌|못한)(?:는|은|이|던)?\s+(?=[가-힣「])")  # "노드가 없는 빈 곳"처럼 꾸미는 말
+# 부정을 견줄 때는 이유와 양보의 절도 나눕니다. "A하지 않으므로 B합니다"의 부정은 A의 것입니다.
+_POLARITY_CLAUSE = re.compile(_SOURCE_CLAUSE.pattern + r"|(?<=므로)\s+|(?<=더라도)\s+|(?<=는데)\s+")
+_SOURCE_NEGATION = re.compile(r"없|않|아니|아닙|아님|못\s*[하했합]|못하|불가|금지|마세요|마십시오|말고|(?<![가-힣])안\s|피[하한할합해]")
+_MODIFIER_NEGATION = re.compile(r"(?:없|않|아닌|못한)(?:는|은|이|던)?\s+(?=[가-힣A-Za-z「])")  # "노드가 없는 빈 곳"처럼 꾸미는 말
 # "-었다면", "-었을 때"의 과거형은 조건을 말할 뿐 이미 했다는 말이 아닙니다.
 _CONDITION = frozenset("다면 으면 면 거든 더라도 어도 아도".split())
 # "반드시 …라고 할 수 없다"의 부사는 단정을 약하게 할 뿐이므로 근거를 따로 찾지 않습니다. "반드시 …하지 않아야 한다"는 강한 말입니다.
@@ -157,10 +159,10 @@ _NEUTRAL = frozenset("값 버튼 단추 있 되 하 이 보 주 가 오 두 쓰 
 _SAME_ACTION = tuple(frozenset(words.split()) for words in (
     "누르 클릭 선택 고르 체크 지정", "열 열리 들어가 이동 진입 접속 펼치 가", "확인 보 살펴보 조회 읽 알아보 찾 찾아보 파악 점검 검색 알",
     "입력 적 쓰 기입 작성 넣 채우 기재", "사용 이용 활용 쓰", "표시 보이 나타나 뜨 나오 표기 보여주", "담 포함 들어가 갖추", "줄이 낮추 줄",
-    "나누 구분 구별 분리", "발생 생기 일어나 반복", "바꾸 변경 수정 고치 바뀌", "시작 실행 진행 수행", "맞추 일치 맞", "더하 추가", "끝나 종료 완료 마치 끝내", "만들 생성 만들어지",
+    "나누 구분 구별 분리 분류", "발생 생기 일어나 반복", "바꾸 변경 수정 고치 바뀌", "시작 실행 진행 수행", "맞추 일치 맞", "더하 추가", "끝나 종료 완료 마치 끝내", "만들 생성 만들어지",
     "적용 반영", "알리 안내 통지", "막 제한 차단 막히", "기다리 대기", "설정 정하 지정", "거치 통하 지나", "따르 참고 참조"))
 # 어느 절에나 쓸 수 있는, 동작이 아닌 서술어입니다.
-_PLAIN_PREDICATES = frozenset("있 없 되 하 이 아니 같 다르 따르 위하 대하 의하 관하 통하 이루어지 구성 해당 가능 필요 좋 많 적 크 작 원하 주 않 말 두 잇 맞추 넘 잊 잊어버리".split())
+_PLAIN_PREDICATES = frozenset("있 없 되 하 이 아니 같 다르 따르 위하 대하 의하 관하 통하 이루어지 구성 해당 가능 필요 좋 많 적 크 작 원하 주 않 말 두 잇 맞추 넘 잊 잊어버리 가지".split())
 _COMMON_LABELS = frozenset("발생 현재 전체 기준".split())
 # 로그와 코드에 자주 나오는 영문의 뜻입니다. 여기 없는 말은 원문에 있는 것으로 보지 않습니다.
 _GLOSSARY = {
@@ -808,9 +810,17 @@ def _echoed(name: str, place: int, text: str, question: str, known: frozenset[st
     if len(parts) > 1 and any(parts & set(re.split(r"[_-]", other.casefold())) for other in known if re.search(r"[A-Za-z0-9][_-][A-Za-z0-9]", other)):
         return False
     # "A의 메뉴와 B의 메뉴"처럼 문서 밖의 이름이 둘이면 문서가 어느 쪽을 설명하는지 알 수 없습니다.
-    if name.isalpha() and any(other.isalpha() and other != name and other not in known and other.isupper() for other in _words(question)):
+    # "TC 모델 Flow 이름"처럼 한 주제 안에서 이어 부른 이름들은 하나의 대상입니다.
+    if name.isalpha() and any(other.isalpha() and other != name and other not in known and other.isupper() and not _one_topic(name, other, text[:topic.start()])
+                              for other in _words(question)):
         return False
     return bool(set(_content(text[:topic.start()])) & set(_content(" ".join(clauses))))
+
+
+def _one_topic(name: str, other: str, topic: str) -> bool:
+    """두 이름이 주제 안에서 "와"나 쉼표로 나란히 놓이지 않고 하나의 대상을 이르는지 봅니다."""
+    places = sorted(found.span() for word in (name, other) if (found := re.search(rf"(?<![A-Za-z0-9_-]){re.escape(word)}(?![A-Za-z0-9_-])", topic)))
+    return len(places) == 2 and not re.search(r"(?:와|과|랑|하고|및|또는|이나)(?=\s|$)|[,·/]", topic[places[0][1]:places[1][0]])
 
 
 def _opposite(value: str) -> str:
@@ -1423,6 +1433,7 @@ def _done(text: str) -> bool:
     tokens = [*_analyzed(text), ("", ""), ("", "")]
     return any(tag == "EP" and form in {"었", "았", "였"} and following[0] not in _CONDITION
                and not (following[1] == "ETM" and (after[0] in {"때", "경우"} or following[0].startswith("다")))  # "완료됐다는 보고"는 꾸미는 말입니다
+               and not (following[0] == "음" and after[0] == "것")  # "반영되었음을 뜻합니다"는 뜻풀이입니다
                for (form, tag), following, after in zip(tokens, tokens[1:], tokens[2:]))
 
 
@@ -1456,9 +1467,16 @@ def _joined_noun(tokens: list[tuple[str, str]]) -> str | None:
 _WHY = re.compile(r"왜(?![가-힣])|이유|어째서|무엇\s*때문")
 _BECAUSE = re.compile(r"기\s*때문(?:에\s+(?P<effect>.+)|(?:입니다|이에요)\.?$)")
 # 뜻풀이의 끝말입니다. 앞에 온 서술어를 문서와 대조합니다.
-_MEANING = re.compile(r"\s*(?:상태|것|곳|말)?(?:을|를)?\s*(?:뜻|의미)(?:합니다|하며|하고)|(?<=는)\s+(?:뜻|의미)(?:입니다|이며|이고)")
+_MEANING = re.compile(r"\s*(?:상태|것|곳|말)?(?:을|를)?\s*(?:뜻|의미)(?:합니다|하며|하고)|(?<=는)\s+(?:뜻|의미)(?:입니다|이며|이고)|(?:을|를)\s*나타(?:냅니다|내며|내고)")
+_SIGNIFYING = re.compile(r"(?:을|를)\s*나타(?:냅니다|내며|내고)")
+_SUBJECT = re.compile(r"(?:은|는|이|가)\s")
+# "…는 점을 고려해야 합니다"처럼 앞의 사실을 알아 두라는 끝말입니다. 앞의 사실을 문서와 대조합니다.
+_NOTED = re.compile(r"(?:(?<=[는은])\s+(?:점|것|사실)|(?<=아님|않음|없음|있음))을?\s*(?:인지|고려|유의|주의|기억)(?:해야\s*합니다|합니다|하세요|하십시오)")
 _PURPOSE = re.compile(r"(?:려면|때(?:는|에는)?|위해서?|경우(?:에는|에)?)\s*$")
 _USED_FOR = re.compile(r"^(?P<main>.*(?:하기(?=\s+위해)|하여|해))\s+(?:위해서?\s+)?(?:사용|이용|처리)(?:합니다|하며|하고)\.?$")
+_BY_WAY = re.compile(r"^(?P<main>.*[가-힣]는)\s+방식으로\s+(?:진행|처리|수행)(?:합니다|하며|하고)\.?$")
+_AT_MOST = re.compile(r"(최대\s*\d+\s*[가-힣]+?)만(?=\s)")
+_RECIPIENT = re.compile(r"([가-힣]+)에게(?=\s)")
 _ONLY = re.compile(r"[가-힣A-Za-z0-9」)]만(?=\s)")
 _LIMITED = re.compile(r"만(?=[\s,.을이은으])|뿐|한정|제한|한해")
 
@@ -1496,8 +1514,36 @@ def _reasoned(text: str, support: str, question: str) -> str:
     return stem + ("라는" if stem.endswith("아니") else "는") + " 것입니다."
 
 
+def _closed(text: str) -> str:
+    """따옴표 안의 마침표에서 글이 나뉘지 않게 합니다."""
+    return _QUOTE.sub(lambda match: re.sub(r"[.,;\n|=]", " ", match[0]), text)
+
+
+def _defined(text: str, support: str) -> bool:
+    """"A는 B를 나타냅니다"의 A와 B를 원문의 한 문장이 함께 말하는지 봅니다. 다른 문장의 말을 이어 뜻을 새로 정한 것은 받지 않습니다."""
+    for match in _SIGNIFYING.finditer(text):
+        head = text[:match.start()]
+        topic = max((found.end() for found in _SUBJECT.finditer(head)), default=0)
+        clause = max((found.end() for found in _SOURCE_CLAUSE.finditer(head[:topic])), default=0)
+        meaning = set(_content(re.split(r",\s", head[topic:])[-1]))
+        meaning = meaning - _NEUTRAL - _REPORTING or meaning
+        names, subject = _words(head[clause:topic]), set(_content(head[clause:topic])) - _NEUTRAL
+        if not any(all(word in known or word in sentence for word in meaning) and names <= _words(sentence)
+                   and (names or not subject or any(word in known or word in sentence for word in subject))
+                   for sentence in re.split(r"(?<=다)\.|\n", _closed(support)) for known in (_lemmas(sentence),)):
+            return False
+    return True
+
+
+def _handed(part: str, support: str, grounded) -> bool:
+    """문서가 담당자에게 전달하라고 한 일을 "담당자에게 요청합니다"로 쓴 절인지 봅니다. 맡기는 내용은 모두 문서의 말이어야 합니다."""
+    people = set(_RECIPIENT.findall(part))
+    return (bool(people) and all(map(grounded, set(_content(part)) - _NEUTRAL - {"요청"}))
+            and any("전달" in sentence and people <= set(_RECIPIENT.findall(sentence)) for sentence in re.split(r"[.\n|]", support)))
+
+
 _DENIED_WORD = re.compile(r"\S+지(?:는|도|를)?\s*(?:않|못\s*[하한할합했]|마|말)\S*")
-_DENIED_MODIFIER = re.compile(r"\S+지(?:는|도)?\s*(?:않은|않는|못한|못하는)(?=\s+[가-힣「])")
+_DENIED_MODIFIER = re.compile(r"\S+지(?:는|도)?\s*(?:않은|않는|못한|못하는)(?=\s+[가-힣A-Za-z「])")
 _LACKING = re.compile(r"(?P<thing>[^\s「」]+?)(?:이|가)\s+없는(?=\s)")
 
 
@@ -1509,6 +1555,43 @@ def _affirmed(text: str, source: str) -> bool:
         (there := re.compile(rf"{re.escape(match['thing'])}(?:이|가)\s+있는(?=\s)")).search(text) and not there.search(source) for match in _LACKING.finditer(source))
 
 
+def _flipped(text: str, support: str) -> bool:
+    """문장의 절마다 가장 가까운 원문의 절과 부정이 어긋나는지 봅니다."""
+    def clauses(source, spoken):
+        return [(set(_content(part)), _negated(spoken(part)), _negated(_MODIFIER_NEGATION.sub(" ", spoken(part))))
+                for part in _POLARITY_CLAUSE.split(source) if part and part.strip()]
+
+    def outside(part):
+        return _QUOTE.sub("값", part)
+
+    def kept(match):
+        return " " if re.search(re.escape(_spaced(match[0])) + r"\s+(?!것)[가-힣A-Za-z「]", whole) and not re.match(r"\s+것", match.string[match.end():]) else match[0]
+
+    whole = _spaced(support)
+    plain, quoting = clauses(support, str), clauses(_closed(support), outside)
+    words, pool, action = set(), plain, None
+    for part in filter(None, _POLARITY_CLAUSE.split(_closed(text))):
+        # "「기록이 없습니다.」가 나옵니다"의 부정은 화면 문구의 것입니다. 문구를 옮긴 절끼리는 문구 밖의 말로 견줍니다.
+        quoted = _QUOTE.search(part) is not None
+        spoken = outside(part) if quoted else part
+        # "존재하지 않는 객체를 거부합니다"처럼 원문의 꾸미는 부정을 그대로 옮겼으면 서술어의 부정만 견줍니다.
+        predicate = _DENIED_MODIFIER.sub(kept, spoken)
+        negated = _negated(predicate)
+        if said := {word for word in _content(part) if word not in _NEUTRAL}:
+            words, pool, action = said, quoting if quoted else plain, _last_action(part)
+        elif not negated or not re.search(r"다\s*$", part):
+            continue  # 낱말 없이 "있지 않습니다"만 남은 끝 절은 앞 절의 부정입니다
+        # 겹치는 낱말의 수가 같으면 서술어까지 같은 절이 가깝습니다.
+        near = [(len(words & source_words) + (action in source_words) / 2, *others) for source_words, *others in pool]
+        closest = max((score for score, *_ in near), default=0)
+        if negated and closest < 1:
+            return True  # 원문의 어느 절도 말하지 않은 부정입니다
+        # 꾸미는 말로만 쓴 부정은 문장에서 줄여도 뜻이 뒤집히지 않으므로 두 쪽을 모두 받습니다.
+        if closest >= 1 and all(negated != main and (predicate != spoken or negated != full) for score, full, main in near if score == closest):
+            return True
+    return False
+
+
 def _document(text: str, support: str, question: str) -> str | None:
     source = _spaced(support).casefold()
     known, asked = _lemmas(support), _lemmas(question)
@@ -1516,7 +1599,13 @@ def _document(text: str, support: str, question: str) -> str | None:
     def grounded(word):
         return word in known or len(word) >= 2 and word in source
 
-    text = _MEANING.sub(lambda match: " 것" + ("이며" if match[0].endswith(("며", "고")) else "입니다"), _reasoned(text, support, question))
+    text = _reasoned(text, support, question)
+    if not _defined(text, support):
+        return "PREDICATE"
+    text = _MEANING.sub(lambda match: " 것" + ("이며" if match[0].endswith(("며", "고")) else "입니다"), text)
+    text = _NOTED.sub(" 것입니다", text)
+    # 문서의 "최대 20건"을 "최대 20건만"으로 쓴 것은 같은 말입니다.
+    text = _AT_MOST.sub(lambda match: match[1] if _spaced(match[1]).casefold() in source else match[0], text)
     for pattern in (_CAUSE, _TOTAL, _LATEST, _EARLIEST, _CALCULATED, _CLAIM):
         if pattern.search(text) and not pattern.search(support):
             return "UNSUPPORTED_CLAIM"
@@ -1525,8 +1614,9 @@ def _document(text: str, support: str, question: str) -> str | None:
     for match in _SCREEN_NAME.finditer(text):
         # 화면 이름은 원문 표기 그대로여야 합니다. 앞말에 붙은 조사는 떼고 봅니다.
         name = match[1].casefold()
-        if name.endswith("는") and _analyzed(match[1])[-1][1] == "ETM":
-            continue  # "이름을 찾는 메뉴"의 찾는은 메뉴의 이름이 아닙니다
+        ending = _analyzed(match[1])[-1][1]
+        if name.endswith("는") and ending == "ETM" or ending == "EC":
+            continue  # "이름을 찾는 메뉴"의 찾는과 "대상을 관리하며 메뉴"의 관리하며는 메뉴의 이름이 아닙니다
         if name not in source and re.sub(r"(?:에서|으로|의|은|는|이|가|을|를|에|로|과|와|한|할|된|하는)$", "", name) not in source:
             return "SCREEN_NAME"
     if _done(text) and not _done(support):
@@ -1537,12 +1627,14 @@ def _document(text: str, support: str, question: str) -> str | None:
     if not words or sum(map(grounded, words)) < DOCUMENT_OVERLAP * len(words):
         return "DOCUMENT_OVERLAP"
     for part in filter(None, _SOURCE_CLAUSE.split(text)):
-        used = _USED_FOR.match(part.strip())
+        used = _USED_FOR.match(part.strip()) or _BY_WAY.match(part.strip())
         action = _last_action(used["main"] if used else part)
         # "실행을 보려면"의 목적은 질문을 되풀이한 말입니다. 할 일은 그 뒤에 옵니다.
         topic = _TOPIC_END.search(part)
         echoed = _PURPOSE.search(part) or topic and _last_action(part[topic.end():]) is None  # "옮겨졌다는 보고는"도 질문이 부른 말입니다
         if action in framed or echoed and (action in asked or any(action in same and same & asked for same in _SAME_ACTION)):
+            continue
+        if action == "요청" and _handed(part, support, grounded):
             continue
         if action and action not in _PLAIN_PREDICATES and not grounded(action) and not any(action in same and same & known for same in _SAME_ACTION):
             return "PREDICATE"  # 문서에 없는 동작을 하거나 일어난다고 쓴 문장입니다
@@ -1556,18 +1648,7 @@ def _document(text: str, support: str, question: str) -> str | None:
         return "NEGATION"
     if "보다" not in text and any(word in text for word in re.findall(r"([가-힣]{2,})보다", support)):
         return "NEGATION"  # "새 명령보다 결과 확인을 먼저"에서 뒤로 미룬 쪽을 권한 문장입니다
-    # 꾸미는 말로만 쓴 부정은 문장에서 줄여도 뜻이 뒤집히지 않으므로 두 쪽을 모두 받습니다.
-    clauses = [(set(_content(part)), negated) for part in _SOURCE_CLAUSE.split(support) if part and part.strip()
-               for negated in {_negated(part), _negated(_MODIFIER_NEGATION.sub(" ", part))}]
-    for part in _SOURCE_CLAUSE.split(text):
-        words = {word for word in _content(part or "") if word not in _NEUTRAL}
-        if not words:
-            continue
-        closest = max(len(words & source_words) for source_words, _ in clauses)
-        if closest and all(negated != _negated(part)
-                           for source_words, negated in clauses if len(words & source_words) == closest):
-            return "NEGATION"
-    return None
+    return "NEGATION" if _flipped(text, support) else None
 
 
 def rejection(text: str, cited: list[Fact], question: str, facts: list[Fact]) -> str | None:

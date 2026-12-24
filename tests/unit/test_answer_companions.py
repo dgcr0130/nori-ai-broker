@@ -423,6 +423,45 @@ def test_an_asked_name_that_is_nowhere_is_said_to_be_absent(monkeypatch):
         assert "가운데 P" not in answer(question, ask(monkeypatch, question, ["form"], given))[1].assistant_text
 
 
+def jobs(desk, *names, **extra):
+    return reply([{"mode": "RUN", "jobs": list(names)}], tool="desk.state", desk=desk, **extra)
+
+
+@pytest.mark.parametrize(("question", "replies", "told"), [
+    ("D-1에서 J-1과 J-9 업무가 진행 중인가요?", [jobs("D-1", "J-1", "J-2")], ["D-1의 진행 업무의 번호 가운데 J-1은 있고 J-9는 없습니다(전체 2개)."]),
+    ("D-1에서 J-1 업무가 진행 중인가요?", [jobs("D-1", "J-1", "J-2")], ["D-1의 진행 업무의 번호 가운데 J-1은 있습니다(전체 2개)."]),
+    ("D-1에서 J-9 업무가 진행 중인가요?", [jobs("D-1", "J-1", "J-2")], ["D-1의 진행 업무의 번호 가운데 J-9는 없습니다(전체 2개)."]),
+    # 이미 그 이름만 답한 문장이 있으면 되풀이하지 않습니다.
+    ("D-1에서 J-1 업무가 진행 중인가요?", [jobs("D-1", "J-1")], []),
+    # 두 대상이면 대상마다 말합니다.
+    ("D-1과 D-2에서 J-1 업무가 진행 중인가요?", [jobs("D-1", "J-1", "J-3"), jobs("D-2", "J-2")],
+     ["D-1의 진행 업무의 번호 가운데 J-1은 있습니다(전체 2개).", "D-2의 진행 업무의 번호 가운데 J-1은 없습니다(전체 1개)."]),
+    # 다 읽지 못했으면 있는 이름만, 전체 수 없이 말합니다.
+    ("D-1에서 J-1과 J-9 업무가 진행 중인가요?", [jobs("D-1", "J-1", "J-2", status="PARTIAL")], ["D-1의 진행 업무의 번호 가운데 J-1은 있습니다."]),
+    # 부른 이름이 없으면 덧붙이지 않습니다.
+    ("D-1에서 진행 중인 업무 번호 알려 주세요", [jobs("D-1", "J-1", "J-2")], []),
+])
+def test_asked_names_are_told_to_be_there_or_not(monkeypatch, question, replies, told):
+    draft, built = answer(question, ask(monkeypatch, question, ["jobs"], *replies, intent="state"))
+    lines = built.assistant_text.splitlines()
+    assert [line for line in lines if " 가운데 " in line] == told
+    # 값은 그대로 이어서 보여 줍니다.
+    assert all(any(name in line and " 가운데 " not in line for line in lines) for name in ("J-1", "J-2") if name in repr(draft.evidence))
+
+
+def test_a_name_used_as_a_condition_or_by_another_need_is_not_added(monkeypatch):
+    # P-10은 조건으로 골라 답하고, 없는 P-99만 없다고 합니다.
+    question = "D-1에 P-99와 P-10 서류가 있나요?"
+    text = answer(question, ask(monkeypatch, question, ["form"], reply(EIGHT)))[1].assistant_text
+    assert "가운데 P-99는 없습니다(전체 8건)" in text and "P-10은 있" not in text and "서류 이름 P-10인 서류 1건" in text
+    # J-1은 앞의 요구가 자기 자료에서 찾은 이름이라 뒤의 요구에는 없다고 하지 않습니다.
+    question = "D-1에서 J-1 업무가 진행 중인지와 D-1의 서류 이름"
+    first = ask(monkeypatch, question, ["jobs"], jobs("D-1", "J-1", "J-2"), intent="state")
+    second = ask(monkeypatch, question, ["form"], reply(EIGHT), completed={1: first})
+    text = answer(question, first, second)[1].assistant_text
+    assert "J-1은 있습니다(전체 2개)" in text and "J-1은 없습니다" not in text
+
+
 KOREAN = [item | {"form": name, "at": None, "way": None, "room": None} for item, name in zip(EIGHT, ("완료 보고", "자재 투입", "캐리어 반출"), strict=False)]
 
 

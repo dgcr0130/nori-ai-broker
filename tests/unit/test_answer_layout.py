@@ -8,8 +8,8 @@ from uuid import UUID
 
 import pytest
 from answer_cases import DAY, JOB, answered, drafted, fact, gathered, need, number, operand, registration, scope
-from test_answer_writing import LABELS, compose, runs
-from test_model_sentences import CASES, LINK, draft_of, judged, rows
+from test_answer_writing import LABELS, compose
+from test_model_sentences import CASES, LINK, draft_of, judged, rows, sent_error
 
 from nori_ai_broker import answers, execution, scheduler
 from nori_ai_broker.answers import restyled_result, writing_input
@@ -122,21 +122,58 @@ def test_the_source_of_a_row_cut_from_the_list_is_added() -> None:
 
 # 되풀이한 문장
 
+def failed(index):
+    """에러 로그 한 행을 풀어 쓴 문장과, 그 행의 사실을 찾을 낱말입니다."""
+    return f"CMP_00{index}의 전송이 타임아웃으로 실패했습니다.", [f"[kafka-{index}]"]
+
+
+def told_errors(*sentences, question="에러 로그 보여줘"):
+    """이름이 있는 에러 네 행으로 답합니다. (결과, 버린 이유)를 돌려줍니다."""
+    item = need(operand({"n": fact("에러 번호", rows("ERR-1", "ERR-2", "ERR-3", "ERR-4")), "m": fact("에러 내용", rows(*map(sent_error, range(1, 5)))),
+                         "t": fact("에러 발생 시각", rows(*(f"2026-12-24T01:0{index}:11.123Z" for index in range(1, 5))), "instant")}))
+    results, draft = drafted(item, question=question)
+    return answered(results, draft, *((text, [next(entry.number for entry in draft.facts if entry.row == ("가장" not in words[0]) and all(
+        word in entry.text for word in words))]) for text, words in sentences))
+
+
 def test_a_row_sentence_is_left_out_when_a_group_sentence_answers() -> None:
-    group = ("포트 상태는 IN_SERVICE 3건, OUT_OF_SERVICE 1건입니다.", ["포트 상태별"])
-    row = ("포트 ID LP01은 IN_SERVICE 상태입니다.", ["포트 ID LP01"])
-    text, _, reasons = made("ports", group, row)
-    assert reasons == [] and group[0] in text and row[0] not in text and "- LP01: 포트 상태 IN_SERVICE" in text
-    assert row[0] in made("ports", row)[0]
+    latest = ("가장 최근 에러는 CMP_004의 전송이 타임아웃으로 실패한 것입니다.", ["가장 최근", "[kafka-4]"])
+    built, reasons = told_errors(latest, failed(1), failed(2))
+    text = built.assistant_text
+    assert reasons == [] and latest[0] in text and failed(1)[0] not in text and failed(2)[0] not in text and sent_error(1).split("\n")[0] in text
+    # 고른 행의 문장이 없거나, 하나만 또는 모든 행을 풀어 썼으면 남깁니다.
+    for kept in ([failed(1), failed(2)], [latest, failed(1)], [latest, *map(failed, range(1, 5))]):
+        built, reasons = told_errors(*kept)
+        assert reasons == [] and all(sentence in built.assistant_text for sentence, _ in kept)
 
 
 def test_a_row_the_question_names_is_still_told() -> None:
-    question, needs, options = CASES["ports"]
-    results, draft = drafted(*needs, question="LP02 포트 상태랑 전체 포트 상태 알려줘", **options)
-    row = "포트 ID LP02는 OUT_OF_SERVICE 상태입니다."
-    built, reasons = answered(results, draft, ("포트 상태는 IN_SERVICE 3건, OUT_OF_SERVICE 1건입니다.", [number(draft, "포트 상태별")]),
-                              (row, [number(draft, "포트 ID LP02")]))
-    assert reasons == [] and row in built.assistant_text
+    latest = ("가장 최근 에러는 CMP_004의 전송이 타임아웃으로 실패한 것입니다.", ["가장 최근", "[kafka-4]"])
+    built, reasons = told_errors(latest, failed(1), failed(2), question="ERR-2 에러 로그랑 마지막 에러 보여줘")
+    assert reasons == [] and failed(2)[0] in built.assistant_text and failed(1)[0] not in built.assistant_text
+
+
+# 값만 말한 문장
+
+@pytest.mark.parametrize(("case", "text", "words"), [
+    ("ports", "포트 상태는 IN_SERVICE 3건, OUT_OF_SERVICE 1건입니다.", ["포트 상태별"]),
+    ("ports", "포트 ID LP02는 OUT_OF_SERVICE 상태입니다.", ["포트 ID LP02"]),
+    ("compare", "CMP_001의 통신 건수가 ETCH-07보다 23건 더 많습니다.", ["더 많"]),
+    ("errors", "에러 건수는 4건입니다.", ["에러 건수"]),
+])
+def test_a_sentence_of_values_alone_is_left_to_the_server(case: str, text: str, words: list[str]) -> None:
+    answer, _, reasons = made(case, (text, words))
+    # 맞는 문장이므로 어긋난 문장과 다른 이유로 남깁니다.
+    assert judged(draft_of(case), text, [draft_of(case).facts[number(draft_of(case), *words) - 1]]) is None
+    assert reasons == ["SERVER_ANSWERED"] and answer == made(case)[0]
+
+
+def test_a_sentence_of_a_source_may_say_values_too() -> None:
+    question, needs, options = CASES["errors"]
+    results, draft = drafted(*needs, question=question, **options)
+    text = "에러는 4건이며, 가장 최근 에러는 CMP_004의 전송이 타임아웃으로 실패한 것입니다."
+    built, reasons = answered(results, draft, (text, [number(draft, "에러 건수"), number(draft, "가장 최근(")]))
+    assert reasons == [] and text in built.assistant_text
 
 
 # 비공개 값
@@ -167,12 +204,16 @@ def test_a_list_title_names_what_is_listed(case: str, title: str) -> None:
 
 
 def test_the_same_reference_is_written_once_after_the_last_sentence() -> None:
-    first, second = "CMP_001의 통신 건수는 412건입니다.", "ETCH-07의 통신 건수는 389건입니다."
-    text, built, _ = made("compare", (first, ["통신 건수 412건"]), (second, ["통신 건수 389건"]))
-    assert f"{first}[1] {second}[2]" in text
-    text, built, reasons = made("ports", ("포트는 전체 4건입니다.", ["포트 전체"]), ("포트 상태는 IN_SERVICE 3건, OUT_OF_SERVICE 1건입니다.", ["포트 상태별"]))
+    first, second = "CMP_001의 전송이 타임아웃으로 실패했습니다.", "CMP_002의 전송이 타임아웃으로 실패했습니다."
+    results, draft = drafted(need(*(operand({"m": fact("에러 내용", {f"e{index}": sent_error(index)})}, target=f"CMP_00{index}") for index in (1, 2))),
+                             question="CMP_001이랑 CMP_002 에러 로그 보여줘")
+    built, reasons = answered(results, draft, (first, [number(draft, "[kafka-1]")]), (second, [number(draft, "[kafka-2]")]))
+    assert reasons == [] and f"{first}[1] {second}[2]" in built.assistant_text
+    built, reasons = told_errors(("가장 최근 에러는 CMP_004의 전송이 타임아웃으로 실패한 것입니다.", ["가장 최근("]),
+                                 ("가장 이른 에러는 CMP_001의 전송이 타임아웃으로 실패한 것입니다.", ["가장 이른("]))
+    text = built.assistant_text
     assert reasons == [] and text.count("[1]") == 1 and text.endswith("[1]")
-    assert [sentence["citations"] for sentence in built.payload["answer"]["sentences"]] == [[1], [1], [1]]
+    assert [sentence["citations"] for sentence in built.payload["answer"]["sentences"]] == [[1]] * len(built.payload["answer"]["sentences"])
     saved = {"answer": built.payload["answer"], "evidence": [dict(item) for item in built.evidence], "dependencies": built.source_dependencies}
     for form in ("LIST", "BRIEF", "RESTYLE"):
         again = restyled_result(JOB, gathered() | {"restyled": form, "restyledSnapshot": saved, "restyledScopes": []})
@@ -211,7 +252,9 @@ def test_a_name_from_a_revoked_value_is_nowhere(monkeypatch: pytest.MonkeyPatch,
 def test_a_heading_from_an_earlier_value_needs_its_approval(monkeypatch: pytest.MonkeyPatch) -> None:
     empty = need(operand({}, "EMPTY", target="EQP-HIDDEN", period=DAY, inputScopes=[scope("binding", "name")]), requested=["state"],
                  identifier="r2") | {"sources": ["second"]}
-    results = gathered(runs() | {"sources": ["first"]}, empty)
+    # 풀어 쓸 글이 있어야 모델에 보냅니다.
+    log = need(operand({"memo": fact("실행 로그", {"r1": "send failed after 3000ms"})}, period=DAY))
+    results = gathered(log | {"sources": ["first"]}, empty)
     _, sent = compose(monkeypatch, results, registration(LABELS), {"structured": {}})
     (scopes, _, sources, data), = sent
     assert "EQP-HIDDEN" in data["text"] and ("binding", "name") in {(item["rowId"], item["fieldId"]) for item in scopes}

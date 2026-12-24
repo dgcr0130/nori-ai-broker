@@ -1,4 +1,3 @@
-import json
 from uuid import UUID
 
 import pytest
@@ -6,7 +5,7 @@ import pytest
 from nori_ai_broker.answers import shown_time
 
 from classification_support import needs
-from test_host_protocol1 import run_host
+from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, stage, submit, typed_host
 
@@ -62,14 +61,16 @@ def test_retention_positive_or_blocks_dependent_transmission_and_keeps_independe
             plan = stage(database, accepted["jobId"], "workflow.plan")
             assert plan["state"] == "CONFIRMED", plan["result"]
             gathered = stage(database, accepted["jobId"], "workflow.gather")["result"]
-            assert [call["data"]["response_format"]["json_schema"]["name"] for call in receiver.accepted] == ["classification", "writing"]
+            assert [call["data"]["response_format"]["json_schema"]["name"] for call in receiver.accepted] == ["classification"]
             if is_header:
                 assert len(host.calls) == 2 and host.calls[0]["arguments"] == {"resource": equipment, "from": START, "to": INITIAL_END}
                 assert host.calls[1]["arguments"] == {"resource": equipment, "from": LATEST, "to": INITIAL_END}
                 assert gathered["requirements"][1]["inputs"][0]["bindings"]["from"]["row"] == "comm:2"
-                writing = json.loads(receiver.accepted[-1]["data"]["messages"][1]["content"])["groups"]
-                times = writing[0]["facts"]
-                assert len(times) == 1 and "마지막" in times[0]["text"] and shown_time(LATEST) in times[0]["text"]
+                # 값만 물었으므로 서버가 답합니다. 앞의 요구에는 마지막 시각 하나만 나옵니다.
+                answer = api.client.get(f"/v1/analyses/{accepted['jobId']}",
+                                        headers=current_headers(signer, "reader", permissions)).json()["result"]["payload"]["answer"]
+                assert any("마지막" in sentence["text"] and shown_time(LATEST) in sentence["text"] for sentence in answer["sentences"])
+                assert not any("18:15:00" in sentence["text"] for sentence in answer["sentences"])
             else:
                 assert sorted(call["toolId"] for call in host.calls) == sorted([comm, independent])
                 assert gathered["requirements"][1]["inputs"][0]["status"] == "DEPENDENCY_UNVERIFIED"

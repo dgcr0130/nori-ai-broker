@@ -83,6 +83,14 @@ def _writing_groups(text):
     return groups
 
 
+def _writing_size(text):
+    """작성 입력의 토큰 상한입니다. ASCII와 한글 음절은 한 글자를 1로, 나머지는 UTF-8 바이트로 셉니다.
+
+    실제 작성 요청 957건(qwen3.5-27b, 2026-12-25)의 토큰은 글자 수의 0.38~0.62배였고, 바이트로 세면 약 4배로 부풀었습니다.
+    """
+    return sum(1 if char.isascii() or "가" <= char <= "힣" else len(char.encode("utf-8")) for char in text)
+
+
 class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
     def __init__(self, profile: ModelProfile):
         self.profile = profile
@@ -93,17 +101,19 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         writing = data.get("writing") is True
         prompt = profile.prompt
         if writing:
-            from .answers import WRITING_PROMPT, writing_schema
+            from .answers import GUIDE_PROMPT, WRITING_PROMPT, guide_schema, writing_schema
 
             if profile.role != "writing" or classification:
                 raise ModelInputError("등록한 작성 역할이 필요합니다")
-            prompt += f"\n\n{WRITING_PROMPT}"
+            # 문서만으로 답하는 입력에는 `guide`가 적혀 있습니다. 적기 전에 저장한 입력은 저장할 때의 지시문으로 읽습니다.
+            guide = data.get("guide") is True
+            prompt += f"\n\n{GUIDE_PROMPT if guide else WRITING_PROMPT}"
         if classification and profile.role != "classification":
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
         allowed = {"instructions", "text", "classification", "schema"} if classification else {"text", "evidence"}
         if writing:
-            allowed.add("writing")
+            allowed |= {"writing", "guide"}
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - allowed:
             raise ModelInputError("모델 입력을 확인해 주세요")
         if classification:
@@ -120,16 +130,17 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             except (ValueError, SchemaError) as error:
                 raise ModelInputError("분류 결과 스키마를 확인해 주세요") from error
         elif writing:
-            schema = writing_schema(_writing_groups(text))
+            schema = (guide_schema if guide else writing_schema)(_writing_groups(text))
         else:
             schema = profile._schema(classification, writing)
-        if len((text if writing else evidence).encode("utf-8")) > profile.evidence_tokens:
+        size = _writing_size if profile.role == "writing" else lambda part: len(part.encode("utf-8"))
+        if size(text if writing else evidence) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
         content = text if not evidence else f"{text}\n\n{evidence}"
-        # 등록 증거가 확인한 UTF-8 바이트 상한과 템플릿 특수 토큰 최대치를 적용합니다. 질문과 상관없이 같은 분류 지시문은
+        # 등록 증거가 확인한 상한(작성은 글자, 나머지 역할은 UTF-8 바이트)과 템플릿 특수 토큰 최대치를 적용합니다. 질문과 상관없이 같은 분류 지시문은
         # 모델에서 잰 토큰 수를 등록했으면 그 값으로 셉니다.
         measured = profile.instruction_tokens if classification else 0
-        bound = (measured or len(prompt.encode("utf-8"))) + len(content.encode("utf-8")) + profile.template_token_overhead
+        bound = (measured or size(prompt)) + size(content) + profile.template_token_overhead
         if bound > profile.input_tokens:
             raise ModelInputError("모델 입력 토큰 한도를 넘었습니다")
         body = {

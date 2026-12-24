@@ -123,6 +123,14 @@ def may_be_code(question: str, mention: Mention) -> bool:
             and _TARGET_LABEL.match(question, mention.span.end) is None)
 
 
+def subject_names(text: TextAnalysis) -> tuple[str, ...]:
+    """질문이 조회 대상으로 부른 이름입니다. 코드 이름과, 이벤트 코드일 수도 있는 이름은 뺍니다."""
+    return tuple(dict.fromkeys(
+        item.span.text(text.question) for item in text.of_type(MentionType.TARGET)
+        if isinstance(term := item.payload, TargetTerm) and term.kind == TargetKind.EXPLICIT and term.target_type != CODE_TYPE
+        and not may_be_code(text.question, item)))
+
+
 def called_otherwise(question: str, mention: Mention, targets: tuple[Mention, ...]) -> bool:
     """"DIFF_A 라인"처럼 바로 뒤에 적은 명사가 같은 자리를 다른 유형으로 읽은 쪽의 것인지 봅니다. 설비 이름의 모양이어도 라인입니다."""
     own = mention.payload

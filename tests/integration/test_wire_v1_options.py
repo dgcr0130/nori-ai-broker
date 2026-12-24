@@ -35,7 +35,7 @@ def test_required_tool_and_general_help_keep_wire_options(launch, registration_f
                 ("ETC_001 연결 상태", {"allowTools": False}, "FAILED", "PLAN_INVALID", ["classification"]),
                 ("설비 작동 사용법", {"allowKnowledge": False}, "FAILED", "PLAN_INVALID", ["classification"]),
                 ("안녕하세요", {"allowTools": False, "allowKnowledge": False}, "SUCCESS", None, ["classification"]),
-                ("ETC_001 연결 상태", {"allowKnowledge": False}, "SUCCESS", None, ["classification", "writing"]),
+                ("ETC_001 연결 상태", {"allowKnowledge": False}, "SUCCESS", None, ["classification"]),
             ):
                 accepted = submit(api, signer, {"query": query, "options": options}, rights)
                 start = len(receiver.accepted)

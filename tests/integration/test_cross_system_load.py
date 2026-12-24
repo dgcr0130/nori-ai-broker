@@ -352,7 +352,7 @@ def test_model_unavailable_failure_carries_t5_text(
 @pytest.mark.parametrize(
     "role, stage_pattern, error, text",
     [
-        ("writing", "answer.write", "LLM_UNAVAILABLE", "연결됨"),
+        ("writing", "answer.write", "LLM_UNAVAILABLE", "connection to host lost after 3000ms"),
         ("query_embedding", "rag.query/%", "RAG_UNAVAILABLE", "문서 검색을 완료할 수 없어 문서 내용은 확인할 수 없습니다."),
     ],
     ids=["writing", "query-embedding"],
@@ -365,18 +365,20 @@ def test_f4_after_classification_preserves_stage_results(
     from test_workflow import EMPTY_META, activate_workflow, result_item, submit as submit_query, typed_host
 
     a, _ = signers
-    work, doc = "ETC_001 연결 상태를 알려 주세요", "설비 사용법을 알려 주세요"
-    question = f"{work}; {doc}" if role == "query_embedding" else work
-    requested = {"connection": ("connectionState",)}
     if role == "query_embedding":
-        requested["howTo"] = ("guidance",)
+        question = "ETC_001 연결 상태를 알려 주세요; 설비 사용법을 알려 주세요"
+        requested = {"connection": ("connectionState",), "howTo": ("guidance",)}
+    else:
+        # 모델은 원문이 있는 답만 씁니다.
+        question = "ETC_001 2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지 서버 로그"
+        requested = {"equipmentLogs": ("eqpLogMessage",)}
     receiver.structured = lambda payload: verdict(payload, **requested)
-    rights = DOC_READ + ["EQP_READ"]
+    rights = DOC_READ + ["EQP_READ", "AI_LOG_READ"]
     db = database.admin
     with run_host() as host:
         typed_host(host, {"tc.eqp.getConnectionState": lambda args: (
             "SUCCESS", [result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META,
-        )})
+        ), "tc.logs.equipment": lambda _args: ("SUCCESS", [result_item("log:1", {"message": text})], [], EMPTY_META)})
         registration = registration_for(registration_files, a, host)
         with launch(revision=registration, phase_one_admission=False) as api:
             config = approved_runtime(receiver, registration)
@@ -405,12 +407,13 @@ def test_f4_after_classification_preserves_stage_results(
             } for row in failed)
             assert len(host.calls) == 1
             sent = b_sent(receiver, job, database)
-            assert len(sent) == (1 if role == "writing" else 2) and all(item["endpoint"] == "a" for item in sent)
+            # 문서 검색이 실패하면 남는 사실이 값뿐이라 두 경우 모두 분류만 보냅니다.
+            assert len(sent) == 1 and all(item["endpoint"] == "a" for item in sent)
             assert not receiver.denied
             response = api.client.get(f"/v1/analyses/{job}", headers=current_headers(a, "reader", rights))
             assert response.status_code == 200
             view = response.json()
-            # 작성 모델이 없어도 확인한 값은 서버 문장으로 모두 답합니다.
+            # 작성 모델이 없어도 확인한 원문은 서버가 그대로 보여 줍니다.
             assert view["jobStatus"] == ("SUCCEEDED" if role == "writing" else "PARTIAL")
             result = view["result"]
             answer_text = result["payload"]["answer"]["text"]
@@ -425,7 +428,7 @@ def test_f4_after_classification_preserves_stage_results(
                     SELECT result FROM broker.job_stage WHERE job_id = %s AND stage = 'workflow.gather'
                 """, (job,)).fetchone()["result"]["requirements"]
                 assert len(gathered) == 1 and not gathered[0]["error"] and gathered[0]["scopes"]
-                assert gathered[0]["facts"]["connectionState"]["values"][0]["value"] == "ONLINE"
+                assert gathered[0]["facts"]["eqpLogMessage"]["values"][0]["value"] == text
                 assert result["status"] == "SUCCESS" and result["errorCode"] is None
                 assert "missingFields" not in result["payload"]
 

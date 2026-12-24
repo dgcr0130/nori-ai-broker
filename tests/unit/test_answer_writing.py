@@ -1,4 +1,4 @@
-"""값은 서버가 그리고 모델은 머리말만 쓰는 답 만들기를 확인합니다."""
+"""값은 서버가 그리고 모델은 문서와 원문만 풀어 쓰는 답 만들기를 확인합니다."""
 
 import asyncio
 import json
@@ -24,6 +24,15 @@ TIMES = {"r1": "2026-12-23T04:46:55Z", "r2": "2026-12-23T03:10:00Z", "r3": "2026
 
 def runs(**extra):
     return need(operand({"id": fact("실행 ID", RUNS), "state": fact("실행 상태", STATES),
+                         "at": fact("실행 생성 시각", TIMES, "instant")}, period=DAY, **extra))
+
+
+LOGS = {"r1": "send failed after 3000ms", "r2": "queue is full now", "r3": "worker started on host"}
+
+
+def logged(**extra):
+    """풀어 쓸 글이 있는 실행 세 건입니다."""
+    return need(operand({"id": fact("실행 ID", RUNS), "log": fact("실행 로그", LOGS), "state": fact("실행 상태", STATES),
                          "at": fact("실행 생성 시각", TIMES, "instant")}, period=DAY, **extra))
 
 
@@ -143,18 +152,30 @@ def test_wrong_sentence_is_dropped_and_the_server_answers(text: str, words: list
     assert "- run-a5a8a854c00e: 상태 CANCELED" in built.assistant_text and built.result_status == "SUCCESS"
 
 
-@pytest.mark.parametrize(("text", "words"), [
+LATEST = ["가장 최근(", "run-a5a8a854c00e"]
+RIGHT = [
     ("EQP-A의 실행은 전체 3건입니다.", ["전체 3건", "실행 전체"]),
     ("실행 상태가 RUNNING인 것은 2건입니다.", ["RUNNING 2건"]),
-    ("가장 최근 실행은 run-a5a8a854c00e이고 상태는 CANCELED입니다.", ["가장 최근("]),
-    ("가장 최근 실행은 오후 1시 46분에 생성된 run-a5a8a854c00e입니다.", ["가장 최근("]),
+    ("가장 최근 실행은 run-a5a8a854c00e이고 상태는 CANCELED입니다.", LATEST),
+    ("가장 최근 실행은 오후 1시 46분에 생성된 run-a5a8a854c00e입니다.", LATEST),
+]
+
+
+@pytest.mark.parametrize(("text", "words"), [
+    *RIGHT[2:], ("가장 최근 실행 run-a5a8a854c00e는 3000ms 후 전송에 실패했습니다.", LATEST),
 ])
 def test_right_sentence_leads_the_answer(text: str, words: list[str]) -> None:
-    built, reasons, _ = written(runs(), (text, words))
+    built, reasons, _ = written(logged(), (text, words))
     # 뒤의 목록도 같은 근거이므로 번호는 목록 뒤에 한 번만 적습니다.
     assert reasons == [] and built.assistant_text.startswith(f"{text}\n\n") and built.assistant_text.count("[1]") == 1
     assert built.assistant_text.endswith("[1]")
     assert built.payload["answer"]["sentences"][0] == {"text": text, "citations": [1]}
+
+
+@pytest.mark.parametrize(("text", "words"), RIGHT)
+def test_right_sentence_of_values_alone_is_answered_by_the_server(text: str, words: list[str]) -> None:
+    built, reasons, _ = written(runs(), (text, words))
+    assert reasons == ["SERVER_ANSWERED"] and built.assistant_text == written(runs())[0].assistant_text
 
 
 def test_opposite_display_value_is_dropped() -> None:
@@ -171,8 +192,15 @@ def test_values_of_two_targets_are_not_swapped() -> None:
     assert reasons == ["BINDING"] and "EQP-A의 연결 상태는 ONLINE입니다" in swapped.assistant_text
     text = "EQP-A의 연결 상태는 ONLINE이고, EQP-B의 연결 상태는 OFFLINE입니다."
     right, reasons = answered(results, draft, (text, both))
-    # 모델이 두 값을 다 말했으면 서버 문장을 되풀이하지 않습니다.
-    assert reasons == [] and right.assistant_text == f"{text}[1][2]"
+    # 맞는 문장이어도 값뿐이면 서버 문장 하나로 답합니다.
+    assert reasons == ["SERVER_ANSWERED"] and right.assistant_text == swapped.assistant_text
+    # 원문이 있는 사실의 문장이 두 값을 다 말했으면, 서버 문장은 값을 되풀이하지 않고 원문만 보여 줍니다.
+    pair = (operand({"state": fact("연결 상태", {"a": "ONLINE"}), "log": fact("연결 로그", {"a": LOGS["r1"]})}),
+            operand({"state": fact("연결 상태", {"b": "OFFLINE"}), "log": fact("연결 로그", {"b": LOGS["r2"]})}, target="EQP-B"))
+    results, draft = drafted(need(*pair))
+    told, reasons = answered(results, draft, (text, [item.number for item in draft.facts]))
+    assert reasons == [] and told.assistant_text.startswith(text) and told.assistant_text.count("ONLINE") == told.assistant_text.count("OFFLINE") == 1
+    assert LOGS["r1"] in told.assistant_text and LOGS["r2"] in told.assistant_text
 
 
 @pytest.mark.parametrize("error", ["LLM_UNAVAILABLE", "INPUT_BUDGET_EXCEEDED", "CHANGED_EVIDENCE"])
@@ -251,7 +279,7 @@ def test_confirmed_absence_is_an_answer() -> None:
     assert built.result_status == "EMPTY" and "EQP-A의 장애 기록은 없습니다(0건)" in built.assistant_text
     count = need(operand({"count": fact("장애 건수", 0, "integer", unit="건", summary=True)}, "EMPTY", period=DAY))
     built, reasons, _ = written(count, ("EQP-A에는 장애가 없습니다.", ["장애 건수 0건"]))
-    assert reasons == [] and built.result_status == "SUCCESS" and built.assistant_text.startswith("EQP-A에는 장애가 없습니다.\n")
+    assert reasons == ["SERVER_ANSWERED"] and built.result_status == "SUCCESS" and "EQP-A의 장애 건수는 0건입니다" in built.assistant_text
 
 
 def test_unregistered_value_is_told_without_a_guess() -> None:
@@ -360,13 +388,13 @@ def test_masked_reply_loses_only_that_sentence() -> None:
     from test_answer_verification import _profile
 
     content = json.dumps({"sentences": [{"text": "담당자는 test@example.com입니다.", "facts": [1]},
-                                        {"text": "EQP-A의 실행은 전체 3건입니다.", "facts": [1]}]}, ensure_ascii=False)
+                                        {"text": "EQP-A의 실행 로그는 send failed after 3000ms입니다.", "facts": [1]}]}, ensure_ascii=False)
     raw = json.dumps({"model": "chat-model", "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
                       "usage": {"prompt_tokens": 3, "completion_tokens": 4}}).encode()
     reply = LangChainChatModel.parse(_profile(), raw, writing=True)["structured"]
-    results, draft = drafted(runs())
+    _, draft = drafted(need(operand({"log": fact("실행 로그", {"r1": LOGS["r1"]})})))
     accepted, rejected = answers.accepted_sentences(reply, draft, draft)
-    assert [text for text, _ in accepted] == ["EQP-A의 실행은 전체 3건입니다."] and rejected[0]["reason"] == "SENTENCE_SHAPE"
+    assert [text for text, _ in accepted] == ["EQP-A의 실행 로그는 send failed after 3000ms입니다."] and rejected[0]["reason"] == "SENTENCE_SHAPE"
     assert "test@example.com" not in repr(rejected)
 
 
@@ -383,12 +411,13 @@ def test_evidence_keeps_the_original_values() -> None:
 @pytest.mark.parametrize("form", ["LIST", "BRIEF", "RESTYLE"])
 def test_saved_answer_is_restyled_without_a_new_query(form: str) -> None:
     down = need(operand({}, "DENIED", target="EQP-B"), requested=["memo"], identifier="r2", error="DENIED")
-    results, draft = drafted(runs(), down, labels={"memo": "메모"})
-    first, _ = answered(results, draft, ("EQP-A의 실행은 전체 3건입니다.", [1]))
+    results, draft = drafted(logged(), down, labels={"memo": "메모"})
+    text = "가장 최근 실행 run-a5a8a854c00e는 3000ms 후 전송에 실패했습니다."
+    first, _ = answered(results, draft, (text, [number(draft, *LATEST)]))
     saved = {"answer": first.payload["answer"], "evidence": [dict(item) for item in first.evidence],
              "dependencies": first.source_dependencies}
     again = restyled_result(JOB, results | {"restyled": form, "restyledSnapshot": saved, "restyledScopes": []})
-    assert again.result_status == "PARTIAL" and "EQP-A의 실행은 전체 3건입니다." in again.assistant_text and again.assistant_text.count("[1]") == 1
+    assert again.result_status == "PARTIAL" and text in again.assistant_text and again.assistant_text.count("[1]") == 1
     assert "EQP-B의 메모는 조회 권한이 없어 확인할 수 없습니다" in again.assistant_text
     assert "확인하지 못한 요구와 범위가 있습니다" not in again.assistant_text
     assert ("- run-a5a8a854c00e" in again.assistant_text) == (form != "BRIEF")
@@ -483,11 +512,165 @@ def compose(monkeypatch: pytest.MonkeyPatch, results: dict, rules, reply: dict, 
     return composed, sent
 
 
-LABELS = {"id": "실행 ID", "state": "실행 상태", "at": "실행 생성 시각"}
+LABELS = {"id": "실행 ID", "log": "실행 로그", "state": "실행 상태", "at": "실행 생성 시각"}
+
+
+@pytest.mark.parametrize("item", [
+    runs(), need(operand({"count": fact("장애 건수", 5, "integer", unit="건", summary=True)}, period=DAY)),
+    need(operand({"state": fact("연결 상태", {"a": "ONLINE"})})),
+])
+def test_values_alone_are_answered_without_the_model(monkeypatch: pytest.MonkeyPatch, item: dict) -> None:
+    results = gathered(item)
+    (current, draft, reply), sent = compose(monkeypatch, results, registration(LABELS | {"count": "장애 건수"}), {"structured": {}})
+    # 작성 단계가 없는 것은 실패가 아니므로 진단도 남기지 않습니다.
+    assert reply is None and sent == [] and draft.facts
+    first, _ = finish(monkeypatch, current, current, reply, draft, registration(LABELS))
+    assert (first.job_status, first.result_status, first.error_code, tuple(first.diagnostics)) == ("SUCCEEDED", "SUCCESS", None, ())
+    assert first.assistant_text == answered(current, draft)[0].assistant_text
+
+
+ONE_LOG = need(operand({"log": fact("실행 로그", {"r1": LOGS["r1"]})}), identifier="r2")
+GUIDED = document(GUIDE[2]) | {"id": "r2", "intent": "guide"}
+
+
+def guided_rules():
+    rules = registration(LABELS)
+    rules.intents["guide"] = SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False, companions=())
+    return rules
+
+
+def sent_texts(data: dict) -> list[str]:
+    return [entry["text"] for group in json.loads(data["text"])["groups"] for entry in group["facts"]]
+
+
+def test_values_go_with_the_text_to_be_reworded(monkeypatch: pytest.MonkeyPatch) -> None:
+    (_, draft, reply), sent = compose(monkeypatch, gathered(runs(), ONE_LOG), guided_rules(), {"structured": {}})
+    (*_, data), = sent
+    assert reply == {"structured": {}} and data == writing_input(draft, len(draft.facts))
+    assert any("실행 상태별" in text for text in sent_texts(data)) and any(LOGS["r1"] in text for text in sent_texts(data))
+
+
+# 6. 문서만으로 답하는 요구
+
+@pytest.mark.parametrize(("needs", "values"), [((GUIDED,), False), ((runs(), GUIDED), False), ((runs(), GUIDED | {"dependsOn": ["r1"]}), True)])
+def test_a_document_question_is_written_from_the_documents(monkeypatch: pytest.MonkeyPatch, needs: tuple, values: bool) -> None:
+    """값은 문서를 묻는 요구가 받아 쓴 것일 때만 함께 보내며, 보내지 않은 값의 권한은 묻지 않습니다."""
+    (_, draft, reply), sent = compose(monkeypatch, gathered(*needs), guided_rules(), {"structured": {}})
+    (scopes, documents, _, data), = sent
+    body = json.loads(data["text"])
+    assert reply == {"structured": {}} and data["guide"] is True and body.keys() == {"question", "groups"}
+    assert any("「배포」를 누른다" in text for text in sent_texts(data)) and any("실행 상태별" in text for text in sent_texts(data)) == values
+    assert any(scope["rowId"] == "r1" for scope in scopes) == values and [ref["objectKey"] for ref in documents] == ["guide.md"]
+    assert [bool(group.get("document")) for group in body["groups"]] == [False] * values + [True]
+
+
+def test_logs_beside_the_document_keep_the_ordinary_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
+    (*_, data), = compose(monkeypatch, gathered(ONE_LOG, GUIDED), guided_rules(), {"structured": {}})[1]
+    assert "guide" not in data and json.loads(data["text"]).keys() == {"question", "referenceTime", "groups"}
+    assert any(LOGS["r1"] in text for text in sent_texts(data)) and any("「배포」" in text for text in sent_texts(data))
+
+
+def supplemented(item: dict) -> dict:
+    """조사에 딸린 문서가 붙은 요구입니다."""
+    place = {"bucket": "docs", "objectKey": "guide.md", "revision": "a" * 64, "aclRevision": "1"}
+    parent = place | {"title": "운영 안내", "section": "연결 절차", "lineFrom": 1, "lineTo": 1, "body": "「배포」를 누른다."}
+    return item | {"supplement": {"error": None, "parents": [parent], "scopes": item["scopes"], "documents": [place]}}
+
+
+@pytest.mark.parametrize("item", [supplemented(runs()), supplemented(ONE_LOG)])
+def test_a_document_beside_an_investigation_is_not_a_document_question(item: dict) -> None:
+    _, draft = drafted(item)
+    data = writing_input(draft)
+    assert answers.needs_writing(draft) and "guide" not in data and any("「배포」" in text for text in sent_texts(data))
+
+
+# 7. 두 요구가 함께 찾은 조각
+
+SHARED = {"가": "「접수함」에서 서류를 고른다.", "나": "「제출」을 눌러 서류를 보낸다.", "다": "「반려」를 누르면 서류를 돌려보낸다."}
+
+
+def finding(identifier: str, *names: str, change=lambda value: value) -> dict:
+    """절이 다른 조각들을 찾은 문서 요구입니다."""
+    item = document(*(SHARED[name] for name in names)) | {"id": identifier, "intent": "guide"}
+    for name, value in zip(names, item["facts"]["answer"]["values"], strict=True):
+        line = list(SHARED).index(name) + 1
+        value["record"] = value["record"] | {"section": name, "lineFrom": line, "lineTo": line}
+        change(value)
+    return item
+
+
+def both(*needs: dict):
+    results = gathered(*needs)
+    return results, answers.answer_draft(JOB, results, guided_rules(), "서류를 어떻게 처리하나요?", REFERENCE)
+
+
+def test_a_piece_found_twice_is_sent_once_and_answers_both(monkeypatch: pytest.MonkeyPatch) -> None:
+    results, draft = both(finding("r1", "가", "나"), finding("r2", "나", "다"))
+    groups = json.loads(writing_input(draft)["text"])["groups"]
+    assert [group["about"][-1] for group in groups] == ["가", "나", "다"] and sent_texts(writing_input(draft)) == list(SHARED.values())
+    shared = number(draft.__class__("", "", facts=draft.facts[:2]), "제출")
+    built, reasons = answered(results, draft, ("「제출」을 눌러 서류를 보냅니다.", [shared]))
+    # 한 문장이 두 요구의 답이므로 어느 요구의 원문도 다시 붙이지 않습니다.
+    assert reasons == [] and built.assistant_text == "「제출」을 눌러 서류를 보냅니다.[1]" and len(built.evidence) == 1
+    built, _ = answered(results, draft, ("「접수함」에서 서류를 고릅니다.", [1]))
+    assert "제출" in built.assistant_text and "반려" in built.assistant_text  # 첫 요구만 답한 문장이면 둘째 요구의 원문은 남습니다
+    text = answered(results, draft)[0].assistant_text
+    assert all(text.count(body) == 1 for body in SHARED.values()) and text.count("[") == 3
+
+
+def test_a_dropped_sentence_quotes_a_shared_piece_once() -> None:
+    results, draft = both(finding("r1", "나"), finding("r2", "나"))
+    built, reasons = answered(results, draft, ("「제출」을 눌러 서류를 삭제합니다.", [1]))
+    assert reasons == ["PREDICATE"] and built.assistant_text == f"문서에는 ‘{SHARED['나']}’라고 적혀 있습니다.[1]"
+
+
+def other_revision(value: dict) -> None:
+    value["documents"] = [value["documents"][0] | {"revision": "b" * 64}]
+
+
+def other_access(value: dict) -> None:
+    value["documents"] = [value["documents"][0] | {"aclRevision": "2"}]
+
+
+def other_scope(value: dict) -> None:
+    value["scopes"] = [value["scopes"][0] | {"requiredPermissions": ["ADMIN_READ"]}]
+
+
+def other_line(value: dict) -> None:
+    value["record"] = value["record"] | {"lineFrom": 9, "lineTo": 9}
+
+
+@pytest.mark.parametrize("change", [other_revision, other_access, other_scope, other_line])
+def test_pieces_with_another_access_or_revision_stay_apart(change) -> None:
+    _, draft = both(finding("r1", "나"), finding("r2", "나", change=change))
+    assert sent_texts(writing_input(draft)) == [SHARED["나"]] * 2 and draft.shared == {} and len(draft.evidence) == 2
+
+
+def test_the_other_need_keeps_a_shared_piece_the_first_one_lost() -> None:
+    """보낸 뒤 첫 요구의 조각을 볼 수 없게 되어도, 같은 권한과 판본으로 찾은 둘째 요구의 조각이면 문장을 씁니다."""
+    _, sent = both(finding("r1", "나"), finding("r2", "나"))
+    reply = {"sentences": [{"text": "「제출」을 눌러 서류를 보냅니다.", "facts": [1]}]}
+    _, live = both(finding("r2", "가", "나"))
+    (text, cited), = answers.accepted_sentences(reply, sent, live)[0]
+    assert text.startswith("「제출」") and [fact.need for fact in cited] == ["r2"]
+    _, gone = both(finding("r2", "나", change=other_scope))
+    assert answers.accepted_sentences(reply, sent, gone)[1][0]["reason"] == "FACT_REFERENCE"
+
+
+def test_a_draft_whose_text_does_not_fit_is_answered_by_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nori_ai_broker.model_adapter import _writing_size
+
+    results, rules = gathered(runs(), ONE_LOG), registration(LABELS)
+    (_, draft, _), _ = compose(monkeypatch, results, rules, {})
+    # 요구마다 하나씩 돌아가며 보내므로 첫 사실은 값이고 둘째가 원문입니다.
+    assert answers.needs_writing(draft, 2) and not answers.needs_writing(draft, 1) and not answers.needs_writing(draft, 0)
+    limit = _writing_size(writing_input(draft, 1)["text"])
+    (_, _, reply), sent = compose(monkeypatch, results, rules, {}, evidence_tokens=limit)
+    assert reply == {"error": "INPUT_BUDGET_EXCEEDED"} and sent == []
 
 
 def test_only_the_sent_facts_are_approved(monkeypatch: pytest.MonkeyPatch) -> None:
-    results = gathered(runs())
+    results = gathered(logged())
     (_, draft, reply), sent = compose(monkeypatch, results, registration(LABELS), {"structured": {}})
     (scopes, documents, _, data), = sent
     assert reply == {"structured": {}} and draft.reference == REFERENCE and data == writing_input(draft, len(draft.facts))
@@ -496,7 +679,7 @@ def test_only_the_sent_facts_are_approved(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_input_over_the_limit_is_answered_by_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    results, rules = gathered(runs()), registration(LABELS)
+    results, rules = gathered(logged()), registration(LABELS)
     (_, draft, reply), sent = compose(monkeypatch, results, rules, {}, evidence_tokens=20)
     assert reply == {"error": "INPUT_BUDGET_EXCEEDED"} and sent == [] and draft.parts
     (_, _, reply), sent = compose(monkeypatch, results, rules, {}, queued=False)

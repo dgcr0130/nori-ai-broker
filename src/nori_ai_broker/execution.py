@@ -27,7 +27,7 @@ from .understanding.asked import asked_edges, asked_filters, counted_apart, cros
 from .understanding.context import approved_context
 from .understanding.convert import to_plan
 from .understanding.graph import build_graph
-from .understanding.mentions import analyze_text
+from .understanding.mentions import analyze_text, subject_names
 from .understanding.needs import settle
 from .understanding.precedents import Precedent, mask_question
 from .understanding.reading import ReadingError, ReadingRequest, build_reading, choices, parse_reading
@@ -524,6 +524,8 @@ async def plan_requirements(store, job, registration, preparation, raw):
     graph = build_graph(text, context, settle(text, context, rows, registration), choices(text, context), registration)
     result = to_plan(graph, registration, refs, preparation["blocked"],
                      preparation.get("blockedUnknown", {}), job["id"], job["request_fields"].get("options") or {})
+    if subjects := subject_names(text):
+        result["subjects"] = list(subjects)
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.
     identity = ExecutionIdentity.from_job(job)
     checked = await decide_scopes(

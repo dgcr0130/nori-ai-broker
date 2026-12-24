@@ -151,6 +151,17 @@ def test_input_budget_counts_the_fixed_instructions_as_registered_tokens():
         LangChainChatModel.prepare(_classification_profile(instruction_tokens=0), data)
 
 
+def test_only_the_writing_input_is_counted_in_letters():
+    text = "가나다 abc\n"
+    for role in ("classification", "query_embedding", "ingest_embedding", "image"):
+        profile = _classification_profile(role=role, prompt="가", instruction_tokens=0, template_token_overhead=0, thinking=False,
+                                          output_schema={"type": "object", "properties": {}, "additionalProperties": False})
+        exact = len(("가" + text).encode())
+        LangChainChatModel.prepare(profile.model_copy(update={"input_tokens": exact}), {"text": text})
+        with pytest.raises(ModelInputError):
+            LangChainChatModel.prepare(profile.model_copy(update={"input_tokens": exact - 1}), {"text": text})
+
+
 @pytest.mark.parametrize(("question", "raw", "intents"), [
     ("안녕하세요", {"request": "안녕하세요", "intent": "GENERAL_HELP", "subjects": []}, ["GENERAL_HELP"]),
     ("2026년 11월 7일 08:33부터 08:48까지의 기록을 기준으로, 08:40경 EQP-TEST62가 HSMS 응답은 보내지만 TC에서 설비를 "
@@ -194,6 +205,8 @@ def test_plan_reconstructs_the_saved_stage_and_rejects_changed_bytes(monkeypatch
         return asyncio.run(execution.plan_requirements(store, job, registration, prepared, answer))
 
     assert [item["intent"] for item in planned({"needs": [raw]})["requirements"]] == intents
+    # 문서를 판정할 때 쓸 대상의 이름은 부른 것이 있을 때만 계획에 남깁니다.
+    assert planned({"needs": [raw]}).get("subjects") == (raw["subjects"] or None)
     # 이전 판의 판정 형식이나 등록되지 않은 의도는 계획으로 쓰지 않습니다.
     for broken in ({"a_verdicts": {}, "b_coverage": {}, "c_points": {}, "d_extra": []},
                    {"needs": [raw | {"intent": "없는 의도"}]}, {"needs": [raw | {"subjects": ["EQP-OTHER"]}]}):

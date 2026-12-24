@@ -363,24 +363,25 @@ def test_edge_facts_copied_as_sent_are_kept() -> None:
 # 요구가 여럿인 답의 순서
 
 def _two_needs():
-    papers = need(operand({"n": fact("서류 이름", rows("P-1", "P-2")), "t": fact("서류 시각", rows("2026-12-24T01:00:00Z", "2026-12-24T00:00:00Z"), "instant")},
-                          target="D-1"), requested=["n", "t"])
-    state = need(operand({"s": fact("창구 상태", rows("OPEN"))}, target="D-1"), identifier="r2")
-    return papers, state
+    """풀어 쓸 글이 있는 두 요구입니다."""
+    papers = need(operand({"n": fact("서류 이름", rows("P-1", "P-2")), "m": fact("서류 메모", rows("send failed after 3000ms", "send failed after 5000ms")),
+                           "t": fact("서류 시각", rows("2026-12-24T01:00:00Z", "2026-12-24T00:00:00Z"), "instant")}, target="D-1"), requested=["n", "m", "t"])
+    return papers, need(operand({"s": fact("창구 로그", rows("desk opened by operator"))}, target="D-1"), identifier="r2")
 
 
 def test_every_need_is_answered_in_the_order_it_was_asked() -> None:
-    results, draft = drafted(*_two_needs(), question="D-1 서류 이름이랑 시각, 창구 상태 알려 줘")
-    state = next(item.number for item in draft.facts if "OPEN" in item.text)
-    names = next(item.number for item in draft.facts if "P-1" in item.text and "P-2" in item.text)
+    results, draft = drafted(*_two_needs(), question="D-1 서류 이름이랑 메모, 시각, 창구 로그 알려 줘")
+    desk = next(item.number for item in draft.facts if "desk opened" in item.text)
+    memo = next(item.number for item in draft.facts if item.row and "P-1" in item.text)
     # 모델이 뒤의 요구를 먼저 써도 질문 순서로 놓고, 목록은 그 요구의 문장 바로 뒤에 둡니다.
-    built, reasons = answered(results, draft, ("D-1의 창구 상태는 OPEN입니다.", [state]), ("D-1의 서류 이름은 P-1, P-2입니다.", [names]))
+    first, second = "P-1은 3000ms 후 전송에 실패했습니다.", "D-1의 창구 로그는 desk opened by operator입니다."
+    built, reasons = answered(results, draft, (second, [desk]), (first, [memo]))
     text = built.assistant_text
-    assert reasons == [] and text.index("서류 이름은 P-1") < text.index("10:00:00") < text.index("창구 상태는 OPEN")
+    assert reasons == [] and text.index(first) < text.index("10:00:00") < text.index(second)
     # 모델 문장이 없는 요구는 서버 문장이 그 자리에 옵니다.
-    for sentence in (("D-1의 창구 상태는 OPEN입니다.", [state]), ("D-1의 서류 이름은 P-1, P-2입니다.", [names])):
+    for sentence in ((second, [desk]), (first, [memo])):
         text = answered(results, draft, sentence)[0].assistant_text
-        assert sentence[0] in text and text.index("P-1") < text.index("10:00:00") < text.index("OPEN"), text
+        assert sentence[0] in text and text.index("P-1") < text.index("10:00:00") < text.index("desk opened"), text
 
 
 def test_a_document_answer_stays_with_its_need() -> None:

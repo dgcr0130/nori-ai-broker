@@ -200,8 +200,11 @@ def test_comparing_two_others_says_it_was_not_compared(monkeypatch: pytest.Monke
 def test_own_values_come_with_the_notice(monkeypatch: pytest.MonkeyPatch, question: str, compared: bool) -> None:
     text, calls, built = told(monkeypatch, question, *CODES)
     assert calls == 1 and built.job_status == "PARTIAL"
-    assert text.splitlines() == ["본인의 활성 권한 코드는 EQP_READ, MODEL_READ입니다.[1]", "", f"{NOTICE} {NOT_COMPARED}" if compared else NOTICE] or (
-        text.splitlines() == ["본인의 활성 권한 코드는 EQP_READ, MODEL_READ입니다.[1]", f"{NOTICE} {NOT_COMPARED}" if compared else NOTICE])
+    # 부른 권한이 있으면 있다는 말이 먼저 옵니다.
+    told_first = ["본인의 활성 권한 코드 가운데 EQP_READ는 있습니다(전체 2개)."] if "EQP_READ" in question else []
+    lines = [*told_first, "본인의 활성 권한 코드는 EQP_READ, MODEL_READ입니다.[1]"]
+    notice = f"{NOTICE} {NOT_COMPARED}" if compared else NOTICE
+    assert text.splitlines() in ([*lines, "", notice], [*lines, notice])
 
 
 @pytest.mark.parametrize("question", [

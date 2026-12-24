@@ -60,7 +60,7 @@ BROKER = SimpleNamespace(
     references=resolve_references, context=approved_context, analyze=analyze_text, choices=choices, reading=build_reading, parse=parse_reading,
     settle=settle, graph=build_graph, plan=to_plan, classification_input=execution._classification_input, gather=execution.gather_requirements,
     execute=execution._execute_need, document_result=document_result, query_result=host.QueryResult, host_response=host._response,
-    draft=answers.answer_draft, writing_input=answers.writing_input, sent_count=answers._sent_count, accepted=answers.accepted_sentences,
+    draft=answers.answer_draft, needs_writing=answers.needs_writing, writing_input=answers.writing_input, sent_count=answers._sent_count, accepted=answers.accepted_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
@@ -339,13 +339,14 @@ def run(question: X.Question, options: Options) -> Outcome:
 
     draft = BROKER.draft(job, gathered, rules, question.text, X.utc_text(reference))
     accepted, rejected = [], []
-    if draft.evidence and draft.facts and not options.server_only:
-        written = options.responses.get((question.id, "writing"))
-        if written is None:
-            profile = options.profiles.get("writing")
-            count = BROKER.sent_count(draft, [profile], ModelInputError) if profile else None
-            return Outcome(question.id, "PENDING", request=Request(question.id, "writing", BROKER.writing_input(draft, count)), **seen)
-        accepted, rejected = BROKER.accepted(written, draft, draft)
+    if draft.evidence and BROKER.needs_writing(draft) and not options.server_only:
+        profile = options.profiles.get("writing")
+        count = BROKER.sent_count(draft, [profile], ModelInputError) if profile else None
+        if BROKER.needs_writing(draft, count):  # 풀어 쓸 글이 한도에 들지 않으면 broker도 서버 문장으로 끝냅니다
+            written = options.responses.get((question.id, "writing"))
+            if written is None:
+                return Outcome(question.id, "PENDING", request=Request(question.id, "writing", BROKER.writing_input(draft, count)), **seen)
+            accepted, rejected = BROKER.accepted(written, draft, draft)
     result = BROKER.result(gathered, draft, accepted)
     answer = result.payload.get("answer") if result.payload else None
     snapshot = gathered | {"snapshot": {"answer": answer, "evidence": list(result.evidence), "dependencies": result.source_dependencies}} if answer else None
