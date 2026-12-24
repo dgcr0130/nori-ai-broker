@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, rsa
 
 from .json_codec import canonical_json, decode_base64url, read_json
 from .understanding.precedents import PrecedentCorpus, registered_corpus
+from .understanding.whose import OwnOnly
 from .wire import ApiProblem, _timezone, mask_text
 
 SYSTEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -59,6 +60,7 @@ class OutputRule:
     description: str
     matches: tuple[str, ...]
     display_values: Mapping[str, str] = field(default_factory=dict)
+    value_format: str | None = None  # 이 칸에 들어갈 수 있는 이름의 형식. 질문이 부른 다른 이름을 이 칸에서 찾지 않습니다
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,7 @@ class IntentRule:
     companions: tuple[str, ...] = ()  # 행이나 건수를 물었을 때 같은 응답의 같은 행에서 함께 읽는 산출물
     problem: Mapping[str, tuple[str, ...]] = field(default_factory=dict)  # 문제를 기록한 행을 알아보는 산출물과 그 값. 값을 적지 않으면 값이 있는 행 모두입니다
     follow_ups: tuple["FollowUp", ...] = ()  # 조사할 때 앞에서 본 값으로 이어서 하는 조회
+    own_only: OwnOnly | None = None  # 로그인한 본인의 것만 읽는 조회에서 다른 사람을 알아보는 말과 안내
 
 
 @dataclass(frozen=True)
@@ -191,7 +194,7 @@ def _outputs(items, schema, tool):
     for output_id, output in items.items():
         if not isinstance(output, dict):
             raise ValueError
-        _keys({name: value for name, value in output.items() if name != "displayValues"},
+        _keys({name: value for name, value in output.items() if name not in {"displayValues", "valueFormat"}},
               "path kind unit cardinality selectors evidence description matches")
         kind, evidence, path_ = output["kind"], output["evidence"], output["path"]
         selectors = _strings(output["selectors"], {"ONLY", "EARLIEST", "LATEST"})
@@ -208,9 +211,12 @@ def _outputs(items, schema, tool):
                 or any(not isinstance(label, str) or not label.strip() or len(label) > 128
                        or "\n" in label or "\r" in label or mask_text(label) != label for label in display_values.values())):
             raise ValueError
+        value_format = output.get("valueFormat")
+        if "valueFormat" in output and (kind not in {"string", "strings"} or not _patterns([value_format])):
+            raise ValueError
         outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
                                        frozenset(selectors), evidence, output["description"], _patterns(output["matches"]),
-                                       MappingProxyType(display_values))
+                                       MappingProxyType(display_values), value_format)
     return MappingProxyType(outputs)
 
 
@@ -228,6 +234,16 @@ def _problem(value, outputs):
             name not in outputs or outputs[name].kind != "string" or outputs[name].path is None for name in value):
         raise ValueError
     return MappingProxyType({name: _strings(values) for name, values in value.items()})
+
+
+def _own_only(value):
+    _keys(value, "own others maybeOthers things notice")
+    notice = value["notice"]
+    words = [_patterns(value[name]) for name in ("own", "others", "maybeOthers", "things")]
+    if (not words[0] or not words[1] or not words[3] or not isinstance(notice, str) or not notice.strip() or len(notice) > 300
+            or not notice.isprintable() or mask_text(notice) != notice):
+        raise ValueError
+    return OwnOnly(*words, notice)
 
 
 def _follow_ups(value, target, period_required, outputs, host):
@@ -384,7 +400,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             raise ValueError
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
-            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions", "problem", "followUps",
+            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions", "problem", "followUps", "ownOnly",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -474,6 +490,12 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             if not follow_ups:
                 raise ValueError
             problem = _problem(item["problem"], outputs)
+        own_only = None
+        if "ownOnly" in item:
+            # 대상을 받는 조회는 다른 사람의 것도 대상으로 읽을 수 있습니다.
+            if action != "READ" or tool is None or target is not None:
+                raise ValueError
+            own_only = _own_only(item["ownOnly"])
         conditions = []
         raw_conditions = item.get("conditions", [])
         if not isinstance(raw_conditions, list) or len(raw_conditions) > 4:
@@ -498,7 +520,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             _limit(item["maxMinutes"], MAX_MINUTES), _limit(item["maxOffset"], 10080, 0), outputs,
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
             MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, summary, returns, companions,
-            problem, follow_ups,
+            problem, follow_ups, own_only,
         )
     for intent in intents.values():
         for condition in intent.conditions:

@@ -30,6 +30,7 @@ from .understanding.needs import settle
 from .understanding.precedents import Precedent, mask_question
 from .understanding.reading import ReadingError, ReadingRequest, build_reading, choices, parse_reading
 from .understanding.types import SPECIAL_INTENTS, ApprovedContext, JsonValue, TextAnalysis
+from .understanding.whose import asked_whose
 from .wire import _time
 
 PREPARATION = "workflow.prepare"
@@ -42,6 +43,7 @@ HISTORY_TURNS = 12
 CLARIFICATION_QUESTION = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
 OVERFLOW_QUESTION = "질문을 최대 네 가지의 확인 항목으로 나누어 주세요."
 OUT_OF_SCOPE_TEXT = "등록된 업무 범위 밖의 요청은 처리할 수 없습니다."
+NOT_COMPARED_TEXT = "그래서 요청하신 비교는 하지 못했습니다."
 UNSUPPORTED_TEXT = "설정 변경이나 작업 실행은 지원하지 않습니다."
 
 
@@ -880,6 +882,14 @@ def _default_sources(values):
     return {name: values[name] for name in ("targetSource", "periodSource", "periodSpoken", "periodIgnored") if name in values}
 
 
+def _whose(rule, item, question):
+    """본인 것만 읽는 조회에 누구의 것을 물었는지입니다. 요구가 하나면 질문 전체를, 여럿이면 이 요구의 구간을 봅니다."""
+    if rule.own_only is None:
+        return None
+    span = item.get("span") if len(item.get("requirements", ())) > 1 else None
+    return asked_whose(question[span["start"]:span["end"]] if span else question, rule.own_only)
+
+
 def _unmet(item, completed, question, rule, registration):
     """앞 조회의 값을 확정했지만 조건과 달라 조회하지 않는 경우의 그 값들입니다."""
     unmet, scopes = [], []
@@ -1082,6 +1092,11 @@ async def _execute_need(store, job, registration, item, completed, question):
         need["clarification"] = (["outputs"] if item["missingOutputs"] else ["requirement"])
     if rule is None or need["error"]:
         return need
+    whose = _whose(rule, item, question)
+    if whose and whose.others:
+        need["notice"] = f"{rule.own_only.notice} {NOT_COMPARED_TEXT}" if whose.compared else rule.own_only.notice
+        if not whose.own:
+            return need | {"error": "OUT_OF_SCOPE"}
     if rule.source_permissions:
         need["sources"] = registered_sources(store, job, rule)
         _, verdict = await current_source_scopes(store, job, need["sources"], Purpose.QUERY_RESULT)
@@ -1192,6 +1207,8 @@ async def _execute_need(store, job, registration, item, completed, question):
     # 같은 도구 상한의 왼쪽 피연산자 우선순위를 보존합니다.
     reads = [await read(position, values) for position, values in enumerate(item["inputs"])]
     asked = _asked(rule, registration, item, question, reads, completed) if rule.action == "READ" else {}
+    if whose and "names" in asked:
+        asked["names"] = [name for name in asked["names"] if name not in whose.names]
     need.update(asked)
     if left := [name for name in item["outputs"] if name not in asked.get("dropped", ())]:
         # 빼 달라고 한 칸은 계획이 골랐어도 묻지 않은 것입니다. 남는 칸이 없으면 계획을 따릅니다.
@@ -1286,10 +1303,13 @@ def _clarification_text(needs, question):
     return outside_scope_notice(needs, "\n".join(part for part in (question, refused) if part))
 
 
+def _outside(need):
+    """범위 밖의 것을 함께 물은 요구의 안내입니다."""
+    return need.get("notice") or (OUT_OF_SCOPE_TEXT if need["error"] == "OUT_OF_SCOPE" else None)
+
+
 def outside_scope_notice(needs, text=None):
-    if any(need["error"] == "OUT_OF_SCOPE" for need in needs):
-        return "\n".join(part for part in (text, OUT_OF_SCOPE_TEXT) if part)
-    return text
+    return "\n".join(dict.fromkeys(filter(None, (text, *map(_outside, needs))))) or None
 
 
 def source_dependencies(gathered):
@@ -1314,7 +1334,7 @@ def public_outcome(gathered):
         return access_failure("UNKNOWN")
     needs = gathered["requirements"]
     supplements = [need["supplement"] for need in needs if "supplement" in need]
-    outside = any(need["error"] == "OUT_OF_SCOPE" for need in needs)
+    outside = any(map(_outside, needs))
     errors = [need["error"] for need in needs + supplements if need["error"] not in {None, "OUT_OF_SCOPE"}]
     clarification = [field for need in needs for field in need["clarification"]]
     source = source_dependencies(gathered)
@@ -1409,8 +1429,8 @@ def public_outcome(gathered):
     help_text = "등록된 정보의 조회, 용어 설명과 사용법을 질문할 수 있습니다."
     if outside:
         if all(need["error"] == "OUT_OF_SCOPE" for need in needs):
-            return Outcome("SUCCEEDED", "UNSUPPORTED", payload=payload("NO_EVIDENCE", OUT_OF_SCOPE_TEXT),
-                           assistant_text=OUT_OF_SCOPE_TEXT)
+            text = outside_scope_notice(needs)
+            return Outcome("SUCCEEDED", "UNSUPPORTED", payload=payload("NO_EVIDENCE", text), assistant_text=text)
         text = None if gathered["hasFacts"] else "확인된 자료가 없습니다."
         if all(need["intent"] in {"GENERAL_HELP", "OUT_OF_SCOPE"} for need in needs):
             text = help_text

@@ -1045,12 +1045,17 @@ class _Table:
                                tallies=tallies if rows else (), total=number, **extra, **self._base(used))
 
     def lacks(self, names):
-        """질문이 부른 이름이 빠짐없이 읽은 칸에 없음을 적습니다."""
+        """질문이 부른 이름이 빠짐없이 읽은 칸에 없음을 적습니다. 그 칸에 들어갈 수 없는 이름은 없다고도 하지 않습니다."""
         columns = [column for column in self.columns.values() if column["fact"]["kind"] in {"string", "strings"} and not column["fact"].get("displayValues")]
         chosen = next((column for column in columns if any(re.search("[A-Za-z]", shown) for value in column["cells"].values()
                                                            for shown in _shown(column["fact"], value["value"]) if shown != NOTHING)), None)
         chosen = chosen or next((column for column in columns if not column["beside"]), None)
         if chosen is None or not self.number or not self._counted(chosen) or self.picked:
+            return
+        output = self.rule.outputs.get(next(name for name, column in self.columns.items() if column is chosen)) if self.rule else None
+        if output and output.value_format:
+            names = [name for name in names if re.fullmatch(output.value_format, name, re.IGNORECASE)]
+        if not names:
             return
         listed = self._listed([chosen])
         many = isinstance(next(iter(chosen["cells"].values()))["value"], list)
@@ -1825,8 +1830,13 @@ def _unanswered(draft, need, tables):
     from .execution import OUT_OF_SCOPE_TEXT, UNSUPPORTED_TEXT
 
     error = need["error"]
+    if "notice" in need:
+        draft.notice(need["notice"])
+        # 모델이 본인의 값을 다른 사람의 것으로 말하지 않게, 이 요구의 값은 보내지 않고 서버 문장으로만 답합니다.
+        draft.groups = [group for group in draft.groups if group.get("need") != need["id"]]
     if error == "OUT_OF_SCOPE":
-        draft.notice(OUT_OF_SCOPE_TEXT)
+        if "notice" not in need:
+            draft.notice(OUT_OF_SCOPE_TEXT)
     elif error == "UNSUPPORTED":
         draft.notice(UNSUPPORTED_TEXT)
     elif error and not need["clarification"]:
@@ -1873,6 +1883,8 @@ def answer_draft(job, gathered, registration, question, reference) -> Draft:
             if supplement["error"] in DOCUMENT_REASONS:
                 draft.notice(DOCUMENT_REASONS[supplement["error"]])
         _unanswered(draft, need, tables)
+    if not any(group["facts"] for group in draft.groups):
+        draft.facts.clear()
     return draft
 
 
