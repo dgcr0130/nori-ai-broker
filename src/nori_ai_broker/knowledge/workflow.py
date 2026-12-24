@@ -8,6 +8,7 @@ from ..authorization import (
     ExecutionIdentity, Purpose, Scope, aggregate, approve_use, decide_scopes, permission_error, select_source_scopes,
     source_candidates,
 )
+from ..investigation import problem_terms
 from ..model_contract import fingerprint
 from ..runtime import lock_gate, one
 from ..scheduler import latest_calls, queue_stage
@@ -295,7 +296,10 @@ def observation_request(item, rule, record):
     if rule.action != "INVESTIGATE" or not item.get("optionalDocument") or record["clarification"]:
         return None
     # 장애 시각이나 새 업무 인수는 문서에서 고르지 않습니다. 확인된 업무 관측의 값만 검색에 사용합니다.
-    values = [value for fact in record["facts"].values() if fact["kind"] == "string" for value in fact["values"]
+    found = problem_terms(rule, record["inputs"])
+    found += [value for operand in record["inputs"] if "step" not in operand for name, fact in operand["facts"].items()
+              if fact["kind"] == "string" and name in record["requested"] for value in fact["values"]]
+    values = [value for value in found
               if isinstance(value["value"], str) and 0 < len(value["value"].encode("utf-8")) <= 160
               and mask_text(value["value"]) == value["value"]]
     distinct = {}
@@ -402,7 +406,7 @@ async def gather_documents(store, job, registration, planned, question, drive, r
     from ..execution import _execute_need, registered_sources
 
     completed = {}
-    pending = {idx: item for idx, item in enumerate(planned["requirements"])}
+    pending = {idx: item | {"requirements": planned["requirements"]} for idx, item in enumerate(planned["requirements"])}
     insufficient = {}
     optional = {}
     attempted_optional = set()

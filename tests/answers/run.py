@@ -63,7 +63,7 @@ BROKER = SimpleNamespace(
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
-    "call": "_execute_call", "documents": "gather_documents", "sources": "registered_sources", "scopes": "current_source_scopes",
+    "call": "_execute_call", "reserve": "_reserve_call", "documents": "gather_documents", "sources": "registered_sources", "scopes": "current_source_scopes",
 }
 
 SYSTEM = "TC"
@@ -213,17 +213,29 @@ def _answered_call(world: World, job, tool: str, response: Response, resource: s
 
 
 def _database_steps(question, world, job, calls, rules):
-    async def call(_store, _job, _registration, _requirement, _position, request):
-        used = Counter(entry["tool"] for entry in calls)
-        if len(calls) >= rules.max_tools or used[request["tool"]] >= rules.max_per_tool:
-            return BROKER.query_result("CALL_LIMIT").stored()
+    held: dict[tuple[int, object], str] = {}  # 잡은 자리와 도구입니다
+
+    async def reserve(_store, _job, _registration, requirement, position, request, waiting):
+        tools = [*held.values(), *(tool for _, tool in waiting)]
+        if len(tools) >= rules.max_tools or tools.count(request["tool"]) >= rules.max_per_tool:
+            return "CALL_LIMIT"
+        held[requirement["index"], position] = request["tool"]
+        return None
+
+    async def call(_store, _job, _registration, requirement, position, request):
+        place = requirement["index"], position
+        if place not in held:
+            tools = list(held.values())
+            if len(tools) >= rules.max_tools or tools.count(request["tool"]) >= rules.max_per_tool:
+                return BROKER.query_result("CALL_LIMIT").stored()
+            held[place] = request["tool"]
         response = world.respond(request["tool"], request["arguments"])
         calls.append({"tool": request["tool"], "arguments": request["arguments"]} | ({"missing": response.missing_ranges} if response.missing_ranges else {}))
         return _answered_call(world, job, request["tool"], response, request["target"] or "actor:self")
 
     async def documents(store, _job, _registration, planned, text, _drive, _tools):
         completed = {}
-        for index, item in _ordered(planned["requirements"]):
+        for index, item in _ordered([item | {"requirements": planned["requirements"]} for item in planned["requirements"]]):
             rule = rules.intents.get(item["intent"])
             if rule and rule.document and not item.get("error"):
                 parents = _sections(question.id, rule.document)
@@ -236,7 +248,7 @@ def _database_steps(question, world, job, calls, rules):
     async def scopes(*_):
         return (), "ALLOW"
 
-    return {DATABASE_STEPS["call"]: call, DATABASE_STEPS["documents"]: documents, DATABASE_STEPS["sources"]: lambda *_: [],
+    return {DATABASE_STEPS["call"]: call, DATABASE_STEPS["reserve"]: reserve, DATABASE_STEPS["documents"]: documents, DATABASE_STEPS["sources"]: lambda *_: [],
             DATABASE_STEPS["scopes"]: scopes}
 
 

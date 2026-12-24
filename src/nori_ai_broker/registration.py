@@ -21,6 +21,8 @@ PRIVATE_KEY_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
 REVISION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 MAX_WORKFLOW_BYTES = 64 * 1024
 HOST_TOKEN = re.compile(r"[!-~]{16,4096}")
+MAX_MINUTES = 527040
+MAIN_STEP = "main"  # 이어서 하는 조회가 조사 의도 자신의 결과를 가리키는 이름
 LOGGER = logging.getLogger(__name__)
 
 
@@ -96,6 +98,34 @@ class IntentRule:
     summary: Mapping[str, str] = field(default_factory=dict)  # 구간 전체의 건수·처음·마지막을 담는 요약 항목의 경로
     returns: str | None = None  # 기능 목록에서 출력 설명 대신 쓰는 글
     companions: tuple[str, ...] = ()  # 행이나 건수를 물었을 때 같은 응답의 같은 행에서 함께 읽는 산출물
+    problem: Mapping[str, tuple[str, ...]] = field(default_factory=dict)  # 문제를 기록한 행을 알아보는 산출물과 그 값. 값을 적지 않으면 값이 있는 행 모두입니다
+    follow_ups: tuple["FollowUp", ...] = ()  # 조사할 때 앞에서 본 값으로 이어서 하는 조회
+
+
+@dataclass(frozen=True)
+class StepInput:
+    """이어서 할 조회에 넣을 값의 출처입니다. `step`이 있으면 그 단계의 산출물이고, 없으면 정해 둔 값이나 조사 대상입니다."""
+
+    value: str | None = None  # None이면 조사 대상
+    step: str | None = None
+    output: str | None = None
+    pattern: re.Pattern[str] | None = None  # 산출물에서 쓸 부분을 묶은 정규식
+
+
+@dataclass(frozen=True)
+class StepWindow:
+    output: str | None  # 이 시각의 앞뒤를 읽습니다. None이면 조사 기간입니다
+    before: int
+    after: int
+
+
+@dataclass(frozen=True)
+class FollowUp:
+    id: str
+    rule: IntentRule
+    inputs: tuple[StepInput, ...]
+    window: StepWindow | None
+    limit: int
 
 
 @dataclass(frozen=True)
@@ -152,6 +182,132 @@ def _limit(value, maximum, minimum=1):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError
     return value
+
+
+def _outputs(items, schema, tool):
+    if not isinstance(items, dict) or not items:
+        raise ValueError
+    outputs = {}
+    for output_id, output in items.items():
+        if not isinstance(output, dict):
+            raise ValueError
+        _keys({name: value for name, value in output.items() if name != "displayValues"},
+              "path kind unit cardinality selectors evidence description matches")
+        kind, evidence, path_ = output["kind"], output["evidence"], output["path"]
+        selectors = _strings(output["selectors"], {"ONLY", "EARLIEST", "LATEST"})
+        if (kind not in {"string", "instant", "integer", "boolean", "strings"}
+                or output["cardinality"] not in {"single", "multiple"}
+                or evidence not in {"row", "complete", "count", "document"}
+                or evidence == "count" and (kind != "integer" or path_ is not None)
+                or evidence != "count" and tool and schema.get(path_) != kind
+                or {"EARLIEST", "LATEST"} & set(selectors) and (kind != "instant" or evidence != "complete")):
+            raise ValueError
+        _strings([output_id, output["description"], output["unit"]])
+        display_values = output.get("displayValues", {})
+        if (not isinstance(display_values, dict) or len(display_values) > 64 or display_values and kind != "string"
+                or any(not isinstance(label, str) or not label.strip() or len(label) > 128
+                       or "\n" in label or "\r" in label or mask_text(label) != label for label in display_values.values())):
+            raise ValueError
+        outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
+                                       frozenset(selectors), evidence, output["description"], _patterns(output["matches"]),
+                                       MappingProxyType(display_values))
+    return MappingProxyType(outputs)
+
+
+def _summary(value, schema):
+    _keys(value, "count first last")
+    if (any(not isinstance(path_name, str) for path_name in value.values())
+            or [schema.get(value[name]) for name in ("count", "first", "last")] != ["integer", "instant", "instant"]
+            or value["first"] == value["last"]):
+        raise ValueError
+    return MappingProxyType(value)
+
+
+def _problem(value, outputs):
+    if not isinstance(value, dict) or not value or any(
+            name not in outputs or outputs[name].kind != "string" or outputs[name].path is None for name in value):
+        raise ValueError
+    return MappingProxyType({name: _strings(values) for name, values in value.items()})
+
+
+def _follow_ups(value, target, period_required, outputs, host):
+    """조사에서 이어서 하는 조회입니다. 단계끼리 서로의 값을 쓸 수 있으므로 모두 읽은 뒤 참조를 확인합니다."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise ValueError
+    steps, available = [], {MAIN_STEP: outputs}
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError
+        _keys({name: part for name, part in item.items() if name not in {"window", "problem", "summary"}},
+              "id tool source resourceArgument outputs description input limit")
+        name, argument = item["id"], item["resourceArgument"]
+        for text in (name, item["description"], item["source"], argument):
+            _strings([text])
+        contract = host.tools.get(item["tool"])
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name) or name in available or contract is None:
+            raise ValueError
+        if contract.input_schema != f"{argument}:string" + (",from:instant,to:instant" if "window" in item else ""):
+            raise ValueError
+        schema = dict(entry.split(":") for entry in contract.output_schema.split(",") if ":" in entry)
+        available[name] = _outputs(item["outputs"], schema, item["tool"])
+        rule = IntentRule(
+            "READ", item["description"], None, "window" in item, frozenset(), frozenset(), (), item["tool"], None, item["source"],
+            argument, MAX_MINUTES, 0, available[name], mixed_rows=True, summary=_summary(item["summary"], schema) if "summary" in item else MappingProxyType({}),
+            problem=_problem(item["problem"], available[name]) if "problem" in item else MappingProxyType({}),
+        )
+        steps.append(FollowUp(name, rule, _step_inputs(item["input"], target), _step_window(item["window"]) if "window" in item else None,
+                              _limit(item["limit"], 3)))
+    for step in steps:
+        for source in step.inputs:
+            found = available[source.step] if source.step else {}
+            if source.step and (source.step == step.id or source.output not in found or found[source.output].kind != "string"):
+                raise ValueError
+            if step.window and step.window.output and (step.window.output not in found or found[step.window.output].kind != "instant"):
+                raise ValueError
+        if step.window and step.window.output is None and not period_required:
+            raise ValueError
+    return tuple(steps)
+
+
+def _step_inputs(value, target):
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise ValueError
+    inputs = []
+    for item in value:
+        if item == {"value": "target"} and target is not None:
+            inputs.append(StepInput())
+        elif isinstance(item, dict) and item.get("value") == "const":
+            constant, = _strings([_keys(item, "value const")["const"]])
+            if len(constant) > 256 or not constant.isprintable():
+                raise ValueError
+            inputs.append(StepInput(value=constant))
+        elif isinstance(item, dict):
+            _keys({name: part for name, part in item.items() if name != "pattern"}, "step output")
+            _strings([item["step"]])
+            _strings([item["output"]])
+            pattern = None
+            if "pattern" in item:
+                pattern = re.compile(*_patterns([item["pattern"]]))
+                if pattern.groups != 1:
+                    raise ValueError
+            inputs.append(StepInput(step=item["step"], output=item["output"], pattern=pattern))
+        else:
+            raise ValueError
+    return tuple(inputs)
+
+
+def _step_window(value):
+    if not isinstance(value, dict):
+        raise ValueError
+    if value.get("mode") == "request":
+        _keys({"beforeMinutes": 1} | value, "mode beforeMinutes")
+        return StepWindow(None, _limit(value["beforeMinutes"], MAX_MINUTES) if "beforeMinutes" in value else 0, 0)
+    _keys(value, "mode output beforeMinutes afterMinutes")
+    _strings([value["output"]])
+    window = StepWindow(value["output"], _limit(value["beforeMinutes"], MAX_MINUTES, 0), _limit(value["afterMinutes"], MAX_MINUTES, 0))
+    if value["mode"] != "around" or not 0 < window.before + window.after <= MAX_MINUTES:
+        raise ValueError
+    return window
 
 
 def _aliases(value, reference):
@@ -228,7 +384,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             raise ValueError
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
-            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions",
+            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions", "problem", "followUps",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -252,7 +408,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         if "defaultMinutes" in item:
             if tool is None or not item["periodRequired"] or "period" not in item["fields"]:
                 raise ValueError
-            default_minutes = _limit(item["defaultMinutes"], _limit(item["maxMinutes"], 527040))
+            default_minutes = _limit(item["defaultMinutes"], _limit(item["maxMinutes"], MAX_MINUTES))
         returns = item.get("returns")
         # 기능 목록은 한 기능이 한 줄이고, 돌려주는 값은 조회 기능에만 적습니다.
         if "returns" in item and (action not in {"READ", "INVESTIGATE"} or not isinstance(returns, str)
@@ -273,17 +429,10 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
                      or argument is not None and not contract.input_schema.startswith(f"{argument}:string")
                      or item["periodRequired"] and not contract.input_schema.endswith(",from:instant,to:instant")):
             raise ValueError
-        outputs = {}
-        if not isinstance(item["outputs"], dict) or not item["outputs"]:
-            raise ValueError
         schema = dict(entry.split(":") for entry in contract.output_schema.split(",") if ":" in entry)
-        summary = item.get("summary", {})
-        if "summary" in item:
-            _keys(summary, "count first last")
-            if (tool is None or any(not isinstance(path_name, str) for path_name in summary.values())
-                    or [schema.get(summary[name]) for name in ("count", "first", "last")] != ["integer", "instant", "instant"]
-                    or summary["first"] == summary["last"]):
-                raise ValueError
+        if "summary" in item and tool is None:
+            raise ValueError
+        summary = _summary(item["summary"], schema) if "summary" in item else MappingProxyType({})
         source_permissions = _strings(item.get("sourcePermissions", []))
         if len(source_permissions) > 64 or any(not PERMISSION.fullmatch(code) for code in source_permissions):
             raise ValueError
@@ -307,29 +456,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
                     or any(schema.get(path_name) != ("instant" if key == "time" else "string")
                            for key, path_name in relation_fields.items())):
                 raise ValueError
-        for output_id, output in item["outputs"].items():
-            if not isinstance(output, dict):
-                raise ValueError
-            _keys({name: value for name, value in output.items() if name != "displayValues"},
-                  "path kind unit cardinality selectors evidence description matches")
-            kind, evidence, path_ = output["kind"], output["evidence"], output["path"]
-            selectors = _strings(output["selectors"], {"ONLY", "EARLIEST", "LATEST"})
-            if (kind not in {"string", "instant", "integer", "boolean", "strings"}
-                    or output["cardinality"] not in {"single", "multiple"}
-                    or evidence not in {"row", "complete", "count", "document"}
-                    or evidence == "count" and (kind != "integer" or path_ is not None)
-                    or evidence != "count" and tool and schema.get(path_) != kind
-                    or {"EARLIEST", "LATEST"} & set(selectors) and (kind != "instant" or evidence != "complete")):
-                raise ValueError
-            _strings([output_id, output["description"], output["unit"]])
-            display_values = output.get("displayValues", {})
-            if (not isinstance(display_values, dict) or len(display_values) > 64 or display_values and kind != "string"
-                    or any(not isinstance(label, str) or not label.strip() or len(label) > 128
-                           or "\n" in label or "\r" in label or mask_text(label) != label for label in display_values.values())):
-                raise ValueError
-            outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
-                                           frozenset(selectors), evidence, output["description"], _patterns(output["matches"]),
-                                           MappingProxyType(display_values))
+        outputs = _outputs(item["outputs"], schema, tool)
         # 처음·마지막을 고를 시각이 둘 이상이면 요약의 시각이 어느 산출물의 것인지 정할 수 없습니다.
         if summary and sum(bool({"EARLIEST", "LATEST"} & output.selectors) for output in outputs.values()) > 1:
             raise ValueError
@@ -338,6 +465,15 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         companions = _strings(item.get("companions", []), outputs.keys())
         if "companions" in item and (tool is None or not companions or any(outputs[name].path is None for name in companions)):
             raise ValueError
+        problem, follow_ups = MappingProxyType({}), ()
+        if "followUps" in item:
+            if action != "INVESTIGATE" or tool is None or item["operations"]:
+                raise ValueError
+            follow_ups = _follow_ups(item["followUps"], target, item["periodRequired"], outputs, host)
+        if "problem" in item:
+            if not follow_ups:
+                raise ValueError
+            problem = _problem(item["problem"], outputs)
         conditions = []
         raw_conditions = item.get("conditions", [])
         if not isinstance(raw_conditions, list) or len(raw_conditions) > 4:
@@ -359,9 +495,10 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             action, item["description"], target, item["periodRequired"], frozenset(_strings(item["fields"], {"target", "period"})),
             frozenset(_strings(item["operations"], {"COMPARE", "SUM", "DIFFERENCE"})),
             _patterns(item["matches"]), tool, document, item["source"], argument,
-            _limit(item["maxMinutes"], 527040), _limit(item["maxOffset"], 10080, 0), MappingProxyType(outputs),
+            _limit(item["maxMinutes"], MAX_MINUTES), _limit(item["maxOffset"], 10080, 0), outputs,
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
-            MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, MappingProxyType(summary), returns, companions,
+            MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, summary, returns, companions,
+            problem, follow_ups,
         )
     for intent in intents.values():
         for condition in intent.conditions:

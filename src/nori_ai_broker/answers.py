@@ -16,6 +16,7 @@ from jsonschema import Draft202012Validator
 
 from .answer_check import CONFIRMED_NONE, CUT, NO_VALUE, NOTHING, UNDISCLOSED, UNDISCLOSED_TEXT, Cell, Fact, Tally, asks_blanks, covers, rejection
 from .authorization import Scope
+from .investigation import LONG_ID, READ_STATES
 from .json_codec import canonical_json
 from .wire import TIME, ApiProblem, _time, mask_text
 
@@ -45,7 +46,6 @@ FINISH_SECONDS = 8  # 작성이 늦어도 서버 답을 확정할 시간입니�
 KST = ZoneInfo("Asia/Seoul")
 EVIDENCE_IDENTIFIER = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
 TYPE_UNITS = {"string", "strings", "integer", "instant", "boolean"}
-READ_STATES = {"SUCCESS", "EMPTY", "PARTIAL"}
 # 행을 가리키는 칸의 이름표입니다.
 NAME_LABEL = re.compile(r"\s*(?:이름|ID|번호|코드)$")
 # 무엇에 관한 값인지가 아니라 어떤 성질인지 말하는 이름표의 끝말입니다.
@@ -60,6 +60,7 @@ REASONS = {
     "SOURCE_UNAVAILABLE": "원천 시스템의 응답을 받지 못해", "TIMEOUT": "조회가 제한 시간 안에 끝나지 않아",
     "WORKER_INTERRUPTED": "조회가 중간에 끊겨", "CALL_LIMIT": "한 질문에서 조회할 수 있는 횟수를 넘어",
     "OUT_OF_RETENTION": "요청한 기간이 자료 보관 기간 밖이라", "DEPENDENCY_UNVERIFIED": "앞 조회의 값을 확정하지 못해",
+    "TIME_LIMIT": "답을 쓸 시간을 남겨야 해서",
 }
 DOCUMENT_REASONS = {
     "DENIED": "문서를 읽을 권한이 없어 문서 내용은 확인할 수 없습니다.",
@@ -72,6 +73,11 @@ GENERAL_NOTICE = "확인하지 못한 요구와 범위가 있습니다."
 NOT_IN_DOCUMENTS = "찾은 문서에서 질문에 대한 내용을 확인하지 못했습니다."
 CLOSEST_DOCUMENTS = "찾은 문서에서 질문에 꼭 맞는 답은 확인하지 못했습니다. 관련된 문서 내용은 다음과 같습니다."
 MAX_TITLES = 3
+SHOWN_PROBLEMS, SHOWN_RELATED = 5, 3  # 조사 답에서 한 자료마다 보여 주는 문제와 관련 기록의 수
+RECORD_LENGTH = 200  # 원인으로 옮겨 적는 기록 한 줄의 길이
+AROUND_LINES = 3  # 오류가 난 줄의 앞뒤로 보여 주는 코드
+LINE_UNIT = "줄"  # 이 단위로 등록한 수는 앞 칸들이 가리키는 파일의 줄 번호입니다
+_FRAME = re.compile(r"\(([\w$-]+\.\w+):(\d+)\)")  # 예외 기록이 가리키는 (파일:줄)
 # 모델이 받은 자료에 답이 없다고 한 문장입니다. 뒤쪽은 문서의 말일 수도 있어 근거와 맞지 않을 때만 씁니다.
 _NO_SOURCE = re.compile(r"(?:자료|문서|(?:제공된|주어진|찾은|받은)\s+\S+)(?:들)?(?:에는|에서는|에서|에|만으로는|으로는|로는)\s.*(?:없습니다|없어요|않습니다|못했습니다|어렵습니다)\.?$")
 _NO_CONTENT = re.compile(r"(?:정보|내용|설명|절차|안내|방법|근거)(?:은|는|이|가|을|를)?\s*(?:\S+\s+){0,3}?(?:없습니다|없어요|않습니다|못했습니다)\.?$"
@@ -140,6 +146,8 @@ class Draft:
     notes: list[str] = field(default_factory=list)  # 기본값으로 조회한 범위
     notices: list[str] = field(default_factory=list)  # 확인하지 못한 것과 이유
     needs: list[str] = field(default_factory=list)  # 질문이 물은 순서의 요구
+    researched: set[str] = field(default_factory=set)  # 이어서 조사한 요구. 문서 안내를 조사 결과 뒤에 둡니다
+    incomplete: bool = False  # 확인하지 못한 것을 안내가 아니라 조사 결과의 한 조각으로 적었는지
 
     def note(self, text):
         if text not in self.notes and mask_text(text) == text:
@@ -286,6 +294,11 @@ def _clean(value):
         return all(mask_text(part) == part for part in value)
     text = _raw(value)
     return mask_text(text) == text
+
+
+def _length(minutes):
+    number, unit = next((minutes // size, unit) for size, unit in ((1440, "일"), (60, "시간"), (1, "분")) if minutes % size == 0)
+    return f"{number}{unit}"
 
 
 def _between(period):
@@ -438,6 +451,10 @@ def _reason(operand, need_error):
     retention = operand.get("retention") or {}
     if any(name == "truncatedItems" or name.endswith("itemLimit") for name in missing):
         return "한 번에 100건까지만 받을 수 있어"
+    if "traceNotFound" in missing:
+        return "보관 기간이 지났거나 없는 추적이라"
+    if "searchLimit" in missing:
+        return "찾은 결과가 많아"
     if ranges := retention.get("missingRanges"):
         gaps = ", ".join(_between((item["from"], item["to"])) for item in ranges[:2])
         gaps += f" 외 {len(ranges) - 2}개 구간" if len(ranges) > 2 else ""
@@ -453,9 +470,9 @@ def _reason(operand, need_error):
 class _Table:
     """조회 하나의 결과를 행 단위로 묶은 것입니다."""
 
-    def __init__(self, draft, job, need, operand, registration):
+    def __init__(self, draft, job, need, operand, registration, rule=None):
         self.draft, self.job, self.need, self.operand = draft, job, need, operand
-        self.rule = registration.intents.get(need["intent"])
+        self.rule = rule or registration.intents.get(need["intent"])
         self.period = operand.get("period") if isinstance(operand.get("period"), list) else None
         self.target = _target_name(operand.get("target") if isinstance(operand.get("target"), str) else None, self.rule, registration)
         spoken = registration.aliases.get(self.rule.target_type, {}).get(operand.get("target"), ()) if self.rule and self.target else ()
@@ -1350,6 +1367,255 @@ class _Table:
             self._part(f"{self.prefix}{_topic(noun)} {number}건이라 하나가 아닙니다.", (fact,), (number,))
 
 
+class _Step(_Table):
+    """조사에서 본 자료 하나입니다. 문제를 기록한 행을 내용이 같은 것끼리 묶어 먼저 보여 줍니다."""
+
+    def __init__(self, draft, job, need, operand, registration, rule, name):
+        self.name = name
+        super().__init__(draft, job, need | {"requested": list(rule.outputs)}, operand, registration, rule)
+        self.group["about"] = f"{name} · {self.group['about']}"
+        self.seen, self.lined = operand.get("observed"), True
+        self.problems = (self.seen or {}).get("problems", 0)
+        self.called = name
+        self.line = next((column for column in self.columns.values() if column["fact"]["kind"] == "integer" and _unit(column["fact"]) == LINE_UNIT), None)
+
+    def subject(self):
+        return self.name
+
+    def _row_key(self):
+        for column in self.columns.values():
+            if all(isinstance(value["value"], str) and LONG_ID.fullmatch(value["value"]) for value in column["cells"].values()):
+                column["hidden"] = True  # 추적 ID나 커밋처럼 다음 조회에만 쓰는 값입니다
+        return self._among_shown(super()._row_key)
+
+    def _titled(self):
+        return self._among_shown(super()._titled)
+
+    def _among_shown(self, choose):
+        columns = self.columns
+        self.columns = {name: column for name, column in columns.items() if not column.get("hidden")}
+        try:
+            return choose()
+        finally:
+            self.columns = columns
+
+    def call_after(self, main, window):
+        """조사 대상·기간과 다른 것만 자료 이름에 붙입니다."""
+        target = self.target if self.target != main.target else None
+        if self.period and self.period != main.period:
+            when = f"조사 기간과 그 앞 {_length(window.before)}의" if window and window.output is None else _between(self.period)
+            self.called = f"{when} {f'{target}의 ' if target else ''}{self.name}"
+        elif target:
+            self.called = f"{self.name}({target})"
+
+    def _with(self, closed, opened):
+        return self.called + (_josa(self.name, closed, opened) or closed)
+
+    def build(self, frames=frozenset(), first=None):
+        """`frames`는 예외 기록이 가리킨 (파일, 줄)이고 `first`는 첫 문제가 기록된 시각입니다."""
+        self.draft.groups.append(self.group)
+        if self.columns and self._evidence():
+            rows = self._chosen(first)
+            if self.line:
+                rows = self._around(rows, frames)
+            self._found()
+            for row in rows:
+                self._row_fact(row)
+            self._records(rows, first)
+        elif self.columns:
+            self.hidden += 1
+        elif self.operand["status"] in READ_STATES and self.seen:
+            self._found()
+        self._unread()
+        if self.hidden:
+            self.draft.notice(f"{self.name}에 보호 대상 표기가 있는 {self.hidden}건은 표시하지 않아 확인할 수 없습니다.")
+        return self
+
+    def _chosen(self, first):
+        if self.problems:
+            return [row for group in self.seen["groups"] for row in group["rows"] if row in self.rows][:SHOWN_PROBLEMS]
+        if self.rule.problem and self.seen:
+            return []
+        return self.before(first) or self.rows[:SHOWN_RELATED]
+
+    def before(self, first):
+        """첫 문제 바로 앞의 기록입니다. 시각이 같은 행은 함께 고릅니다."""
+        times = {row: _time(value["value"], UTC) for row, value in self.clock["cells"].items() if row in self.rows} if self.clock and first else {}
+        earlier = [time for time in times.values() if time < _time(first, UTC)]
+        return [row for row, time in times.items() if time == max(earlier)][:SHOWN_RELATED] if earlier else []
+
+    def _around(self, rows, frames):
+        """오류가 난 줄이 든 코드를 먼저 두고 그 줄의 앞뒤만 남깁니다."""
+        places = {}
+        body = next((column for column in self.columns.values() if any("\n" in str(value["value"]) for value in column["cells"].values())), None)
+        for row in self.rows:
+            start, text = (column["cells"].get(row, {}).get("value") if column else None for column in (self.line, body))
+            lines = text.split("\n") if text else []
+            named = {part.rsplit("/", 1)[-1] for part in self._place(row)}
+            hit = min((line for name, line in frames if name in named and start is not None and start <= line < start + len(lines)), default=None)
+            places[row] = hit
+            if lines:
+                middle = hit - start if hit is not None else 0
+                kept = "\n".join(lines[max(0, middle - AROUND_LINES):middle + AROUND_LINES + 1 + (0 if hit is not None else AROUND_LINES)])
+                body["cells"][row] = body["cells"][row] | {"value": kept}
+            if hit is not None:
+                self.line["cells"][row] = self.line["cells"][row] | {"value": hit}
+        return sorted(self.rows, key=lambda row: places[row] is None)[:SHOWN_RELATED]
+
+    def _place(self, row):
+        """줄 번호 앞에 등록한 칸의 값입니다."""
+        found = []
+        for column in self.columns.values():
+            if column is self.line:
+                break
+            if row in column["cells"] and not column.get("hidden"):
+                found.append(_shown(column["fact"], column["cells"][row]["value"])[0])
+        return found
+
+    def _row_line(self, row, key, shared, long):
+        if self.line is None or row not in self.line["cells"]:
+            return super()._row_line(row, key, shared, long)
+        blocks = "".join(self._block(column["label"], column["cells"][row]["value"]) for column in self.columns.values()
+                         if row in column["cells"] and not column.get("hidden") and _free(column["cells"][row]["value"]))
+        return f"- {' '.join(self._place(row))}:{self.line['cells'][row]['value']}{blocks}"
+
+    def _found(self):
+        """문제를 기록한 건수입니다. 다 읽지 못했으면 확인한 만큼이라고 적고, 하나도 없을 때도 없다고 하지 않습니다."""
+        if self.seen is None:
+            return
+        rows, total, whole = self.seen["rows"], self.seen["total"], self.seen["whole"]
+        extra = {"evidence": (self.number,) if self.number else (), "scopes": _unique_scopes(self.seen["scopes"] or self.operand["scopes"]),
+                 "documents": _unique_documents(self.operand.get("documents", [])), "keys": self._target_key(),
+                 "period": tuple(map(shown_time, self.period)) if self.period else None, "need": self.need["id"]}
+        if whole and not rows:
+            text = f"{self._with('은', '는')} 없습니다(0건)"
+            fact = self.draft.fact(self.group, text=f"{text}. {CONFIRMED_NONE}", support=self._support(text), cells=(Cell(self.name, ("0",)),),
+                                   counts=frozenset({"0"}), whole=True, zero=True, **extra)
+            self._part(f"{text}.", (fact,) if fact else (), ("없", self.name))
+        elif not self.rule.problem or not rows:
+            return
+        elif whole:
+            text = f"{self.called}의 오류 기록 {self.problems}건(전체 {rows}건)"
+            fact = self.draft.fact(self.group, text=text + ("" if self.problems else f" {CONFIRMED_NONE}"), support=self._support(text),
+                                   cells=(Cell("오류 기록", (str(self.problems),)),), counts=frozenset({str(self.problems), str(rows)}), whole=True,
+                                   zero=not self.problems, **extra)
+            said = f"오류 기록이 {self.problems}건 있습니다(전체 {rows}건)." if self.problems else f"오류 기록이 없습니다(전체 {rows}건)."
+            self._part(f"{self.called}에는 {said}", (fact,) if fact else (), (str(self.problems) if self.problems else "없", self.name))
+        else:
+            read = f"전체 {total}건 중 확인한 {rows}건" if total and total != rows else f"확인한 {rows}건"
+            text = f"{read} 가운데 {self.called}의 오류 기록 {self.problems}건"
+            fact = self.draft.fact(self.group, text=text, support=self._support(text), cells=(Cell("오류 기록", (str(self.problems),)),), partial=True,
+                                   counts=frozenset({str(self.problems), str(rows)}), overall=tuple(map(str, filter(None, (rows, total)))), **extra) if self.problems else None
+            said = f"오류 기록이 {self.problems}건 있습니다." if self.problems else "오류 기록을 찾지 못했습니다."
+            self._part(f"{self.called}{_josa(self.name, '은', '는') or '은'} {read} 가운데 {said}", (fact,) if fact else (), (str(self.problems), "확인한", self.name))
+
+    def _records(self, rows, first):
+        blocks = [column["label"] for column in self.columns.values() if any(_free(value["value"]) for value in column["cells"].values())]
+        groups = {group["rows"][0]: group for group in (self.seen or {}).get("groups", ())}
+        lines = []
+        for row in rows:
+            head, mark, rest = self._row_line(row, self.key, "", blocks).partition("\n")
+            group = groups.get(row, {"count": 1})
+            if group["count"] > 1:
+                between = f", {shown_time(group['first'])}부터 {shown_time(group['last'])}까지" if "first" in group else ""
+                head += f" (같은 내용 {group['count']}건{between})"
+            if mask_text(head + mark + rest) != head + mark + rest:
+                self.hidden += 1
+                continue
+            lines.append(head + mark + rest)
+        if lines:
+            heading = f"{self.called}의 오류 기록" if self.problems else self.called
+            if not self.problems and self.before(first):
+                heading = f"첫 오류({shown_time(first)}) 직전의 {self.name}"
+            self._part("\n".join((heading, *lines)), (), (), listing=True, rows=True)
+
+    def recorded(self):
+        """가장 많은 문제의 기록이 직접 말하는 한 줄입니다. 예외가 이어졌으면 맨 처음 예외입니다."""
+        row = next(iter(self._chosen(None)), None) if self.problems and self.number else None
+        text = next((column["cells"][row]["value"] for column in self.columns.values() if row in column["cells"] and _free(column["cells"][row]["value"])), None)
+        if text is None:
+            return None
+        lines = [_single_line(line) for line in text.splitlines() if line.strip()]
+        line = next((line for line in reversed(lines) if line.startswith("Caused by:")), lines[0])
+        line = line if len(line) <= RECORD_LENGTH else line[:RECORD_LENGTH] + "…"
+        return f"{self.name}에 ‘{line}’라고 기록돼 있습니다."
+
+    def _unread(self):
+        status = self.operand["status"]
+        named = self._with("은", "는")
+        if status not in READ_STATES:
+            self.group["state"] = f"확인하지 못함: {REASONS.get(status, '자료를 받지 못해')}"
+            self.draft.notice(f"{named} {REASONS.get(status, '자료를 받지 못해')} 확인하지 못했습니다.")
+        elif not self.complete or self.seen is None:
+            reason = _reason(self.operand, "DENIED" if self.seen is None or self.operand.get("withheld") else None)
+            self.group["state"] = f"일부만 확인함: {reason}"
+            self.draft.notice(f"{named} {reason} {'일부만 확인했습니다' if self.columns else '확인하지 못했습니다'}.")
+
+
+def _research(draft, job, need, registration, rule):
+    """이어서 조사한 결과입니다. 확인된 문제, 이어진 근거, 기록이 말하는 원인, 확인하지 못한 단계의 순서로 적습니다."""
+    steps, noticed = {step.id: step for step in rule.follow_ups}, len(draft.notices)
+    main_name = need["labels"][0] if need["labels"] else "조사 자료"
+    tables = []
+    for operand in need["inputs"]:
+        step = steps.get(operand.get("step"))
+        tables.append(_Step(draft, job, need, operand, registration, step.rule, _single_line(step.rule.description)) if step else
+                      _Step(draft, job, need, operand, registration, rule, main_name) if rule.problem else
+                      _Table(draft, job, need, operand, registration))
+    main, read = tables[0], any(table.operand["status"] in READ_STATES for table in tables)
+    looked = [table for table in tables if isinstance(table, _Step)]
+    for table in looked:
+        table.call_after(main, steps[table.operand["step"]].window if "step" in table.operand else None)
+    found = [table for table in looked if table.problems]
+    earliest = min((table for table in found if "first" in table.seen), key=lambda table: _time(table.seen["first"], UTC), default=None)
+    first = earliest.seen["first"] if earliest else None
+    frames = {(name, int(line)) for table in looked for column in table.columns.values() for value in column["cells"].values()
+              if isinstance(value["value"], str) for name, line in _FRAME.findall(value["value"])}
+    if read and main.period:
+        draft.parts.append(Part(need["id"], f"{_between(main.period)} {f'{main.target}에 관해 ' if main.target else ''}확인한 내용입니다."))
+        main.prefix = ""
+    places = {name: place for place, name in enumerate(steps)}
+    for table in sorted(tables, key=lambda table: (table not in found, places.get(table.operand.get("step"), -1))):
+        table.build(frames, first) if isinstance(table, _Step) else table.build()
+    said = [(text, table) for table in found if (text := table.recorded()) and mask_text(text) == text][:2]
+    for text, table in said:
+        draft.parts.append(Part(need["id"], text, (table.number,)))
+    for table in looked:
+        # 조사 기간 앞까지 거슬러 읽은 이력입니다. 그 뒤로 첫 문제까지 빠짐없이 읽었을 때만 이어 말합니다.
+        window = steps[table.operand["step"]].window if "step" in table.operand else None
+        if window is None or window.output is not None or not window.before or table.rule.problem or not table.number:
+            continue
+        times = [table.clock["cells"][row]["value"] for row in table.before(first)]
+        if times and earliest.seen["whole"] and earliest.period and _time(earliest.period[0], UTC) <= _time(times[0], UTC):
+            draft.parts.append(Part(need["id"], f"{table.name}({shown_time(times[0])}) 뒤에 확인된 첫 오류({shown_time(first)})가 기록되어 서로 관련됐을 가능성이 있습니다.",
+                                    (table.number, earliest.number)))
+    if any(table.number for table in tables):
+        draft.notices.insert(noticed, "위 기록만으로 장애 원인을 확정할 수는 없습니다." if said else "장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다.")
+    _not_looked(draft, need["steps"], bool(found))
+    if read:
+        draft.researched.add(need["id"])
+        moved = draft.notices[noticed:]
+        del draft.notices[noticed:]
+        draft.parts += [Part(need["id"], text) for text in moved]
+        draft.incomplete |= bool(moved)
+    return tables
+
+
+def _not_looked(draft, steps, found):
+    """조회하지 않은 단계와 이유입니다. 이어 볼 값이 없던 것은 문제를 찾았을 때만 알립니다."""
+    started = {entry["id"] for entry in steps if "input" in entry}
+    held = {}
+    for entry in steps:
+        if "input" not in entry:
+            held.setdefault((entry["status"], entry["id"] in started), []).append(_single_line(entry["description"]))
+    for (status, again), names in held.items():
+        named = f"{'·'.join(names)}{_josa(names[-1], '은', '는') or '은'}"
+        if status != "NO_INPUT":
+            draft.notice(f"{named} {REASONS.get(status, '자료를 받지 못해')} {'더 ' if again else ''}조회하지 못했습니다.")
+        elif found:
+            draft.notice(f"{named} 앞에서 찾은 기록에 조회할 값이 없어 조회하지 않았습니다.")
+
+
 def _operand_name(table, tables):
     if len({other.target for other in tables}) == len(tables):
         return table.target
@@ -1583,14 +1849,17 @@ def answer_draft(job, gathered, registration, question, reference) -> Draft:
                 draft.notice(GENERAL_NOTICE)
             continue
         need = need | {"labels": [_single_line(rule.outputs[name].description) for name in need["requested"] if name in rule.outputs]}
-        tables = [_Table(draft, job, need, operand, registration).build() for operand in need["inputs"]]
+        if "steps" in need:
+            tables = _research(draft, job, need, registration, rule)
+        else:
+            tables = [_Table(draft, job, need, operand, registration).build() for operand in need["inputs"]]
         if names := [name for name in need.get("names", ()) if not any(table.holds(name) for table in tables)]:
             for table in reversed(tables):
                 table.lacks(names)
         if need.get("operation") and not need["clarification"] and tables and not any(table.operand.get("unmet") for table in tables):
             _calculation(draft, need, tables, sum(bool(item.get("operation")) for item in gathered["requirements"]) > 1)
         caused = _events(draft, job, need)
-        if need.get("investigation") and not caused and any(table.number for table in tables):
+        if need.get("investigation") and "steps" not in need and not caused and any(table.number for table in tables):
             draft.notice("장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다.")
         if supplement := need.get("supplement"):
             _documents(draft, job, need, [{"scopes": supplement["scopes"], "documents": [
@@ -1770,10 +2039,11 @@ def _compose(draft, accepted):
     for text, cited in accepted:
         for fact in cited:
             spoken[fact.number] = f"{spoken.get(fact.number, '')} {text}"
-    placed = []  # (요구의 차례, 글, 근거, 앞에 둘 간격)
+    placed = []  # ((요구의 차례, 조사 결과 뒤에 두는 문서 안내인지), 글, 근거, 앞에 둘 간격)
     for text, cited in accepted:
         numbers = () if text == CLOSEST_DOCUMENTS else tuple(dict.fromkeys(number for fact in cited for number in fact.evidence))
-        placed.append((min(order.get(fact.need, 0) for fact in cited), text, numbers, "\n" if cited[0].document else " "))
+        late = cited[0].document and cited[0].need in draft.researched
+        placed.append(((min(order.get(fact.need, 0) for fact in cited), late), text, numbers, "\n" if cited[0].document else " "))
     answered = {fact.need for text, cited in accepted for fact in cited if fact.document and text != CLOSEST_DOCUMENTS}
     quotes = Counter()
     for part in draft.parts:
@@ -1783,7 +2053,7 @@ def _compose(draft, accepted):
             quotes[part.need] += 1
         elif part.facts and part.values and covers(" ".join(spoken.get(number, "") for number in part.facts), part.values):
             continue
-        placed.append((order.get(part.need, 0), part.text, part.evidence, "\n\n" if part.listing else "\n"))
+        placed.append(((order.get(part.need, 0), part.quote and part.need in draft.researched), part.text, part.evidence, "\n\n" if part.listing else "\n"))
     placed.sort(key=lambda item: item[0])
     pieces = []
     for index, (_, text, numbers, gap) in enumerate(placed):
@@ -1796,14 +2066,17 @@ def _compose(draft, accepted):
     for number in spoken:
         bodies, part = draft.originals.get(number, ((), None))
         if part and mask_text(part.text) == part.text and not all(any(body in content for content, _, _ in pieces) for body in bodies):
-            place = order.get(part.need, 0)
+            place = (order.get(part.need, 0), False)
             index = sum(other <= place for other in places)
             pieces.insert(index, (part.text, part.evidence, "\n\n"))
             places.insert(index, place)
     after = "\n\n" if any(gap == "\n\n" for _, _, gap in pieces) else "\n"
     for index, text in enumerate([*draft.notes, *draft.notices]):
         pieces.append((text, (), after if index == 0 else "\n"))
-    return list({(text, numbers): (text, numbers, gap) for text, numbers, gap in pieces}.values())
+    # 조사한 요구의 글은 그 요구의 대상에 관한 것이라 다른 요구의 글과 같아도 남깁니다.
+    researched = {order.get(need, 0) for need in draft.researched}
+    owners = [place[0] if place[0] in researched else None for place in places] + [None] * (len(pieces) - len(places))
+    return list({(text, numbers, owner): (text, numbers, gap) for (text, numbers, gap), owner in zip(pieces, owners, strict=True)}.values())
 
 
 def restyled_result(job, gathered):
@@ -1860,7 +2133,7 @@ def _without_values(gathered, draft, baseline, details, writing_error):
         # 값은 없지만 없음을 확정한 답입니다.
         followup = [CLARIFICATION_QUESTION] if baseline.clarification else []
         text = "\n".join([*(part.text for part in draft.parts), *draft.notes, *draft.notices, *followup])
-        status = ("PARTIAL", "PARTIAL") if draft.notices or followup else ("SUCCEEDED", "EMPTY")
+        status = ("PARTIAL", "PARTIAL") if draft.notices or draft.incomplete or followup else ("SUCCEEDED", "EMPTY")
         return replace(baseline, job_status=status[0], result_status=status[1], error_code=None, assistant_text=text,
                        source_dependencies=source_dependencies(gathered), payload=details | {"answer": _safe_answer("NO_EVIDENCE", text)})
     text = baseline.assistant_text
@@ -1921,7 +2194,7 @@ def build_result(gathered, draft, accepted, *, writing_error=None):
         text += "\n" + GENERAL_NOTICE
     brief = _marked([(sentence["text"], sentence["citations"]) for sentence in sentences], gaps)
     text = brief if mask_text(brief) == brief else text
-    partial = bool(draft.notices or baseline.clarification or hidden or any(text.startswith((NOT_IN_DOCUMENTS, CLOSEST_DOCUMENTS)) for text, _ in accepted))
+    partial = bool(draft.notices or draft.incomplete or baseline.clarification or hidden or any(text.startswith((NOT_IN_DOCUMENTS, CLOSEST_DOCUMENTS)) for text, _ in accepted))
     if baseline.clarification:
         text += "\n" + CLARIFICATION_QUESTION
     blocks = [{"id": f"b{index}", "type": "TEXT", "content": sentence["text"]} for index, sentence in enumerate(sentences)]

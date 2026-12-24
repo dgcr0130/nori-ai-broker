@@ -13,6 +13,7 @@ from .authorization import (
     permission_error, select_source_scopes, source_candidates,
 )
 from .host import QueryResult
+from .investigation import WRITING_TIME, follow, need_facts, observed, step_records, visible_steps
 from .jobs import CommitResult, Outcome, PARTIAL_PERMISSION_TEXT, access_failure
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
@@ -194,7 +195,7 @@ async def _prompt_history(store, job, registration, history, verdicts):
             if resume and scopes and has_results and not record["error"] and not record["clarification"]:
                 resolved.add(resume)
             if position == 1 and scopes and record["facts"] and (whole_allowed or aggregate(verdicts[scope] for scope in scopes) == "ALLOW"):
-                inputs = [item for item in record.get("inputs", []) if item.get("status") in USABLE]
+                inputs = [item for item in record.get("inputs", []) if item.get("status") in USABLE and "step" not in item]
                 if len(inputs) == 1:
                     item = inputs[0]
                     for tag in ("target", "period"):
@@ -211,7 +212,7 @@ async def _prompt_history(store, job, registration, history, verdicts):
             missing = record["clarification"]
             if (entry["answer"] and part and {"target", "period", "outputs"}.intersection(missing)
                     and record["id"] not in resolved
-                    and all(item["status"] != "DENIED" for item in record["inputs"])):
+                    and all(item["status"] != "DENIED" for item in record["inputs"] if "step" not in item)):
                 target, period = record.get("confirmedTarget"), record.get("confirmedPeriod")
                 # 대상이 비어 있으면 실행 전 기간 의존식이 수집 결과에 남을 수 있습니다.
                 if not isinstance(period, list):
@@ -709,7 +710,7 @@ def _asked(rule, registration, item, question, reads, completed):
     """질문의 이 요구 부분이 가리킨 칸, 값의 조건, 이름입니다. 조건은 여러 조회에 똑같이 적용합니다."""
     span = item.get("span") or {"start": 0, "end": len(question)}
     targets = [*item.get("planTargets", ()), *(read["target"] for read in reads),
-               *(entry["target"] for need in completed.values() for entry in need["inputs"])]
+               *(entry["target"] for need in completed.values() for entry in need["inputs"] if "step" not in entry)]
     targets = {target for target in targets if isinstance(target, str)}
     names = targets.union(*(names.get(target, ()) for names in registration.aliases.values() for target in targets))
     text = question_words(question[span["start"]:span["end"]], names)
@@ -833,7 +834,7 @@ def _selected(bind, completed, question, rule):
     producer = completed.get(bind["producerNeed"])
     if not producer:
         return None
-    sources = [item for item in producer["inputs"] if bind["output"] in item.get("facts", {})]
+    sources = [item for item in producer["inputs"] if "step" not in item and bind["output"] in item.get("facts", {})]
     if len(sources) != 1:
         return None
     fact = sources[0]["facts"][bind["output"]]
@@ -984,6 +985,47 @@ async def _execute_call(store, job, registration, requirement, position, request
     return result.stored()
 
 
+async def _reserve_call(store, job, registration, requirement, position, request, waiting):
+    """이어서 할 조회의 자리를 원장에 잡습니다. 잡지 못하면 그 이유이며, 이미 시작한 조회는 한도와 시간을 다시 보지 않습니다.
+
+    `waiting`은 아직 실행하지 않은 다른 요구의 (단계 이름, 도구)입니다. 그만큼의 횟수를 남겨 둡니다.
+    """
+    name = f"{CALL_PREFIX}{requirement['index']}/{position}"
+    async with store.pool.connection() as db, db.transaction():
+        live = await _current(db, store, job)
+        if live is None:
+            return "SOURCE_UNAVAILABLE"
+        prior = await _stage(db, job, name)
+        if prior and (prior["state"] == "CONFIRMED" or await one(
+                db, "SELECT 1 FROM broker.host_query WHERE boundary_id = %s", (uuid5(job["id"], name),))):
+            return None
+        if live["expires_at"] - await current_time(db) < WRITING_TIME:
+            if prior:
+                await _save(db, job, name, QueryResult("TIME_LIMIT").stored())
+                return None
+            return "TIME_LIMIT"
+        if prior:
+            return None
+        rows = await (await db.execute("""
+            SELECT stage, input->>'tool' AS tool FROM broker.job_stage WHERE job_id = %s AND starts_with(stage, %s)
+            """, (job["id"], CALL_PREFIX))).fetchall()
+        started = {row["stage"] for row in rows}
+        tools = [row["tool"] for row in rows] + [tool for stage, tool in waiting if stage not in started]
+        if len(tools) >= registration.max_tools or tools.count(request["tool"]) >= registration.max_per_tool:
+            return "CALL_LIMIT"
+        await _add_stage(db, job, name, "local", request)
+    return None
+
+
+def _waiting_calls(registration, item, completed):
+    """아직 끝나지 않은 다른 요구가 할 조회입니다."""
+    return [(f"{CALL_PREFIX}{other['index']}/{position}", registration.intents[other["intent"]].tool)
+            for place, other in enumerate(item.get("requirements", ()))
+            if place not in completed and other["index"] not in {None, item["index"]} and not other.get("error")
+            and other["intent"] in registration.intents and registration.intents[other["intent"]].tool
+            for position, values in enumerate(other["inputs"]) if not values["error"]]
+
+
 def _compare(requirement, operands):
     operation = requirement["operation"]
     if operation is None or not operands:
@@ -1061,11 +1103,11 @@ async def _execute_need(store, job, registration, item, completed, question):
         request, result, source, requested = (read[name] for name in ("request", "result", "rule", "requested"))
         facts, companions, filters = read["facts"], _kept_companions(read, asked), asked.get("filters", [])
         # 모두 읽었는데 어느 행에도 값이 없는 산출물입니다. 답에서 없음으로 확정합니다.
-        empty = [name for name in requested if (path := rule.outputs[name].path) is not None
+        empty = [name for name in requested if (path := source.outputs[name].path) is not None
                  and all(_value(row, path) is None for row in result["items"])] if _complete_result(result) else []
-        if rule.mixed_rows:
+        if source.mixed_rows and "step" not in read:
             absent.update(empty)
-        shown = [item["displaySelector"]] if item.get("displaySelector") else item.get("displaySelectors", [])
+        shown = [] if "step" in read else [item["displaySelector"]] if item.get("displaySelector") else item.get("displaySelectors", [])
         edges = [selector for selector in shown if selector != "ONLY"]
         picked = _pick_rows(facts, read["companions"], edges) if edges and not filters and not item["operation"] else None
         if picked and picked[0] not in facts:
@@ -1095,7 +1137,30 @@ async def _execute_need(store, job, registration, item, completed, question):
                 **({"documents": request["documents"]} if request.get("documents") else {}),
                 "scopes": list({Scope.load(scope): scope for scope in request["scopes"] + result["scopes"]}.values()),
                 "warnings": result["warnings"], "retention": result["retention"], "missingFields": result["missingFields"],
-                "initialStatus": read["initialStatus"]}
+                "initialStatus": read["initialStatus"], **{name: read[name] for name in ("step", "origin", "arguments", "observed") if name in read}}
+
+    def inspected(request, result, source, initial):
+        """조사한 자료 하나입니다. 등록한 산출물을 모두 읽고, 문제를 기록한 행부터 남깁니다."""
+        names = list(source.outputs)
+        facts = _data_facts(result, source, names, request["target"], request["period"]) if result["status"] in USABLE else {}
+        facts, seen = observed(source, result, facts, request["period"])
+        return result | {"facts": facts, "companions": {}, "requested": names, "target": request["target"], "role": None, "request": request,
+                         "result": result, "rule": source, "initialStatus": initial, "observed": seen}
+
+    async def followed(main):
+        """주 조회에서 이어서 조회한 결과를 요구에 더합니다. 단계의 실패는 단계에만 남깁니다."""
+        reads, skipped = await follow(
+            rule, main, lambda position, request: _reserve_call(store, job, registration, item, position, request, _waiting_calls(registration, item, completed)),
+            lambda position, request: _execute_call(store, job, registration, item, position, request), registration.comparison != "serial")
+        for found in reads:
+            seen = inspected(found["request"], found["result"], found["step"].rule, found["result"]["status"])
+            need["inputs"].append(operand(seen | {"step": found["step"].id, "origin": found["origin"], "arguments": found["request"]["arguments"]}, {}))
+        steps = need["inputs"][len(item["inputs"]):]
+        need["scopes"].extend(scope for step in steps for scope in step["scopes"])
+        need["facts"] = need_facts(need["inputs"])
+        need["steps"] = step_records(rule, need["inputs"], skipped)
+        if main["result"]["status"] not in USABLE and any(step["status"] in USABLE for step in steps):
+            need["error"] = "PARTIAL"
 
     # 같은 도구 상한의 왼쪽 피연산자 우선순위를 보존합니다.
     reads = [await read(position, values) for position, values in enumerate(item["inputs"])]
@@ -1111,6 +1176,8 @@ async def _execute_need(store, job, registration, item, completed, question):
                 source["facts"] = {name: fact for name, fact in source["facts"].items() if name in source["requested"]}
     if hidden := sorted({name for source in reads for name in _unseen(source, asked)} & {entry["output"] for entry in asked.get("filters", ())}):
         need["hidden"] = hidden
+    if rule.follow_ups and rule.problem:
+        reads = [inspected(source["request"], source["result"], source["rule"], source["initialStatus"]) if "request" in source else source for source in reads]
     for source in reads:
         result = operand(source, asked)
         need["inputs"].append(result)
@@ -1129,12 +1196,15 @@ async def _execute_need(store, job, registration, item, completed, question):
                 need["error"] = "PERMISSION_UNAVAILABLE"
             elif not result.get("settled"):
                 need["error"] = need["error"] or failure
-    need["comparison"] = _compare(item | asked, need["inputs"])
-    unmet = any(result["status"] == "CONDITION_UNMET" for result in need["inputs"])
+    answered = list(need["inputs"])
+    if rule.follow_ups and "request" in reads[0]:
+        await followed(reads[0])
+    need["comparison"] = _compare(item | asked, answered)
+    unmet = any(result["status"] == "CONDITION_UNMET" for result in answered)
     if item["operation"] and need["comparison"] is None and need["error"] is None and not unmet:
         need["error"] = "DEPENDENCY_UNVERIFIED"
     if not item["operation"] and item["outputs"] and not set(item["outputs"]) <= need["facts"].keys() | absent:
-        if any(result["status"] not in {"EMPTY", "CONDITION_UNMET"} for result in need["inputs"]):
+        if any(result["status"] not in {"EMPTY", "CONDITION_UNMET"} for result in answered):
             # 읽은 자료에 요청 산출물이 없으면(값 없음·필드 차단) 확인 불가인 일부 결과이며 선행값·보존 범위 실패가 아닙니다.
             need["error"] = need["error"] or "PARTIAL"
     return need
@@ -1155,7 +1225,7 @@ async def gather_requirements(store, job, registration, planned, question, drive
         return await gather_documents(store, job, registration, planned, question, drive, document_tools)
     completed = {}
     targets = [values["target"] for item in planned["requirements"] for values in item.get("inputs", ()) if isinstance(values["target"], str)]
-    pending = {index: item | {"planTargets": targets} for index, item in enumerate(planned["requirements"])}
+    pending = {index: item | {"planTargets": targets, "requirements": planned["requirements"]} for index, item in enumerate(planned["requirements"])}
     if registration.comparison == "serial":
         while pending:
             index = next((index for index, item in pending.items() if set(item["dependsOn"]) <= completed.keys()), None)
@@ -1341,6 +1411,7 @@ async def _current_results(store, job, gathered):
         for operand in record["inputs"]:
             stored.extend(operand["scopes"])
             stored.extend(operand.get("inputScopes", []))
+            stored.extend((operand.get("observed") or {}).get("scopes", []))
             for fact in (*operand.get("facts", {}).values(), *operand.get("companions", {}).values()):
                 for value in fact["values"]:
                     stored.extend(value["scopes"])
@@ -1377,14 +1448,17 @@ async def _current_results(store, job, gathered):
             continue
         inputs, rejected = [], []
         for operand in record["inputs"]:
+            # 이어서 한 조회의 거절은 그 단계에만 남깁니다.
+            denied = [] if "step" in operand else rejected
             protected_args = operand.get("inputScopes", [])
             verdict = _verdict(protected_args, verdicts)
             if verdict != "ALLOW":
                 error = permission_error(verdict)
-                rejected.append(error)
+                denied.append(error)
                 # 볼 수 없게 된 값으로 정한 대상·기간과 그 값을 담은 결속도 남기지 않습니다.
                 inputs.append(operand | {"status": error, "facts": {}, "scopes": [], "eventRecords": [], "target": None, "period": None,
-                                         "bindings": {}, "inputScopes": [], "companions": {}, "unmet": None})
+                                         "bindings": {}, "inputScopes": [], "companions": {}, "unmet": None,
+                                         **({"observed": None} if "observed" in operand else {}), **({"origin": None, "arguments": {}} if "step" in operand else {})})
                 current.pop("confirmedPeriod", None)
                 continue
             facts, events, dropped = {}, [], []
@@ -1419,6 +1493,14 @@ async def _current_results(store, job, gathered):
                     allowed.extend(event["scopes"])
                 else:
                     dropped.append(verdict)
+            seen = operand.get("observed")
+            if seen and seen["scopes"]:
+                verdict = _verdict(seen["scopes"], verdicts)
+                if verdict == "ALLOW":
+                    allowed.extend(seen["scopes"])
+                else:
+                    seen = None
+                    dropped.append(verdict)
             if not operand["facts"] and not operand.get("eventRecords") and operand["scopes"]:
                 verdict = _verdict(operand["scopes"], verdicts)
                 if verdict == "ALLOW":
@@ -1428,16 +1510,18 @@ async def _current_results(store, job, gathered):
             status = operand["status"]
             if dropped:
                 error = "PERMISSION_UNAVAILABLE" if "UNKNOWN" in dropped else "DENIED"
-                rejected.append(error)
+                denied.append(error)
                 status = "PARTIAL" if facts or events else error
             inputs.append(operand | {"status": status, "facts": facts, "scopes": protected_args + allowed,
                                      **({"companions": companions} if "companions" in operand else {}),
-                                     **({"withheld": True} if withheld else {}),
+                                     **({"withheld": True} if withheld else {}), **({"observed": seen} if "observed" in operand else {}),
                                      **({"eventRecords": events} if "eventRecords" in operand else {})})
         current["inputs"] = inputs
         if inputs:
-            current["facts"] = {name: fact for item in inputs for name, fact in item["facts"].items()}
+            current["facts"] = need_facts(inputs)
             current["scopes"] = [scope for item in inputs for scope in item["scopes"]]
+        if "steps" in record:
+            current["steps"] = visible_steps(record["steps"], inputs)
         if current.get("operation"):
             current["comparison"] = _compare(current, inputs)
         supplement = record.get("supplement")
@@ -1448,7 +1532,7 @@ async def _current_results(store, job, gathered):
                 current["supplement"] = supplemental_result({"error": permission_error(verdict)})
         if "PERMISSION_UNAVAILABLE" in rejected:
             current["error"] = "PERMISSION_UNAVAILABLE"
-        elif rejected or any(item["status"] in {"DENIED", "PARTIAL"} and not item.get("settled") for item in inputs):
+        elif rejected or any(item["status"] in {"DENIED", "PARTIAL"} and not item.get("settled") for item in inputs if "step" not in item):
             current["error"] = current["error"] or "DENIED"
         needs.append(current)
     return gathered | {"requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
