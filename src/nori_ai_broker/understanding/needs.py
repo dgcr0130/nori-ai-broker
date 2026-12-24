@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from itertools import product
 
 from ..registration import IntentRule, WorkflowRegistration
+from .asked import Asked, asked_by_rows, mixes
 from .types import (
     ApprovedContext, ConditionTerm, MentionType, OperationKind, RefTag, Span, TargetTerm, TextAnalysis,
 )
@@ -75,13 +76,15 @@ class ReadNeed:
 
 @dataclass(frozen=True)
 class CountedNeed:
-    """서버가 센 독립 요구 하나입니다. operands는 등록된 계산의 (대상, 기간) 피연산자입니다."""
+    """서버가 센 독립 요구 하나입니다. operands는 등록된 계산의 (대상, 기간) 피연산자이고, repeats는 같은 조회를 다시 적은 줄이 물은 것입니다."""
 
     source: ReadNeed
     intent: str
     subjects: tuple[str, ...]
     times: tuple[str, ...]
     operands: frozenset[tuple[str | None, str | None]] = frozenset()
+    repeats: tuple[Asked, ...] = ()
+    unnamed: bool = False  # 첫 줄이 기능이나 항목을 부르지 않고 대상과 기간만 적었는지
 
 
 def _occurrences(text: str, marker: str, start: int) -> Iterator[int]:
@@ -305,8 +308,14 @@ def _incomparable(row: ReadNeed, times: tuple[str, ...], same: list[CountedNeed]
     return len(set(units)) > 1 and all(len(unit) == 1 for unit in units)
 
 
-def _calculated(row: ReadNeed, times: tuple[str, ...], result: list[CountedNeed]) -> bool:
-    """등록된 계산을 요구 하나로 셉니다. 피연산자를 이미 따로 적었으면 그 요구들을 계산 하나로 바꿉니다."""
+def _parts(item: CountedNeed, asked: Mapping[tuple[str, Span], Asked]) -> frozenset[str]:
+    """요구에 합친 줄까지 모두 물은 산출물입니다."""
+    first = asked.get((item.intent, item.source.span)) if item.source.span is not None else None
+    return (first.outputs if first is not None else frozenset()).union(*(part.outputs for part in item.repeats))
+
+
+def _calculated(row: ReadNeed, times: tuple[str, ...], asked: Mapping[tuple[str, Span], Asked], result: list[CountedNeed]) -> bool:
+    """등록된 계산을 요구 하나로 셉니다. 피연산자를 이미 따로 적었으면 그 요구들을 계산 하나로 바꾸고, 셈하지 않는 항목도 물은 요구는 남깁니다."""
     operands = _pairs(row.subjects, times)
     same = [item for item in result if item.intent == row.intent and not item.operands]
     covered = frozenset(pair for item in same for pair in _pairs(item.subjects, item.times))
@@ -322,23 +331,62 @@ def _calculated(row: ReadNeed, times: tuple[str, ...], result: list[CountedNeed]
         replaced = [item for item in same if _pairs(item.subjects, item.times) <= operands]
     else:
         replaced = []
+    parts = {id(item): _parts(item, asked) for item in replaced}
+    measured = _parts(CountedNeed(row, row.intent, row.subjects, times), asked) or (
+        frozenset.intersection(*parts.values()) if parts else frozenset())
+    replaced = [item for item in replaced if parts[id(item)] <= measured]
     position = result.index(replaced[0]) if replaced else len(result)
     result[:] = [item for item in result if not any(item is other for other in replaced)]
     result.insert(position, CountedNeed(row, row.intent, row.subjects, times, operands))
     return True
 
 
-def _repeated(intent: str, subjects: tuple[str, ...], times: tuple[str, ...], result: list[CountedNeed]) -> bool:
-    for item in result:
-        if item.intent != intent:
-            continue
-        if not item.operands:
-            if item.subjects == subjects and (not times or item.times == times):
-                return True
-        elif ((subjects[0] if subjects else None, times[0] if times else None) in item.operands
-              or not times and subjects and subjects[0] in item.subjects):
-            return True
-    return False
+def _repeats(item: CountedNeed, intent: str, subjects: tuple[str, ...], times: tuple[str, ...]) -> bool:
+    """이미 센 요구와 기능·대상·기간이 같은 줄인지 봅니다."""
+    if item.intent != intent:
+        return False
+    if not item.operands:
+        return item.subjects == subjects and (not times or item.times == times)
+    return ((subjects[0] if subjects else None, times[0] if times else None) in item.operands
+            or not times and bool(subjects) and subjects[0] in item.subjects)
+
+
+def _add(need: CountedNeed, asked: Mapping[tuple[str, Span], Asked], rule: IntentRule, result: list[CountedNeed]) -> None:
+    """같은 조회를 다시 적은 줄이면 그 줄이 물은 것만 앞 요구에 더하고, 더하면 뜻이 섞이는 줄은 따로 셉니다."""
+    same = [index for index, item in enumerate(result) if _repeats(item, need.intent, need.subjects, need.times)]
+    row = asked.get((need.intent, need.source.span)) if need.source.span is not None else None
+    if not same:
+        result.append(replace(need, unnamed=row is not None and not row.named))
+        return
+    if row is None:
+        return
+    if row.derived and not need.times:
+        # "그 시각부터 30분 동안의 건수"는 기간을 고르지 않았어도 앞 요구가 찾은 시각을 쓰는 다른 구간입니다.
+        result.append(replace(need, times=(FOLLOWING,)))
+        return
+    for index in same:
+        item = result[index]
+        first = asked.get((item.intent, item.source.span)) if item.source.span is not None else None
+        if first is None or first.span == row.span or _included(row, item, first, rule):
+            return
+    for index in same:
+        item = result[index]
+        first = asked[item.intent, item.source.span]
+        if not item.operands and not any(mixes(part, row, rule) for part in (first, *item.repeats)):
+            result[index] = replace(item, repeats=(*item.repeats, row))
+            return
+    result.append(replace(need, times=need.times or result[same[0]].times))
+
+
+def _included(row: Asked, item: CountedNeed, first: Asked, rule: IntentRule) -> bool:
+    """앞 요구가 이미 물은 것만 다시 적은 줄인지 봅니다. 계산은 셈하는 값 하나만 답합니다."""
+    outputs = first.outputs.union(*(part.outputs for part in item.repeats))
+    if item.operands and not outputs:
+        outputs = frozenset(name for name, output in rule.outputs.items() if output.kind == "integer")
+    parts = (first, *item.repeats)
+    return (row.outputs <= outputs and row.conditions <= first.conditions and not any(mixes(part, row, rule) for part in parts)
+            and set(row.selectors) <= {selector for part in parts for selector in part.selectors}
+            and row.names <= frozenset().union(*(part.names for part in parts)) and row.filters <= frozenset().union(*(part.filters for part in parts)))
 
 
 def _joined_refusals(counted: list[CountedNeed]) -> tuple[CountedNeed, ...]:
@@ -354,11 +402,11 @@ def _joined_refusals(counted: list[CountedNeed]) -> tuple[CountedNeed, ...]:
     return tuple(result)
 
 
-def count(rows: tuple[ReadNeed, ...], written: Mapping[str, tuple[str, ...]], registration: WorkflowRegistration
-          ) -> tuple[CountedNeed, ...]:
+def count(rows: tuple[ReadNeed, ...], written: Mapping[str, tuple[str, ...]], asked: Mapping[tuple[str, Span], Asked],
+          registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
     """기능·대상·기간이 같으면 요구 하나, 등록된 계산은 하나, 등록되지 않은 합계·차이는 범위 밖 하나로 셉니다. 대상을 받지 않는 기능은 대상으로 나누지 않습니다.
 
-    written은 대상마다 질문에 적힌 표현입니다.
+    written은 대상마다 질문에 적힌 표현이고, asked는 줄마다 그 구절이 물은 것입니다.
     """
     result: list[CountedNeed] = []
     for row in rows:
@@ -375,7 +423,7 @@ def count(rows: tuple[ReadNeed, ...], written: Mapping[str, tuple[str, ...]], re
                                  rule, written):
                     result.append(CountedNeed(row, OUT_OF_SCOPE, (), ()))
                     continue
-                if _calculated(row, times, result):
+                if _calculated(row, times, asked, result):
                     continue
             elif row.calculation != OperationKind.COMPARE and (len(row.subjects) > 1 or len(times) > 1):
                 result.append(CountedNeed(row, OUT_OF_SCOPE, (), ()))
@@ -388,8 +436,7 @@ def count(rows: tuple[ReadNeed, ...], written: Mapping[str, tuple[str, ...]], re
             times = (*own, FOLLOWING) if unread else (FOLLOWING,)
         for subjects in tuple((subject,) for subject in row.subjects) or ((),):
             for window in tuple((time,) for time in times) or ((),):
-                if not _repeated(row.intent, subjects, window, result):
-                    result.append(CountedNeed(row, row.intent, subjects, window))
+                _add(CountedNeed(row, row.intent, subjects, window), asked, rule, result)
     return _joined_refusals(result)
 
 
@@ -433,4 +480,10 @@ def settle(text: TextAnalysis, context: ApprovedContext, rows: tuple[ReadNeed, .
     located = _one_question(text.question, locate(text.question, rows), registration)
     read = _conditioned(_completed(_restored(located, registration, reads), reads), text, reads)
     kept = tuple(row for row in read if not _attached(row, read, registration, reads))
-    return count(_own_subjects(kept, text, context, registration), _written(text), registration)
+    kept, written = _own_subjects(kept, text, context, registration), _written(text)
+    # 대상을 받지 않는 조회에 적힌 이름은 대상이 아니라 찾을 값입니다.
+    targets = {subject for row in kept if (rule := registration.intents.get(row.intent)) is not None and rule.target_type is not None
+               for subject in row.subjects}
+    places = ((row.intent, row.span) for row in kept if row.span is not None and row.intent in reads)
+    asked = asked_by_rows(places, (name for target in targets for name in (target, *written.get(target, ()))), text, registration)
+    return count(kept, written, asked, registration)

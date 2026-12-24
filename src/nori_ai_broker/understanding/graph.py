@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from ..registration import WorkflowRegistration
+from .asked import clause_of, names_intent
 from .needs import CLARIFY, FOLLOWING, CountedNeed, ReadNeed
 from .operations import OperationDraft, build_operations, requested_operation, resolve_operation, usable_mentions
 from .reading import Choices
@@ -16,31 +17,13 @@ from .slot_refs import (
     default_target, resolve_outputs, resolve_presentation, resolve_resume, resolve_target, unnamed_target,
 )
 from .types import (
-    SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ContextRef, DecidedBy, Draft, IntentTerm, Mention, MentionType,
+    SPECIAL_INTENTS, ApprovedContext, ContextRef, DecidedBy, Draft, IntentTerm, Mention, MentionType,
     Need, NeedKind, Origin, OutputSlot, OutputTerm, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag,
     RequirementGraph, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
 )
 
 
 _RESOLVED = frozenset({SlotStatus.FIXED, SlotStatus.CHOSEN})
-
-
-def _names_intent(mention: Mention, intent: str) -> bool:
-    term = mention.payload
-    return (isinstance(term, IntentTerm) and intent in term.intents
-            or isinstance(term, OutputTerm | ValueTerm) and any(owner == intent for owner, _ in term.outputs))
-
-
-def _clause(span: Span, intent: str, text: TextAnalysis, active: tuple[Mention, ...]) -> Clause:
-    """요구 구간에서 기능 낱말이 있는 요청 절을 고르고, 없으면 첫 요청 절을 씁니다."""
-    clauses = tuple(clause for clause in text.clauses if clause.span.overlaps(span)) or text.clauses[-1:]
-    named = {mention.clause for mention in active if span.covers(mention.span) and _names_intent(mention, intent)}
-    requests = tuple(clause for clause in clauses if clause.mood == ClauseMood.REQUEST)
-    for group in (tuple(clause for clause in requests if clause.id in named), requests,
-                  tuple(clause for clause in clauses if clause.id in named), clauses):
-        if group:
-            return group[0]
-    raise ValueError("질문에 절이 없습니다")
 
 
 def _explicit(mention: Mention) -> str | None:
@@ -196,7 +179,7 @@ def _values_read_before(index: int, counted: tuple[CountedNeed, ...], spans: tup
                    and (owner is None or any(_explicit(item) == _explicit(owner) for item in targets[position]))]
         if readers:
             found.update((item.id, readers[-1]) for item in active if item.span.overlaps(mention.span) and (
-                item.id == mention.id or isinstance(item.payload, OutputTerm) and _names_intent(item, counted[readers[-1]].intent)))
+                item.id == mention.id or isinstance(item.payload, OutputTerm) and names_intent(item, counted[readers[-1]].intent)))
     return found
 
 
@@ -222,7 +205,7 @@ def _drafts(counted: tuple[CountedNeed, ...], found: Choices, text: TextAnalysis
         anchors = sorted(dict.fromkeys((*own, *lent, *subjects, *strays, *windows)), key=lambda item: item.span)
         origin = Origin.OPERATION if need.operands else Origin.PRODUCER if producer else Origin.TERM
         result.append(Draft(f"n{index + 1}", need.intent, tuple(item.id for item in anchors),
-                            _clause(span, need.intent, text, active).id, span, origin))
+                            clause_of(span, need.intent, text, active).id, span, origin))
     return tuple(result)
 
 
@@ -368,6 +351,25 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
     return need
 
 
+def _with_repeats(need: Need, counted: CountedNeed, registration: WorkflowRegistration) -> Need:
+    """같은 조회를 다시 적은 줄이 물은 항목과 처음·마지막 선택을 더합니다. 이름을 새로 부른 줄이면 요구의 구간도 거기까지입니다."""
+    if not counted.repeats:
+        return need
+    rule = registration.intents[need.intent]
+    asked = {name for repeat in counted.repeats for name in repeat.outputs}
+    held = {slot.name for slot in need.outputs}
+    outputs = need.outputs
+    if not asked <= held:
+        # 앞 줄이 대상과 기간만 적은 것이면 아무것도 말하지 않았을 때의 기본 항목은 물은 것이 아닙니다.
+        wanted = asked if counted.unnamed else asked | held
+        outputs = tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for name in rule.outputs if name in wanted)
+    chosen = {slot.value for slot in need.selectors}
+    selectors = tuple(SlotValue(selector, Source.EXPLICIT, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE, (), None, None)
+                      for selector in dict.fromkeys(selector for repeat in counted.repeats for selector in repeat.selectors) if selector not in chosen)
+    ends = [repeat.span.end for repeat in counted.repeats if repeat.names or repeat.filters]
+    return replace(need, outputs=outputs, selectors=(*need.selectors, *selectors), span=Span(need.span.start, max((need.span.end, *ends))))
+
+
 def _bound(needs: tuple[Need, ...]) -> tuple[Need, ...]:
     """앞 요구의 값을 쓰는 칸은 그 요구가 값을 실제로 돌려줄 때만 남깁니다."""
     produced = {(need.id, output.name) for need in needs if need.intent not in SPECIAL_INTENTS
@@ -402,7 +404,7 @@ def build_graph(text: TextAnalysis, context: ApprovedContext, counted: tuple[Cou
     drafts = _drafts(counted, found, text, active, context, registration)
     operations = tuple(_operation(need, draft, drafts, candidates, text, context, registration)
                        for need, draft in zip(counted, drafts, strict=True))
-    needs = _bound(tuple(_need(draft, drafts, need, operation, text, context, registration)
+    needs = _bound(tuple(_with_repeats(_need(draft, drafts, need, operation, text, context, registration), need, registration)
                          for draft, need, operation in zip(drafts, counted, operations, strict=True)))
     overflow = needs[registration.max_needs].span if len(needs) > registration.max_needs else None
     return RequirementGraph(needs if overflow is None else (), presentation, overflow)

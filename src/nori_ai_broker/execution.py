@@ -708,14 +708,25 @@ def _vocabulary(registration):
     return frozenset(word.casefold() for text in texts for word in re.findall(r"[A-Za-z][A-Za-z0-9_-]*", re.sub(r"\\[A-Za-z]", " ", text)))
 
 
+def _spoken(item, question):
+    """질문에서 이 요구를 말한 부분입니다. 떨어진 구절까지 한 요구이면 그 사이에 낀 다른 요구의 말은 뺍니다."""
+    span = item.get("span") or {"start": 0, "end": len(question)}
+    text = question[span["start"]:span["end"]]
+    for other in item.get("requirements", ()):
+        inner = other.get("span")
+        if inner and span["start"] < inner["start"] and inner["end"] <= span["end"]:
+            start, end = inner["start"] - span["start"], inner["end"] - span["start"]
+            text = text[:start] + " " * (end - start) + text[end:]
+    return text
+
+
 def _asked(rule, registration, item, question, reads, completed):
     """질문의 이 요구 부분이 가리킨 칸, 값의 조건, 이름입니다. 조건은 여러 조회에 똑같이 적용합니다."""
-    span = item.get("span") or {"start": 0, "end": len(question)}
     targets = [*item.get("planTargets", ()), *(read["target"] for read in reads),
                *(entry["target"] for need in completed.values() for entry in need["inputs"] if "step" not in entry)]
     targets = {target for target in targets if isinstance(target, str)}
     names = targets.union(*(names.get(target, ()) for names in registration.aliases.values() for target in targets))
-    text = question_words(question[span["start"]:span["end"]], names)
+    text = question_words(_spoken(item, question), names)
     asked = {}
     called = {name: rule.outputs[name] for name in dict.fromkeys([*(name for read in reads for name in read["requested"]), *rule.companions])}
     if rule.companions:
@@ -886,8 +897,7 @@ def _whose(rule, item, question):
     """본인 것만 읽는 조회에 누구의 것을 물었는지입니다. 요구가 하나면 질문 전체를, 여럿이면 이 요구의 구간을 봅니다."""
     if rule.own_only is None:
         return None
-    span = item.get("span") if len(item.get("requirements", ())) > 1 else None
-    return asked_whose(question[span["start"]:span["end"]] if span else question, rule.own_only)
+    return asked_whose(_spoken(item, question) if len(item.get("requirements", ())) > 1 else question, rule.own_only)
 
 
 def _unmet(item, completed, question, rule, registration):
@@ -1082,8 +1092,7 @@ def _compare(requirement, operands):
 async def _execute_need(store, job, registration, item, completed, question):
     rule = registration.intents.get(item["intent"])
     if rule and rule.action == "READ" and item["outputs"] and not item["operation"]:
-        span = item.get("span") or {"start": 0, "end": len(question)}
-        told = told_when_empty(question[span["start"]:span["end"]], {name: output.matches for name, output in rule.outputs.items() if output.path is not None})
+        told = told_when_empty(_spoken(item, question), {name: output.matches for name, output in rule.outputs.items() if output.path is not None})
         item = item | {"outputs": list(dict.fromkeys([*item["outputs"], *told]))}
     need = {"id": item["id"], "intent": item["intent"], "revision": job["revision"], "inputs": [], "facts": {},
             "requested": item["outputs"] + item["missingOutputs"], "scopes": [], "error": item.get("error"),

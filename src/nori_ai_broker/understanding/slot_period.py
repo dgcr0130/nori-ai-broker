@@ -47,6 +47,8 @@ _COMPARED_TIME = re.compile(r"(?:시각|시점|시간)이\s+$")
 _SAME_AS_COMPARED = re.compile(rf"\s*(?:과|와|이?랑|하고)\s+{_SAME}{_SAME_ONLY}")
 # 비교할 시각을 따로 적지 않고 앞에서 찾은 시각을 가리키는 "같은 시각에"입니다. "어제와 같은 시각"은 아닙니다.
 _SAME_TIME = re.compile(rf"(?<![가-힣])(?<![과와랑]\s)(?<!정확히\s)(?:정확히\s*)?(?:똑?같은|동일한)\s*(?:시각|시점)(?=에|의|\s|$){_SAME_ONLY}")
+# "그 시각부터 30분 동안의 건수와, 같은 30분 구간의 DLQ"처럼 앞 요구가 쓴 구간을 함께 쓰는 말입니다.
+_SHARED_WINDOW = re.compile(r"(?<![가-힣])(?:똑?같은|동일한|그|해당)\s*(?:\d+\s*(?:초|분|시간)\s*)?(?:구간|기간|시간대|동안)")
 _CONCESSION_END = re.compile(r"(?:더라도|[아어]도|돼도|해도)$")
 _OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|후)\s*까지$")
 _PERIOD_NOUN = re.compile(r"(?:기간|시간대?|구간|범위)")
@@ -192,6 +194,8 @@ def _boundary_mentions(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalys
     scoped = tuple(item for item in candidates if _in_scope(item, draft))
     if scoped:
         return scoped
+    if _SHARED_WINDOW.search(text.question, draft.span.start, draft.span.end):
+        return tuple(item for item in candidates if item.span.end <= draft.span.start)
     return tuple(
         item for item in candidates
         if item.span.end <= draft.span.end and not any(
