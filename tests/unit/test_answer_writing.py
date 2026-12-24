@@ -679,6 +679,91 @@ def test_the_other_need_keeps_a_shared_piece_the_first_one_lost() -> None:
     assert answers.accepted_sentences(reply, sent, gone)[1][0]["reason"] == "FACT_REFERENCE"
 
 
+# 8. 한도를 넘는 문서
+
+def sections(identifier: str, **counts: int) -> dict:
+    """절마다 단계가 여럿인 문서 요구입니다. 절의 이름과 단계 수를 찾은 순위대로 적습니다."""
+    steps = [(name, step) for name, count in counts.items() for step in range(1, count + 1)]
+    item = document(*(f"{name} 절의 {step}단계입니다." for name, step in steps)) | {"id": identifier, "intent": "guide"}
+    for (name, step), value in zip(steps, item["facts"]["answer"]["values"], strict=True):
+        value["record"] = value["record"] | {"section": name, "lineFrom": step, "lineTo": step}
+    return item
+
+
+def sent_steps(data: dict) -> dict[str, list[int]]:
+    """보낸 절마다 보낸 단계입니다."""
+    return {group["about"].rpartition(" > ")[2]: [int(entry["text"].partition("의 ")[2][0]) for entry in group["facts"]]
+            for group in json.loads(data["text"])["groups"] if group.get("document")}
+
+
+def test_the_lowest_ranked_sections_are_left_out_whole() -> None:
+    _, draft = both(sections("r1", 가=3, 나=3, 다=3))
+    assert sent_steps(writing_input(draft, 6)) == {"가": [1, 2, 3], "나": [1, 2, 3]}
+    assert "notSent" not in writing_input(draft, 6)["text"]
+    # 마지막 절만 앞 단계부터 일부가 남고, 남은 수를 적습니다.
+    assert sent_steps(writing_input(draft, 8)) == {"가": [1, 2, 3], "나": [1, 2, 3], "다": [1, 2]}
+    assert json.loads(writing_input(draft, 8)["text"])["groups"][2]["notSent"] == 1
+    assert writing_input(draft, 9) == writing_input(draft) and "notSent" not in writing_input(draft)["text"]
+
+
+def test_needs_take_turns_with_their_sections() -> None:
+    _, draft = both(sections("r1", 가=2, 나=2, 다=2), sections("r2", 라=2, 마=2))
+    kept = [list(sent_steps(writing_input(draft, count))) for count in (2, 4, 6, 8, 10)]
+    assert kept == [["가"], ["가", "라"], ["가", "나", "라"], ["가", "나", "라", "마"], ["가", "나", "다", "라", "마"]]
+
+
+def test_a_section_found_twice_keeps_its_better_rank() -> None:
+    """첫 요구의 마지막 절이 둘째 요구의 첫 절이면, 묶음은 첫 요구의 것이어도 둘째 요구의 차례에 고릅니다."""
+    _, draft = both(sections("r1", 가=2, 나=2, 다=2), sections("r2", 다=2, 라=2))
+    assert [list(sent_steps(writing_input(draft, count))) for count in (4, 6, 8)] == [["가", "다"], ["가", "나", "다"], ["가", "나", "다", "라"]]
+
+
+def test_values_the_document_question_uses_are_kept_before_the_documents() -> None:
+    _, draft = both(runs(), sections("r2", 가=2, 나=2) | {"dependsOn": ["r1"]})
+    values = [entry.text for entry in draft.facts if not entry.document]
+    assert sent_texts(writing_input(draft, len(values))) == values and not answers.needs_writing(draft, len(values))
+    data = writing_input(draft, len(values) + 3)
+    assert data["guide"] and sent_texts(data)[:len(values)] == values and sent_steps(data) == {"가": [1, 2], "나": [1]}
+
+
+def test_a_need_without_values_keeps_its_state() -> None:
+    denied = need(operand({}, "DENIED", target="EQP-A"), requested=["state"], error="DENIED")
+    _, draft = both(denied, sections("r2", 가=2, 나=2) | {"dependsOn": ["r1"]})
+    for count in (2, None):
+        state, *_ = json.loads(writing_input(draft, count)["text"])["groups"]
+        assert state["state"].startswith("확인하지 못함") and state["facts"] == [] and "notSent" not in state
+    assert sent_steps(writing_input(draft, 2)) == {"가": [1, 2]}
+
+
+def test_input_with_logs_is_cut_as_before() -> None:
+    _, draft = both(ONE_LOG, sections("r3", 가=2, 나=2))
+    assert "guide" not in writing_input(draft)
+    logs = len([entry for entry in draft.facts if not entry.document])
+    groups = json.loads(writing_input(draft, 3)["text"])["groups"]
+    assert logs >= 1 and [len(group["facts"]) for group in groups] == [1, 1, 1] and [group.get("notSent", 0) for group in groups] == [logs - 1, 1, 1]
+    assert [len(group["facts"]) for group in json.loads(writing_input(draft, 1)["text"])["groups"]] == [1, 0, 0]
+
+
+def test_the_largest_input_that_fits_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nori_ai_broker.model_adapter import _writing_size
+
+    results = gathered(sections("r1", 가=3, 나=3, 다=3))
+    (_, draft, _), _ = compose(monkeypatch, results, guided_rules(), {"structured": {}})
+    cut = writing_input(draft, 6)
+    (_, _, reply), ((_, _, _, data),) = compose(monkeypatch, results, guided_rules(), {"structured": {}}, evidence_tokens=_writing_size(cut["text"]))
+    assert reply == {"structured": {}} and data == cut
+
+
+def test_a_stage_saved_before_the_input_changed_is_not_mixed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """입력이 저장한 것과 같으면 이어 쓰고, 다르면 저장한 응답의 번호를 새 입력으로 읽지 않습니다."""
+    results = gathered(sections("r1", 가=3, 나=3))
+    (_, draft, _), _ = compose(monkeypatch, results, guided_rules(), {"structured": {}})
+    for data, expected in ((writing_input(draft), {"structured": {}}), (writing_input(draft, 4), {"error": "CHANGED_EVIDENCE"})):
+        saved = {"answer.write": {"input": data, "state": "CONFIRMED", "result": {"structured": {}}}}
+        (_, _, reply), sent = compose(monkeypatch, results, guided_rules(), {}, saved=saved)
+        assert reply == expected and sent == []
+
+
 def test_a_draft_whose_text_does_not_fit_is_answered_by_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
     from nori_ai_broker.model_adapter import _writing_size
 

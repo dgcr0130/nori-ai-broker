@@ -2237,9 +2237,28 @@ def _sent_groups(draft):
     return [group for group in draft.groups if group.get("document") or group.get("need") in used]
 
 
+def _in_turn(rows):
+    """여러 줄에서 돌아가며 하나씩 고른 순서입니다."""
+    return [item for items in zip_longest(*rows) for item in items if item is not None]
+
+
 def _sending_order(draft):
-    """요구마다 고르게 남도록 묶음을 돌아가며 하나씩 고른 순서입니다."""
-    return [number for numbers in zip_longest(*(group["facts"] for group in _sent_groups(draft))) for number in numbers if number is not None]
+    """한도에 맞춰 앞에서부터 보낼 사실의 순서입니다. 요구마다 고르게 남도록 묶음을 돌아가며 하나씩 고릅니다.
+
+    문서만으로 답할 때는 앞 요구의 값을 먼저 두고, 요구마다 순위대로 번갈아 고른 절을 통째로 잇습니다. 절마다 뒤를 덜면 절차의 끝 단계가 사라집니다.
+    """
+    groups = _sent_groups(draft)
+    if not _guided(draft):
+        return _in_turn([group["facts"] for group in groups])
+    section = {number: index for index, group in enumerate(groups) if group.get("document") for number in group["facts"]}
+    # 다른 요구가 먼저 찾아 한 번만 보내는 조각도 이 요구가 찾은 순위로 고릅니다.
+    section |= {other: section[number] for number, others in draft.shared.items() for other in others}
+    ranked = {}
+    for fact in draft.facts:
+        if fact.document:
+            ranked.setdefault(fact.need, {})[section[fact.number]] = None
+    return [*_in_turn([group["facts"] for group in groups if not group.get("document")]),
+            *(number for index in dict.fromkeys(_in_turn(ranked.values())) for number in groups[index]["facts"])]
 
 
 def sent_facts(draft, count):
@@ -2261,13 +2280,15 @@ def writing_input(draft, count=None):
     """모델에 보낼 입력입니다. `count`는 한도에 맞춰 보낼 사실의 수입니다. 문서만으로 답할 때는 `guide`로 적어 지시문을 고릅니다."""
     order = _sending_order(draft)
     sent = set(order if count is None else order[:count])
-    groups = []
+    guided, groups = _guided(draft), []
     for group in _sent_groups(draft):
         facts = [{"id": number, "text": draft.facts[number - 1].text} for number in group["facts"] if number in sent]
         omitted = len(group["facts"]) - len(facts)
+        if guided and omitted and not facts:
+            continue
         groups.append({"about": group["about"], "state": group["state"], "facts": facts, **({"document": True} if group.get("document") else {}),
                        **({"notSent": omitted} if omitted else {})})
-    if _guided(draft):
+    if guided:
         return {"writing": True, "guide": True, "text": canonical_json({"question": draft.question, "groups": groups}).decode("utf-8")}
     return {"writing": True, "text": canonical_json(
         {"question": draft.question, "referenceTime": shown_time(draft.reference), "groups": groups}).decode("utf-8")}

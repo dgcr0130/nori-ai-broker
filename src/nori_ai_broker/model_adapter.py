@@ -98,11 +98,12 @@ def _check_count(text):
 
 
 def _writing_size(text):
-    """작성 입력의 토큰 상한입니다. ASCII와 한글 음절은 한 글자를 1로, 나머지는 UTF-8 바이트로 셉니다.
+    """작성 입력의 토큰 상한입니다. ASCII와 한글 음절은 한 글자를 1로, 나머지는 UTF-8 바이트로 세고 0.7을 곱해 올립니다.
 
-    실제 작성 요청 957건(qwen3.5-27b, 2026-12-25)의 토큰은 글자 수의 0.38~0.62배였고, 바이트로 세면 약 4배로 부풀었습니다.
+    실제 작성 요청 1,209건(qwen3.5-27b, 2026-12-25)의 토큰은 이렇게 센 수의 0.38~0.616배였고, 0.7은 가장 큰 값에 여유 14%를 둔 것입니다.
     """
-    return sum(1 if char.isascii() or "가" <= char <= "힣" else len(char.encode("utf-8")) for char in text)
+    units = sum(1 if char.isascii() or "가" <= char <= "힣" else len(char.encode("utf-8")) for char in text)
+    return (units * 7 + 9) // 10
 
 
 class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
@@ -153,7 +154,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         if size(text if writing else evidence) > profile.evidence_tokens:
             raise ModelInputError("근거 입력 토큰 한도를 넘었습니다")
         content = text if not evidence else f"{text}\n\n{evidence}"
-        # 등록 증거가 확인한 상한(작성은 글자, 나머지 역할은 UTF-8 바이트)과 템플릿 특수 토큰 최대치를 적용합니다. 질문과 상관없이 같은 분류 지시문은
+        # 등록 증거가 확인한 상한(작성은 `_writing_size`, 나머지 역할은 UTF-8 바이트)과 템플릿 특수 토큰 최대치를 적용합니다. 질문과 상관없이 같은 분류 지시문은
         # 모델에서 잰 토큰 수를 등록했으면 그 값으로 셉니다.
         measured = profile.instruction_tokens if classification else 0
         bound = (measured or size(prompt)) + size(content) + profile.template_token_overhead

@@ -9,8 +9,8 @@ from kiwipiepy import Kiwi
 
 MAX_REQUIREMENTS = 4
 MAX_ROUNDS = 2
-MAX_PARENTS = 24
-EVIDENCE_BYTES = 14_000
+MAX_PARENTS = 36
+EVIDENCE_BYTES = 21_000
 SUPPLEMENT_LIMIT = {"parents": 6, "bytes": 2_688}  # 조사에 딸린 문서가 로그·추적·코드를 밀어내지 않는 크기입니다
 KEYWORD_WEIGHT = .4
 IDENTIFIER_WEIGHT = 1.0

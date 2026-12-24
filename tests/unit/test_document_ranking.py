@@ -82,22 +82,22 @@ def test_equal_scores_keep_the_document_order_and_rounding_noise_does_not_rank()
 
 # 2. 한 라운드의 크기
 
-def test_a_round_holds_twenty_four_sections_and_fourteen_thousand_bytes():
-    small, = search_round([(request(), NEAR, [filler(f"s{number:02d}", 100, NEAR) for number in range(30)], {})])
-    assert names(small["parents"]) == [f"s{number:02d}" for number in range(24)]
-    exact, = search_round([(request(), NEAR, [filler(f"s{number:02d}", 1000, NEAR) for number in range(24)], {})])
-    assert len(exact["parents"]) == 14 and size(exact["parents"]) == 14_000
+def test_a_round_holds_thirty_six_sections_and_twenty_one_thousand_bytes():
+    small, = search_round([(request(), NEAR, [filler(f"s{number:02d}", 100, NEAR) for number in range(42)], {})])
+    assert names(small["parents"]) == [f"s{number:02d}" for number in range(36)]
+    exact, = search_round([(request(), NEAR, [filler(f"s{number:02d}", 1000, NEAR) for number in range(36)], {})])
+    assert len(exact["parents"]) == 21 and size(exact["parents"]) == 21_000
 
 
 def test_a_section_that_does_not_fit_gives_way_to_the_next():
-    rows = [filler("a", 8000, NEAR), filler("b", 7000, NEAR), filler("c", 5900, NEAR), filler("d", 200, NEAR), filler("e", 100, NEAR)]
+    rows = [filler("a", 12000, NEAR), filler("b", 10000, NEAR), filler("c", 8900, NEAR), filler("d", 200, NEAR), filler("e", 100, NEAR)]
     found, = search_round([(request(), NEAR, rows, {})])
-    assert names(found["parents"]) == ["a", "c", "e"] and size(found["parents"]) == 14_000
+    assert names(found["parents"]) == ["a", "c", "e"] and size(found["parents"]) == 21_000
 
 
 def test_requirements_take_turns():
     other = [0.0, 1.0, 0.0]
-    rows = [filler(f"a{number:02d}", 1400, NEAR) for number in range(12)] + [filler(f"b{number:02d}", 1400, other) for number in range(12)]
+    rows = [filler(f"a{number:02d}", 2100, NEAR) for number in range(12)] + [filler(f"b{number:02d}", 2100, other) for number in range(12)]
     first, second = search_round([(request("one"), NEAR, rows, {}), (request("two"), other, rows, {})])
     assert names(first["parents"]) == [f"a{number:02d}" for number in range(5)]
     assert names(second["parents"]) == [f"b{number:02d}" for number in range(5)]
@@ -115,10 +115,10 @@ def test_documents_beside_an_investigation_stay_small():
 @pytest.mark.parametrize("first", [True, False])
 def test_the_small_size_holds_beside_a_document_requirement(first):
     # 두 요구가 같은 절을 찾습니다. 문서 요구가 고른 절도 조사에는 한도만큼만 붙습니다.
-    rows = [filler(f"s{number:02d}", 580, NEAR) for number in range(24)]
+    rows = [filler(f"s{number:02d}", 580, NEAR) for number in range(36)]
     queries = [(request("probe", evidenceLimit=SMALL), NEAR, rows, {}), (request("guide"), NEAR, rows, {})]
     found = {row["id"]: row["parents"] for row in search_round(queries if first else queries[::-1])}
-    assert len(found["guide"]) == 24 and size(found["guide"]) == 13_920
+    assert len(found["guide"]) == 36 and size(found["guide"]) == 20_880
     assert names(found["probe"]) == ["s00", "s01", "s02", "s03"]
 
 
@@ -208,13 +208,13 @@ def test_a_document_request_carries_only_the_names_in_its_query(called, kept):
 
 def test_an_approved_section_comes_first_and_settles_the_search():
     rows = [chunk("near", "선을 잇습니다", NEAR), chunk("approved", "점심", FAR, line=1), chunk("approved", "선을 잇습니다", NEAR, line=2),
-            *(chunk(f"s{number:02d}", "선을 잇습니다", NEAR) for number in range(26))]
+            *(chunk(f"s{number:02d}", "선을 잇습니다", NEAR) for number in range(38))]
     place = {name: rows[1][name] for name in ("bucket", "objectKey", "revision", "section", "lineFrom", "lineTo")}
     plain, = search_round([(request(query="ZXQ_1 확인"), NEAR, rows, {})])
     hinted, = search_round([(request(query="ZXQ_1 확인", reviewHints={"words": [], "locations": [place]}), NEAR, rows, {})])
     assert not plain["sufficient"] and hinted["sufficient"]
     assert names(hinted["parents"])[0] == "approved" and names(hinted["parents"]).count("approved") == 1
-    assert len(hinted["parents"]) == 24
+    assert len(hinted["parents"]) == 36
 
 
 def test_a_vector_of_another_space_is_a_failure_not_an_empty_result():

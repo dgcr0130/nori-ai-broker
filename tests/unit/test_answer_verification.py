@@ -145,6 +145,10 @@ def test_the_input_alone_decides_the_instructions():
     assert _requested({"writing": True, "guide": True, "text": text}) == (f"{prompt}\n\n{GUIDE_PROMPT}", 8, 200)
     assert _requested({"writing": True, "text": saved}) == (f"{prompt}\n\n{WRITING_PROMPT}", 6, 150)
     assert _requested(writing_input(_counts()[1])) == (f"{prompt}\n\n{WRITING_PROMPT}", 4, 150)
+    # 한도에 걸린 절을 `notSent`만 남겨 저장한 옛 입력도 읽습니다.
+    cut = json.loads(text)
+    cut["groups"].append({"about": "문서 안내 > 확인", "state": "확인함", "document": True, "facts": [], "notSent": 3})
+    assert _requested({"writing": True, "guide": True, "text": json.dumps(cut, ensure_ascii=False)}) == (f"{prompt}\n\n{GUIDE_PROMPT}", 8, 200)
     with pytest.raises(ModelInputError):
         _profile().prepare({"guide": True, "text": text})
 
@@ -157,10 +161,10 @@ def test_a_reply_of_eight_long_sentences_is_read():
 
 
 @pytest.mark.parametrize(("text", "size"), [
-    ("", 0), ("abc 1.\n", 7), ("한글 abc", 6), ("힣가", 2),
-    ("ㄱ", 3), ("漢字", 6), ("‘따옴표’", 9), ("·…", 5), ("🐱", 4), ("é", 2),  # 근거를 재지 않은 글자는 바이트로 셉니다
+    ("", 0), ("a", 1), ("abc 1.\n", 5), ("한글 abc", 5), ("힣가", 2), ("가" * 110, 77), ("가" * 111, 78),
+    ("ㄱ" * 10, 21), ("漢字" * 5, 21), ("‘따옴표’", 7), ("·…", 4), ("🐱" * 10, 28), ("é", 2),  # 근거를 재지 않은 글자는 바이트로 셉니다
 ])
-def test_writing_input_counts_letters_and_other_characters_in_bytes(text, size):
+def test_writing_input_counts_seven_tenths_of_letters_and_other_bytes(text, size):
     from nori_ai_broker.model_adapter import _writing_size
 
     assert _writing_size(text) == size
