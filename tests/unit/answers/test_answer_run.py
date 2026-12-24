@@ -74,6 +74,28 @@ def test_files_can_be_replayed_and_scored(tmp_path, capsys):
     assert capsys.readouterr().out.startswith(f"{QUESTION.id}\tdata\tPASS")
 
 
+def test_exported_bodies_are_in_the_order_the_model_server_gets(tmp_path):
+    from nori_ai_broker.model_contract import canonical
+
+    profile = {"transport": "vllm-openai", "endpoint": "test", "quality": "validated", "model": "test-model", "tokenizer": "test-tokenizer",
+               "template": "test-template", "timeout_seconds": 5, "input_tokens": 60000, "output_tokens": 512, "context_tokens": 60512,
+               "evidence_tokens": 60000, "template_token_overhead": 32, "prompt": "JSON 객체를 작성합니다.",
+               "output_schema": {"type": "object", "properties": {"decision": {"type": "string"}}, "required": ["decision"], "additionalProperties": False}}
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({role: profile | {"role": role} for role in ("classification", "writing")}), encoding="utf-8")
+    given = [{"id": QUESTION.id, "stage": "embedding", "content": VECTOR}]
+    order = {"classification": ["intent", "request", "subjects"], "writing": ["facts", "text"]}
+    for stage, listed in (("classification", "needs"), ("writing", "sentences")):
+        responses = tmp_path / "responses.jsonl"
+        responses.write_text("".join(json.dumps(row) + "\n" for row in given), encoding="utf-8")
+        assert R.main(["--out", str(tmp_path), "--ids", QUESTION.id, "--responses", str(responses), "--profiles", str(profiles)]) == 0
+        row, = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert row["stage"] == stage
+        assert list(row["body"]["response_format"]["json_schema"]["schema"]["properties"][listed]["items"]["properties"]) == order[stage]
+        assert json.dumps(row["body"], ensure_ascii=False, separators=(",", ":")).encode() == canonical(row["body"])
+        given.append({"id": QUESTION.id, "stage": "classification", "content": READING})
+
+
 def test_unknown_questions_and_stages_are_refused(tmp_path):
     with pytest.raises(ValueError, match="모르는 문항"):
         R.main(["--out", str(tmp_path), "--ids", "TC-없음"])

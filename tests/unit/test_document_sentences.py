@@ -7,6 +7,7 @@
 import re
 
 import pytest
+from answer_cases import answered, document, drafted, fact, need, operand
 
 from nori_ai_broker import answer_check
 from nori_ai_broker.answer_check import Fact, rejection
@@ -117,3 +118,111 @@ def test_the_last_predicate_comes_from_the_text(sentence: str, kept: bool) -> No
     source = "「배포」를 누르면 아래쪽에 결과가 표시된다."
     fact = Fact(1, "r1", source, f"사용 안내 > 절차\n{source}", document=True, whole=True)
     assert (rejection(sentence, [fact], "방법 알려 줘", [fact]) is None) == kept
+
+
+# 두 줄을 이은 문장. 문서와 이름은 모두 가짜 시스템(민원 창구)의 것입니다.
+
+PLACES = {"가": ("접수 절차", "a.md"), "나": ("접수 취소", "a.md"), "다": ("창구 정지", "b.md")}
+
+
+def guide(**places):
+    """절마다 줄을 차례로 놓은 문서들입니다."""
+    items = []
+    for name, bodies in places.items():
+        section, key = PLACES[name]
+        item = document(*bodies, title="창구 안내", section=section)
+        for value in item["facts"]["answer"]["values"]:
+            value["documents"] = [value["documents"][0] | {"objectKey": key}]
+        items.append(item)
+    values = [value for item in items for value in item["facts"]["answer"]["values"]]
+    items[0]["facts"]["answer"]["values"] = values
+    items[0]["documents"] = list({ref["objectKey"]: ref for value in values for ref in value["documents"]}.values())
+    return drafted(items[0], question="서류 처리 방법 알려 줘", document=True)
+
+
+# (문서, 가리킨 줄, 두 줄의 말을 이어 문서에 없는 말이 된 문장). 근거 번호는 한 줄만 적었습니다.
+STITCHED = [
+    ({"가": ["창구를 등록한다."], "다": ["창구를 정지한다."]}, 1, "창구를 등록하면 정지합니다."),
+    ({"가": ["창구를 등록한다."], "다": ["창구를 정지한다."]}, 1, "창구를 등록한 뒤 창구를 정지합니다."),
+    ({"가": ["창구를 등록한다."], "나": ["모델을 삭제한다."]}, 1, "창구를 등록하고 모델을 삭제합니다."),
+    ({"가": ["삭제는 되돌릴 수 없다."], "나": ["접수를 취소한다."]}, 1, "접수 취소는 되돌릴 수 없습니다."),
+    ({"가": ["삭제는 되돌릴 수 없다."], "나": ["접수를 취소한다."]}, 2, "접수 취소는 되돌릴 수 없습니다."),
+    ({"가": ["삭제는 되돌릴 수 없다.", "접수를 취소한다."]}, 1, "접수 취소는 되돌릴 수 없습니다."),
+    ({"가": ["접수를 취소한다.", "삭제는 되돌릴 수 없다."]}, 1, "접수를 취소하고 되돌릴 수 없습니다."),
+    ({"가": ["창구를 등록한다.", "창구를 정지한다."]}, 1, "창구를 등록하면 창구를 정지합니다."),
+    ({"가": ["창구를 등록한다.", "창구를 정지한다."]}, 1, "창구를 등록한 뒤 창구를 정지합니다."),
+    ({"가": ["창구를 등록한다.", "모델을 삭제한다."]}, 1, "창구를 등록하고 삭제합니다."),
+    ({"가": ["창구를 등록한다.", "모델을 삭제한다."]}, 1, "창구를 등록하고 창구를 삭제합니다."),
+    ({"가": ["창구를 등록한다.", "작업이 끝나면 모델을 삭제한다."]}, 1, "창구를 등록하고 모델을 삭제합니다."),
+    ({"가": ["창구를 등록한다.", "관리자만 모델을 삭제한다."]}, 1, "창구를 등록하고 모델을 삭제합니다."),
+    ({"가": ["민원 창구는 「정지」를 눌러 창을 닫는다.", "발급 창구는 「해제」를 눌러 연결을 끊는다."]}, 1,
+     "민원 창구는 「정지」를 눌러 창을 닫고 「해제」를 눌러 연결을 끊습니다."),
+    ({"가": ["가동 중인 창구는 배포 대상에서 빠진다.", "「삭제」를 눌러 모델을 지운다."]}, 1,
+     "가동 중인 창구는 배포 대상에서 빠지고 「삭제」를 눌러 모델을 지웁니다."),
+    ({"가": ["조회 권한이 있으면 목록을 연다.", "모델을 삭제한다."]}, 1, "조회 권한이 있으면 목록을 열고 모델을 삭제합니다."),
+    ({"가": ["「보류」는 담당자가 없는 상태다.", "「반려」는 서류가 잘못된 상태다."]}, 1, "「보류」는 서류가 잘못된 상태입니다."),
+    ({"가": ["1. 서류를 고른다.", "2. 「제출」을 눌러 서류를 보낸다."]}, 1, "「제출」을 눌러 서류를 보낸 뒤 서류를 고릅니다."),
+    ({"가": ["1. 서류를 고른다.", "2. 「제출」을 눌러 서류를 보낸다."]}, 1, "「제출」을 눌러 서류를 고르고 서류를 보냅니다."),
+    ({"가": ["2. 서류를 고른다.", "1. 「삭제」를 눌러 모델을 지운다."]}, 1, "서류를 고르고 「삭제」를 눌러 모델을 지웁니다."),
+    ({"가": ["1. 서류를 고른다.", "2. 담당자를 정한다.", "3. 「제출」을 눌러 서류를 보낸다."]}, 1, "서류를 고른 뒤 「제출」을 눌러 서류를 보냅니다."),
+    ({"가": ["1. 서류를 고른다.", "2. 「제출」을 눌러 서류를 보낸다. 「취소」를 누르면 서류가 지워진다."]}, 1, "서류를 고르고 「제출」을 눌러 서류를 지웁니다."),
+    ({"가": ["창구를 등록한다.", "반려된 서류를 삭제하지 않는다."]}, 1, "창구를 등록하고 반려된 서류를 삭제합니다."),
+    ({"가": ["창구를 정지한다.", "서류는 삭제되지 않는다."]}, 1, "창구를 정지하고 서류가 삭제됩니다."),
+]
+
+
+@pytest.mark.parametrize(("places", "given", "text"), STITCHED)
+def test_two_lines_are_not_stitched_into_a_new_claim(places: dict, given: int, text: str) -> None:
+    built, reasons = answered(*guide(**places), (text, [given]))
+    assert len(reasons) == 1 and text not in built.assistant_text
+
+
+# 한 칸에 쓴 여러 문장
+
+STEPS = ("1. 「접수함」에서 서류를 고른다.", "2. 「담당자」 칸에 이름을 입력한다.")
+
+
+def reply(text, *numbers, lines=STEPS):
+    results, draft = guide(가=lines)
+    return answered(results, draft, (text, numbers))
+
+
+def test_sentences_in_one_text_are_judged_one_by_one() -> None:
+    first, second = "「접수함」에서 서류를 고릅니다.", "「담당자」 칸에 이름을 입력합니다."
+    built, reasons = reply(f"{first} {second}", 1, 2)
+    assert reasons == [] and built.assistant_text == f"{first}\n{second}[1][2]"
+    assert [item["text"] for item in built.payload["answer"]["sentences"]] == [first, second]
+    built, reasons = reply(f"{first} 「담당자」 칸에서 이름을 삭제합니다. {second}", 1, 2)
+    assert reasons == ["PREDICATE"] and "삭제" not in built.assistant_text and built.assistant_text.startswith(f"{first}\n{second}")
+
+
+def test_the_end_cut_by_the_length_limit_is_dropped() -> None:
+    built, reasons = reply("「접수함」에서 서류를 고릅니다. 「담당자」 칸에 이름을 입력한 뒤 「미리", 1, 2)
+    assert reasons == ["SENTENCE_SHAPE"] and built.assistant_text.startswith("「접수함」에서 서류를 고릅니다.")
+    assert "입력한 뒤 「미리" not in built.assistant_text
+
+
+def test_a_blank_text_is_replaced_by_the_source() -> None:
+    built, reasons = reply(" ", 1)
+    assert reasons == ["SENTENCE_SHAPE"] and built.assistant_text == f"문서에는 ‘{STEPS[0]}’라고 적혀 있습니다.[1]"
+
+
+def test_a_sentence_without_an_answer_does_not_drop_the_others() -> None:
+    built, reasons = reply("「접수함」에서 서류를 고릅니다. 담당자를 바꾸는 방법은 제공된 자료에 없습니다.", 1)
+    assert reasons == ["NO_ANSWER"] and built.assistant_text == "「접수함」에서 서류를 고릅니다.[1]"
+
+
+@pytest.mark.parametrize(("line", "text"), [
+    ("「안내합니다. 확인」을 누른다.", "「안내합니다. 확인」을 누릅니다."),
+    ("접수안내다.md 파일과 1.4.2 판본을 확인한다.", "접수안내다.md 파일과 1.4.2 판본을 확인합니다."),
+    ("/api/forms/v1.2/list?page=1 경로로 서류 목록을 조회한다.", "/api/forms/v1.2/list?page=1 경로로 서류 목록을 조회합니다."),
+])
+def test_dots_inside_names_do_not_end_a_sentence(line: str, text: str) -> None:
+    built, reasons = reply(text, 1, lines=(line,))
+    assert reasons == [] and [item["text"] for item in built.payload["answer"]["sentences"]] == [text]
+
+
+def test_two_sentences_about_values_are_judged_together() -> None:
+    results, draft = drafted(need(operand({"state": fact("연결 상태", {"a": "ONLINE"})})))
+    built, reasons = answered(results, draft, ("EQP-A의 연결 상태는 ONLINE입니다. EQP-A는 7번 재시도했습니다.", [1]))
+    assert len(reasons) == 1 and "재시도" not in built.assistant_text and "ONLINE" in built.assistant_text

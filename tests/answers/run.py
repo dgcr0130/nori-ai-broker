@@ -41,6 +41,7 @@ from world import KST, TOOLS, Response, World
 
 sys.path.insert(0, str(X.ROOT / "src"))
 from nori_ai_broker import answers, execution, host  # noqa: E402
+from nori_ai_broker.json_codec import canonical_json  # noqa: E402
 from nori_ai_broker.knowledge.documents import validate_document  # noqa: E402
 from nori_ai_broker.knowledge.workflow import document_result  # noqa: E402
 from nori_ai_broker.model_contract import ModelInputError, ModelProfile  # noqa: E402
@@ -397,7 +398,8 @@ def exported(request: Request, profiles: Mapping[str, ModelProfile]) -> dict:
     if profile is None:
         return row | {"data": request.data}
     path, body, _ = profile.prepare(request.data)
-    return row | {"path": path, "body": body}
+    # 운영은 본문을 이름순으로 보내고(model_egress.py), 모델은 응답 스키마에 적힌 칸 순서대로 답을 씁니다.
+    return row | {"path": path, "body": json.loads(canonical_json(body))}
 
 
 def _guarded(question, options):
