@@ -74,7 +74,6 @@ class Fact:
     operands: tuple[str, ...] = ()  # names와 같은 순서의 값
     tallies: tuple[Tally, ...] = ()
     total: str | None = None  # tallies가 센 행의 수
-    row: bool = False  # 목록의 행 하나를 그대로 옮긴 사실
     single: bool = False  # 행이 하나뿐이거나 골라낸 한 행이라, 이름만 말해도 답이 되는 사실
     current: bool = False  # 기간을 말했지만 현재 값만 있는 사실
     document: bool = False
@@ -1664,9 +1663,7 @@ def rejection(text: str, cited: list[Fact], question: str, facts: list[Fact]) ->
     if reason := _literals(text, cited, support, question):
         return reason
     if cited[0].document:
-        # 장애 원인을 조사한 자료에 덧붙인 문서로는 이유를 잇지 않습니다.
-        researched = any(fact.need == cited[0].need and not fact.document for fact in facts)
-        return _document(text, support, "" if researched else question)
+        return _document(text, support, question)
     return _data(text, cited, support, question, facts)
 
 

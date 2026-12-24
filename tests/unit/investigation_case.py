@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import UUID, uuid5
 
@@ -166,10 +167,15 @@ def recheck(monkeypatch, need, denied):
     return current
 
 
+def with_guide(rules):
+    """문서를 묻는 의도(`guide`)를 더한 등록입니다."""
+    return replace(rules, intents={**rules.intents, "guide": SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False, companions=())})
+
+
 def answer(rules, *needs, question="B-1 장애 원인을 조사해 줘"):
     needs = [need | {"investigation": True} for need in needs]
     gathered = {"error": None, "requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
-    draft = answer_draft(JOB, gathered, rules, question, "2026-12-02T00:00:00Z")
+    draft = answer_draft(JOB, gathered, rules, question)
     return draft, build_result(gathered, draft, [])
 
 

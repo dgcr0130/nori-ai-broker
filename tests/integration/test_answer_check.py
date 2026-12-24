@@ -1,4 +1,4 @@
-"""서버가 버린 문서 문장을 모델에 다시 확인하고 답을 확정하기까지를 실제 작업자로 돌립니다."""
+"""모델이 문서를 풀어 쓰고 서버가 버린 문장을 다시 확인해 답을 확정하기까지를 실제 작업자로 돌립니다."""
 
 import json
 from uuid import UUID
@@ -22,21 +22,25 @@ DOUBTED = "「등록」으로 설비 사용법을 챙겨 둡니다."  # 규칙�
 
 
 @pytest.fixture
-def guided(launch, registration_files, signers, receiver, egress, database, tmp_path):
-    """문서 하나를 올린 뒤 (api, host, 묻기, 답 읽기, 단계 읽기)를 돌려줍니다."""
+def guided(request, launch, registration_files, signers, receiver, egress, database, tmp_path):
+    """문서 하나를 올린 뒤 (api, host, 묻기, 답 읽기, 단계 읽기)를 돌려줍니다. 매개변수는 작성 모델 설정에서 바꿀 값입니다."""
     signer = signers[0]
     receiver.structured = lambda payload: verdict(payload, howTo=("guidance",))
     receiver.written = [RIGHT, DOUBTED]
     with run_host() as host:
         registration = registration_for(registration_files, signer, host)
+        config = approved_runtime(receiver, registration)
+        for profile in config["profiles"].values():
+            if profile["role"] == "writing":
+                profile.update(getattr(request, "param", {}))
         with launch(revision=registration, phase_one_admission=False) as api:
-            assert api.run(activate_workflow(receiver, registration, config=approved_runtime(receiver, registration)), timeout=30)
+            assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
             api.run(stage_file(tmp_path, signer.system, KEY, markdown(BODY)), timeout=25)
             api.run(process_ingest(api, egress), timeout=30)
 
-            def read(job):
+            def read(job, status="SUCCEEDED"):
                 view = api.client.get(f"/v1/analyses/{job}", headers=current_headers(signer, "reader", DOC_READ)).json()
-                assert view["jobStatus"] == "SUCCEEDED" and view["result"]["errorCode"] is None, view
+                assert view["jobStatus"] == status and view["result"]["errorCode"] is None, view
                 return view["result"]["payload"]["answer"]
 
             def stages(job):
@@ -49,9 +53,14 @@ def guided(launch, registration_files, signers, receiver, egress, database, tmp_
             yield api, host, lambda: submit(api, signer, {"query": QUESTION}, DOC_READ)["jobId"], read, stages
 
 
-def checks(receiver):
-    return [sent for sent in receiver.accepted if "verdicts" in sent["data"].get("response_format", {}).get("json_schema", {}).get(
+def asking(receiver, field):
+    """응답에 `field`를 적어 달라고 한 모델 요청입니다."""
+    return [sent for sent in receiver.accepted if field in sent["data"].get("response_format", {}).get("json_schema", {}).get(
         "schema", {}).get("properties", {})]
+
+
+def checks(receiver):
+    return asking(receiver, "verdicts")
 
 
 def dropped(database, job):
@@ -63,6 +72,65 @@ def without_the_check(answer):
     """확인하지 못했을 때의 답입니다. 통과한 문장은 남고 버린 문장의 자리에는 원문을 둡니다."""
     texts = [sentence["text"] for sentence in answer["sentences"]]
     return RIGHT in texts and DOUBTED not in answer["text"] and any(BODY in text for text in texts)
+
+
+@pytest.mark.parametrize(("guided", "failure"), [({}, "length"), ({"evidence_tokens": 20}, "budget"), ({}, "denied")], indirect=["guided"])
+def test_a_failed_writing_is_answered_with_the_source(guided, receiver, egress, database, monkeypatch, failure):
+    api, host, ask, read, stages = guided
+    original, queue, sends = host.reply, scheduler.queue_stage, []
+
+    def reply(path, body):
+        status, result = original(path, body)
+        if path.endswith("/access-decisions") and body["purpose"] == "MODEL_SEND":
+            sends.append(body)
+            if failure == "denied" and len(sends) == 2:  # 검색, 작성의 차례입니다
+                result["verdicts"] = ["DENY"] * len(body["scopes"])
+        return status, result
+
+    async def queued(store, job, worker, ownership, stage, role, data):
+        if stage == "answer.write" and failure == "length":
+            receiver.response_mode = "length"
+        return await queue(store, job, worker, ownership, stage, role, data)
+
+    host.reply = reply
+    monkeypatch.setattr(scheduler, "queue_stage", queued)
+    job = ask()
+    api.run(process_job(api, egress), timeout=40)
+    if failure == "denied":
+        answer = read(job, "PARTIAL")
+        assert answer["kind"] == "NO_EVIDENCE" and not answer["sentences"] and not answer["citations"]
+    else:
+        # 모델이 문장을 못 써도 찾은 문서는 서버가 원문으로 답합니다.
+        answer = read(job)
+        assert answer["kind"] == "ANSWER" and BODY in answer["text"] and len(answer["citations"]) == 1
+    assert dropped(database, job) == [{"length": "OUTPUT_TRUNCATED", "budget": "INPUT_BUDGET_EXCEEDED", "denied": "DENIED"}[failure]]
+    assert len(asking(receiver, "sentences")) == int(failure == "length") and "answer.check" not in stages(job)
+
+
+def test_a_worker_that_stopped_while_writing_answers_with_the_source(guided, receiver, egress, monkeypatch):
+    """작성 응답을 받지 못한 채 작업자가 멈추면, 다시 보내지 않고 서버 문장으로 답합니다."""
+    api, _, ask, read, stages = guided
+    confirm, queue, stopped = workflow.confirm_dispatch, scheduler.queue_stage, []
+
+    async def stop_once(store, state):
+        if asking(receiver, "sentences") and not stopped:
+            stopped.append(state)
+            receiver.drop_response = False
+            raise ConnectionError("작업자가 멈췄습니다")
+        return await confirm(store, state)
+
+    async def queued(store, job, worker, ownership, stage, role, data):
+        receiver.drop_response = stage == "answer.write" and not stopped
+        return await queue(store, job, worker, ownership, stage, role, data)
+
+    monkeypatch.setattr(workflow, "confirm_dispatch", stop_once)
+    monkeypatch.setattr(scheduler, "queue_stage", queued)
+    job = ask()
+    with pytest.raises((ConnectionError, ExceptionGroup)):
+        api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    api.run(process_job(api, egress), timeout=40)
+    assert len(stopped) == 1 and len(asking(receiver, "sentences")) == 1
+    assert stages(job)["answer.write"]["state"] == "FAILED" and BODY in read(job)["text"]
 
 
 def test_a_supported_sentence_is_written_checked_and_answered(guided, receiver, egress, database):

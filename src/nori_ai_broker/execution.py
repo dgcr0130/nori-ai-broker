@@ -1780,16 +1780,17 @@ async def _current_results(store, job, gathered):
 
 
 async def finish_workflow(store, job, gathered, draft, result, registration):
-    from .answers import accepted_sentences, answer_draft, build_result, restyled_result
+    from .answers import accepted_sentences, all_visible, answer_draft, build_result, restyled_result
 
     raw = result.get("structured") if result else None
     error = result.get("error") if result else None
-    supported = result.get("supported", frozenset()) if result else frozenset()
+    supported, checked = (result.get("supported", frozenset()), result.get("checked", ())) if result else (frozenset(), ())
 
     async def answer(current, live):
         # 문장의 번호는 보낸 사실(`draft`) 기준이므로 지금 볼 수 있는 사실(`live`)로 옮겨 대조합니다.
         # 형태소 사전을 처음 읽는 동안 다른 작업의 임대 갱신이 밀리지 않도록 별도 스레드에서 대조합니다.
-        accepted, rejected = await asyncio.to_thread(accepted_sentences, raw, draft, live, supported) if raw is not None else ([], [])
+        accepted, rejected = await asyncio.to_thread(accepted_sentences, raw, draft, live, supported if all_visible(checked, live) else frozenset()
+                                                     ) if raw is not None else ([], [])
         outcome = (restyled_result(job, current) if current.get("restyled")
                    else build_result(current, live, accepted, writing_error=error))
         return replace(outcome, workflow_context={key: value for key, value in current.items() if key != "restyledSnapshot"}), rejected
@@ -1805,7 +1806,7 @@ async def finish_workflow(store, job, gathered, draft, result, registration):
         return committed is CommitResult.COMMITTED
     # 저장하기 직전에 권한이 바뀌었으면 지금 볼 수 있는 결과로 사실과 문장을 다시 만듭니다.
     current = await _current_results(store, job, gathered)
-    live = answer_draft(job, current, registration, draft.question, draft.reference) if draft else None
+    live = answer_draft(job, current, registration, draft.question) if draft else None
     outcome, _ = await answer(current, live)
     committed = await store.commit_outcome(job["id"], job["attempt"], outcome,
                                            worker_id=job["worker_id"], ownership=job["ownership"])

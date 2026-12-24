@@ -60,7 +60,7 @@ def run(monkeypatch: pytest.MonkeyPatch, ask: str, result: QueryResult, registra
 def outcome(need: dict, ask: str = "장애 알려 줘") -> tuple[str, str]:
     """작성 모델의 문장 없이 서버가 만든 최종 상태와 답입니다."""
     gathered = {"error": None, "requirements": [need], "hasFacts": bool(need["facts"])}
-    built = build_result(gathered, answer_draft(JOB, gathered, FAILURES, ask, "2026-12-03T00:00:00Z"), [])
+    built = build_result(gathered, answer_draft(JOB, gathered, FAILURES, ask), [])
     return built.result_status, built.assistant_text
 
 
@@ -188,7 +188,7 @@ def test_first_and_last_from_the_whole_rows(monkeypatch: pytest.MonkeyPatch) -> 
 def test_evidence_of_a_summary_time_tells_the_whole_count(monkeypatch: pytest.MonkeyPatch) -> None:
     need = run(monkeypatch, WHEN, answer(total(150), *MANY, **CUT))
     gathered = {"error": None, "requirements": [need], "hasFacts": True}
-    draft = answer_draft(JOB, gathered, FAILURES, WHEN, "2026-12-03T00:00:00Z")
+    draft = answer_draft(JOB, gathered, FAILURES, WHEN)
     assert "전체 150건을 대조했습니다" in draft.evidence[0]["body"]
     current = recheck(monkeypatch, need, "total.count")
     assert "150" not in repr(current["facts"]) and "matched" not in current["facts"]["at"]

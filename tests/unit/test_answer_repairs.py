@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from answer_cases import DAY, JOB, answered, document, drafted, fact, gathered, need, number, operand
+from answer_cases import DAY, JOB, answered, document, drafted, fact, gathered, guided, need, number, operand
 from test_model_sentences import LAST_DAY, changed, cited_by, counted, judged, rows
 
 from nori_ai_broker.answers import CLOSEST_DOCUMENTS, _sent_count, restyled_result, writing_input
@@ -239,7 +239,7 @@ def test_a_rank_is_not_taken_from_a_plain_row_or_another_number() -> None:
 
 def test_edges_are_sent_before_the_rows_when_the_input_is_short() -> None:
     durations = [1000 + index for index in range(12)]
-    _, draft = drafted(spans(*durations)[1], question="어디서 느려졌어?")
+    _, draft = guided(spans(*durations)[1], question="어디서 느려졌어?")
 
     class Small:
         def prepare(self, data):
@@ -309,7 +309,7 @@ def test_a_value_is_still_answered_when_the_document_has_no_answer() -> None:
         "sample": SimpleNamespace(outputs={}, target_type="device", document=False, mixed_rows=False, companions=()),
         "guide": SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False)})
     results = gathered(value, guide)
-    draft = answer_draft(JOB, results, rules, "EQP-A 상태랑 배포 취소 방법", "2026-12-24T03:00:00Z")
+    draft = answer_draft(JOB, results, rules, "EQP-A 상태랑 배포 취소 방법")
     accepted, _ = accepted_sentences({"sentences": [{"text": "EQP-A의 연결 상태는 ONLINE입니다.", "facts": [1]}, {"text": NOTHING, "facts": [2]}]}, draft, draft)
     built = build_result(results, draft, accepted)
     assert "ONLINE" in built.assistant_text and CLOSEST_DOCUMENTS in built.assistant_text and built.result_status == "PARTIAL"
@@ -364,25 +364,23 @@ def test_edge_facts_copied_as_sent_are_kept() -> None:
 # 요구가 여럿인 답의 순서
 
 def _two_needs():
-    """풀어 쓸 글이 있는 두 요구입니다."""
+    """로그 원문이 있는 두 요구입니다."""
     papers = need(operand({"n": fact("서류 이름", rows("P-1", "P-2")), "m": fact("서류 메모", rows("send failed after 3000ms", "send failed after 5000ms")),
                            "t": fact("서류 시각", rows("2026-12-24T01:00:00Z", "2026-12-24T00:00:00Z"), "instant")}, target="D-1"), requested=["n", "m", "t"])
     return papers, need(operand({"s": fact("창구 로그", rows("desk opened by operator"))}, target="D-1"), identifier="r2")
 
 
 def test_every_need_is_answered_in_the_order_it_was_asked() -> None:
-    results, draft = drafted(*_two_needs(), question="D-1 서류 이름이랑 메모, 시각, 창구 로그 알려 줘")
-    desk = next(item.number for item in draft.facts if "desk opened" in item.text)
-    memo = next(item.number for item in draft.facts if item.row and "P-1" in item.text)
-    # 모델이 뒤의 요구를 먼저 써도 질문 순서로 놓고, 목록은 그 요구의 문장 바로 뒤에 둡니다.
-    first, second = "P-1은 3000ms 후 전송에 실패했습니다.", "D-1의 창구 로그는 desk opened by operator입니다."
-    built, reasons = answered(results, draft, (second, [desk]), (first, [memo]))
-    text = built.assistant_text
-    assert reasons == [] and text.index(first) < text.index("10:00:00") < text.index(second)
-    # 모델 문장이 없는 요구는 서버 문장이 그 자리에 옵니다.
-    for sentence in ((second, [desk]), (first, [memo])):
-        text = answered(results, draft, sentence)[0].assistant_text
-        assert sentence[0] in text and text.index("P-1") < text.index("10:00:00") < text.index("desk opened"), text
+    papers, desk = _two_needs()
+    results, draft = guided(papers, desk, question="D-1 서류 이름이랑 메모, 시각, 창구 로그 알려 주고 배포 방법도 알려 줘")
+    memo = next(item.number for item in draft.facts if item.text.startswith("서류 이름 P-1"))
+    told, step = "P-1은 3000ms 후 전송에 실패했습니다.", "「배포」를 누릅니다."
+    # 로그를 풀어 쓴 문장은 싣지 않고, 요구마다 서버가 쓴 글과 문서 문장을 질문 순서로 놓습니다.
+    for sentences, reasons in (([(step, [number(draft, "「배포」")]), (told, [memo])], ["SERVER_ANSWERED"]), ([], [])):
+        built, dropped = answered(results, draft, *sentences)
+        text = built.assistant_text
+        assert dropped == reasons and told not in text and (step in text) == bool(sentences)
+        assert text.index("P-1") < text.index("10:00:00") < text.index("desk opened") < text.index("「배포」"), text
 
 
 def test_a_document_answer_stays_with_its_need() -> None:
@@ -396,7 +394,7 @@ def test_a_document_answer_stays_with_its_need() -> None:
         "sample": SimpleNamespace(outputs={}, target_type="device", document=False, mixed_rows=False, companions=()),
         "guide": SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False)})
     results = gathered(guide, value)
-    draft = answer_draft(JOB, results, rules, "배포 취소 방법이랑 EQP-A 상태", "2026-12-24T03:00:00Z")
+    draft = answer_draft(JOB, results, rules, "배포 취소 방법이랑 EQP-A 상태")
     state = next(item.number for item in draft.facts if "ONLINE" in item.text)
     accepted, _ = accepted_sentences({"sentences": [{"text": "EQP-A의 연결 상태는 ONLINE입니다.", "facts": [state]}, {"text": NOTHING, "facts": [1]}]}, draft, draft)
     text = build_result(results, draft, accepted).assistant_text

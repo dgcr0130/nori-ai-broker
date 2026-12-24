@@ -232,7 +232,8 @@ def test_registered_optional_documents_follow_confirmed_observations(
                   WHERE job_id=%s AND role='query_embedding' ORDER BY ordinal
                 """, (accepted["jobId"],)).fetchall()
             assert all(row["digest"] in approved for row in stored)
-            assert len(stored) + int(mode == "enabled") == len(approved)
+            # 조사에 딸린 문서는 서버가 인용하므로 문서를 모델에 보내는 것은 검색뿐입니다.
+            assert len(stored) == len(approved)
             if mode != "ordinary":
                 public = response["result"]["payload"]
                 assert public["requirements"][0]["observations"] == {"observations": ["S1F1"]}

@@ -61,7 +61,7 @@ BROKER = SimpleNamespace(
     settle=settle, graph=build_graph, plan=to_plan, classification_input=execution._classification_input, gather=execution.gather_requirements,
     execute=execution._execute_need, document_result=document_result, query_result=host.QueryResult, host_response=host._response,
     draft=answers.answer_draft, needs_writing=answers.needs_writing, writing_input=answers.writing_input, sent_count=answers._sent_count, accepted=answers.accepted_sentences,
-    sent_facts=answers.sent_facts, to_check=answers.sentences_to_check, fitted_check=answers.fitted_check, check_input=answers.check_input,
+    sent_facts=answers.sent_facts, to_check=answers.sentences_to_check, cited_pieces=answers.cited_pieces, fitted_check=answers.fitted_check, check_input=answers.check_input,
     supported=answers.supported_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
 )
@@ -340,7 +340,7 @@ def run(question: X.Question, options: Options) -> Outcome:
     if gathered.get("restyled"):
         return Outcome(question.id, "ANSWERED", BROKER.restyled(job, gathered).assistant_text, **seen)
 
-    draft = BROKER.draft(job, gathered, rules, question.text, X.utc_text(reference))
+    draft = BROKER.draft(job, gathered, rules, question.text)
     accepted, rejected = [], []
     if draft.evidence and BROKER.needs_writing(draft) and not options.server_only:
         profile = options.profiles.get("writing")
@@ -351,10 +351,11 @@ def run(question: X.Question, options: Options) -> Outcome:
                 return Outcome(question.id, "PENDING", request=Request(question.id, "writing", BROKER.writing_input(draft, count)), **seen)
             supported = frozenset()
             asked = BROKER.to_check(written, draft, BROKER.sent_facts(draft, count)) if options.check else []
-            if asked := BROKER.fitted_check(draft, asked, [profile] if profile else [], ModelInputError):
+            asked, pieces = BROKER.fitted_check(draft, asked, BROKER.cited_pieces(written, draft) if asked else [], [profile] if profile else [], ModelInputError)
+            if asked:
                 checked = options.responses.get((question.id, "check"))
                 if checked is None:
-                    return Outcome(question.id, "PENDING", request=Request(question.id, "check", BROKER.check_input(draft, asked)), **seen)
+                    return Outcome(question.id, "PENDING", request=Request(question.id, "check", BROKER.check_input(draft, asked, pieces)), **seen)
                 supported = BROKER.supported(checked, asked)
             accepted, rejected = BROKER.accepted(written, draft, draft, supported)
     result = BROKER.result(gathered, draft, accepted)

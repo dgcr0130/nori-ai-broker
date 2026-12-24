@@ -4,10 +4,13 @@ import asyncio
 import json
 
 import pytest
-from investigation_case import BODY, DEPLOYS, FROM, JOB, LOGS, STACK, Host, answer, follow_ups, investigate, load, need_item, raw, recheck, reply, trace
+from answer_cases import document
+from investigation_case import (
+    BODY, DEPLOYS, FROM, JOB, LOGS, STACK, Host, answer, follow_ups, investigate, load, need_item, raw, recheck, reply, trace, with_guide,
+)
 
 from nori_ai_broker import execution
-from nori_ai_broker.answers import accepted_sentences, build_result, writing_input
+from nori_ai_broker.answers import accepted_sentences, build_result, needs_writing, writing_input
 from nori_ai_broker.host import QueryResult
 
 RULES = load()
@@ -93,7 +96,7 @@ def test_an_answer_does_not_depend_on_the_stored_order_of_columns(monkeypatch):
     assert [list(operand["facts"]) for operand in saved["inputs"]] != [list(operand["facts"]) for operand in need["inputs"]]
     (draft, built), (kept, answered) = answer(RULES, need), answer(RULES, saved)
     assert answered.assistant_text == built.assistant_text and "- lab-gate src/com/nori/lab/Pool.java:42" in built.assistant_text
-    assert writing_input(kept) == writing_input(draft)
+    assert (kept.facts, kept.groups) == (draft.facts, draft.groups)
 
 
 def test_code_is_cut_around_the_line_of_the_failure(monkeypatch):
@@ -182,10 +185,16 @@ def test_two_targets_keep_the_same_words_for_each(monkeypatch):
     assert all("서버 로그는 없습니다(0건)." in part and "배포는 없습니다(0건)." in part and UNKNOWN in part for part in (first, second))
 
 
+def beside_guide(monkeypatch, logs):
+    """조사가 찾은 값을 받아 쓰는 문서 질문의 초안입니다."""
+    need = investigate(monkeypatch, Host(RULES, logs=logs))
+    return answer(with_guide(RULES), need, document("연결 풀의 크기를 확인한다.") | {"id": "00000000-0000-5000-8000-000000000009", "intent": "guide", "dependsOn": [need["id"]]})[0]
+
+
 def test_steps_are_grouped_by_name_and_errors_come_first_for_the_model(monkeypatch):
     logs = [LOGS[0] | {"at": f"2026-12-01T00:{number:02d}:00Z"} for number in range(40, 59)] + LOGS[1:]
-    _, draft, _ = asked(monkeypatch, logs=logs)
-    groups = json.loads(writing_input(draft)["text"])["groups"]
+    draft = beside_guide(monkeypatch, logs)
+    *groups, _ = json.loads(writing_input(draft)["text"])["groups"]
     assert [group["about"].split(" · ")[0] for group in groups] == ["서버 로그", "처리 추적", "처리 추적", "B-1", "관련 코드", "관련 코드", "배포"]
     assert all("INFO" not in item["text"] and "수준 정보" not in item["text"] for item in groups[0]["facts"])
     # 다 보낼 수 없으면 단계마다 앞의 것부터 고르게 남깁니다.
@@ -195,20 +204,23 @@ def test_steps_are_grouped_by_name_and_errors_come_first_for_the_model(monkeypat
 
 def test_long_logs_do_not_push_other_steps_out(monkeypatch):
     stack = STACK + "".join(f"\n\tat org.frame.Deep{number}.call(Deep{number}.java:{number})" for number in range(300))
-    _, draft, _ = asked(monkeypatch, logs=[LOGS[1] | {"text": stack, "event": f"E_{number}", "trace": trace(number)} for number in range(9)])
-    assert len(writing_input(draft)["text"].encode()) < 7212
+    draft = beside_guide(monkeypatch, [LOGS[1] | {"text": stack, "event": f"E_{number}", "trace": trace(number)} for number in range(9)])
+    size = len(writing_input(draft)["text"].encode())
+    assert "E_0" in writing_input(draft)["text"] and size < 7212
 
 
-@pytest.mark.parametrize(("text", "words", "kept"), [
+@pytest.mark.parametrize(("text", "words", "right"), [
     ("서비스 lab-gate의 이벤트 코드는 POOL_EMPTY, 예외는 IllegalStateException입니다.", ["POOL_EMPTY"], True), ("장애 원인은 연결 풀 고갈입니다.", ["POOL_EMPTY"], False),
     ("B-1의 장애 원인은 POOL_EMPTY입니다.", ["POOL_EMPTY"], False), ("R-2 배포로 인해 POOL_EMPTY 오류가 발생했습니다.", ["R-2", "POOL_EMPTY"], False),
     ("R-2 배포가 원인일 가능성이 있습니다.", ["R-2"], False), ("장애는 R-2 배포와 관련됐을 가능성이 있습니다.", ["R-2"], False)])
-def test_the_model_cannot_name_a_cause(monkeypatch, text, words, kept):
+def test_the_model_cannot_name_a_cause(monkeypatch, text, words, right):
     need, draft, _ = asked(monkeypatch)
     numbers = [next(item.number for item in draft.facts if word in item.text) for word in words]
-    accepted, _ = accepted_sentences({"sentences": [{"text": text, "facts": numbers}]}, draft, draft)
+    accepted, rejected = accepted_sentences({"sentences": [{"text": text, "facts": numbers}]}, draft, draft)
     built = build_result({"error": None, "requirements": [need | {"investigation": True}], "hasFacts": True}, draft, accepted)
-    assert (text in built.assistant_text) == kept and "서버 로그의 오류 기록\n" in built.assistant_text
+    # 기록과 맞는 문장도 서버가 원문을 보여 주므로 싣지 않으며, 버린 이유만 다릅니다.
+    assert ([item["reason"] for item in rejected] == ["SERVER_ANSWERED"]) == right and accepted == []
+    assert text not in built.assistant_text and "서버 로그의 오류 기록\n" in built.assistant_text
 
 
 def test_registered_problems_of_the_main_read_are_told_the_same_way(monkeypatch):
@@ -217,16 +229,81 @@ def test_registered_problems_of_the_main_read_are_told_the_same_way(monkeypatch)
     in_order(text, "통신 기록에는 오류 기록이 1건 있습니다(전체 1건).", "ALARM", "배포")
 
 
-def test_document_guides_follow_what_was_found(monkeypatch):
-    need = investigate(monkeypatch, Host(RULES))
-    body = "연결 풀의 크기를 확인하고 다시 시작합니다."
+# 조사에 딸린 문서
+
+def advised(need, *pieces, error=None):
+    """문서 조각이 딸린 조사입니다. `pieces`는 (절, 본문)입니다."""
     reference = {"bucket": "docs", "objectKey": "guide.md", "revision": "a" * 64, "aclRevision": "1"}
-    parent = reference | {"title": "운영 안내", "section": "연결 절차", "lineFrom": 1, "lineTo": 1, "body": body}
-    need |= {"supplement": {"error": None, "parents": [parent], "documents": [reference], "scopes": need["inputs"][0]["scopes"][:1]}}
+    parents = [reference | {"title": "운영 안내", "section": section, "lineFrom": line, "lineTo": line, "body": body}
+               for line, (section, body) in enumerate(pieces, 1)]
+    return need | {"supplement": {"error": error, "parents": parents, "documents": [reference] if parents else [],
+                                  "scopes": need["inputs"][0]["scopes"][:1]}}
+
+
+def quoted(built):
+    """답에 인용한 문서의 글입니다."""
+    return [item["text"].removeprefix("문서에는 ‘").removesuffix("’라고 적혀 있습니다.") for item in built.payload["answer"]["sentences"]
+            if item["text"].startswith("문서에는 ")]
+
+
+def cited(built):
+    return [item["location"]["section"] for item in built.payload["answer"]["citations"] if item["sourceType"] == "DOCUMENT"]
+
+
+def test_a_guide_beside_an_investigation_quotes_the_lines_of_the_found_problem(monkeypatch):
+    need = advised(investigate(monkeypatch, Host(RULES)),
+                   ("오류 표", "POOL_EMPTY는 연결 풀이 빈 것입니다.\nPOOL_FULL은 연결 풀이 찬 것입니다.\n\npool_empty이면 풀의 크기를 봅니다."),
+                   ("POOL_EMPTY 확인", "풀의 크기를 확인합니다.\n창구를 다시 엽니다."), ("다른 오류", "POOL_EMPTY_RETRY와 MY-POOL_EMPTY는 다른 코드입니다."),
+                   ("되풀이", "POOL_EMPTY는 연결 풀이 빈 것입니다."))
     draft, built = answer(RULES, need)
-    in_order(built.assistant_text, "서버 로그에는 오류 기록이", "라고 기록돼 있습니다.", UNPROVEN, body)
-    number = next(item.number for item in draft.facts if item.document)
-    accepted, reasons = accepted_sentences({"sentences": [{"text": "연결 풀의 크기를 확인하고 다시 시작합니다.", "facts": [number]}]}, draft, draft)
-    assert reasons == []
-    gathered = {"error": None, "requirements": [need | {"investigation": True}], "hasFacts": True}
-    in_order(build_result(gathered, draft, accepted).assistant_text, "서버 로그에는 오류 기록이", UNPROVEN, body)
+    # 이름이 적힌 줄만 원래 순서대로 잇고, 절 이름에만 있으면 조각을 통째로 씁니다. 이름이 없는 조각과 같은 줄은 인용하지 않습니다.
+    assert quoted(built) == ["POOL_EMPTY는 연결 풀이 빈 것입니다. pool_empty이면 풀의 크기를 봅니다.", "풀의 크기를 확인합니다. 창구를 다시 엽니다."]
+    assert cited(built) == ["오류 표", "POOL_EMPTY 확인"] and "다른 코드" not in repr(built.evidence)
+    in_order(built.assistant_text, "서버 로그에는 오류 기록이", "라고 기록돼 있습니다.", UNPROVEN, "문서에는 ‘POOL_EMPTY")
+    assert not needs_writing(draft) and not any(item.document for item in draft.facts)
+    assert [item["maskedText"] for item in built.evidence if item["sourceType"] == "DOCUMENT"][0].count("\n") == 3  # 근거에는 조각 전체가 남습니다
+    # 인용하지 않은 조각까지 찾은 문서의 의존은 그대로 남습니다.
+    assert [ref["objectKey"] for ref in built.source_dependencies["documents"]] == ["guide.md"]
+
+
+def test_a_guide_without_a_problem_is_chosen_by_the_name_it_was_found_with(monkeypatch):
+    need = advised(investigate(monkeypatch, Host(RULES, logs=[LOGS[0]], deploys=[])), ("메시지", "HELLO는 첫 인사입니다.\nBYE는 끝 인사입니다."),
+                   ("오류 표", "POOL_EMPTY는 연결 풀이 빈 것입니다."))
+    assert quoted(answer(RULES, need)[1]) == ["HELLO는 첫 인사입니다."]
+    # 문제가 있으면 메시지 이름으로는 고르지 않습니다.
+    need = advised(investigate(monkeypatch, Host(RULES)), ("메시지", "HELLO는 첫 인사입니다."))
+    built = answer(RULES, need)[1]
+    assert quoted(built) == cited(built) == []
+
+
+@pytest.mark.parametrize("first", ["probe", "guide"])
+def test_a_piece_the_question_also_asked_for_is_written_by_the_model(monkeypatch, first):
+    """같은 조각을 문서를 묻는 요구도 찾았으면 누가 먼저 찾았든 그 요구의 문서로 보내고, 답에 나온 줄은 다시 인용하지 않습니다."""
+    line = "POOL_EMPTY이면 풀의 크기를 확인한다."
+    need = advised(investigate(monkeypatch, Host(RULES)), ("연결 절차", line), ("오류 표", "POOL_EMPTY는 연결 풀이 빈 것입니다."))
+    guide = document(line) | {"id": "00000000-0000-5000-8000-000000000009", "intent": "guide"}
+    needs = [need, guide] if first == "probe" else [guide, need]
+    draft, built = answer(with_guide(RULES), *needs)
+    groups = json.loads(writing_input(draft)["text"])["groups"]
+    assert needs_writing(draft) and [fact["text"] for group in groups for fact in group["facts"]] == [line]
+    assert sorted(quoted(built)) == sorted([line, "POOL_EMPTY는 연결 풀이 빈 것입니다."]) and built.assistant_text.count(line) == 1
+    text, = [item.text for item in draft.facts if item.document]
+    number, = [item.number for item in draft.facts if item.document]
+    accepted, rejected = accepted_sentences({"sentences": [{"text": "POOL_EMPTY이면 풀의 크기를 확인합니다.", "facts": [number]}]}, draft, draft)
+    assert rejected == [] and text == line
+    gathered = {"error": None, "requirements": [item | {"investigation": True} for item in needs], "hasFacts": True}
+    assert "POOL_EMPTY이면 풀의 크기를 확인합니다." in build_result(gathered, draft, accepted).assistant_text
+
+
+def test_a_revoked_guide_is_not_quoted(monkeypatch):
+    need = advised(investigate(monkeypatch, Host(RULES)), ("오류 표", "POOL_EMPTY는 연결 풀이 빈 것입니다."))
+
+    async def current(_store, _job, documents):
+        return documents == need["supplement"]["documents"] and allowed
+
+    monkeypatch.setattr(execution, "_documents_current", current)
+    allowed = True
+    assert quoted(answer(RULES, recheck(monkeypatch, need, lambda _scope: False))[1]) == ["POOL_EMPTY는 연결 풀이 빈 것입니다."]
+    allowed = False
+    built = answer(RULES, recheck(monkeypatch, need, lambda _scope: False))[1]
+    assert "연결 풀이 빈" not in repr((built.assistant_text, built.evidence, built.payload)) and cited(built) == []

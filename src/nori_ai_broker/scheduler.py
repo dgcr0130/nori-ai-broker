@@ -13,8 +13,8 @@ LEASE = timedelta(seconds=12)
 # 작성 차례를 기다리는 작업을 서버 답으로 끝내기 시작하는 남은 시간입니다. 워커가 1초마다 대기열을 보고 다시 맡아 권한을 확인하기까지
 # 몇 초가 들므로, 답을 확정하는 데 남겨 두는 시간(answers.FINISH_SECONDS, 8초)에 4초를 더했습니다.
 WRITING_WAIT_SECONDS = 12
-# 버린 문장을 다시 확인하기 시작하는 데 필요한 남은 시간입니다. 답을 확정하는 데 남겨 두는 8초에, 세 건을 동시에 보낸 확인 141건
-# (2026-12-25, 중앙 9.5초) 가운데 가장 오래 걸린 21.8초를 더했습니다.
+# 버린 문장을 다시 확인하기 시작하는 데 필요한 남은 시간입니다. 답을 확정하는 데 남겨 두는 8초에 22초를 더했습니다. 답의 모든 문장이 가리킨
+# 조각을 함께 보낸 확인 99건(2026-12-25, 중앙 11.2초, 최대 36.0초) 가운데 93건이 22초 안에 끝났고, 늦으면 확인 없이 답합니다.
 CHECK_WAIT_SECONDS = 30
 CHECK_STAGE = "answer.check"
 # 답을 쓰는 모델 단계와, 차례를 기다리다 포기하는 남은 시간입니다. 이 단계가 실패해도 서버 답으로 작업을 끝냅니다.
@@ -29,7 +29,7 @@ def optional_query_stage(stage: str) -> bool:
 
 def optional_stage(stage: str) -> bool:
     """보낸 호출의 결과를 받지 못해도 작업을 이어 갈 수 있는 단계인지입니다."""
-    return stage == CHECK_STAGE or optional_query_stage(stage)
+    return stage in ANSWER_WAITS or optional_query_stage(stage)
 
 
 FAIR_JOBS = """

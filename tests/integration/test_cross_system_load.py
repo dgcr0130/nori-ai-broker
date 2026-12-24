@@ -352,7 +352,7 @@ def test_model_unavailable_failure_carries_t5_text(
 @pytest.mark.parametrize(
     "role, stage_pattern, error, text",
     [
-        ("writing", "answer.write", "LLM_UNAVAILABLE", "connection to host lost after 3000ms"),
+        ("writing", "answer.write", "LLM_UNAVAILABLE", "설비 사용법과 작동 방법을 안내합니다."),
         ("query_embedding", "rag.query/%", "RAG_UNAVAILABLE", "문서 검색을 완료할 수 없어 문서 내용은 확인할 수 없습니다."),
     ],
     ids=["writing", "query-embedding"],
@@ -369,27 +369,26 @@ def test_f4_after_classification_preserves_stage_results(
         question = "ETC_001 연결 상태를 알려 주세요; 설비 사용법을 알려 주세요"
         requested = {"connection": ("connectionState",), "howTo": ("guidance",)}
     else:
-        # 모델은 원문이 있는 답만 씁니다.
-        question = "ETC_001 2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지 서버 로그"
-        requested = {"equipmentLogs": ("eqpLogMessage",)}
+        # 모델은 문서를 묻는 질문에만 답을 씁니다.
+        question = "설비 사용법과 작동 방법을 알려 주세요"
+        requested = {"howTo": ("guidance",)}
     receiver.structured = lambda payload: verdict(payload, **requested)
-    rights = DOC_READ + ["EQP_READ", "AI_LOG_READ"]
+    rights = DOC_READ + ["EQP_READ"]
     db = database.admin
     with run_host() as host:
         typed_host(host, {"tc.eqp.getConnectionState": lambda args: (
             "SUCCESS", [result_item(args["eqp"], {"runtimeState": {"connectionState": "ONLINE"}})], [], EMPTY_META,
-        ), "tc.logs.equipment": lambda _args: ("SUCCESS", [result_item("log:1", {"message": text})], [], EMPTY_META)})
+        )})
         registration = registration_for(registration_files, a, host)
         with launch(revision=registration, phase_one_admission=False) as api:
             config = approved_runtime(receiver, registration)
             config["systems"][a.system]["routes"][role] = [f"b-{role}"]
             assert api.run(activate_workflow(receiver, registration, config=config))
-            if role == "query_embedding":
-                index = api.run(stage_file(tmp_path, a.system, KEY, markdown()))
-                api.run(process_ingest(api, egress))
-                assert db.execute("SELECT status FROM broker.rag_index WHERE id = %s", (index,)).fetchone() == {
-                    "status": "ACTIVE",
-                }
+            index = api.run(stage_file(tmp_path, a.system, KEY, markdown()))
+            api.run(process_ingest(api, egress))
+            assert db.execute("SELECT status FROM broker.rag_index WHERE id = %s", (index,)).fetchone() == {
+                "status": "ACTIVE",
+            }
             block_group(db, 61, group="gpu-b")
             job = submit_query(api, a, {"query": question}, rights)["jobId"]
             api.run(process_job(api, egress))
@@ -405,10 +404,11 @@ def test_f4_after_classification_preserves_stage_results(
                 "stage_state": "FAILED", "result": {"error": error}, "call_state": "NOT_SENT",
                 "reserved_at": None, "consumed_at": None,
             } for row in failed)
-            assert len(host.calls) == 1
+            assert len(host.calls) == int(role == "query_embedding")
             sent = b_sent(receiver, job, database)
-            # 문서 검색이 실패하면 남는 사실이 값뿐이라 두 경우 모두 분류만 보냅니다.
-            assert len(sent) == 1 and all(item["endpoint"] == "a" for item in sent)
+            # 문서 검색이 실패하면 풀어 쓸 문서가 없어 분류만 보내고, 작성이 막히면 분류와 검색까지 보냅니다.
+            assert ["input" in item["data"] for item in sent] == ([False] if role == "query_embedding" else [False, True])
+            assert all(item["endpoint"] == "a" for item in sent)
             assert not receiver.denied
             response = api.client.get(f"/v1/analyses/{job}", headers=current_headers(a, "reader", rights))
             assert response.status_code == 200
@@ -428,7 +428,7 @@ def test_f4_after_classification_preserves_stage_results(
                     SELECT result FROM broker.job_stage WHERE job_id = %s AND stage = 'workflow.gather'
                 """, (job,)).fetchone()["result"]["requirements"]
                 assert len(gathered) == 1 and not gathered[0]["error"] and gathered[0]["scopes"]
-                assert gathered[0]["facts"]["eqpLogMessage"]["values"][0]["value"] == text
+                assert text in json.dumps(gathered[0]["facts"], ensure_ascii=False)
                 assert result["status"] == "SUCCESS" and result["errorCode"] is None
                 assert "missingFields" not in result["payload"]
 

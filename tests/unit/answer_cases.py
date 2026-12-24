@@ -6,7 +6,6 @@ from uuid import UUID
 from nori_ai_broker.answers import accepted_sentences, answer_draft, build_result
 
 JOB = {"id": UUID("00000000-0000-4000-8000-000000000001")}
-REFERENCE = "2026-12-24T03:00:00Z"
 SEEN = "2026-12-24T02:59:58Z"
 DAY = ["2026-12-22T15:00:00Z", "2026-12-23T15:00:00Z"]
 TOOL = "sample.read"
@@ -62,7 +61,16 @@ def gathered(*needs):
 def drafted(*needs, question="EQP-A 상태 알려 줘", **options):
     labels = {name: value["label"] for item in needs for name, value in item["facts"].items()} | options.pop("labels", {})
     results = gathered(*needs)
-    return results, answer_draft(JOB, results, registration(labels, **options), question, REFERENCE)
+    return results, answer_draft(JOB, results, registration(labels, **options), question)
+
+
+def guided(*needs, question="EQP-A 상태 알려 줘", **options):
+    """앞 요구들의 값을 받아 쓰는 문서 질문입니다. 모델은 문서를 묻는 요구가 있을 때만 값을 함께 받습니다."""
+    labels = {name: value["label"] for item in needs for name, value in item["facts"].items()} | options.pop("labels", {})
+    rules = registration(labels, **options)
+    rules.intents["guide"] = SimpleNamespace(outputs={}, target_type=None, document=True, mixed_rows=False, companions=())
+    results = gathered(*needs, document("「배포」를 누른다.") | {"id": "00000000-0000-5000-8000-000000000009", "intent": "guide", "dependsOn": [item["id"] for item in needs]})
+    return results, answer_draft(JOB, results, rules, question)
 
 
 def answered(results, draft, *sentences, error=None):

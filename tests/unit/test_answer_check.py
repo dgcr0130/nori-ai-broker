@@ -7,12 +7,14 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from answer_cases import JOB, REFERENCE, document, gathered
+from answer_cases import JOB, document, gathered
 from test_answer_verification import _profile
 from test_answer_writing import LOGS, ONE_LOG, Database, compose, finish, guided_rules, other_scope, runs
 
 from nori_ai_broker import answers, scheduler, worker, workflow
-from nori_ai_broker.answers import CHECK_PROMPT, accepted_sentences, check_input, fitted_check, sent_facts, sentences_to_check, supported_sentences
+from nori_ai_broker.answers import (
+    CHECK_PROMPT, accepted_sentences, check_input, cited_pieces, fitted_check, sent_facts, sentences_to_check, supported_sentences,
+)
 from nori_ai_broker.model_adapter import LangChainChatModel
 from nori_ai_broker.model_contract import ModelInputError, StructuredResponseError
 from nori_ai_broker.model_gateway import Approval
@@ -30,7 +32,7 @@ def guide(*bodies, identifier="r2"):
 
 
 def drafted(*needs):
-    return answers.answer_draft(JOB, gathered(*needs or (guide(),)), guided_rules(), QUESTION, REFERENCE)
+    return answers.answer_draft(JOB, gathered(*needs or (guide(),)), guided_rules(), QUESTION)
 
 
 def reply(*sentences):
@@ -39,6 +41,11 @@ def reply(*sentences):
 
 def asked(draft, *sentences):
     return sentences_to_check(reply(*sentences), draft, sent_facts(draft, None))
+
+
+def asking(draft, *sentences):
+    """모델이 쓴 문장들에서 다시 물을 문장과 함께 보낼 조각입니다."""
+    return asked(draft, *sentences), cited_pieces(reply(*sentences), draft)
 
 
 # 1. 다시 물을 문장
@@ -91,9 +98,10 @@ def test_names_must_be_in_the_pieces_that_were_sent() -> None:
 
 def test_the_request_has_the_measured_shape() -> None:
     draft = drafted()
-    data = check_input(draft, asked(draft, (DOUBTED, [2]), (RIGHT, [3]), (OTHER, [1, 2])))
+    # 다시 묻지 않는 문장이 가리킨 조각도 응답에 나온 순서대로 한 번씩 보냅니다.
+    data = check_input(draft, *asking(draft, (DOUBTED, [2]), (RIGHT, [3]), (OTHER, [1, 2])))
     assert data.keys() == {"writing", "check", "text"} and data["writing"] is data["check"] is True
-    assert json.loads(data["text"]) == {"documents": [TITLE + STEPS[1], TITLE + STEPS[0]],
+    assert json.loads(data["text"]) == {"documents": [TITLE + STEPS[1], TITLE + STEPS[2], TITLE + STEPS[0]],
                                         "sentences": [{"id": 1, "text": DOUBTED}, {"id": 2, "text": OTHER}]}
     _, body, _ = _profile().prepare(data)
     assert body["messages"] == [{"role": "system", "content": f"{_profile().prompt}\n\n{CHECK_PROMPT}"}, {"role": "user", "content": data["text"]}]
@@ -116,14 +124,26 @@ def test_a_broken_check_input_is_refused(changed: dict) -> None:
         _profile().prepare(data | changed)
 
 
-def test_sentences_over_the_limit_are_left_out_from_the_end() -> None:
+def test_only_pieces_of_documents_are_sent_once() -> None:
+    draft = answers.answer_draft(JOB, gathered(ONE_LOG | {"id": "r1"}, guide(STEPS[0], STEPS[0], STEPS[1])), guided_rules(), QUESTION)
+    log, first, same, last = (fact.number for fact in draft.facts)
+    pieces = cited_pieces(reply((RIGHT, [log, last]), (OTHER, [same, first, last, 99])), draft)
+    assert [fact.number for fact in pieces] == [last, same, first]
+    assert json.loads(check_input(draft, [], pieces)["text"])["documents"] == [TITLE + STEPS[1], TITLE + STEPS[0]]
+
+
+def test_the_limit_leaves_out_unneeded_pieces_and_then_the_last_sentences() -> None:
     from nori_ai_broker.model_adapter import _writing_size
 
-    draft = drafted()
-    items = asked(draft, (DOUBTED, [2]), (OTHER, [1]))
-    for count in (2, 1, 0):
-        limit = _writing_size(check_input(draft, items[:count])["text"]) if count else 10
-        assert fitted_check(draft, items, [_profile(evidence_tokens=limit)], ModelInputError) == items[:count]
+    draft = drafted(guide(*STEPS, "4. 「확인」 화면에서 결과를 본다."))
+    items, pieces = asking(draft, (RIGHT, [3]), (DOUBTED, [2]), ("「확인」 화면에서 결과를 봅니다.", [4]), (OTHER, [1]))
+    three, two, four, one = pieces
+    assert [item.text for item in items] == [DOUBTED, OTHER]
+    # 다시 물을 문장이 가리키지 않은 조각(4, 3)을 뒤에서부터 덜고, 그다음 뒤 문장과 그 문장만 가리킨 조각(1)을 뺍니다.
+    for sentences, kept in ((items, pieces), (items, [three, two, one]), (items, [two, one]), (items[:1], [two]), ([], [])):
+        limit = _writing_size(check_input(draft, sentences, kept)["text"]) if sentences else 10
+        assert fitted_check(draft, items, pieces, [_profile(evidence_tokens=limit)], ModelInputError) == (sentences, kept)
+    assert fitted_check(draft, [], [], [_profile()], ModelInputError) == ([], [])
 
 
 # 3. 응답
@@ -144,7 +164,7 @@ def test_only_a_clear_yes_supports_a_sentence() -> None:
 
 def test_a_reply_is_read_by_the_schema_that_was_sent() -> None:
     draft = drafted()
-    _, body, _ = _profile().prepare(check_input(draft, asked(draft, (DOUBTED, [2]))))
+    _, body, _ = _profile().prepare(check_input(draft, *asking(draft, (DOUBTED, [2]))))
     schema = body["response_format"]["json_schema"]["schema"]
 
     def read(content):
@@ -191,15 +211,29 @@ def composed(monkeypatch, **options):
     return compose(monkeypatch, gathered(guide()), guided_rules(), WRITTEN, question=QUESTION, **options)
 
 
-def test_the_check_is_sent_with_the_rights_of_its_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
-    first, second = guide(STEPS[2], identifier="r1") | {"sources": ["first"]}, guide(STEPS[1]) | {"sources": ["second"]}
+def test_the_check_is_sent_with_the_rights_of_every_piece(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second, third = (guide(STEPS[place], identifier=name) | {"sources": [name]} for place, name in ((2, "r1"), (1, "r2"), (0, "r3")))
     other_scope(second["facts"]["answer"]["values"][0])
-    (_, _, result), sent = compose(monkeypatch, gathered(first, second), guided_rules(), {"structured": reply((RIGHT, [1]), (DOUBTED, [2]))},
-                                   question=QUESTION, check=YES)
+    (_, draft, result), sent = compose(monkeypatch, gathered(first, second, third), guided_rules(),
+                                       {"structured": reply((RIGHT, [1]), (DOUBTED, [2]))}, question=QUESTION, check=YES)
     written, checked = sent
-    assert result["supported"] == {(1, DOUBTED)} and checked[3]["check"] is True
-    assert [scope["requiredPermissions"] for scope in checked[0]] == [["ADMIN_READ"]] and len(written[0]) == 2
-    assert [ref["objectKey"] for ref in checked[1]] == ["guide.md"] and (written[2], checked[2]) == (["first", "second"], ["second"])
+    assert result["supported"] == {(1, DOUBTED)} and result["checked"] == draft.facts[:2] and checked[3]["check"] is True
+    # 묻는 문장의 조각뿐 아니라 함께 보내는 조각의 권한도 확인하며, 어느 문장도 가리키지 않은 조각은 보내지 않습니다.
+    assert [scope["requiredPermissions"] for scope in checked[0]] == [["READ"], ["ADMIN_READ"]] and len(written[0]) == 2
+    assert [ref["objectKey"] for ref in checked[1]] == ["guide.md"] and (written[2], checked[2]) == (["r1", "r2", "r3"], ["r1", "r2"])
+
+
+def test_a_check_seen_with_a_lost_piece_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    """근거가 있다고 한 판정은 함께 보낸 조각을 모두 본 것이라, 그 가운데 하나라도 볼 수 없게 되면 되살린 문장을 싣지 않습니다."""
+    (current, draft, result), _ = composed(monkeypatch, check=YES)
+    lost = gathered(guide())
+    other_scope(lost["requirements"][0]["facts"]["answer"]["values"][2])
+    first, second = finish(monkeypatch, current, lost, result, draft, guided_rules())
+    assert DOUBTED in first.assistant_text and DOUBTED not in second.assistant_text and STEPS[1] in second.assistant_text
+    # 보내지 않은 조각의 권한은 판정과 상관이 없습니다.
+    other = gathered(guide())
+    other_scope(other["requirements"][0]["facts"]["answer"]["values"][0])
+    assert DOUBTED in finish(monkeypatch, current, other, result, draft, guided_rules())[1].assistant_text
 
 
 @pytest.mark.parametrize(("options", "calls"), [
@@ -213,9 +247,9 @@ def test_the_check_is_sent_with_the_rights_of_its_pieces(monkeypatch: pytest.Mon
 ])
 def test_without_a_check_the_answer_is_the_same_as_before(monkeypatch: pytest.MonkeyPatch, options: dict, calls: int) -> None:
     (current, draft, result), sent = composed(monkeypatch, **options)
-    assert len(sent) == calls and "supported" not in result
+    assert len(sent) == calls and not result.get("supported")
     if calls:
-        assert result == WRITTEN
+        assert result["structured"] == WRITTEN["structured"]
         first, _ = finish(monkeypatch, current, current, result, draft, guided_rules())
         assert (first.job_status, first.result_status, first.error_code) == ("SUCCEEDED", "SUCCESS", None)
         assert first.assistant_text == f"{RIGHT}[2]\n문서에는 ‘{STEPS[1]}’라고 적혀 있습니다.[1]"
@@ -319,8 +353,8 @@ def test_waiting_for_the_check_keeps_the_job(monkeypatch: pytest.MonkeyPatch) ->
     assert stepped(monkeypatch, "answer.check", "PENDING", 100, ready=False, allow_yield=False) == ({"approval": None, "waiting": True}, [], [])
 
 
-@pytest.mark.parametrize(("stage", "claimed"), [("answer.check", True), ("answer.write", False)])
-def test_a_worker_stopped_while_checking_does_not_lose_the_answer(monkeypatch: pytest.MonkeyPatch, stage: str, claimed: bool) -> None:
+@pytest.mark.parametrize(("stage", "claimed"), [("answer.check", True), ("answer.write", True), ("classification", False)])
+def test_a_worker_stopped_while_writing_or_checking_does_not_lose_the_answer(monkeypatch: pytest.MonkeyPatch, stage: str, claimed: bool) -> None:
     retired, finished = [], []
     job = {"id": UUID(int=1), "owner_system": "tc", "runtime_revision": "r", "expires_at": NOW + timedelta(seconds=100), "started_at": NOW}
 

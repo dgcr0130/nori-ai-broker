@@ -294,9 +294,8 @@ def document_request(item, rule, completed, question, supplementary=False):
             "tools": [rule.document or item["optionalDocument"]], "scopes": bound["scopes"],
             "dependencies": bound.get("documents", []), **({"subjects": subjects} if subjects else {})}
 
-def observation_request(item, rule, record):
-    if rule.action != "INVESTIGATE" or not item.get("optionalDocument") or record["clarification"]:
-        return None
+def observed_terms(rule, record):
+    """조사에서 확인한 것으로 문서를 찾을 말과, 그 가운데 문제를 이르는 값입니다. 답에서 인용할 줄도 이 말로 고릅니다."""
     # 장애 시각이나 새 업무 인수는 문서에서 고르지 않습니다. 확인된 업무 관측의 값만 검색에 사용합니다.
     problems = problem_terms(rule, record["inputs"])
     found = list(problems)
@@ -310,10 +309,16 @@ def observation_request(item, rule, record):
         if term := normalize(row["value"]):
             distinct.setdefault(term, row)
     selected = list(distinct.values())[:4]
+    return selected, [row for row in selected if any(row is value for value in problems)]
+
+
+def observation_request(item, rule, record):
+    if rule.action != "INVESTIGATE" or not item.get("optionalDocument") or record["clarification"]:
+        return None
+    selected, problems = observed_terms(rule, record)
     if not selected:
         return None
-    terms = [row["value"] for row in selected]
-    named = [row["value"] for row in selected if any(row is value for value in problems)]
+    terms, named = [row["value"] for row in selected], [row["value"] for row in problems]
     scopes = list({Scope.load(scope): scope for row in selected for scope in row["scopes"]}.values())
     return {"id": item["id"], "query": normalize(mask_text(rule.description + " " + " ".join(terms))),
             "targets": terms, "tools": [item["optionalDocument"]], "scopes": scopes,

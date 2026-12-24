@@ -2,16 +2,16 @@ import json
 from uuid import uuid4
 
 import pytest
-from answer_cases import DAY, JOB, answered, drafted, fact, gathered, need, number, operand, registration
+from answer_cases import DAY, JOB, answered, drafted, fact, gathered, guided, need, number, operand, registration
 
-from nori_ai_broker.answers import _evidence_id, answer_draft, writing_input, writing_schema
+from nori_ai_broker.answers import _evidence_id, answer_draft, guide_schema, writing_input
 from nori_ai_broker.jobs import Outcome
 from nori_ai_broker.wire import mask_text
 
 
-def _counts(**extra):
+def _counts(made=drafted):
     facts = {"failed": fact("실패 횟수", 11, "integer", unit="건", summary=True), "passed": fact("성공 횟수", 19, "integer", unit="건", summary=True)}
-    return drafted(need(operand(facts)), question="EQP-A 실패 횟수와 성공 횟수 알려 줘", **extra)
+    return made(need(operand(facts)), question="EQP-A 실패 횟수와 성공 횟수 알려 줘")
 
 
 @pytest.mark.parametrize(("text", "words"), [
@@ -63,9 +63,9 @@ def test_field_and_document_values_are_normalized_against_selected_source():
     count = fact("횟수", {"row-a": 21}, "integer", unit="건")
     count["values"][0]["sourceValue"] = 20
     item = need(operand({"count": count}))
-    assert answer_draft(JOB, gathered(item), registration({"count": "횟수"}), "", DAY[0]).evidence == []
+    assert answer_draft(JOB, gathered(item), registration({"count": "횟수"}), "").evidence == []
     count["values"][0]["sourceValue"] = 21
-    saved, = answer_draft(JOB, gathered(item), registration({"count": "횟수"}), "", DAY[0]).evidence
+    saved, = answer_draft(JOB, gathered(item), registration({"count": "횟수"}), "").evidence
     assert saved["sourceType"] == "SYSTEM" and saved["body"] == "[횟수] 21"
     assert saved["evidenceId"] != _evidence_id(uuid4(), 1)
     for _ in range(100):
@@ -120,37 +120,34 @@ def _profile(**changed):
 
 
 def test_writing_request_is_greedy_so_the_same_facts_get_the_same_answer():
-    _, draft = _counts()
+    _, draft = _counts(guided)
     _, body, _ = _profile().prepare(writing_input(draft))
     assert body["temperature"] == 0
     sentence = body["response_format"]["json_schema"]["schema"]["properties"]["sentences"]["items"]
-    assert sentence["properties"]["facts"]["items"]["enum"] == [1, 2]
+    assert sentence["properties"]["facts"]["items"]["enum"] == [1, 2, 3]
 
 
-def _requested(data):
-    _, body, _ = _profile(input_tokens=11_264, output_tokens=1024, context_tokens=12_288, evidence_tokens=10_300).prepare(data)
-    schema = body["response_format"]["json_schema"]["schema"]["properties"]["sentences"]
-    return body["messages"][0]["content"], schema["maxItems"], schema["items"]["properties"]["text"]["maxLength"]
-
-
-def test_the_input_alone_decides_the_instructions():
-    """문서만으로 답하는 입력은 그 사실을 적어 두며, 적기 전에 저장한 입력은 저장할 때의 지시문과 응답 길이로 다시 읽습니다."""
-    from nori_ai_broker.answers import GUIDE_PROMPT, WRITING_PROMPT
+def test_an_input_saved_before_the_model_wrote_only_documents_is_refused():
+    """값과 로그까지 풀어 쓰게 하던 옛 입력에는 `guide`가 없습니다. 거절하면 작성 단계만 실패하고 서버 문장으로 답합니다."""
+    from nori_ai_broker.answers import GUIDE_PROMPT
     from nori_ai_broker.model_contract import ModelInputError
 
     text = json.dumps({"question": "배포 방법", "groups": [{"about": "문서 안내 > 배포", "state": "확인함", "document": True,
                                                        "facts": [{"id": 1, "text": "「배포」를 누른다."}]}]}, ensure_ascii=False)
     saved = json.dumps(json.loads(text) | {"referenceTime": "2026-12-24 12:00:00"}, ensure_ascii=False)
-    prompt = _profile().prompt
-    assert _requested({"writing": True, "guide": True, "text": text}) == (f"{prompt}\n\n{GUIDE_PROMPT}", 8, 200)
-    assert _requested({"writing": True, "text": saved}) == (f"{prompt}\n\n{WRITING_PROMPT}", 6, 150)
-    assert _requested(writing_input(_counts()[1])) == (f"{prompt}\n\n{WRITING_PROMPT}", 4, 150)
-    # 한도에 걸린 절을 `notSent`만 남겨 저장한 옛 입력도 읽습니다.
+    # 한도에 걸린 절을 `notSent`만 남겨 저장한 입력도 읽습니다.
     cut = json.loads(text)
     cut["groups"].append({"about": "문서 안내 > 확인", "state": "확인함", "document": True, "facts": [], "notSent": 3})
-    assert _requested({"writing": True, "guide": True, "text": json.dumps(cut, ensure_ascii=False)}) == (f"{prompt}\n\n{GUIDE_PROMPT}", 8, 200)
-    with pytest.raises(ModelInputError):
-        _profile().prepare({"guide": True, "text": text})
+    wide = _profile(input_tokens=11_264, output_tokens=1024, context_tokens=12_288, evidence_tokens=10_300)
+    for given in (text, json.dumps(cut, ensure_ascii=False)):
+        _, body, _ = wide.prepare({"writing": True, "guide": True, "text": given})
+        schema = body["response_format"]["json_schema"]["schema"]["properties"]["sentences"]
+        assert body["messages"][0]["content"] == f"{wide.prompt}\n\n{GUIDE_PROMPT}"
+        assert (schema["maxItems"], schema["items"]["properties"]["text"]["maxLength"]) == (8, 200)
+    for refused in ({"writing": True, "text": saved}, {"writing": True, "text": text}, {"guide": True, "text": text},
+                    {"writing": True, "guide": True, "check": True, "text": text}):
+        with pytest.raises(ModelInputError):
+            wide.prepare(refused)
 
 
 def test_a_reply_of_eight_long_sentences_is_read():
@@ -171,12 +168,12 @@ def test_writing_input_counts_seven_tenths_of_letters_and_other_bytes(text, size
 
 
 def test_writing_limits_use_that_count():
-    from nori_ai_broker.answers import WRITING_PROMPT
+    from nori_ai_broker.answers import GUIDE_PROMPT
     from nori_ai_broker.model_adapter import _writing_size
     from nori_ai_broker.model_contract import ModelInputError
 
-    data = writing_input(_counts()[1])
-    size, prompt = _writing_size(data["text"]), _writing_size(f"{_profile().prompt}\n\n{WRITING_PROMPT}")
+    data = writing_input(_counts(guided)[1])
+    size, prompt = _writing_size(data["text"]), _writing_size(f"{_profile().prompt}\n\n{GUIDE_PROMPT}")
     assert size < len(data["text"].encode())
     whole = size + prompt + 32
     for changed in ({"evidence_tokens": size}, {"input_tokens": whole, "context_tokens": whole + 512, "evidence_tokens": size}):
@@ -192,14 +189,14 @@ def test_writing_reply_can_only_point_to_the_sent_facts():
     from nori_ai_broker.model_adapter import _writing_groups
     from nori_ai_broker.model_contract import ModelInputError
 
-    results, draft = _counts()
+    results, draft = _counts(guided)
     sent = _writing_groups(writing_input(draft)["text"])
-    validator = Draft202012Validator(writing_schema(sent))
+    validator = Draft202012Validator(guide_schema(sent))
     sentence = {"text": "EQP-A의 실패 횟수는 11건입니다.", "facts": [1]}
     assert validator.is_valid({"sentences": [sentence]})
-    for invalid in ({"sentences": []}, {"sentences": [sentence | {"facts": [3]}]}, {"sentences": [sentence | {"facts": []}]},
-                    {"sentences": [sentence | {"extra": 1}]}, {"sentences": [sentence | {"text": "가" * 151}]},
-                    {"sentences": [sentence] * 5}):
+    for invalid in ({"sentences": []}, {"sentences": [sentence | {"facts": [4]}]}, {"sentences": [sentence | {"facts": []}]},
+                    {"sentences": [sentence | {"extra": 1}]}, {"sentences": [sentence | {"text": "가" * 201}]},
+                    {"sentences": [sentence] * 9}):
         assert not validator.is_valid(invalid)
     assert answered(results, draft, ("EQP-A의 실패 횟수는 11건입니다.", [9]))[1] == ["FACT_REFERENCE"]
     for malformed in ("", "[]", '{"facts": []}', '{"question": "a", "groups": []}', '{"groups": [{"facts": [{"id": 1, "text": "a"}]}]}',

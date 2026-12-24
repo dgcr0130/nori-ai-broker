@@ -97,7 +97,7 @@ def ask(monkeypatch, question, outputs, *replies, intent="papers", rules=RULES, 
 
 def answer(question, *needs, rules=RULES):
     gathered = {"error": None, "requirements": list(needs), "hasFacts": any(need["facts"] for need in needs)}
-    draft = answer_draft(JOB, gathered, rules, question, "2026-12-02T00:00:00Z")
+    draft = answer_draft(JOB, gathered, rules, question)
     return draft, build_result(gathered, draft, [])
 
 
@@ -368,11 +368,16 @@ def test_short_lists_start_with_the_time_and_show_what_was_read_together(monkeyp
     assert "- 2026-12-02 05:59:00 P-10: 처리 구분 발송, 창구실 R1" in text and text.count("\n- ") == 8
 
 
+def row_facts(draft):
+    """목록의 행 하나를 그대로 옮긴 사실입니다."""
+    return [item for item in draft.facts if "서류 시각 " in item.text and not item.text.startswith("가장")]
+
+
 def test_long_lists_are_grouped_unless_every_row_is_wanted(monkeypatch):
     question = "D-1 서류의 처리 구분도 알려 줘"
     draft, built = answer(question, ask(monkeypatch, question, ["form"], reply(MANY)))
     assert "P-10 25건" in built.assistant_text and "처리 구분별: 접수 66건, 발송 33건" in built.assistant_text and "\n- " not in built.assistant_text
-    assert not any(item.row for item in draft.facts)
+    assert not row_facts(draft)
     question = "D-1 서류를 빠짐없이 보여 줘"
     text = answer(question, ask(monkeypatch, question, ["form"], reply(MANY)))[1].assistant_text
     shown = text.count("\n- ")
@@ -383,7 +388,7 @@ def test_long_lists_are_grouped_unless_every_row_is_wanted(monkeypatch):
 def test_the_model_gets_at_most_twelve_rows(monkeypatch, many):
     question = "D-1 서류 이름"
     draft, _ = answer(question, ask(monkeypatch, question, ["form"], reply(MANY[:many])))
-    assert sum(item.row for item in draft.facts) == (many if many <= SENT_ROWS else 0) and draft.facts
+    assert len(row_facts(draft)) == (many if many <= SENT_ROWS else 0) and draft.facts
     assert sum(len(item.tallies) for item in draft.facts if item.tallies) <= 4 * MAX_TALLIES
 
 

@@ -62,7 +62,7 @@ def ask(monkeypatch: pytest.MonkeyPatch, question: str, answers: dict[str, Query
     job = JOB | {"owner_system": "TC"}
     store = SimpleNamespace(access=SimpleNamespace(document_sources=lambda _owner: ()))
     gathered = asyncio.run(execution.gather_requirements(store, job, registration, planned, question))
-    built = build_result(gathered, answer_draft(job, gathered, registration, question, "2026-12-14T03:00:00Z"), [])
+    built = build_result(gathered, answer_draft(job, gathered, registration, question), [])
     return built.assistant_text, sent, built
 
 

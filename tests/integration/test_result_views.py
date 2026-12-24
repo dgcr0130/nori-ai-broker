@@ -9,17 +9,16 @@ from classification_support import classification_question, verdict
 from conftest import CONFIG_ROOT, TC_TOOLS
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
-from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, runtime, submit, typed_host
+from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, submit, typed_host
 
 pytestmark = pytest.mark.postgres
 
 
-# 값만 묻는 질문은 서버가 답하므로, 모델이 쓰는 단계는 로그의 원문이 있는 질문으로 봅니다.
 LOG_QUESTION = "ETC_001 2026-12-01T09:00:00Z부터 2026-12-01T09:40:00Z까지 서버 로그"
 LOG_TEXT = "connection to host lost after 3000ms"
 
 
-def test_writing_once_and_no_writing_without_verified_input(launch, registration_files, signers, receiver, egress, database):
+def test_values_and_logs_are_answered_without_the_writing_model(launch, registration_files, signers, receiver, egress, database):
     signer = signers[0]
     rights = ["EQP_READ", "AI_LOG_READ"]
     def respond(data):
@@ -92,8 +91,7 @@ def test_writing_once_and_no_writing_without_verified_input(launch, registration
                 assert output["status"] == expected and output["payload"]["answer"]["citations"] == []
 
             _, logged, calls = finish(LOG_QUESTION)
-            assert [call["role"] for call in calls] == ["writing", "classification"]
-            assert all(call["receipt"] for call in calls)
+            assert [call["role"] for call in calls] == ["classification"] and calls[0]["receipt"]
             assert logged["status"] == "SUCCESS" and LOG_TEXT in logged["payload"]["answer"]["text"]
 
 
@@ -194,50 +192,3 @@ def test_investigation_joins_only_two_current_independent_records_for_causality(
             # 관계가 없는 관측은 조회 하나의 근거로 함께 보여 줍니다.
             assert len(mixed["payload"]["answer"]["citations"]) == 1
             assert "S1F1" in mixed["payload"]["answer"]["text"] and "S1F2" in mixed["payload"]["answer"]["text"]
-
-
-@pytest.mark.parametrize("failure", ["length", "budget", "denied"])
-def test_writing_failure_is_separate_from_normal_no_data(launch, registration_files, signers, receiver, egress, database, failure):
-    signer = signers[0]
-    rights = ["EQP_READ", "AI_LOG_READ"]
-    receiver.structured = lambda payload: verdict(payload, equipmentLogs=("eqpLogMessage",))
-    with run_host() as host:
-        def facts(_arguments):
-            if failure == "length":
-                receiver.response_mode = "length"
-            return "SUCCESS", [result_item("log:1", {"message": LOG_TEXT})], [], EMPTY_META
-
-        typed_host(host, {"tc.logs.equipment": facts})
-        original = host.reply
-
-        def reply(path, body):
-            status, result = original(path, body)
-            if failure == "denied" and path.endswith("/access-decisions") and body["purpose"] == "MODEL_SEND":
-                result["verdicts"] = ["DENY"] * len(body["scopes"])
-            return status, result
-
-        host.reply = reply
-        registration = hosted(registration_files, signer, host, "tc")
-        config = runtime(receiver, registration)
-        if failure == "budget":
-            for profile in config["profiles"].values():
-                if profile["role"] == "writing":
-                    profile["evidence_tokens"] = 20
-        with launch(revision=registration, phase_one_admission=False) as api:
-            assert api.run(activate_workflow(receiver, registration, config=config), timeout=30)
-            accepted = submit(api, signer, {"query": LOG_QUESTION}, rights)
-            api.run(run_job(api.app.state.jobs, egress), timeout=30)
-            job = accepted["jobId"]
-            result = api.client.get(f"/v1/analyses/{job}", headers=current_headers(signer, "reader", rights)).json()["result"]
-            answer = result["payload"]["answer"]
-            assert result["errorCode"] is None
-            if failure == "denied":
-                assert result["status"] == "PARTIAL" and answer["kind"] == "NO_EVIDENCE"
-                assert not answer["sentences"] and not answer["citations"]
-            else:
-                # 모델이 문장을 못 써도 확인한 값은 서버 문장으로 답합니다.
-                assert result["status"] == "SUCCESS" and answer["kind"] == "ANSWER"
-                assert LOG_TEXT in answer["text"] and len(answer["citations"]) == 1
-            event = database.admin.execute("SELECT detail FROM broker.answer_diagnostic WHERE job_id = %s", (job,)).fetchone()["detail"]
-            assert event[0]["reason"] == {"length": "OUTPUT_TRUNCATED", "budget": "INPUT_BUDGET_EXCEEDED", "denied": "DENIED"}[failure]
-            assert len(receiver.accepted) == (2 if failure == "length" else 1)
