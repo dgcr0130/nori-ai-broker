@@ -1,0 +1,187 @@
+id	limit
+TC-0078	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0167	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0170	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0171	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0172	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0173	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0174	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0175	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0176	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0177	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0178	시간이 다른 동명 SEND 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0179	동일 이름에 RECV와 SEND 모두 있음. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0180	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0181	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0182	공개 통신 행은 direction·messageName·occurredAt만 있으며 Gateway와 Business 구분 필드 없음. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0183	공개 통신 행은 direction·messageName·occurredAt만 있으며 Business 구분 필드 없음. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0184	관측 방향이 있는 승인 원행, 공개 통신 행에 관측 출처 필드 없음. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0185	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0186	승인된 메시지 이름·방향 근거 결손 주입, 정상 등록 방향 행과 대조. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0188	조회 성공 행 존재·완전 조회 0행·실패. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0190	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0191	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0192	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0193	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0194	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0195	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0196	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0197	정상 유일·복수·0건·부분 한 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0198	두 방향의 서로 다른 최초 시각. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0199	최종 시각 동률 복수 메시지. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0200	완전 빈 자료·유효 최초·보존 미확인. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0201	기준 연도 2026, Asia/Seoul. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0202	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0203	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0204	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0205	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0206	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0208	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0209	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0210	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0211	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0212	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0213	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0214	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0215	반복 이름이 있는 복수 수신 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0216	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0217	등록 통신 행에 Gateway·Business 식별 필드 없음, 출처별 완전 정본 미결속. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0218	완전 0건·부분 0행 대조. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0220	한 방향 0건, 다른 방향 유효 건수. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0221	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0222	완전 실험 대조에 100 미만·100·100 초과, 부분 대조에 중복 제거해 확인된 100건·101건과 그 증거. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0223	완전 자료·잘린 자료. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0224	출처 미확인 행·완전 또는 부분 범위. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0225	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0226	중복되는 이름을 가진 실제 이벤트. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0228	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0229	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0230	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0231	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0232	기준 연도 2026. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0233	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0234	한쪽 완전 0건과 다른 쪽 유효 건수. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0235	L767 기간 후보 없음. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0236	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0237	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0238	두 구간에 공통 이름과 구간별 고유 이름이 함께 있는 자료. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0239	각 설비 RECV·SEND 혼재, RECV에 복수 이름과 중복·공통 이름. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0240	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0242	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0243	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0244	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0245	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0246	교차 구간에 실제 통신 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0248	자정 전후 및 경계 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0249	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0250	기준 연도 2026, Asia/Seoul. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0251	Asia/Seoul. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0252	소수초 시작·종료와 구간 내부 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0253	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0254	기간 상한 정확 일치, 보존·완전성 정본. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0260	Asia/Seoul, 끝 날짜 내부 및 경계 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0261	끝 경계와 12월 9일 낮 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0262	실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0263	Asia/Seoul. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0264	시작 직전·정확 시작·정확 종료 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0265	합성 요청 context.referenceTime=2026-12-14T00:30:00+09:00, context.timezone=UTC, timeWindow 없음. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0266	합성 대조 A context.referenceTime=2026-12-14T00:30:00+09:00·context.timezone=UTC, B context 전체 부재·접수 시각=2026-12-14T00:30:00+09:00, 둘 다 timeWindow 없음. timezone만 빠진 context는 별도 접수 거절 회귀. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIF
+TC-0267	UTC 월 경계 전후의 서로 다른 행. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0268	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0269	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0270	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0271	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0272	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0273	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0274	동일 사유 코드의 복수 항목. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0275	완전한 빈 목록·조회 실패. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0277	승인된 동일 설비·기간 DLQ 원행에 null reasonCode와 유효 코드 각각 주입, null 원행과 등록 entries 출력 분리. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0278	공개 통신 행에 오류 표지·연계 키 없음, 별도 승인된 사건 연계 정본 미결속. 실제 TC 12c315e에서 조회 가능한 범위의 통신 결과는 PARTIAL/RETENTION_UNVERIFIED
+TC-0279	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0280	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0281	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0283	자정 직전·직후 DLQ 행. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0284	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0285	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0286	기준 연도 2026, Asia/Seoul. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0287	Asia/Seoul, 12월 10일 및 종료 경계 행. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0288	밀리초 경계 전후 및 내부 항목. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0289	정확히 상한, 보존·완전성 정본. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음. 완전 대조는 별도 실험 호스트에서 요청 전체 기간의 보존·누락 없는 행·권한·기대값 결속 필요
+TC-0296	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0298	동일 요구의 승인 DLQ 행에 복수 코드·코드 없음 대조, 코드 소비 슬롯과 승인 코드별 문서 원문 미결속. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0299	실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0300	같은 사유 코드를 가진 복수 항목, Asia/Seoul. 실제 TC 12c315e에서 조회 가능한 범위의 DLQ 결과는 PARTIAL, missingFields에 completeness, RETENTION_UNVERIFIED wire 경고 없음
+TC-0526	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0527	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0528	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0529	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 ui/tc-ui-core/src/main/java/com/nori/tc/ui/core/port/db/TcAiPublicTool.java:17–18, 같은 모듈의 com/nori/tc/ui/core/ai/TcAiReadService.java:80–104, ui/adapter/tc-ui-web-adapter/src/main/java/com/nori/
+TC-0530	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0531	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0532	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0534	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0536	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0537	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0538	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0539	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0540	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0541	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0543	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0544	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0545	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0546	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0547	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0548	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0550	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0551	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0552	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0553	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0554	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0555	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0556	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0557	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0558	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0559	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0560	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0561	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0562	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0563	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0564	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0565	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0566	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0567	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0568	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0569	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0570	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0571	Asia/Seoul, DLQ_READ, 설비 접근. TC 12c315e의 ui/tc-ui-core/src/main/java/com/nori/tc/ui/core/port/db/TcAiPublicTool.java:19–20 및 같은 모듈의 com/nori/tc/ui/core/ai/TcAiReadService.java:37–74. tc.dlq.list의 시간 범위는 발생 시각이고 공개 행의 시각은 entry.occurredAt이다
+TC-0572	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0574	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0575	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0576	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0577	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0578	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0579	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0580	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0581	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0582	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0583	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0585	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0587	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0588	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0589	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0590	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0591	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0592	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0593	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0594	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0595	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0596	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0598	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0599	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0600	Asia/Seoul, COMM_LOG_READ, 설비 접근. TC 12c315e의 tc.commLogs.search 공개 행은 TC 관측점의 방향(RECV·SEND)·메시지명·발생 시각이다
+TC-0617	Gateway RECV 이름과 Gateway SEND 이름이 다르고 전체 마지막이 SEND인 완전 승인 합성 자료와 실제 TC PARTIAL 대조를 구분한다
+TC-0772	현재 TC 호스트의 PARTIAL 자료와 독립시켜 원분류·호출 한도·확정 가능 값을 각각 대조한다.
+TC-0828	독립 요구 3개, overflowSpan 없음. 승인 합성 자료의 서로 다른 두 반개구간 건수, 15:00~17:00 DLQ, 등록 IP를 고정하고 현재 TC의 부분 결과는 별도 대조한다
+TC-0884	현재 TC의 PARTIAL 통신, 현재 모델 조회 및 일반 문서 검색으로 과거 변경 시각·버전·장애 연계를 확정할 수 없으므로 원인 미확정 또는 지원 제한을 명시한다
+TC-1093	실제 TC 계약의 PARTIAL/RETENTION_UNVERIFIED. 방향 근거 투영 여부를 따로 판정. 별도 전체 접근 DENY/UNKNOWN 변형.
+TC-1094	expected/reference-cases.json TC-1094-A. UTC 00:00~01:00, 원천 읽기는 PARTIAL/completeness이며 브로커 공개 투영은 PARTIAL/publicProjection. DLQ의 응답에 통신 전용 RETENTION_UNVERIFIED 경고를 요구하지 않는다
+TC-1111	현재 TC에서는 통신 기간 완전성 미확인. 첫 메시지 긍정 대조는 보존을 증명하는 별도 승인 시험 호스트에서 시각과 이름을 같은 행에 고정.

@@ -1,0 +1,113 @@
+id	setting	reason
+TC-0017	state tc.eqp.getConnectionState=BLANK:runtimeState.connectionState	관측값이 없는 자료
+TC-0018	state tc.eqp.getConnectionState=SOURCE_UNAVAILABLE	조회 실패 자료
+TC-0019	state tc.eqp.getConnectionState=NOT_REGISTERED	등록되지 않은 설비
+TC-0023	state tc.eqp.getConnectionState@EQP-C127=BLANK:runtimeState.connectionState	한쪽만 관측값이 없는 자료
+TC-0029	mood tc.eqp.getOperationalSnapshot@EQP-O205=steady	진행 작업이 여럿인 설비
+TC-0037	mood tc.eqp.getOperationalSnapshot@EQP-O213=idle	진행 작업이 없는 설비
+TC-0039	state tc.eqp.getOperationalSnapshot=BLANK:lotStatus	LOT 상태가 없는 자료
+TC-0041	mood tc.eqp.getOperationalSnapshot@EQP-O217=idle	진행 작업이 없는 설비
+TC-0042	state tc.eqp.getOperationalSnapshot=BLANK:runtimeState.eqpState	관측값이 없는 자료
+TC-0048	mood tc.eqp.getOperationalSnapshot@EQP-O222=steady ; state tc.eqp.getOperationalSnapshot=BLANK:lotStatus	LOT는 비고 작업은 있는 자료
+TC-0063	state tc.eqp.readRegistration=NOT_REGISTERED	등록되지 않은 설비
+TC-0064	state tc.eqp.readRegistration=PARTIAL:eqpIp	IP만 확인하지 못한 자료
+TC-0096	state tc.model.read=SOURCE_UNAVAILABLE	정의를 조회하지 못한 자료
+TC-0109	state tc.auth.myPermissions=EMPTY	권한이 하나도 없는 계정
+TC-0116	state tc.auth.myPermissions=SOURCE_UNAVAILABLE	권한 자료를 읽지 못함
+TC-0125	mood tc.demo.scenarios@EQP-D509=steady	실행이 여럿인 설비
+TC-0127	mood tc.demo.scenarios@EQP-D511=steady	실행이 여럿인 설비
+TC-0128	mood tc.demo.scenarios@EQP-D512=idle	실제 실행이 없는 설비
+TC-0130	mood tc.demo.scenarios@EQP-D514=steady	실행이 여럿인 설비
+TC-0132	mood tc.demo.scenarios@EQP-D516=steady ; state tc.demo.scenarios=BLANK:mode	모드가 빈 실행이 섞인 자료
+TC-0133	mood tc.demo.scenarios@EQP-D517=idle	실제 실행이 없는 설비
+TC-0135	mood tc.demo.scenarios@EQP-D519=steady	실행이 여럿인 설비
+TC-0139	mood tc.demo.scenarios@EQP-D521=steady ; state tc.demo.scenarios=BLANK:runState	상태가 빈 실행이 섞인 자료
+TC-0155	mood tc.model.flows@EQP-F611=steady ; state tc.model.flows=BLANK:identity.messageName	메시지 이름이 빈 행이 섞인 자료
+TC-0166	state tc.model.flows=EMPTY	조회는 됐고 목록이 빈 자료
+TC-0168	mood tc.model.flows@EQP-F622=steady	같은 작업명에 다른 메시지
+TC-0169	mood tc.model.flows@EQP-F623=steady	같은 메시지를 쓰는 다른 작업
+TC-0178	mood tc.commLogs.search@EQP-L709=steady	행이 있는 구간
+TC-0179	mood tc.commLogs.search@EQP-L710=steady	행이 있는 구간
+TC-0186	mood tc.commLogs.search@EQP-L715=steady ; state tc.commLogs.search=BLANK:direction	방향이 빈 행이 섞인 자료
+TC-0188	mood tc.commLogs.search@EQP-L717=idle	0건
+TC-0197	mood tc.commLogs.search@EQP-L726=idle ; row tc.commLogs.search@EQP-L726=occurredAt:2026-12-14T01:23:41Z|direction:RECV|messageName:S1F1|source:gateway	한 건뿐인 구간
+TC-0198	mood tc.commLogs.search@EQP-L727=steady	행이 있는 구간
+TC-0199	mood tc.commLogs.search@EQP-L728=steady ; row tc.commLogs.search@EQP-L728=occurredAt:2026-12-10T14:59:50Z|direction:RECV|messageName:S1F1|source:gateway ; row tc.commLogs.search@EQP-L728=occurredAt:2026-12-10T14:59:50Z|direction:SEND|messageName:S6F12|source:gateway	마지막 시각이 같은 두 행
+TC-0200	mood tc.commLogs.search@EQP-L729=idle	0건
+TC-0207	mood tc.commLogs.search@EQP-L736=steady ; state tc.commLogs.search@EQP-L736=PARTIAL	앞부분을 읽지 못한 자료
+TC-0215	mood tc.commLogs.search@EQP-L744=steady	행이 있는 구간
+TC-0218	mood tc.commLogs.search@EQP-L747=idle	0건
+TC-0219	mood tc.commLogs.search@EQP-L748=steady ; state tc.commLogs.search@EQP-L748=PARTIAL	앞부분을 읽지 못한 자료
+TC-0220	mood tc.commLogs.search@EQP-L749=idle ; row tc.commLogs.search@EQP-L749=occurredAt:2026-12-13T23:10:05Z|direction:RECV|messageName:S1F1|source:gateway ; row tc.commLogs.search@EQP-L749=occurredAt:2026-12-14T00:20:15Z|direction:RECV|messageName:S6F11|source:gateway	한 방향만 있는 자료
+TC-0223	mood tc.commLogs.search@EQP-L750=burst	100건을 넘어 잘린 자료
+TC-0226	mood tc.commLogs.search@EQP-L753=steady	행이 있는 구간
+TC-0227	mood tc.commLogs.search@EQP-L754=steady ; state tc.commLogs.search@EQP-L754=PARTIAL	앞부분을 읽지 못한 자료
+TC-0234	mood tc.commLogs.search@EQP-L764=idle ; mood tc.commLogs.search@EQP-L765=steady	한쪽만 0건
+TC-0238	mood tc.commLogs.search@EQP-L772=steady	두 구간 모두 행이 있는 자료
+TC-0239	mood tc.commLogs.search@EQP-L773=steady ; mood tc.commLogs.search@EQP-L774=steady	두 설비 모두 행이 있는 자료
+TC-0241	mood tc.commLogs.search@EQP-L778=steady ; mood tc.commLogs.search@EQP-L779=steady ; state tc.commLogs.search@EQP-L779=PARTIAL	한쪽만 앞부분을 읽지 못한 자료
+TC-0246	mood tc.commLogs.search@EQP-L787=steady	겹치는 구간에 행이 있는 자료
+TC-0248	mood tc.commLogs.search@EQP-L790=steady	행이 있는 구간
+TC-0252	row tc.commLogs.search@EQP-L794=occurredAt:2026-12-09T00:00:00.100Z|direction:RECV|messageName:S1F1|source:gateway ; row tc.commLogs.search@EQP-L794=occurredAt:2026-12-09T00:00:00.450Z|direction:SEND|messageName:S1F3|source:gateway ; row tc.commLogs.search@EQP-L794=occurredAt:2026-12-09T00:00:00.900Z|direction:RECV|messageName:S5F1|source:gateway	소수 초 경계와 안쪽 행
+TC-0264	mood tc.commLogs.search@EQP-L806=idle ; row tc.commLogs.search@EQP-L806=occurredAt:2026-12-02T14:59:59Z|direction:RECV|messageName:S1F1|source:gateway ; row tc.commLogs.search@EQP-L806=occurredAt:2026-12-02T15:00:00Z|direction:SEND|messageName:S1F3|source:gateway ; row tc.commLogs.search@EQP-L806=occurredAt:2026-12-02T15:15:00Z|direction:RECV|messageName:S5F1|source:gateway	시작 직전·정확한 시작·정확한 끝의 행
+TC-0265	now=2026-12-14T00:30:00+09:00 ; zone=UTC	fixture의 기준 시각과 시간대
+TC-0266	now=2026-12-14T00:30:00+09:00 ; zone=UTC	fixture의 대조 A
+TC-0267	mood tc.commLogs.search@EQP-L809=idle ; row tc.commLogs.search@EQP-L809=occurredAt:2026-11-30T23:58:12Z|direction:RECV|messageName:S1F1|source:gateway ; row tc.commLogs.search@EQP-L809=occurredAt:2026-12-01T00:02:34Z|direction:SEND|messageName:S6F12|source:gateway	월 경계 앞뒤의 서로 다른 행
+TC-0274	mood tc.dlq.list@EQP-Q907=steady	같은 사유 코드가 되풀이되는 항목
+TC-0275	mood tc.dlq.list@EQP-Q908=idle	0건
+TC-0276	state tc.dlq.list=SOURCE_UNAVAILABLE	큐를 조회하지 못함
+TC-0277	mood tc.dlq.list@EQP-Q910=steady ; state tc.dlq.list=BLANK:entry.reasonCode	사유 코드가 빈 행이 섞인 자료
+TC-0283	mood tc.dlq.list@EQP-Q914=idle ; row tc.dlq.list@EQP-Q914=entry.occurredAt:2026-12-09T14:59:31Z|entry.reasonCode:DECODE_FAIL|entry.stage:DECODE|source:gateway ; row tc.dlq.list@EQP-Q914=entry.occurredAt:2026-12-09T15:00:42Z|entry.reasonCode:INVALID_INPUT|entry.stage:DECODE|source:gateway	자정 앞뒤의 행
+TC-0288	row tc.dlq.list@EQP-Q919=entry.occurredAt:2026-12-04T00:00:00.500Z|entry.reasonCode:DECODE_FAIL|entry.stage:DECODE|source:gateway ; row tc.dlq.list@EQP-Q919=entry.occurredAt:2026-12-04T00:00:01.200Z|entry.reasonCode:INVALID_INPUT|entry.stage:DECODE|source:gateway ; row tc.dlq.list@EQP-Q919=entry.occurredAt:2026-12-04T00:00:01.500Z|entry.reasonCode:PAYLOAD_TOO_LARGE|entry.stage:DECODE|source:gateway	소수 초 경계와 안쪽 행
+TC-0294	state tc.dlq.list=OUT_OF_RETENTION	보관 기간이 지난 날짜
+TC-0295	mood tc.dlq.list@EQP-Q926=steady ; state tc.dlq.list=PARTIAL	일부 항목만 읽은 자료
+TC-0298	mood tc.dlq.list@EQP-Q929=steady	같은 사유 코드가 되풀이되는 항목
+TC-0300	mood tc.dlq.list@EQP-Q931=steady	같은 사유 코드가 되풀이되는 항목
+TC-0586	state tc.commLogs.search=DENIED	TC 수신 근거의 접근 거절
+TC-0595	mood tc.commLogs.search@EQP-LG11=idle	조회에 성공한 빈 통신 기록
+TC-0607	mood tc.commLogs.search@DRY-TANGO=idle ; row tc.commLogs.search@DRY-TANGO=occurredAt:2026-11-09T04:12:08Z|direction:RECV|messageName:S1F1|source:gateway ; row tc.commLogs.search@DRY-TANGO=occurredAt:2026-11-09T05:52:10Z|direction:SEND|messageName:S6F12|source:gateway ; mood tc.dlq.list@DRY-TANGO=steady ; row tc.dlq.list@DRY-TANGO=entry.occurredAt:2026-11-09T05:52:10Z|entry.reasonCode:DECODE_FAIL|entry.stage:DECODE|source:gateway	마지막 통신과 시각이 같은 DLQ와 다른 DLQ
+TC-0627	mood tc.eqp.getOperationalSnapshot@GRIND-PINE=idle	진행 작업이 없는 설비
+TC-0643	prior=connection(EXPLICIT:CURE-LANTERN;-;connectionState;-)	직전의 허용된 답 하나
+TC-0644	prior=communications(EXPLICIT:CURE-LANTERN;EXPLICIT:어제 오전 9시부터 10시까지;count;-) ; later=connection(EXPLICIT:CURE-LANTERN;-;connectionState;-)	앞선 두 답 가운데 첫 답
+TC-0645	prior=communications(EXPLICIT:CURE-LANTERN;EXPLICIT:어제 오전 9시부터 10시까지;count;-) || connection(EXPLICIT:CURE-LANTERN;-;connectionState;-)	직전의 허용된 답 하나
+TC-0646	prior=없음	앞선 답이 없는 대화
+TC-0693	pending=connection|connectionState|target||	대상만 빈 미해결 하나
+TC-0694	history=TCFIX-0694 ; pending=communications|count|period|TCFIX-0694|	기간만 빈 미해결 하나
+TC-0695	pending=dlq|entries|target,period||	대상과 기간이 빈 미해결 하나
+TC-0696	pending=connection|connectionState|target|| ; pending=registration|port|target||	순서가 있는 미해결 둘
+TC-0697	pending=connection|connectionState|target|| ; pending=operational|lotStatus|target||	어느 쪽인지 말하지 않은 미해결 둘
+TC-0698	pending=operational|lotStatus|target||	LOT 미해결 하나
+TC-0699	history=TCFIX-0699 ; pending=communications|count|period|TCFIX-0699|	기간을 고칠 미해결 하나
+TC-0700	history_period=2026-11-16T23:00:00Z/2026-11-17T00:00:00Z	직전에 확정한 통신 기간
+TC-0715	mood tc.demo.scenarios@BOND-SKY=steady	실행이 여럿인 설비
+TC-0743	screen=TCFIX-0743 ; screen_period=2026-11-19T00:00:00Z/2026-11-19T01:00:00Z	화면에서 고른 설비와 기간
+TC-0744	screen=TCFIX-0744	CLAMP-VINE과 다른 화면 선택
+TC-0745	screen_period=2026-11-19T00:00:00Z/2026-11-19T01:00:00Z	원문과 같은 기간
+TC-0746	now=2026-11-20T12:00:00Z ; zone=America/Los_Angeles	fixture의 기준 시각과 시간대
+TC-0747	zone=UTC	+09:00과 다른 기본 시간대
+TC-0748	history=TCFIX-0748-HISTORY ; screen=TCFIX-0748-REQUEST	앞선 설비와 다른 화면 선택
+TC-0749	screen=TCFIX-0749 ; screen_period=2026-11-19T00:00:00Z/2026-11-19T01:00:00Z	STAMP-POLAR와 다른 화면 선택과 기간
+TC-0750	screen_period=2026-11-19T00:00:00Z/2026-11-19T01:00:00Z	화면에서 고른 기간
+TC-0760	mood tc.commLogs.search@LIFT-CREEK=idle ; row tc.commLogs.search@LIFT-CREEK=occurredAt:2026-11-20T22:23:41Z|direction:RECV|messageName:S1F1|source:gateway	한 건뿐인 구간
+TC-0773	screen=TCFIX-0773	화면에서 고른 설비
+TC-0785	history_period=2026-11-15T23:30:00Z/2026-11-16T01:30:00Z	직전에 확정한 기간
+TC-0787	history_period=2026-11-10T22:30:00Z/2026-11-11T00:10:00Z	직전에 확정한 기간
+TC-0789	screen_period=2026-11-19T00:00:00Z/2026-11-19T01:00:00Z	화면에서 고른 기간
+TC-0841	screen=TCFIX-0841	화면에서 고른 설비
+TC-0848	screen=TCFIX-0848	화면에서 고른 설비
+TC-0851	history_period=2026-11-14T00:00:00Z/2026-11-14T01:00:00Z ; pending=dlq|entries|target||2026-11-14T00:00:00Z/2026-11-14T01:00:00Z ; pending=communications|count|period|TCFIX-0851|	기간은 정해진 DLQ 미해결과 다른 미해결
+TC-0852	history=TCFIX-0852	앞선 답의 설비
+TC-0854	history=TCFIX-0854 ; history_period=2026-11-14T00:00:00Z/2026-11-14T01:00:00Z	직전 통신 조회의 설비와 기간
+TC-0855	history_period=2026-11-14T00:00:00Z/2026-11-14T01:00:00Z ; pending=communications|count|target||	이전 미해결과 확정 기간
+TC-0856	history=TCFIX-0856 ; pending=connection|connectionState|target|| ; pending=communications|count|period|TCFIX-0856|	미해결 둘 가운데 둘째
+TC-0860	pending=communications|count|period|VENT-ASH| ; pending=communications|count|period|VENT-COPPER|	두 설비의 기간 미해결
+TC-0861	screen=TCFIX-0861	화면에서 고른 설비
+TC-0863	screen=TCFIX-0863	화면에서 고른 설비
+TC-0865	screen=TAPE-PEARL	원문과 같은 화면 선택
+TC-0866	screen_period=2026-11-21T01:00:00Z/2026-11-21T02:00:00Z	원문과 같은 기간
+TC-0885	state tc.commLogs.search=DENIED	운영과 통신의 권한이 다름
+TC-0887	mood tc.commLogs.search@CAST-FOG=steady ; state tc.commLogs.search@CAST-FOG=PARTIAL	앞부분을 읽지 못한 자료
+TC-0888	screen=TCFIX-0888	ALIG-GOAT와 다른 화면 선택
+TC-0890	mood tc.demo.scenarios@CHILL-CAPRICE=steady	실행이 여럿인 설비
+TC-1098	state tc.commLogs.search=DENIED	통신만 접근 거절(TC-1098-D)
+TC-1127	mood tc.demo.scenarios@DEMO_057=steady	실행이 여럿인 설비

@@ -1,0 +1,83 @@
+"""실행기가 요청문을 내보내고, 응답을 다시 넣으면 실제 broker 코드로 답까지 이어지는지 확인합니다."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "answers"))
+import expected as X  # noqa: E402
+import run as R  # noqa: E402
+import score as S  # noqa: E402
+from nori_ai_broker.understanding.precedents import DIMENSIONS  # noqa: E402
+
+QUESTION = X.load_questions()["TC-0001"]
+VECTOR = [1.0] + [0.0] * (DIMENSIONS - 1)
+READING = {"needs": [{"request": QUESTION.text[:R.REQUEST_LENGTH], "intent": "connection", "subjects": ["EQP-C101"]}]}
+
+
+def _run(responses, *, server_only):
+    options = R.Options({(QUESTION.id, stage): value for stage, value in responses.items()}, {}, server_only, R.CONFIG)
+    return R.run(QUESTION, options)
+
+
+def _graded(answer):
+    return S.score(X.expect(QUESTION), answer, None, S.today_of(QUESTION)).status
+
+
+def _writing(text):
+    return {"sentences": [{"text": text, "facts": [1]}]}
+
+
+def test_missing_responses_are_exported_one_stage_at_a_time():
+    given = {}
+    for stage, value in (("embedding", VECTOR), ("classification", READING), ("writing", _writing("EQP-C101은 마지막 관측에서 연결된 상태였습니다."))):
+        outcome = _run(given, server_only=False)
+        assert (outcome.status, outcome.request.stage) == ("PENDING", stage)
+        given[stage] = value
+    outcome = _run(given, server_only=False)
+    assert outcome.status == "ANSWERED" and "마지막 관측에서 연결된 상태였습니다" in outcome.answer
+    assert outcome.calls == ({"tool": "tc.eqp.getConnectionState", "arguments": {"eqp": "EQP-C101"}},)
+    assert _graded(outcome.answer) == "PASS"
+
+
+def test_server_only_needs_no_writing_response():
+    outcome = _run({"classification": READING}, server_only=True)
+    assert outcome.status == "ANSWERED" and _graded(outcome.answer) == "PASS"
+
+
+def test_missing_ranges_are_reported_with_the_call():
+    question = X.load_questions()["TC-0227"]
+    reading = {"needs": [{"request": question.text[:R.REQUEST_LENGTH], "intent": "communications", "subjects": ["EQP-L754"]}]}
+    outcome = R.run(question, R.Options({(question.id, "classification"): reading}, {}, True, R.CONFIG))
+    assert [call["missing"] for call in outcome.calls] == [(("2026-12-13T15:00:00Z", "2026-12-13T19:00:00Z"),)]
+
+
+def test_broken_responses_are_failures():
+    assert _run({"classification": {"needs": "없음"}}, server_only=True).status == "FAILED"
+    assert _run({"embedding": [1.0]}, server_only=True).status == "FAILED"
+
+
+def test_files_can_be_replayed_and_scored(tmp_path, capsys):
+    responses = tmp_path / "responses.jsonl"
+    responses.write_text(json.dumps({"id": QUESTION.id, "content": json.dumps(READING, ensure_ascii=False)}, ensure_ascii=False) + "\n", encoding="utf-8")
+    out = tmp_path / "out"
+    assert R.main(["--out", str(out), "--ids", f"{QUESTION.id},TC-0002", "--responses", str(responses), "--server-only"]) == 0
+    answers = [json.loads(line) for line in (out / "answers.jsonl").read_text(encoding="utf-8").splitlines()]
+    requests = [json.loads(line) for line in (out / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["id"] for row in answers] == [QUESTION.id] and [(row["id"], row["stage"]) for row in requests] == [("TC-0002", "embedding")]
+    capsys.readouterr()
+    assert S.main([str(out / "answers.jsonl")]) == 0
+    assert capsys.readouterr().out.startswith(f"{QUESTION.id}\tdata\tPASS")
+
+
+def test_unknown_questions_and_stages_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="모르는 문항"):
+        R.main(["--out", str(tmp_path), "--ids", "TC-없음"])
+    responses = tmp_path / "responses.jsonl"
+    responses.write_text(json.dumps({"id": QUESTION.id, "stage": "other", "content": "{}"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="모르는 단계"):
+        R.load_responses([responses])

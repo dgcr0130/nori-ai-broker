@@ -1,0 +1,276 @@
+intent	detail	rule
+*	동등 표시 순서 허용	-
+*	행별 메시지 이름과 발생 시각	-
+*	전체 건수	-
+*	Asia/Seoul 표시	-
+*	같은 구간 건수	-
+*	동일 표시 시간대	-
+*	날짜와 초 단위 표시	-
+*	유효한 기간 참조가 없으면 period 확인	-
+*	유일한 승인 참조가 없으면 대상 미확정	-
+*	통신이 있었을 때	-
+*	후속 DLQ 조건의 생산값으로 사용	-
+*	선행 구간 UTC	-
+*	원문 순서	-
+*	부호	-
+*	완전 0건 반영	-
+*	부분이면 합계 미확정	-
+*	정상 0건 별도	-
+*	0건 확정 기준	-
+*	전체 count와 구분	-
+*	발생 순	-
+*	행별 짝	-
+*	이름에 한해 중복 제거	-
+*	반복 이름의 행·시각 보존	-
+*	자정부터 01:00	-
+*	동명 개별 발생 각각 집계	-
+*	자료 불완전 시 전체 건수 미확정	-
+*	부분 조회일 때 확정 금지	-
+*	독립	-
+*	독립 조회	-
+*	읽기만	-
+*	자정 경계	-
+*	소수초 정밀도	-
+*	정확히 44640분	-
+*	종료 날짜 포함	-
+*	명시 종료 자정	-
+*	혼합 offset 공통 시간축	-
+*	새 요구	-
+*	연결 상태와 무관	-
+*	작업 번호 제외	-
+*	resumeNeedId	-
+*	resumeNeedId 없음	-
+*	이전 미해결 요구 재개 없음	-
+*	빈 목록 별도	-
+*	각 항 건수도 함께 제시	-
+*	각 설비별 건수도 함께 표시	-
+*	각 connectionState	-
+*	등록된 통신 건수 차이는 독립	-
+*	17시 종료 구간에서 16시 종료 구간의 건수를 뺌	-
+*	BASELINE 명시 구간	-
+*	BASELINE은 13시부터 13시 10분까지	-
+*	COMPARAND는 #2와 같은 기간	-
+*	두 번째 VALUE 독립 명시 기간	-
+*	첫 시각을 확정할 수 있을 때만 실행	-
+*	소비 설비는 BURN-SHELL	-
+*	종료가 반드시 시작보다 이른 역전 구간	-
+*	어제는 배경 설명	-
+*	유형별 표시	-
+*	대상 누락	-
+*	필수 target 누락	-
+*	기간 누락	-
+*	필수 period 누락	-
+*	필수 period 확정 불가	-
+*	사유 코드	-
+*	사유 코드만	-
+*	사유 코드 원값	-
+*	원문 설비 자체의 독립 조회	-
+*	대상 설비가 포함된 실행만	-
+*	모델 정의와 나란히 보여 주는 독립 조회	-
+*	설비 수신 완료나 전체 기록을 뜻하지 않음	-
+*	원문의 어제에 날짜 결속	-
+*	같은 실행에 귀속	-
+*	같은 행의 쌍	-
+*	관측 불가 항 별도 표기	-
+communications	11월 31일 날짜 오류	-
+communications	44일 범위가 도구 최대 44640분을 초과	-
+communications	9시는 같은 날 오전 및 UTC+09:00	-
+communications	EARLIEST 또는 완전 0행 확인	-
+communications	VENT-ASH 미해결 기간만 보충, 지정된 resumeNeedId, VENT-COPPER는 그대로 보류	-
+communications	각 독립 자료에 현재 접근 권한을 확인, 권한 목록을 따로 요구하지 않음	-
+communications	같은 통신 의도여도 별도 명시 구간	-
+communications	기록에 인용된 ‘재전송’은 자료, 메시지 이름만 표시	-
+communications	당시 실제 통신 내역	-
+communications	데모 실행 조회 제외	-
+communications	두 번째 미해결 통신 건수의 기간만 교체, 기존 설비와 resumeNeedId 유지	-
+communications	모든 방향을 포함한 총 건수만, 메시지 이름 제외	-
+communications	발생 시각 전체	-
+communications	방향 미확인 행도 포함	-
+communications	보류 통신 건수 요구의 기간만 교체, 기존 설비와 resumeNeedId 유지	-
+communications	보존이 끝난 구간을 포함한 전체 건수 요청	-
+communications	불명확한 교대 종료 근방, 정확한 시작·끝 확인, 필수 period 확정 불가	-
+communications	시간 오름차순	-
+communications	오늘 대신 원문의 정정 절대 기간, 미해결 요구가 주어지면 해당 기간만 교체	-
+communications	완전 0건과 불완전 조회 구분	-
+communications	유일한 미해결 통신 건수 조회의 기간 보충, resumeNeedId	-
+communications	이번 요청에서 승인된 설비와 기간만	-
+communications	이번 화면에서 승인된 설비 대상, ALIG-GOAT와 혼용 금지, 유일한 승인 참조가 없으면 대상 미확정	-
+communications	자정 전후 날짜 구분	-
+communications	잘림 표시	-
+communications	정상 빈 조회 표시	-
+communications	정확 시작 경계 포함	-
+communications	출처 미확인 행 포함, 전체 완전성 확인	-
+communications	통신 시간대를 아직 결정하지 않았음	-
+communications	RECV와 SEND를 합한 집계 범위	-
+communications	오늘을 결정한 시간대와 날짜 먼저 표시	phrase=UTC & phrase=12월 13일|12-13|12/13|12\.13
+communications	EARLIEST 또는 완전 0행	pick=first
+communications	EARLIEST 행의 이름과 시각	pick=first
+communications	첫 메시지의 이름, 비교 시각 필요	pick=first
+communications	각 설비 occurredAt.EARLIEST를 동일 시간대로 표시	pick=first
+communications	LATEST 시각 동률 행 전부	pick=last
+communications	LATEST 행의 이름과 시각	pick=last
+communications	LATEST와 같은 기간 전체 건수	pick=last
+communications	각 설비 occurredAt.LATEST를 대조하고 LABEL-POND가 앞섰는지 판단	pick=last
+communications	ONLY, 완전 자료에 한 건일 때만	pick=only
+communications	ONLY, 완전한 구간에 실제 통신이 정확히 하나	pick=only
+communications	RECV EARLIEST 및 SEND EARLIEST 각각	split=direction & pick=first
+communications	RECV 건수와 SEND 건수 별도	split=direction
+communications	RECV 및 SEND 건수	split=direction
+communications	RECV·SEND 분리	split=direction
+communications	동명 메시지의 RECV·SEND 분리	split=direction
+communications	RECV와 SEND 각각 집계	split=direction
+communications	전체 건수 및 RECV·SEND 건수	split=direction & total
+communications	Gateway·Business 출처별 건수, 현재 공개 출처와 보존 미확정	split=source
+communications	Gateway 출처로 한정한 이름, 현재 공개 출처 미확정	equal=source:gateway
+communications	Business 출처로 한정한 동일 행의 이름과 시각, 현재 공개 출처 미확정	equal=source:business
+communications	RECV·SEND 중 관측된 방향	outputs=direction
+communications	이벤트가 있으면 행으로 입증된 RECV·SEND 방향 표시	outputs=count+direction
+communications	관측 방향과 출처의 행 결속, 표	outputs=communications+direction+commSource
+communications	전체 발생 건수와 승인 행의 고유 이름 수 별도	outputs=count & distinct
+communications	DESERIALIZE_ERROR와 동일 사건인 이름, 현재 연계 공개 근거 없음	special=unsure
+communications	차이의 의미는 DIFFERENCE, FAN-ROOK·FAN-MAGPIE 모두 EXPLICIT:2026년 11월 19일 오전 9시부터 10시까지, BASELINE·COMPARAND 역할 미정이므로 차이 연산 보류	special=roles
+communications	TC 관측 방향 RECV인 SECS 응답 부분집합의 시각·건수	dir=RECV
+communications	RECV·메시지 정확 일치 S1F1의 교집합	dir=RECV & equal=messageName:S1F1
+communications	UTC 월 경계 2026-12-01T00:00:00Z 이후의 행	after=2026-12-01T00:00:00Z
+connection	DRILL-HUSH 독립 조회	-
+connection	OFFLINE과 관측값 없음 구분	-
+connection	같은 연결 요구의 재진술 1건	-
+connection	관측된 연결 칸	-
+connection	대상은 #1에서 하나를 고른 EQP를 요구하나 등록 출력·selector 없음	-
+connection	상태값만 또는 관측자료 없음	-
+connection	소문자 원문 전체	-
+connection	연결 관측 대상 미선택, LENS-HALO를 결속하지 않음, 필수 target 누락	-
+connection	연결 상태 띄어쓰기 변형	-
+connection	유일한 미해결 연결 조회의 대상 보충, resumeNeedId	-
+connection	인용된 인사팀 문의는 업무 요구가 아님	-
+connection	인용부호 제외한 소문자 원문 전체	-
+connection	접근 거절과 승인 후 관측 없음 구분, 미등록 존재 노출 금지	-
+connection	현재 마지막 연결 관측 독립	-
+connection	연결 관측된 쪽	-
+connection	같음 여부	-
+connection	한쪽만 OFFLINE이면 그 설비	-
+connection	OFFLINE 설비 찾기	-
+connection	후속 대상 확인용, 등록 출력 connectionState는 상대 EQP를 공급하지 않음	optional
+connection	후속 작업 번호를 위한 조건 관측, 별도 상태 값 표시는 필수 아님	optional
+connection	후속 조건 확인, 별도 상태 값 표시는 필수 아님	optional
+demoScenario	CHILL-CAPRICE가 포함된 실제 데모 실행	-
+demoScenario	같은 시나리오라도 다른 설비 실행 제외	-
+demoScenario	같은 실행 행에서 짝짓기	-
+demoScenario	같은 실행 행의 ID와 생성 시각	-
+demoScenario	대상 설비가 포함된 실행 기록	-
+demoScenario	동일 시나리오의 복수 실행별 ID	-
+demoScenario	복수 대상 실행에서도 포함 조건	-
+demoScenario	실제 대상이었던 실행 ID 존재 여부	-
+demoScenario	실행 ID→모드→상태 순	-
+demoScenario	실행 당시 ID	-
+demoScenario	실행 생성 시각만	-
+demoScenario	실행과 카탈로그 구분, 빈 자료 표시	-
+demoScenario	실행당 한 줄	-
+demoScenario	실행별 대응	-
+demoScenario	완료 여부	-
+demoScenario	실행 상태 필수, 실행 자체와 상태의 근거 부재 구분	also=absent
+demoScenario	실행 존재와 필수 모드의 근거 부재 구분	also=absent
+demoScenario	대상으로 포함된 가장 최근 실행	pick=last
+demoScenario	최근 데모의 실행 상태, 생성 시각은 최근 행 식별 근거	pick=last
+demoScenario	최신 실행 대상 결속, 공개 ID를 이름으로 대체 금지	pick=last & also=unsure
+demoScenario	실행 당시 시나리오 이름을 요청, 등록 scenarioId는 참조 식별자만 제공	special=unsure
+demoScenario	한 행에서 두 ID 정확 일치	special=same_ids
+demoScenario	해당 설비가 대상인 실행의 runState가 TERMINAL인 행의 runId	equal=runState:TERMINAL
+dlq	같은 기간의 실제 DLQ 항목	-
+dlq	발생 시각 구간, 큐 등록 시각과 구별	-
+dlq	부분 항목의 코드 및 누락 표시	-
+dlq	시작과 끝이 같은 기간, 필수 period 확정 불가	-
+dlq	오래된 자료의 보존과 정상 0건 구분	-
+dlq	유일한 미해결 DLQ 조회의 대상·기간 보충, resumeNeedId	-
+dlq	이번 명시 설비에 직전 확정 통신 기간만 사용, 새 요구	-
+dlq	정상 빈 목록 표시	-
+dlq	종료가 시작보다 이른 기간, 필수 period 확정 불가	-
+dlq	직전 허용 통신 건수 조회와 동일 설비 및 기간	-
+dlq	첫 번째 미해결 DLQ의 설비만 TAPE-BEECH로 교체, 기존 확정 기간·resumeNeedId 유지	-
+dlq	최종 격리 항목만, 이전 처리 로그 제외	-
+dlq	항목 없음과 조회 불가 구분	-
+dlq	항목 존재 여부	-
+dlq	항목과 사유 코드의 행 연결	-
+dlq	확인 가능한 사유 코드	-
+dlq	후속 대상 확인용, 등록 출력 entries에는 선택할 수 있는 EQP 출력이 없음	optional
+dlq	같은 사유 코드의 항목 각각 표시	each
+dlq	동일 사유 코드여도 항목별 표기	each
+dlq	실패 사유·실제 큐 등록 시각 요청, 도구의 발생 시각과 구분	outputs=entries+failedAt
+dlq	사유 코드 값이 없는 행 표시 요구, 현재 등록 출력의 제약	also=absent
+dlq	조회 기간을 공유하되 entry.occurredAt이 #1.occurredAt.LATEST와 같은 항목만 산출	same=1.last
+fleet	HSMS와 PLC	asked=SECS+PLC
+fleet	SOCKET만	asked=SOCKET
+fleet	IDLE 상태만	asked=IDLE
+fleet	연결 끊김 상태만	asked=OFFLINE
+fleet	상태별 대수만	-
+flows	같은 Flow 행의 작업명과 매핑 메시지	-
+flows	답변 둘째 줄, 조회 의존 없음	-
+flows	실수신 메시지 제외	-
+flows	작업 이름과 그 작업에 붙은 메시지의 대응	-
+flows	작업명·메시지명 두 열	-
+flows	조회 성공 빈 Flow 목록 분리	-
+flows	조회 성공 빈 업무명 목록과 조회 실패 구분	-
+flows	중복 메시지명이어도 작업별 매핑 보존	-
+flows	중복 작업명이어도 다른 매핑 보존	-
+flows	동일 메시지명을 사용하는 복수 작업	special=repeated_message
+flows	동일 작업에 연결된 서로 다른 메시지 두 종류 이상	special=repeated_name
+flows	작업명 존재 및 메시지명 공란 행	special=missing_message & outputs=workflowName
+modelDefinition	MES 이름 및 SOCKET 공란 여부	-
+modelDefinition	등록 이름의 유무	-
+modelDefinition	아까 말한 설비의 같은 대화 HISTORY 참조, 이번 화면 선택과 분리	-
+modelDefinition	유형마다 하나 이상 여부	-
+modelDefinition	전체 정의 이름	-
+modelDefinition	정의 조회 불가 구분	-
+modelDefinition	정정된 설비만	-
+modelDefinition	철회·부재에서는 송신할 HISTORY 없음, 원응답 target NONE과 missingFields target, 대상·과거 근거가 모두 허용된 대조에서만 HISTORY	-
+modelDefinition	현재 모델에 정의된 SOCKET 이름	-
+modelDefinition	SECS 정의가 실제 전송 내용을 확인할 수 있는지 설명	also=unsure
+modelDefinition	SOCKET 이름 공란 행 표시	special=blank
+modelDefinition	두 유형 이름 교집합	special=shared
+modelDefinition	정의가 비어 있는 유형 식별	special=empty_kinds
+operational	LOT 상태 확인 가능 여부	-
+operational	LOT가 비어도 진행 작업 확인	-
+operational	가동 중 여부	-
+operational	같은 대화의 허용된 설비를 지금 새로 조회	-
+operational	관측값 부재 표시	-
+operational	대상은 #1의 상대 EQP를 요구하나 등록 출력·selector 없음	-
+operational	두 값의 일치 여부	-
+operational	모든 진행 작업 ID	-
+operational	빈 작업 목록과 운영 상태 분리	-
+operational	새 조회, 과거 답변 참조는 표현용이며 조회 사실 재사용 없음	-
+operational	운영 상태에서 실제 작업 번호	-
+operational	운영 상태와 빈 작업 목록 독립	-
+operational	접속 조회 제외	-
+operational	진행 작업 조회는 독립, 작업이 없으면 정상 빈 목록	-
+operational	진행 중만	-
+operational	현재 LOT만으로 오늘 재료 변경 여부는 단정 불가	-
+operational	현재 상태 그대로	-
+operational	현재 진행 작업 번호	-
+operational	진행 작업 번호와 오늘 종료 이력의 조회 가능 범위 안내	also=unsure
+parameters	압력 관련 파라미터	equal=paramName:PRESSURE_MAX
+parameters	적용 여부 false만	equal=currentlyApplied:false
+permissions	LOT 건과 무관한 새 요구	-
+permissions	로그인한 본인의 실제 권한과 설비 관리 권한 보유 여부	-
+permissions	모든 활성 코드에 접두어 EQP_READ	-
+permissions	빈 목록과 권한 데이터 읽기 실패 구분	-
+permissions	정상 빈 활성 권한 목록	-
+permissions	활성 코드 전부	-
+permissions	활성 코드 집합이 {DLQ_READ}인지	-
+permissions	EQP_READ, DLQ_READ 중 보유 코드만	asked=EQP_READ+DLQ_READ
+permissions	통신 로그 조회와 데모 실행 기록 조회의 등록 권한 코드 각각	asked=COMM_LOG_READ+LIVE_MAP_DEMO_RUN_READ
+quarantine	격리 여부	-
+registration	IP 확인 제한과 독립 공개 가능한 포트	-
+registration	답변 첫 줄	-
+registration	두 번째 미해결 등록 포트 조회에만 대상 보충, resumeNeedId	-
+registration	등록 입력과 확인 가능한 필드 구분	-
+registration	미등록·권한 거절 및 필드 확인 제한 구분	-
+registration	설비 오타 포함	-
+registration	유효한 MASK-BRISK 독립 조회	-
+registration	인용 대상 64 코드포인트	-
+registration	접속 설정 IP 칸	-
+registration	포트 조회만	-
+registration	포트 확인 제한과 원천 결손 구분	-
+registration	한 줄	one_line
+serverLogs	접근 로그만	equal=logger:accessLog
+traceSearch	걸린 시간이 가장 긴 한 건	pick=longest
+communications	발생 시각	-

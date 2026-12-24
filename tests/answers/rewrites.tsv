@@ -1,0 +1,25 @@
+id	needs	reason
+TC-0011	connection(-;-;connectionState;COMPARE VALUE1(대상 EXPLICIT:EQP-C111, 기간 -, 산출물 connectionState), VALUE2(대상 EXPLICIT:EQP-C112, 기간 -, 산출물 connectionState))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0012	connection(-;-;connectionState;COMPARE VALUE1(대상 EXPLICIT:EQP-C113, 기간 -, 산출물 connectionState), VALUE2(대상 EXPLICIT:EQP-C114, 기간 -, 산출물 connectionState))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0013	connection(-;-;connectionState;COMPARE VALUE1(대상 EXPLICIT:EQP-C115, 기간 -, 산출물 connectionState), VALUE2(대상 EXPLICIT:EQP-C116, 기간 -, 산출물 connectionState))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0014	connection(-;-;connectionState;COMPARE VALUE1(대상 EXPLICIT:EQP-C117, 기간 -, 산출물 connectionState), VALUE2(대상 EXPLICIT:EQP-C118, 기간 -, 산출물 connectionState), VALUE3(대상 EXPLICIT:EQP-C119, 기간 -, 산출물 connectionState))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0023	connection(-;-;connectionState;COMPARE VALUE1(대상 EXPLICIT:EQP-C126, 기간 -, 산출물 connectionState), VALUE2(대상 EXPLICIT:EQP-C127, 기간 -, 산출물 connectionState))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0228	communications(-;-;count;COMPARE VALUE1(대상 EXPLICIT:EQP-L755, 기간 EXPLICIT:어제, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L756, 기간 EXPLICIT:어제, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0229	communications(-;-;count;DIFFERENCE BASELINE(대상 EXPLICIT:EQP-L757, 기간 EXPLICIT:어제 오전 9시부터 10시까지, 산출물 count), COMPARAND(대상 EXPLICIT:EQP-L757, 기간 EXPLICIT:오늘 오전 9시부터 10시까지, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0230	communications(-;-;count;DIFFERENCE BASELINE(대상 EXPLICIT:EQP-L758, 기간 EXPLICIT:그제, 산출물 count), COMPARAND(대상 EXPLICIT:EQP-L759, 기간 EXPLICIT:그제, 산출물 count), 수신만)	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0231	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:EQP-L760, 기간 EXPLICIT:2026년 12월 10일, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L761, 기간 EXPLICIT:2026년 12월 10일, 산출물 count), 송신만)	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0232	communications(-;-;count;COMPARE VALUE1(대상 EXPLICIT:EQP-L762, 기간 EXPLICIT:12월 11일 오전 8시부터 9시까지, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L762, 기간 EXPLICIT:12월 11일 오전 9시부터 10시까지, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0233	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:EQP-L763, 기간 EXPLICIT:그제, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L763, 기간 EXPLICIT:어제, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0234	communications(-;-;count;COMPARE VALUE1(대상 EXPLICIT:EQP-L764, 기간 EXPLICIT:어제, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L765, 기간 EXPLICIT:어제, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0235	communications(-;-;count;COMPARE VALUE1(대상 EXPLICIT:EQP-L766, 기간 EXPLICIT:2026년 12월 7일, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L767, 기간 MISSING, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0236	communications(-;-;occurredAt;COMPARE VALUE1(대상 EXPLICIT:EQP-L768, 기간 EXPLICIT:오늘 오전 8시부터 9시까지, 산출물 occurredAt), VALUE2(대상 EXPLICIT:EQP-L769, 기간 EXPLICIT:오늘 오전 8시부터 9시까지, 산출물 occurredAt), EARLIEST)	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0238	communications(-;-;communications;COMPARE VALUE1(대상 EXPLICIT:EQP-L772, 기간 EXPLICIT:2026년 12월 8일 오전 9시부터 10시까지, 산출물 communications), VALUE2(대상 EXPLICIT:EQP-L772, 기간 EXPLICIT:2026년 12월 8일 오후 2시부터 3시까지, 산출물 communications))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0239	communications(-;-;communications;COMPARE VALUE1(대상 EXPLICIT:EQP-L773, 기간 EXPLICIT:어제, 산출물 communications), VALUE2(대상 EXPLICIT:EQP-L774, 기간 EXPLICIT:어제, 산출물 communications), 수신만)	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0240	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:EQP-L755, 기간 EXPLICIT:어제, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L756, 기간 EXPLICIT:어제, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0241	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:EQP-L778, 기간 EXPLICIT:어제, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L779, 기간 EXPLICIT:어제, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0242	communications(-;-;count;DIFFERENCE BASELINE(대상 EXPLICIT:EQP-L780, 기간 EXPLICIT:2026년 12월 9일, 산출물 count), COMPARAND(대상 EXPLICIT:EQP-L780, 기간 EXPLICIT:2026년 12월 8일, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0243	communications(-;-;occurredAt;COMPARE VALUE1(대상 EXPLICIT:EQP-L781, 기간 EXPLICIT:오늘 오전 10시부터 11시까지, 산출물 occurredAt), VALUE2(대상 EXPLICIT:EQP-L782, 기간 EXPLICIT:오늘 오전 10시부터 11시까지, 산출물 occurredAt), 수신만, EARLIEST)	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0244	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:EQP-L783, 기간 EXPLICIT:어제, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L784, 기간 EXPLICIT:어제, 산출물 count), 수신만)	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0245	communications(-;-;count;COMPARE VALUE1(대상 EXPLICIT:EQP-L785, 기간 EXPLICIT:2026년 12월 6일 오전 8시부터 9시까지, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L786, 기간 EXPLICIT:2026년 12월 7일 오후 8시부터 9시까지, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0246	communications(-;-;count;SUM VALUE1(대상 EXPLICIT:EQP-L787, 기간 EXPLICIT:어제 오후 1시부터 2시까지, 산출물 count), VALUE2(대상 EXPLICIT:EQP-L787, 기간 EXPLICIT:어제 오후 1시 30분부터 2시 30분까지, 산출물 count))	01 파일의 옛 비교 표기를 뜻이 같은 표준 표기로 옮김
+TC-0617	communications(EXPLICIT:DIFF-C12;EXPLICIT:2026년 11월 14일 09시부터 11시까지;communications;수신만, 출처 gateway만) || communications(EXPLICIT:DIFF-C12;EXPLICIT:2026년 11월 14일 09시부터 11시까지;occurredAt;LATEST)	한 요구에 조건이 다른 두 값이 있어 둘로 나눔
