@@ -41,7 +41,7 @@ def classification_fixture(input_tokens=11_264):
 def test_registered_corpus_and_nearest_examples():
     registration, profile, analyzed, request, result = classification_fixture()
     corpus = registration.precedents
-    assert len(corpus.examples) == 1737 and len(corpus.vectors) == 1705
+    assert len(corpus.examples) == 1957 and len(corpus.vectors) == 1925
     # 모든 기능에 확정된 예시가 있어야 그 기능을 물은 질문에 같은 유형의 예시가 붙습니다.
     assert {need.intent for row in corpus.examples for need in row.needs} == {*registration.intents, *SPECIAL_INTENTS}
     altered_intents = {name:rule for name,rule in registration.intents.items() if name != "howTo"}

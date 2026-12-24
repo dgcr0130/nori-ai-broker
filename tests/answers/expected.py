@@ -172,7 +172,7 @@ OUTPUTS: Mapping[str, tuple[str, Mapping[str, Column]]] = MappingProxyType({
     "repairTasks": ("tc.eqp.repairTasks", _columns("""
         repairTaskId taskId text 복구|[Rr]epair|작업
         repairEqp eqpId text 복구|[Rr]epair|설비
-        repairAction repairAction text 복구|[Rr]epair|조치
+        repairAction repairAction state 복구|[Rr]epair|조치
         repairError errorMessage long 복구|[Rr]epair|오류
         repairCreatedAt createdAt time 복구|[Rr]epair|생성""")),
     "serverErrors": ("tc.logs.errors", _columns("""
@@ -184,11 +184,11 @@ OUTPUTS: Mapping[str, tuple[str, Mapping[str, Column]]] = MappingProxyType({
         errorCount total.count number 오류|경고|에러|건수""")),
     "serverLogs": ("tc.logs.service", _columns("""
         logMessage message long 로그
-        logLevel level text 레벨|로그
+        logLevel level state 레벨|로그
         logAt occurredAt time 시각|로그""")),
     "equipmentLogs": ("tc.logs.equipment", _columns("""
         eqpLogMessage message long 로그|기록
-        eqpLogLevel level text 레벨|로그
+        eqpLogLevel level state 레벨|로그
         eqpLogAt occurredAt time 시각|로그
         eqpLogService service text 서비스|로그""")),
     "trace": ("tc.traces.read", _columns("""
@@ -238,6 +238,9 @@ STATE_WORDS = {
     "ERROR": r"오류|에러|실패", "OK": r"정상|성공", "DEVELOP": r"개발", "OPERATE": r"운영", "DEPRECATED": r"폐기|사용\s*중단", "PASSIVE": r"수동|패시브",
     "STARTED": r"시작|기동|가동", "REMOTE": r"원격|리모트", "LOCAL": r"로컬|현장", "SECS": r"HSMS", "SOCKET": r"[Ss]ocket|소켓", "ENABLED": r"(?<!미)사용(?!하지|\s*안)|(?<!비)활성",
     "DISABLED": r"미사용|비활성|사용하지\s*않|사용\s*안",
+    "FATAL": r"치명적\s*오류", "WARN": r"경고", "INFO": r"정보", "DEBUG": r"디버그", "TRACE": r"상세",
+    "DB_DELETE": r"DB에서\s*삭제", "DB_RESTORE": r"DB\s*값\s*되돌리", "RUNTIME_CREATE": r"다시\s*만들", "RUNTIME_UPDATE": r"설정\s*맞추",
+    "RUNTIME_DELETE": r"설비\s*내리", "JAR_RELOAD": r"JAR\s*다시\s*불러",
 }
 _GROUPS = {"connectionSummary": "byConnection", "stateSummary": "byEqpState", "interfaceSummary": "byInterface", "useSummary": "byUse"}
 _COUNTS = {"communications": "count", "dlq": "dlqCount", "serverErrors": "errorCount"}
@@ -1519,7 +1522,7 @@ class _Writer:
     def _listed(self, result, kept, whole, outputs, anchors, truncated, outside):
         rule = self.rule
         when = next((self.columns[name].path for name in outputs if self.columns[name].kind == "time"), None)
-        when = when or {"communications": "occurredAt", "dlq": "entry.occurredAt", "demoScenario": "createdAt", "deployHistory": "createdAt",
+        when = when or {"communications": "occurredAt", "dlq": "entry.occurredAt", "demoScenario": "createdAt", "deployHistory": "startedAt",
                         "traceSearch": "startedAt", "serverLogs": "occurredAt", "serverErrors": "occurredAt", "parameters": "updatedAt",
                         "equipmentLogs": "occurredAt", "repairTasks": "createdAt", "trace": "startedAt"}.get(self.need.intent)
         if rule.split and rule.pick:
@@ -2002,7 +2005,9 @@ def replayed(expectation: Expectation, calls: Iterable[Mapping]) -> tuple[Read, 
     targets = {result.operand.target for results in plan.results for result in results}
     for call in calls:
         tool, arguments = call["tool"], dict(call["arguments"])
-        value, key = next(iter(arguments.values()), ""), (tool, tuple(sorted(arguments.items())))
+        # "오늘"처럼 아직 오지 않은 시각까지 조회해도 지금까지 조회한 것과 같습니다
+        until = {"to": min(arguments["to"], utc_text(expectation.now), key=_instant)} if "to" in arguments else {}
+        value, key = next(iter(arguments.values()), ""), (tool, tuple(sorted((arguments | until).items())))
         followed, asked[key] = not asked[key], max(0, asked[key] - 1)
         owners = {value} & targets or {owner for read in found if any(value in text for text in _values_of(read.rows)[0]) for owner in read.owners}
         if followed and not owners:

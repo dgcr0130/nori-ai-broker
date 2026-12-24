@@ -1,10 +1,12 @@
 """이어서 조사한 결과로 만든 답입니다. 확인된 문제, 이어진 근거, 기록이 말하는 원인, 확인하지 못한 단계의 순서와 표현을 봅니다."""
 
+import asyncio
 import json
 
 import pytest
-from investigation_case import BODY, DEPLOYS, FROM, LOGS, STACK, Host, answer, follow_ups, investigate, load, need_item, raw, recheck, reply, trace
+from investigation_case import BODY, DEPLOYS, FROM, JOB, LOGS, STACK, Host, answer, follow_ups, investigate, load, need_item, raw, recheck, reply, trace
 
+from nori_ai_broker import execution
 from nori_ai_broker.answers import accepted_sentences, build_result, writing_input
 from nori_ai_broker.host import QueryResult
 
@@ -34,6 +36,21 @@ def test_an_answer_goes_from_the_problem_to_its_evidence(monkeypatch):
              "서버 로그에 ‘Caused by: java.net.SocketTimeoutException: 응답이 없습니다’라고 기록돼 있습니다.", UNPROVEN)
     assert "R-1" not in text and "가능성" not in text and "STARTED" not in text  # 직전이 아닌 배포와 오류가 아닌 기록입니다
     assert trace(9) not in text and built.result_status == "PARTIAL"
+
+
+@pytest.mark.parametrize(("name", "answers", "said"), [
+    ("GATE_STATE_LOST", {}, "이 기간에 조사한 자료에는 GATE_STATE_LOST 기록이 없습니다."),
+    ("OutOfMemoryError", {}, "이 기간에 조사한 자료에는 OutOfMemoryError 기록이 없습니다."),
+    ("GATE_STATE_LOST", {"logs": QueryResult("DENIED", (), ())}, "확인한 자료에서 GATE_STATE_LOST 기록을 찾지 못했습니다."),
+    ("IllegalStateException", {}, None),
+])
+def test_a_named_cause_that_was_not_recorded_is_told(monkeypatch, name, answers, said):
+    host, question = Host(RULES, **answers), f"B-1에서 {name}가 난 장애 원인을 조사해 줘"
+    monkeypatch.setattr(execution, "_execute_call", host.call)
+    monkeypatch.setattr(execution, "_reserve_call", host.reserve)
+    need = asyncio.run(execution._execute_need(None, JOB, RULES, need_item(RULES), {}, question))
+    text = answer(RULES, need, question=question)[1].assistant_text
+    assert said in text if said else "찾지 못했습니다" not in text and f"{name} 기록이 없습니다" not in text
 
 
 def test_code_is_cut_around_the_line_of_the_failure(monkeypatch):

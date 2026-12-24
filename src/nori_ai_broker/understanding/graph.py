@@ -7,6 +7,7 @@ from datetime import datetime
 
 from ..registration import WorkflowRegistration
 from .asked import clause_of, names_intent
+from .mentions import fits_target_type
 from .needs import CLARIFY, FOLLOWING, CountedNeed, ReadNeed
 from .operations import OperationDraft, build_operations, requested_operation, resolve_operation, usable_mentions
 from .reading import Choices
@@ -222,7 +223,7 @@ def _operation(need: CountedNeed, draft: Draft, drafts: tuple[Draft, ...], opera
     rule = registration.intents[need.intent]
     targets = tuple(item for item in mentions if _explicit(item) in need.subjects)
     if not targets and (rule.default_target is None or rule.target_type is None
-                        or not unnamed_target(draft, drafts, text, context, rule.target_type)):
+                        or not unnamed_target(draft, drafts, text, context, rule.target_type, registration)):
         return None
     return requested_operation(kind, draft, targets,
                                tuple(item for item in mentions if isinstance(term := item.payload, PeriodTerm)
@@ -256,14 +257,15 @@ def _ignored_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
     return PeriodSlots(slot, slot)
 
 
-def _referred_target(target: SlotValue[str], need: CountedNeed, target_type: str, context: ApprovedContext) -> SlotValue[str]:
+def _referred_target(target: SlotValue[str], need: CountedNeed, target_type: str, context: ApprovedContext,
+                     registration: WorkflowRegistration) -> SlotValue[str]:
     """원문에 이름이 없는 대상을 모델이 승인 문맥의 값으로 골랐으면 그 참조에 결속합니다."""
     # 유형이 다른 대상만 적혀 있어도 모델이 고른 이 유형의 승인 대상이 있으면 그 대상을 씁니다.
     other_type = target.status == SlotStatus.INVALID and target.source == Source.NONE
     if target.status != SlotStatus.UNRESOLVED and not other_type or len(need.subjects) != 1:
         return target
-    refs = tuple(ref for ref in context.refs if ref.tag == RefTag.TARGET and ref.target_type == target_type
-                 and ref.target == need.subjects[0])
+    refs = tuple(ref for ref in context.refs if ref.tag == RefTag.TARGET and ref.target == need.subjects[0]
+                 and fits_target_type(ref.target_type, ref.target, target_type, registration))
     if not refs:
         return target
     ref = min(refs, key=lambda item: (item.kind != RefKind.REQUEST, item.order))
@@ -288,7 +290,8 @@ def _resumed(need: Need, ref: ContextRef, text: TextAnalysis, registration: Work
         period = PeriodSlots(_inherited(period.start, ref.period[0], ref.id), _inherited(period.end, ref.period[1], ref.id))
     outputs = need.outputs
     if (ref.intent == need.intent and ref.outputs and "outputs" not in ref.missing and set(ref.outputs) <= set(rule.outputs)
-            and not any(isinstance(item.payload, OutputTerm) for item in text.mentions)):
+            and not any(isinstance(item.payload, OutputTerm) and (not item.payload.outputs or any(owner == need.intent for owner, _ in item.payload.outputs))
+                        for item in text.mentions)):
         outputs = tuple(OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for name in ref.outputs)
     return replace(need, target=target, period=period, outputs=outputs)
 
@@ -321,7 +324,7 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
                    outputs=resolve_outputs(draft, drafts, text, registration))
     ref = next((ref for ref in context.refs if ref.tag == RefTag.RESUME and ref.id == need.resume.ref), None)
     # 앞에서 기간을 되물었는데 이번에도 말하지 않았으면 다시 확인합니다.
-    fallback = default_period(rule, text, context) if ref is None or "period" not in ref.missing else None
+    fallback = default_period(rule, draft, drafts, text, context) if ref is None or "period" not in ref.missing else None
     reads = rule.action in {"READ", "INVESTIGATE"}
     ignored = _ignored_period(draft, drafts, text, registration) if reads and "period" not in rule.fields else None
     if operation is not None:
@@ -336,9 +339,9 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
     if rule.target_type is not None:
         target = resolve_target(draft, drafts, text, context, registration)
         unnamed = (rule.default_target is not None and target.status == SlotStatus.UNRESOLVED and not target.evidence
-                   and unnamed_target(draft, drafts, text, context, rule.target_type))
+                   and unnamed_target(draft, drafts, text, context, rule.target_type, registration))
         if not unnamed:
-            target = _referred_target(target, counted, rule.target_type, context)
+            target = _referred_target(target, counted, rule.target_type, context, registration)
     else:
         # 대상을 받지 않는 조회는 이름이 적혀 있어도 그대로 읽습니다. 그 이름은 읽은 값에서 찾아 답합니다.
         target = absent

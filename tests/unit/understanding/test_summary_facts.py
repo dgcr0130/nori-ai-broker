@@ -177,8 +177,11 @@ def test_first_and_last_from_the_whole_rows(monkeypatch: pytest.MonkeyPatch) -> 
     status, text = outcome(need)
     first, last = (next(line for line in text.splitlines() if word in line) for word in ("의 첫 ", "의 마지막 "))
     assert status == "SUCCESS" and shown_time(FIRST) in first and shown_time(LAST) in last
-    # 전체를 읽지 못했으면 처음과 마지막을 확정하지 않습니다.
+    # 못 읽은 구간이 모두 앞이면 마지막만 확정하고 처음은 확정하지 못했다고 적습니다.
     status, text = outcome(run(monkeypatch, BOTH, answer(*MANY, **CUT)))
+    assert status == "PARTIAL" and "의 첫 " not in text and shown_time(LAST) in text and "처음은 전체를 확인하지 못해 확정할 수 없습니다" in text
+    # 어느 구간을 못 읽었는지 모르면 둘 다 확정하지 않습니다.
+    status, text = outcome(run(monkeypatch, BOTH, answer(*MANY, **CUT | {"retention": {"missingRanges": [], "unverifiedRanges": []}})))
     assert status == "PARTIAL" and "의 첫 " not in text and "의 마지막 " not in text and "확정할 수 없습니다" in text
 
 
@@ -197,7 +200,13 @@ def test_time_without_summary_follows_the_rows(monkeypatch: pytest.MonkeyPatch) 
     assert len(fact["values"]) == 2 and fact["displaySelector"] == "LATEST" and fact["complete"]
     status, text = outcome(need)
     assert status == "SUCCESS" and shown_time(LAST) in text and shown_time(FIRST) not in text
+    # 못 읽은 구간이 모두 읽은 행보다 앞이면 마지막은 확정이고, 처음은 확정하지 못합니다.
     need = run(monkeypatch, WHEN, answer(*MANY, **CUT))
+    assert need["error"] is None and shown_time(LAST) in outcome(need)[1]
+    need = run(monkeypatch, WHEN.replace("마지막", "첫"), answer(*MANY, **CUT))
+    assert not need["facts"]["at"]["complete"] and need["error"] == "PARTIAL"
+    # 어느 구간을 못 읽었는지 모르면 마지막도 확정하지 못합니다.
+    need = run(monkeypatch, WHEN, answer(*MANY, **CUT | {"retention": {"missingRanges": [], "unverifiedRanges": []}}))
     assert not need["facts"]["at"]["complete"] and need["error"] == "PARTIAL"
 
 

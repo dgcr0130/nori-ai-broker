@@ -161,7 +161,10 @@ def test_producer_output_cannot_supply_target(question: str, producer: str, outp
     assert (result.status, result.source) == (SlotStatus.INVALID, Source.DEPENDENCY)
     for draft in (source, independent):
         assert resolve_target(draft, drafts, text, _context(), registration).value == identifier
-    # 현재 등록은 두 산출물의 matches가 비어 있어 의도 언급만 있을 수 있습니다.
+    # 산출물이 하나이고 matches가 비어 있는 등록에서는 의도 언급만 있을 수 있습니다.
+    rule = registration.intents[producer]
+    only = replace(rule, outputs={produced: replace(rule.outputs[produced], matches=())})
+    registration = replace(registration, intents={**registration.intents, producer: only})
     token = "DLQ" if producer == "dlq" else output
     intent_mention = Mention("m2", MentionType.INTENT, _span(question, token), "c1", IntentTerm((producer,)))
     text = replace(text, mentions=(text.mentions[0], intent_mention, *text.mentions[2:]))
@@ -663,7 +666,7 @@ def test_original_omitted_target_uses_preceding_request(case_id: str) -> None:
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
     (first_intent, _, _), (second_intent, target, _) = _read_needs(expected)
     first, second = text.clauses
-    mention, = text.of_type(MentionType.TARGET, first.id)
+    mention, = (item for item in text.of_type(MentionType.TARGET, first.id) if item.payload.target_type == "EQP")
     assert not text.of_type(MentionType.TARGET, second.id)
     source = Draft("S1", first_intent, (mention.id,), first.id, first.span, Origin.TERM)
     consumer = Draft("S2", second_intent, (), second.id, second.span, Origin.TERM)
@@ -729,8 +732,8 @@ def test_original_produced_target_is_invalid(case_id: str, scopes: tuple[tuple[s
             assert (resolved.status, resolved.source, resolved.value) == (
                 SlotStatus.INVALID, Source.DEPENDENCY, None)
             produced, consumer = (text.mention(id_) for id_ in resolved.evidence)
-            assert isinstance(produced.payload, IntentTerm)
-            assert drafts[0].intent in produced.payload.intents
+            assert drafts[0].intent in (produced.payload.intents if isinstance(produced.payload, IntentTerm)
+                                        else {intent for intent, _ in produced.payload.outputs})
             assert consumer.id in draft.anchors and consumer.type == MentionType.TARGET
         else:
             assert (resolved.status, resolved.source, resolved.value) == (
@@ -1060,7 +1063,7 @@ def test_original_targets_approved_history_with_a_competing_request_ref() -> Non
     intent, source, _ = _read_needs(expected)[0]
     text = analyze_text(question, registration, _SEOUL, _REFERENCE)
     clause = text.clauses[0]
-    mention, = text.of_type(MentionType.TARGET, clause.id)
+    mention, = (item for item in text.of_type(MentionType.TARGET, clause.id) if item.payload.target_type == "EQP")
     draft = Draft("S1", intent, (mention.id,), clause.id, clause.span, Origin.TERM)
     history = _ref("h1", RefTag.TARGET, target="TCFIX-0748-HISTORY", target_type="EQP")
     current = _ref("r1", RefTag.TARGET, kind=RefKind.REQUEST, target="TCFIX-0748-REQUEST", target_type="EQP")

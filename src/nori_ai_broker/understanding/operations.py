@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from ..registration import IntentRule, WorkflowRegistration
 from .slot_period import resolve_period
 from .slot_refs import default_target, resolve_target
+from .mentions import called_as
 from .types import (
     ApprovedContext, Clause, DecidedBy, DistributiveKind, DistributiveTerm, Draft, IntentTerm, Mention, MentionType, NonRequestReason, OffsetStatus, Operand,
     OperandRole, Operation, OperationKind, OperationTerm, Origin, OutputState, OutputTerm, ParseStatus, PeriodEdge,
@@ -84,7 +85,7 @@ def usable_mentions(text: TextAnalysis) -> tuple[Mention, ...]:
 def _target_key(mention: Mention) -> tuple[str, str]:
     term = mention.payload
     assert isinstance(term, TargetTerm)
-    return term.target_type, term.value.casefold() if term.value is not None else term.kind.value
+    return called_as(term.target_type), term.value.casefold() if term.value is not None else term.kind.value
 
 
 def _distinct_targets(mentions: tuple[Mention, ...]) -> tuple[Mention, ...]:
@@ -276,7 +277,7 @@ def _scope(x: Mention, text: TextAnalysis, active: tuple[Mention, ...]) -> Scope
         isinstance(item.payload, DistributiveTerm) and item.payload.kind == DistributiveKind.EACH for item in local
     )
     targets = _operand_targets(local, earlier)
-    target_mentions = tuple(item for item in local if item.type == MentionType.TARGET)
+    target_mentions = _distinct_targets(local)
     if not target_mentions:
         targets = _group_targets(text, local_start, x.span.start, active)
         if not targets and coordinated:
@@ -380,16 +381,16 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
         ):
             continue
         scope = _scope(mention, text, active)
-        types = {item.payload.target_type for item in scope.targets if isinstance(item.payload, TargetTerm)}
+        types = {called_as(item.payload.target_type) for item in scope.targets if isinstance(item.payload, TargetTerm)}
         choices = tuple(
             name for name in _intent_names(scope.mentions)
-            if (rule := registration.intents.get(name)) is not None and types == {rule.target_type}
+            if (rule := registration.intents.get(name)) is not None and rule.target_type is not None and types == {called_as(rule.target_type)}
             and term.kind in rule.operations
         )
         if term.kind == OperationKind.COMPARE:
             if not choices:
                 choices = tuple(name for name, rule in registration.intents.items()
-                                if types == {rule.target_type} and term.kind in rule.operations
+                                if rule.target_type is not None and types == {called_as(rule.target_type)} and term.kind in rule.operations
                                 and _display_outputs(rule, mention.span.text(text.question)))
             elif len(choices) > 1:
                 grounded = {name for item in scope.mentions if isinstance(item.payload, IntentTerm)

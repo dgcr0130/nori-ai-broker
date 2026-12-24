@@ -11,7 +11,7 @@ from conftest import workflow
 from nori_ai_broker.understanding.mentions import analyze_text
 from nori_ai_broker.understanding.types import (
     ClauseMood, ConditionTerm, DistributiveKind, DistributiveTerm, FormatKind, FormatTerm, IntentTerm,
-    MentionType, NonRequestReason, OffsetStatus, OperationKind, OperationTerm, OutputState, OutputTerm,
+    Mention, MentionType, NonRequestReason, OffsetStatus, OperationKind, OperationTerm, OutputState, OutputTerm,
     ParseStatus, PeriodEdge, PeriodKind, PeriodTerm, ReferenceKind, ReferenceTerm, Selector, TargetKind,
     TargetTerm, TextAnalysis, ValueEdge, ValueTerm, WriteMood, WriteTerm,
 )
@@ -49,6 +49,12 @@ def cases(corpora: tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]
 
 def _analyze(question: str) -> TextAnalysis:
     return analyze_text(question, REGISTRATION, ZONE, REFERENCE)
+
+
+def _equipment(result: TextAnalysis) -> list[Mention]:
+    """설비로 읽은 언급입니다. 같은 자리를 설비 범위나 코드 이름으로도 읽은 언급은 뺍니다."""
+    return [item for item in result.of_type(MentionType.TARGET)
+            if isinstance(item.payload, TargetTerm) and item.payload.target_type == "EQP"]
 
 
 # TC-0106, TC-0712
@@ -191,7 +197,7 @@ def test_new_registered_query_paraphrases(question: str, expected: tuple[str, st
     ("RACK-72의 MES 메시지 정의에 EVT_RESET이 들어 있나요?", "RACK-72"),
 ])
 def test_output_value_and_display_subject_are_not_targets(cases: dict[str, str], key: str, value: str) -> None:
-    assert [m.payload.value for m in _analyze(cases.get(key, key)).of_type(MentionType.TARGET)
+    assert [m.payload.value for m in _equipment(_analyze(cases.get(key, key)))
             if isinstance(m.payload, TargetTerm) and m.payload.kind == TargetKind.EXPLICIT] == [value]
 
 
@@ -317,13 +323,13 @@ def test_registered_targets_survive_adjacent_filter_cues(cases: dict[str, str], 
     ("새벽별 장비와 달무리 장비의 시각을 설비별로 비교해 주세요.", {"새벽별", "달무리"}),
 ])
 def test_registered_targets_distinguish_subject_from_filter(question: str, expected: set[str]) -> None:
-    assert {item.payload.value for item in _analyze(question).of_type(MentionType.TARGET)
+    assert {item.payload.value for item in _equipment(_analyze(question))
             if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT} == expected
 
 
 # TC-0114
 def test_inline_field_value_is_not_a_target(cases: dict[str, str]) -> None:
-    assert not _analyze(cases["TC-0114"]).of_type(MentionType.TARGET)
+    assert not _equipment(_analyze(cases["TC-0114"]))
 
 
 # TC-0858, NP04B, TC-0184, TC-0603, NP12A
@@ -426,7 +432,7 @@ def test_format_instruction_distinguishes_lookup_and_editing(question: str, expe
     ("TC-0038", {"EQP-O214"}), ("TC-0066", set()), ("TC-0099", set()), ("TC-0611", {"TEST-V3"}),
 ])
 def test_registered_filter_values_are_not_targets(cases: dict[str, str], key: str, expected: set[str]) -> None:
-    assert {item.payload.value for item in _analyze(cases[key]).of_type(MentionType.TARGET)
+    assert {item.payload.value for item in _equipment(_analyze(cases[key]))
             if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT} == expected
 
 
@@ -436,7 +442,7 @@ def test_registered_filter_values_are_not_targets(cases: dict[str, str], key: st
     ("“은빛 냉각기” 장비와 ZX-310의 연결 상태를 봐 주세요.", {"은빛 냉각기", "ZX-310"}),
 ])
 def test_filter_position_preserves_actual_targets(question: str, expected: set[str]) -> None:
-    assert {item.payload.value for item in _analyze(question).of_type(MentionType.TARGET)
+    assert {item.payload.value for item in _equipment(_analyze(question))
             if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT} == expected
 
 
@@ -489,7 +495,7 @@ def test_coordinated_request_and_declined_prefix(cases: dict[str, str]) -> None:
     cancelled = _analyze(cases["NP29B"])
     assert any(item.reason == NonRequestReason.CANCELLED and "하지 말고" in item.span.text(cancelled.question)
                for item in cancelled.non_requests)
-    target, = cancelled.of_type(MentionType.TARGET)
+    target, = _equipment(cancelled)
     assert target.clause == cancelled.clauses[-1].id != cancelled.clauses[0].id
 
 
@@ -754,10 +760,10 @@ def test_output_gaps(cases: dict[str, str]) -> None:
         OutputTerm((("operational", "operationalState"),), OutputState.POSITIVE),
     ]
     # 등록되지 않은 값은 추측하지 않고 맞는 산출물이 없다고 남깁니다.
-    result = _analyze("EQP-C1의 등록 IP와 게이트웨이를 보여 주세요")
+    result = _analyze("EQP-C1의 등록 IP와 서브넷을 보여 주세요")
     assert [(item.span.text(result.question), item.payload.state) for item in result.of_type(MentionType.OUTPUT)
             if isinstance(item.payload, OutputTerm)] == [
-        ("IP", OutputState.POSITIVE), ("게이트웨이를", OutputState.UNMATCHED_COORDINATE),
+        ("IP", OutputState.POSITIVE), ("서브넷을", OutputState.UNMATCHED_COORDINATE),
     ]
 
 
@@ -768,7 +774,7 @@ def test_two_registered_outputs_with_modifier_are_not_unmatched() -> None:
         OutputTerm((("registration", "ip"),), OutputState.POSITIVE),
         OutputTerm((("registration", "port"),), OutputState.POSITIVE),
     ]
-    target, = result.of_type(MentionType.TARGET)
+    target, = _equipment(result)
     assert target.payload == TargetTerm(TargetKind.EXPLICIT, "EQP", "조립 A-3", None)
     assert all(target.id not in item.mentions for item in result.non_requests)
 
@@ -854,7 +860,7 @@ def test_dialogue_reference(cases: dict[str, str], key: str, kind: ReferenceKind
                if isinstance(item.payload, ReferenceTerm) and item.payload.kind == kind]
     assert any(term.ordinal == ordinal for term in matched)
     if key == "TC-0696":
-        targets = [item.payload.value for item in result.of_type(MentionType.TARGET)
+        targets = [item.payload.value for item in _equipment(result)
                    if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT]
         assert targets == ["BAKE-CINNAMON"]
     if key == "TC-0698":
@@ -870,7 +876,7 @@ def test_clause_and_registered_candidates() -> None:
     question = "🔌 앞에서 조회했습니다. 선택한 설비가 연결됨으로 확인되면, 해당 설비 기준으로 비교해 주세요?"
     result = _analyze(question)
     assert [clause.mood for clause in result.clauses] == [ClauseMood.BACKGROUND, ClauseMood.CONDITION, ClauseMood.REQUEST]
-    assert [item.payload.kind for item in result.of_type(MentionType.TARGET) if isinstance(item.payload, TargetTerm)] == [
+    assert [item.payload.kind for item in _equipment(result) if isinstance(item.payload, TargetTerm)] == [
         TargetKind.REQUEST, TargetKind.ANAPHOR,
     ]
     assert any(item.payload == ConditionTerm(False, ("connection", "connectionState"), "ONLINE")
@@ -881,7 +887,7 @@ def test_clause_and_registered_candidates() -> None:
     result = _analyze("설비 EQP-C112의 접속 중인지 확인하고, EQP-C112 연결 상태도 알려 주세요.")
     assert any(isinstance(item.payload, IntentTerm) and "connection" in item.payload.intents
                for item in result.of_type(MentionType.INTENT))
-    targets = result.of_type(MentionType.TARGET)
+    targets = _equipment(result)
     assert len(targets) == 2 and targets[0].id != targets[1].id
     assert all(item.span.text(result.question) == "EQP-C112" for item in targets)
 
@@ -919,7 +925,7 @@ def test_explicit_period_regression(corpora: tuple[list[tuple[str, str, str]], l
 # TC-0879, TC-0110
 @pytest.mark.parametrize(("key", "expected"), [("TC-0879", ["BOND-MARSH", "BOND-MARSH"]), ("TC-0110", [])])
 def test_registered_target_disambiguation(cases: dict[str, str], key: str, expected: list[str]) -> None:
-    assert [item.payload.value for item in _analyze(cases[key]).of_type(MentionType.TARGET)
+    assert [item.payload.value for item in _equipment(_analyze(cases[key]))
             if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT] == expected
 
 
@@ -1018,7 +1024,7 @@ def test_existence_predicate_uses_registered_instant(cases: dict[str, str]) -> N
     assert any(isinstance(item.payload, ConditionTerm) and item.payload.self_condition
                and item.span.text(tc.question) == "통신이 있었다면" for item in tc.of_type(MentionType.CONDITION))
     assert any(isinstance(item.payload, ValueTerm) and item.payload.selector == Selector.LATEST
-               and item.payload.outputs == (("communications", "occurredAt"),) for item in tc.of_type(MentionType.VALUE))
+               and ("communications", "occurredAt") in item.payload.outputs for item in tc.of_type(MentionType.VALUE))
 
     registration = workflow("header")
     rule = registration.intents["communications"]

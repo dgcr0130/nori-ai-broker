@@ -48,7 +48,7 @@ def test_features_show_registered_outputs_and_each_document_once() -> None:
     text = instructions(TC)
     for rule in TC.intents.values():
         if rule.action in {"READ", "INVESTIGATE"}:
-            assert all(output.description in text for output in rule.outputs.values())
+            assert all(value in text for value in ([rule.returns] if rule.returns else [output.description for output in rule.outputs.values()]))
     assert text.count("문서 주제: 위 explain 줄과 같음") == 1
     for topics in TC.documents.values():
         assert text.count(", ".join(topics)) == 1

@@ -15,7 +15,7 @@
         "serviceTokenFile": "./tc-internal-token",
         "maxConcurrent": 8,
         "contractUrl": "http://127.0.0.1:18081/internal/ai/v1/contract",
-        "contractDigest": "419760aaee69a547c48ff9d445e25ba28022509009857dd7a3799552c91b28d5"
+        "contractDigest": "9ec0f62bc6a0e6c28a4fc06b2f8b32821f07868a386c659e3974eb6c169fa4ce"
       }
     },
     "HeaderExample": {

@@ -13,6 +13,7 @@ from ..model_contract import fingerprint
 from ..references import _canonical_time
 from ..registration import IntentRule, WorkflowRegistration
 from ..wire import EPOCH
+from .mentions import fits_target_type
 from .types import (
     Dependency, JsonValue, Need, NeedKind, OperandRole, PeriodSlots, RefTag, RequirementGraph, Selector,
     SlotStatus, SlotValue, Source, Span,
@@ -62,7 +63,8 @@ def _binding(producer: int, output: str, selector: Selector, offset_minutes: int
 
 
 def _target(slot: SlotValue[str], references: References, positions: dict[str, int], target_type: str | None,
-            blocked: dict[str, list[str]], blocked_unknown: dict[str, list[str]]) -> tuple[JsonValue, str | None]:
+            registration: WorkflowRegistration, blocked: dict[str, list[str]], blocked_unknown: dict[str, list[str]]
+            ) -> tuple[JsonValue, str | None]:
     if slot.status == SlotStatus.UNRESOLVED:
         return None, "RESOURCE_NOT_FOUND"
     if slot.status not in _RESOLVED:
@@ -78,8 +80,9 @@ def _target(slot: SlotValue[str], references: References, positions: dict[str, i
         if row is not None and target_type is not None:
             if row.get("tag") == RefTag.RESUME:
                 value = row.get("target")
-            elif row.get("type") == target_type:
-                value = row.get("value")
+            elif isinstance(kind := row.get("type"), str) and isinstance(found := row.get("value"), str) and fits_target_type(
+                    kind, found, target_type, registration):
+                value = found
         return (value, None) if isinstance(value, str) else (None, "RESOURCE_NOT_FOUND")
     if slot.source not in {Source.EXPLICIT, Source.DEFAULT} or slot.value is None or target_type is None:
         raise ValueError("확정된 대상 칸에 식별자나 대상 유형이 없습니다")
@@ -184,7 +187,7 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
             dependency = _dependency(slot)
             if dependency is not None:
                 dependencies.add(positions[dependency.producer])
-        target, target_error = _target(target_slot, references, positions, rule.target_type,
+        target, target_error = _target(target_slot, references, positions, rule.target_type, registration,
                                        blocked, blocked_unknown)
         period, period_error = _period(period_slots, references, positions, rule.max_minutes)
         if period_error is None:

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import product
 
 from ..registration import IntentRule, WorkflowRegistration
 from .asked import Asked, asked_by_rows, mixes
+from .mentions import CODE_TYPE, called_otherwise, fits_target_type, may_be_code
 from .types import (
-    ApprovedContext, ConditionTerm, MentionType, OperationKind, RefTag, Span, TargetTerm, TextAnalysis,
+    ApprovedContext, ConditionTerm, Mention, MentionType, OperationKind, RefTag, Span, TargetTerm, TextAnalysis,
 )
 
 
@@ -60,6 +61,10 @@ _REQUESTING = re.compile(rf"{_REQUEST_ENDING.pattern}|가요|알려|보여|궁�
 _CONTINUED = re.compile(r"(?:와|과|랑|및|[·/])$")
 _QUESTIONED = re.compile(r"방법|절차|경로|순서|뜻|의미|차이|이유|원인|규칙|기준|설명|왜|언제|누가|무엇|뭐|뭔|무슨|어떻|어떤|어디|어느|몇|얼마|란(?!\w)"
                          r"|[는은인할]지|까요|나요|가요|세요|\?")
+
+# "아까 그 코드에서"처럼 기능 낱말 바로 앞에서 앞에 나온 것을 가리키는 말과, "로그 말이야"처럼 가리키기만 하고 끝나는 말입니다.
+_POINTED = re.compile(r"(?<![가-힣])[그저]\s*$")
+_POINTING = re.compile(r"말(?:이야|이에요|예요|인데요?|입니다|이죠|이지)\W*$")
 
 
 @dataclass(frozen=True)
@@ -170,15 +175,28 @@ def _prohibited(text: str) -> bool:
     return last is not None and _REQUEST_ENDING.search(text, last.end()) is None
 
 
+def _only_pointed(row: ReadNeed, names: list[str], reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> bool:
+    """"아까 그 코드에서 그 부분 말이야"처럼 앞에 나온 것을 가리키기만 하고 무엇을 알려 달라는지 말하지 않은 구절입니다."""
+    if row.subjects or _REQUESTING.search(row.text) or _QUESTIONED.search(row.text):
+        return False
+    words = [match for name in names for pattern in reads[name] for match in pattern.finditer(row.text)]
+    return _POINTING.search(row.text) is not None or all(_POINTED.search(row.text[:match.start()]) for match in words)
+
+
 def _restored(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration,
               reads: Mapping[str, tuple[re.Pattern[str], ...]]) -> tuple[ReadNeed, ...]:
-    """'확인 필요'와, 문서가 받지 않는 기간까지 고른 안내에 등록 기능 낱말이 있으면 그 기능으로 되돌리고, 하지 말라는 구절은 뺍니다."""
+    """'확인 필요'와, 문서가 받지 않는 기간까지 고른 안내에 등록 기능 낱말이 있으면 그 기능으로 되돌리고, 하지 말라는 구절은 뺍니다.
+
+    앞에 나온 것을 가리키기만 한 구절은 '확인 필요'로 둡니다.
+    """
     result: list[ReadNeed] = []
     for row in rows:
         rule = registration.intents.get(row.intent)
         if (row.intent == CLARIFY or rule is not None and rule.action in {"EXPLAIN", "HOW_TO"} and row.subjects and row.times
                 and _GUIDANCE.search(row.text) is None):
             names = _mentioned(row.text, reads)
+            if row.intent == CLARIFY and names and _only_pointed(row, names, reads):
+                names = []
         else:
             names = []
         result.extend(replace(row, intent=name) for name in names)
@@ -440,14 +458,10 @@ def count(rows: tuple[ReadNeed, ...], written: Mapping[str, tuple[str, ...]], as
     return _joined_refusals(result)
 
 
-def _own_subjects(rows: tuple[ReadNeed, ...], text: TextAnalysis, context: ApprovedContext,
-                  registration: WorkflowRegistration) -> tuple[ReadNeed, ...]:
-    """한 질문에 유형이 다른 대상이 함께 있으면 요구마다 자기 기능의 유형만 남깁니다.
-
-    맞는 대상이 없으면 기본 대상이 있는 기능은 대상을 비우고, 없는 기능은 확인을 요청하도록 하나를 남깁니다.
-    """
+def _subject_types(targets: Iterable[Mention], context: ApprovedContext) -> dict[str, set[str | None]]:
+    """이 언급들과 승인 문맥에 나온 대상마다 읽힌 유형입니다."""
     types: dict[str, set[str | None]] = {}
-    for mention in text.of_type(MentionType.TARGET):
+    for mention in targets:
         term = mention.payload
         assert isinstance(term, TargetTerm)
         if term.value is not None:
@@ -455,11 +469,58 @@ def _own_subjects(rows: tuple[ReadNeed, ...], text: TextAnalysis, context: Appro
     for ref in context.refs:
         if ref.tag == RefTag.TARGET and ref.target is not None:
             types.setdefault(ref.target, set()).add(ref.target_type)
+    return types
+
+
+def _fitted(rows: tuple[ReadNeed, ...], text: TextAnalysis, context: ApprovedContext, registration: WorkflowRegistration
+            ) -> tuple[ReadNeed, ...]:
+    """고른 대상이 모두 그 기능이 받지 않는 유형이고 그 유형을 받는 기능이 등록되어 있으면 그 기능으로 바꿉니다.
+
+    "OAK-N10 관련 서버 경고"에서 서버 오류를 고른 줄이 설비 로그가 됩니다. 이벤트 코드나 예외 이름은 대상이 아니라 찾을 값입니다.
+    """
+    targets = text.of_type(MentionType.TARGET)
+    targets = tuple(mention for mention in targets if not called_otherwise(text.question, mention, targets))
+    read = _subject_types(targets, context)
+    sure = _subject_types((mention for mention in targets if not may_be_code(text.question, mention)), context)
+
+    def fits(types: Mapping[str, set[str | None]], subject: str, wanted: str) -> bool:
+        return any(fits_target_type(found, subject, wanted, registration) for found in types.get(subject, ()))
+
+    def points(row: ReadNeed, wanted: str) -> bool:
+        """"그 추적", "선택한 설비"처럼 이름 없이 이 기능의 대상을 가리켰는지 봅니다."""
+        return any(term.value is None and fits_target_type(term.target_type, None, wanted, registration) for mention in targets
+                   if (row.span is None or row.span.covers(mention.span)) and isinstance(term := mention.payload, TargetTerm))
+
+    def opens(index: int, intent: str, subjects: tuple[str, ...]) -> bool:
+        """"느린 요청 하나 골라서 구간별 시간"처럼 기간을 정해 찾는 앞 조회의 결과에서 하나를 여는 요구인지 봅니다."""
+        return (registration.intents[intent].period_required and not registration.intents[rows[index].intent].period_required
+                and any(before.intent == intent and set(subjects) <= set(before.subjects) for before in rows[:index]))
+
+    result: list[ReadNeed] = []
+    for index, row in enumerate(rows):
+        rule = registration.intents.get(row.intent)
+        if (rule is not None and rule.target_type is not None and not points(row, rule.target_type)
+                and not any(fits(read, subject, rule.target_type) for subject in row.subjects)):
+            named = tuple(subject for subject in row.subjects if not sure.get(subject, set()) <= {CODE_TYPE})
+            found = {intent for kind, intent in rule.by_target.items() if named and all(fits(sure, subject, kind) for subject in named)}
+            if len(found) == 1 and not opens(index, *found, named):
+                row = replace(row, intent=found.pop(), subjects=named)
+        result.append(row)
+    return tuple(result)
+
+
+def _own_subjects(rows: tuple[ReadNeed, ...], types: Mapping[str, set[str | None]],
+                  registration: WorkflowRegistration) -> tuple[ReadNeed, ...]:
+    """한 질문에 유형이 다른 대상이 함께 있으면 요구마다 자기 기능의 유형만 남깁니다.
+
+    맞는 대상이 없으면 기본 대상이 있는 기능은 대상을 비우고, 없는 기능은 확인을 요청하도록 하나를 남깁니다.
+    """
     result: list[ReadNeed] = []
     for row in rows:
         rule = registration.intents.get(row.intent)
         if rule is not None and rule.target_type is not None:
-            own = tuple(subject for subject in row.subjects if rule.target_type in types.get(subject, {rule.target_type}))
+            own = tuple(subject for subject in row.subjects if any(
+                fits_target_type(found, subject, rule.target_type, registration) for found in types.get(subject, {rule.target_type})))
             row = replace(row, subjects=own if own or rule.default_target is not None else row.subjects[:1])
         result.append(row)
     return tuple(result)
@@ -480,7 +541,9 @@ def settle(text: TextAnalysis, context: ApprovedContext, rows: tuple[ReadNeed, .
     located = _one_question(text.question, locate(text.question, rows), registration)
     read = _conditioned(_completed(_restored(located, registration, reads), reads), text, reads)
     kept = tuple(row for row in read if not _attached(row, read, registration, reads))
-    kept, written = _own_subjects(kept, text, context, registration), _written(text)
+    # 위 규칙은 구절의 낱말이 모델이 고른 기능을 부르는지로 판단하므로, 기능은 그 뒤에 바꿉니다. 대상을 버리는 규칙과 항목·조건을 읽는 규칙보다는 앞입니다.
+    kept = _fitted(kept, text, context, registration)
+    kept, written = _own_subjects(kept, _subject_types(text.of_type(MentionType.TARGET), context), registration), _written(text)
     # 대상을 받지 않는 조회에 적힌 이름은 대상이 아니라 찾을 값입니다.
     targets = {subject for row in kept if (rule := registration.intents.get(row.intent)) is not None and rule.target_type is not None
                for subject in row.subjects}

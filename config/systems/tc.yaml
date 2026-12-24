@@ -1,866 +1,239 @@
-{
-  "timezone": "Asia/Seoul",
-  "limits": {
-    "needs": 4,
-    "tools": 12,
-    "perTool": 3,
-    "supplements": 1,
-    "searchRounds": 2
-  },
-  "comparison": "parallel",
-  "identifiers": {
-    "EQP": {
-      "explicit": "(?<![a-zA-Z0-9_-])(?:[A-Z][A-Z0-9]*[_-][A-Z0-9][A-Z0-9_-]{0,62}|(?<=[\"\\u201c])[^\\n\"\\u201d]{1,64}(?=[\"\\u201d])|[\\uac00-\\ud7a3]{2,64}(?=\\s+(?:\\uc124\\ube44|\\uc7a5\\ube44)))",
-      "reference": "(?=.*\\S)[^\\x00-\\x1f\\x7f]{1,64}"
-    }
-  },
-  "intents": {
-    "connection": {
-      "action": "READ",
-      "description": "마지막으로 관측한 접속·연결 여부를 읽습니다. 진행 작업이나 LOT는 운영 상태입니다. 지난 시각의 연결 상태는 돌려주지 않습니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [
-        "COMPARE"
-      ],
-      "matches": [
-        "연결\\s*(?:상태|여부|관측)|연결\\s*(?:됐|돼|되었|되어|된(?!\\s*메시지))|접속\\s*(?:상태|여부|돼|되어\\s*있)|(?:마지막|실제)\\s*(?:연결|링크\\s*상태|접속)(?![가-힣]*(?:\\s*IP|\\s*설정))|관측된\\s*연결|연결이\\s*관측된\\s*상태"
-      ],
-      "evidence": [
-        [
-          "관측|설비|장비|EQP[-_]",
-          "접속\\s*(?:중|했|하|돼|되어|됐|되었)|붙어\\s*있|온라인|연결이\\s*(?:돼|되)"
-        ]
-      ],
-      "tool": "tc.eqp.getConnectionState",
-      "document": null,
-      "source": "tc.eqp.getConnectionState",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "connectionState": {
-          "path": "runtimeState.connectionState",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "single",
-          "selectors": [
-            "ONLY"
-          ],
-          "evidence": "row",
-          "description": "마지막 관측 연결 상태",
-          "displayValues": {
-            "ONLINE": "연결됨",
-            "OFFLINE": "연결 끊김"
-          },
-          "matches": []
-        }
-      }
-    },
-    "operational": {
-      "action": "READ",
-      "description": "설비의 운영 상태, 진행 작업과 현재 LOT를 읽습니다. 접속 여부만 묻는 경우 연결입니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [],
-      "matches": [
-        "운영\\s*(?:상태|정보)|(?:현재|진행\\s*(?:중인)?)\\s*작업|작업\\s*(?:번호|ID)|(?:현재\\s*)?(?<![A-Za-z0-9_-])LOT(?![A-Za-z0-9_-])"
-      ],
-      "evidence": [
-        [
-          "설비|장비|EQP[-_]|지금|현재",
-          "돌아가|가동\\s*중|수행\\s*중|처리\\s*중|어떤\\s*작업"
-        ]
-      ],
-      "tool": "tc.eqp.getOperationalSnapshot",
-      "document": null,
-      "source": "tc.eqp.getOperationalSnapshot",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "operationalState": {
-          "path": "runtimeState.eqpState",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "관측 운영 상태",
-          "matches": [
-            "운[영용]\\s*상태|가동\\s*(?:중|상태|여부)"
-          ]
-        },
-        "lotStatus": {
-          "path": "lotStatus",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "현재 LOT 상태",
-          "matches": [
-            "LOT"
-          ]
-        },
-        "activeWorks": {
-          "path": "activeWorks",
-          "kind": "strings",
-          "unit": "strings",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "진행 작업의 식별자",
-          "matches": [
-            "(?:현재|진행\\s*(?:중인)?)\\s*작업|작업\\s*(?:번호|ID|목록)|(?:실행|처리|수행)\\s*중(?:인)?\\s*작업|(?:어떤|무슨)\\s*작업(?:을)?\\s*(?:하|(?:수행|처리)\\s*중)"
-          ]
-        }
-      }
-    },
-    "registration": {
-      "action": "READ",
-      "description": "저장된 설비 주소·IP·포트를 읽습니다. 실제 접속 관측과 구분합니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [],
-      "matches": [
-        "등록\\s*(?:IP|포트|정보|값)|설비\\s*(?:설정|등록\\s*값)"
-      ],
-      "evidence": [
-        [
-          "저장|설정|등록|입력해\\s*둔|적어\\s*둔",
-          "주소|IP|포트"
-        ]
-      ],
-      "tool": "tc.eqp.readRegistration",
-      "document": null,
-      "source": "tc.eqp.readRegistration",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "ip": {
-          "path": "eqpIp",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "설비 등록 IP",
-          "matches": [
-            "IP|아이피|주소|등록\\s*(?:정보|값)"
-          ]
-        },
-        "port": {
-          "path": "eqpPort",
-          "kind": "integer",
-          "unit": "integer",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "설비 등록 포트",
-          "matches": [
-            "포트|등록\\s*(?:정보|값)"
-          ]
-        }
-      }
-    },
-    "modelDefinition": {
-      "action": "READ",
-      "description": "모델에 정의된 메시지 종류·형식을 읽습니다. 실제로 주고받은 메시지는 통신 조회입니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [],
-      "matches": [
-        "모델\\s*(?:정의|메시지)|메시지\\s*정의",
-        "(?:모델(?:\\s*규격)?(?:에서|에|의)?\\s*(?:(?:등록|정의|저장)된\\s*)?|등록된\\s*)(?:SECS|SOCKET|MES)(?:\\s*(?:와|과|및)\\s*(?:SECS|SOCKET|MES))*\\s*(?:메시지|이름)",
-        "(?:SECS|SOCKET|MES)\\s*(?:(?:메시지|이름)\\s*)?정의"
-      ],
-      "evidence": [
-        [
-          "모델|스키마|규격",
-          "정의|메시지\\s*(?:종류|형식)|어떤\\s*메시지|(?:SECS|SOCKET|MES)\\s*(?:메시지|이름)"
-        ]
-      ],
-      "tool": "tc.model.read",
-      "document": null,
-      "source": "tc.model.read",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "secsMessage": {
-          "path": "row.secsMsgName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "등록 SECS 메시지",
-          "matches": [
-            "SECS|메시지\\s*정의"
-          ]
-        },
-        "socketMessage": {
-          "path": "row.socketMsgName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "등록 SOCKET 메시지",
-          "matches": [
-            "SOCKET|메시지\\s*정의"
-          ]
-        },
-        "mesMessage": {
-          "path": "row.mesMsgName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "등록 MES 메시지",
-          "matches": [
-            "MES|메시지\\s*정의"
-          ]
-        }
-      }
-    },
-    "permissions": {
-      "action": "READ",
-      "description": "로그인한 본인이 가진 실제 권한을 읽습니다. 지금 가진 권한만 있고 지난 권한은 없습니다. 권한 코드 자체의 뜻은 설명입니다.",
-      "targetType": null,
-      "periodRequired": false,
-      "fields": [],
-      "operations": [],
-      "matches": [
-        "(?:내|제\\s+|본인(?:의)?|제가|내가|나는)\\s*(?:현재\\s+)?(?:(?:TC|(?:(?:로그인한?|로그인\\s*중인|현재)\\s*)?계정(?:에(?:서)?|의)?(?:\\s*(?:등록|부여)된)?|로그인|실제|가진)\\s*)?권한(?:\\s*코드)?",
-        "(?:내|제|본인(?:의)?)\\s*계정(?=(?:과|와|이랑|랑|\\s+및)\\s+[^,.;?!\\n]{1,56}?의\\s*(?:TC\\s*)?권한(?:\\s*코드)?(?:을|를)?\\s+(?:각각|따로|별도로))",
-        "실제로?\\s*(?:계정\\s*권한|부여된\\s*권한)"
-      ],
-      "evidence": [
-        [
-          "제\\s*계정|내\\s*계정|로그인한\\s*사용자|내가|제가",
-          "허용된\\s*권한|부여된\\s*권한|접근\\s*권한|어떤\\s*권한|가진\\s*권한"
-        ]
-      ],
-      "tool": "tc.auth.myPermissions",
-      "document": null,
-      "source": "tc.auth.myPermissions",
-      "resourceArgument": null,
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "permissionCodes": {
-          "path": "permissionCodes",
-          "kind": "strings",
-          "unit": "strings",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "본인의 활성 권한 코드",
-          "matches": []
-        }
-      }
-    },
-    "demoScenario": {
-      "action": "READ",
-      "description": "설비가 대상에 포함된 데모·시뮬레이터 실행 기록을 읽습니다. 카탈로그 존재를 설비 연결로 단정하지 않으며 모델 Flow와 구분합니다. 시나리오 버전은 돌려주지 않습니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [],
-      "matches": [
-        "데모|시뮬레이터|simulator|demo\\s*run"
-      ],
-      "evidence": [
-        [
-          "설비|장비|EQP[-_]|[A-Z]+_[0-9]+",
-          "데모|시뮬레이터|simulator"
-        ]
-      ],
-      "tool": "tc.demo.scenarios",
-      "document": null,
-      "source": "tc.demo.scenarios",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "runId": {
-          "path": "runId",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 ID",
-          "matches": [
-            "실행\\s*(?:ID|기록|이력|식별\\s*(?:자|번호))|실행(?:의|에\\s*대해)\\s*(?:ID|식별\\s*(?:자|번호))|(?:어느|어떤|무슨)\\s+ID"
-          ]
-        },
-        "scenarioId": {
-          "path": "scenarioId",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "실행한 시나리오 ID",
-          "matches": [
-            "시나리오"
-          ]
-        },
-        "mode": {
-          "path": "mode",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 모드",
-          "matches": [
-            "모드"
-          ]
-        },
-        "runState": {
-          "path": "runState",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 상태",
-          "matches": [
-            "상태|결과|COMPLETED"
-          ]
-        },
-        "createdAt": {
-          "path": "createdAt",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "데모 실행 생성 시각",
-          "matches": [
-            "언제|시각|날짜|실행\\s*시간"
-          ]
-        }
-      }
-    },
-    "flows": {
-      "action": "READ",
-      "description": "설비의 현재 모델에 등록된 Flow(워크플로)의 업무 이름과 그 업무에 대응·매핑된 메시지 이름을 짝지어 읽습니다.",
-      "targetType": "EQP",
-      "periodRequired": false,
-      "fields": [
-        "target"
-      ],
-      "operations": [],
-      "matches": [
-        "모델(?:의|에(?:서)?)?\\s*Flow|Flow(?:에(?:서)?|의)?\\s*(?:이름|조회|목록|업무\\s*(?:이름|명)|작업\\s*(?:이름|명)|대응하는\\s*메시지)|(?:모델(?:에|의)\\s*)?작업\\s*흐름"
-      ],
-      "evidence": [
-        [
-          "모델|설비|장비",
-          "업무\\s*(?:흐름|플로우)|플로우\\s*(?:이름|목록)|작업\\s*흐름"
-        ],
-        [
-          "\\bFlow",
-          "(?:매핑|대응|연결)된\\s*메시지|메시지\\s*(?:명|이름)|작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)"
-        ]
-      ],
-      "tool": "tc.model.flows",
-      "document": null,
-      "source": "tc.model.flows",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "workflowName": {
-          "path": "identity.workflowName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "등록 Flow 작업명",
-          "matches": [
-            "작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)|Flow(?:\\s*의)?\\s*(?:이름|명칭)|Flow|(?:작업|업무)\\s*흐름|업무\\s*(?:명|이름|목록)|업무\\s*플로우?|워크\\s*플로우?"
-          ]
-        },
-        "messageName": {
-          "path": "identity.messageName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "등록 Flow 메시지명",
-          "matches": [
-            "(?:매핑|대응|연결)된\\s*메시지|메시지\\s*(?:명|이름)|Flow(?!(?:\\s*의)?\\s*(?:이름|명칭))|작업\\s*흐름"
-          ]
-        }
-      }
-    },
-    "communications": {
-      "action": "READ",
-      "description": "실제로 주고받은 통신 메시지, 발생 시각, 건수를 읽습니다. 설비와 기간을 지정하며 지난 날짜도 조회합니다.",
-      "targetType": "EQP",
-      "periodRequired": true,
-      "fields": [
-        "target",
-        "period"
-      ],
-      "operations": [
-        "COMPARE",
-        "SUM",
-        "DIFFERENCE"
-      ],
-      "matches": [
-        "(?:실제\\s*)?통신\\s*(?:기록|로그|이벤트|발생|시각|건수|내역|수(?=[은는이가을를도]|\\s|[,.?!]|$))",
-        "(?:마지막|첫|최초)\\s*통신",
-        "통신\\s*몇\\s*건",
-        "(?:(?:실제로?\\s*)?(?:수신|송신|송수신)(?:한|된|했던)?|(?:실[제재]로?\\s*)?(?:받은|보낸|오간)|(?:받았|보냈)다고\\s*기록한)\\s*(?:메시지|패킷|이벤트|이름)",
-        "실[제재]\\s*(?:통신(?:이|의)?|메시지\\s*(?:수|이름))|(?:처음|마지막|맨\\s*먼저)\\s*통신한\\s*시각|통신의\\s*(?:최초|첫|마지막)\\s*시각",
-        "주고\\s*받은\\s*메시지|오고\\s*간\\s*메시지"
-      ],
-      "evidence": [
-        [
-          "주고\\s*받|오고\\s*간|송수신|보내고\\s*받",
-          "메시지|패킷|데이터"
-        ]
-      ],
-      "tool": "tc.commLogs.search",
-      "document": null,
-      "source": "tc.commLogs.search",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "communications": {
-          "path": "messageName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "통신 메시지 이름",
-          "matches": [
-            "(?:기록|관측)(?:된|한)\\s*(?:통신\\s*)?메시지|기록|로그|이벤트|내역|메시지(?:의)?\\s*(?:이름|명칭|명(?=$|[^가-힣]|[은는이가을를와과도만]))|(?:어떤|무슨)\\s*메시지|이름(?=(?:과|이랑)\\s*시각)"
-          ]
-        },
-        "occurredAt": {
-          "path": "occurredAt",
-          "kind": "instant",
-          "unit": "instant",
-          "cardinality": "multiple",
-          "selectors": [
-            "ONLY",
-            "LATEST",
-            "EARLIEST"
-          ],
-          "evidence": "complete",
-          "description": "통신 이벤트 발생 시각",
-          "matches": [
-            "마지막|최종|최초|첫\\s*통신|발생\\s*시각|통신\\s*시각|시간\\s*순|발생\\s*순서|(?<=이름과 )시각|(?<=이름이랑 )시각"
-          ]
-        },
-        "count": {
-          "path": null,
-          "kind": "integer",
-          "unit": "건",
-          "cardinality": "single",
-          "selectors": [],
-          "evidence": "count",
-          "description": "완전한 구간의 통신 건수",
-          "matches": [
-            "건수|몇\\s*건|개수|(?:통신|메시지)\\s*수(?=[은는이가을를도]|\\s|[,.?!]|$)|count",
-            "몇\\s*개|얼마나\\s*많|(?<![\\w-])\\d+\\s*건(?:을|이|인지|\\s*(?:이상|이하|초과|미만))"
-          ]
-        }
-      }
-    },
-    "dlq": {
-      "action": "READ",
-      "description": "실패 후 데드레터 큐에 들어간 항목을 읽습니다. 설비와 기간을 지정하며 지난 날짜도 조회합니다. 통신 장애의 원인 조사와 구분합니다.",
-      "targetType": "EQP",
-      "periodRequired": true,
-      "fields": [
-        "target",
-        "period"
-      ],
-      "operations": [],
-      "matches": [
-        "DLQ|데드\\s*레터\\s*큐"
-      ],
-      "evidence": [
-        [
-          "데드[\\s-]*레터|격리\\s*큐",
-          "항목|쌓|들어|조회|목록"
-        ]
-      ],
-      "tool": "tc.dlq.list",
-      "document": null,
-      "source": "tc.dlq.list",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "entries": {
-          "path": "entry.reasonCode",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "DLQ 항목",
-          "matches": []
-        }
-      }
-    },
-    "explain": {
-      "action": "EXPLAIN",
-      "description": "업무 용어·권한 코드의 뜻과 화면 기능의 차이·규칙을 문서로 설명합니다.",
-      "targetType": null,
-      "periodRequired": false,
-      "fields": [],
-      "operations": [],
-      "matches": [
-        "권한\\s*(?:코드|이름)|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐|(?:DLQ|권한(?:\\s*코드)?)(?:가|의)?\\s*(?:뜻|의미|어떤\\s*(?:의미|역할))",
-        "(?:어떤|무슨)\\s*차이|어떻게\\s*다른|어떤\\s*처리가\\s*되는지|(?:조회할|판단할)\\s*근거|(?:화면|메뉴)에서\\s*(?:각각\\s*)?무엇을\\s*볼\\s*수"
-      ],
-      "evidence": [
-        [
-          "차이|구분",
-          "화면|버튼|메뉴|기능|누르는|코드|용어|알람|경고",
-          "설명|뭐|알려|어떻"
-        ],
-        [
-          "용어|권한|코드",
-          "뜻하|무엇을\\s*가리|의미하"
-        ],
-        [
-          "(?:어떤|무슨)\\s*(?:작업|기능|접근|행위|동작)|무엇을",
-          "허용(?:하|되)|(?:할|쓸)\\s*수\\s*있",
-          "코드(?:인|예|입|이|\\b)"
-        ]
-      ],
-      "tool": null,
-      "document": "document.user",
-      "source": "document.user",
-      "resourceArgument": null,
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "guidance": {
-          "path": null,
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "document",
-          "description": "등록 문서의 관련 절",
-          "matches": []
-        }
-      }
-    },
-    "howTo": {
-      "action": "HOW_TO",
-      "description": "화면·절차의 이용 방법, 버튼이나 메뉴 위치, 작업 순서를 문서로 안내합니다.",
-      "targetType": null,
-      "periodRequired": false,
-      "fields": [],
-      "operations": [],
-      "matches": [
-        "사용법|이용\\s*방법|어떻게\\s*(?:사용|조회)|설정\\s*방법|방법|절차|(?:확인|조회|이용|사용)하는\\s*법|보는\\s*법",
-        "어디(?:서|에서)\\s*(?:확인|보고|보는|조회를|시작)|(?:들어가|여|확인하|바꾸)는\\s*(?:메뉴|화면|위치|경로|순서)|(?:메뉴|화면)는?\\s*어디(?:인지|[에요])",
-        "어떤\\s*(?:화면|메뉴|탭)을?\\s*(?:여|열|누르)|무엇을\\s*눌러야|어떻게\\s*(?:구별|구분)하는지"
-      ],
-      "evidence": [
-        [
-          "어디|어떻게|어느\\s*메뉴|어떤\\s*순서|절차",
-          "누르|클릭|열|찾|설정|취소|사용(?!하는\\s*(?:작업|메시지|이름|번호))|접속|조회"
-        ],
-        [
-          "(?:어느|어떤)\\s*(?:(?:행|목록|항목)\\s*)?(?:메뉴|카드|탭|버튼|화면)|(?:행|항목)\\s*메뉴",
-          "누르|눌|클릭|열|찾"
-        ]
-      ],
-      "tool": null,
-      "document": "document.user",
-      "source": "document.user",
-      "resourceArgument": null,
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "guidance": {
-          "path": null,
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "document",
-          "description": "등록 문서의 관련 절",
-          "matches": []
-        }
-      }
-    },
-    "adminHowTo": {
-      "action": "HOW_TO",
-      "description": "TC 운영자의 설치·백업·복원·업그레이드·설정(Secret·Helm)·보안·일상 점검·메트릭·DB·HTTP API·Kafka 계약을 관리자 문서로 안내합니다.",
-      "targetType": null,
-      "periodRequired": false,
-      "fields": [],
-      "operations": [],
-      "matches": [
-        "(?:백업|복원|업그레이드|롤백|release|설치|Secret|Helm|ConfigMap|인증서|Kafka|토픽|메트릭|Grafana|(?<![A-Za-z])DB(?![A-Za-z])|테이블|스키마|HTTP|조정\\s*작업|소유권|epoch|운영\\s*로그|일상\\s*점검|자격\\s*교체|보안\\s*운영|인계|장애\\s*문의|Redis|migration)[^.?!,\\n]{0,15}?(?:사용법|이용\\s*방법|설정\\s*방법|방법|절차|순서|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐)"
-      ],
-      "evidence": [
-        [
-          "백업|복원|업그레이드|롤백|release|설치|Secret|Helm|ConfigMap|인증서|Kafka|토픽|메트릭|Grafana|(?<![A-Za-z])DB(?![A-Za-z])|테이블|스키마|HTTP|조정\\s*작업|소유권|epoch|운영\\s*로그|일상\\s*점검|자격\\s*교체|보안\\s*운영|인계|장애\\s*문의|Redis|migration",
-          "알려|설명|어떻게|무엇|뭐|어디|어느|확인|보여|정리"
-        ],
-        [
-          "백업본|백업\\s*파일|(?:데이터베이스|DB)\\s*복구",
-          "(?:어떤|무슨)\\s*(?:서버|서비스|프로세스|앱)|내려야|종료해야|중지해야"
-        ]
-      ],
-      "tool": null,
-      "document": "document.admin",
-      "source": "document.admin",
-      "resourceArgument": null,
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "guidance": {
-          "path": null,
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "document",
-          "description": "등록 문서의 관련 절",
-          "matches": []
-        }
-      }
-    },
-    "investigate": {
-      "action": "INVESTIGATE",
-      "description": "실제로 발생한 통신 장애의 사실과 원인을 조사합니다. 설비와 기간을 지정하며 지난 날짜도 조사합니다. 문서의 용어 설명과 구분합니다.",
-      "targetType": "EQP",
-      "periodRequired": true,
-      "fields": [
-        "target",
-        "period"
-      ],
-      "operations": [],
-      "matches": [
-        "장애\\s*(?:발생|원인|조사)|통신\\s*장애|(?:통신|수신|송신)\\s*(?:기록|로그)[^;?!]{0,22}?(?:뭐가|무엇이|어떤)\\s*문제"
-      ],
-      "evidence": [
-        [
-          "끊겼|끊긴|끊어졌|연결이\\s*안\\s*됐|통신이\\s*실패",
-          "까닭|이유|원인|왜|조사"
-        ]
-      ],
-      "tool": "tc.commLogs.search",
-      "document": null,
-      "source": "tc.commLogs.search",
-      "resourceArgument": "eqp",
-      "maxMinutes": 44640,
-      "maxOffset": 1440,
-      "outputs": {
-        "observations": {
-          "path": "messageName",
-          "kind": "string",
-          "unit": "string",
-          "cardinality": "multiple",
-          "selectors": [],
-          "evidence": "row",
-          "description": "발생 시점 통신 관측 자료",
-          "matches": []
-        }
-      },
-      "optionalDocument": "document.user"
-    }
-  },
-  "contrasts": {
-    "enabled": false,
-    "pairs": {
-      "connectionOperational": [
-        {
-          "text": "선택한 장비의 연결 상태를 알려 주세요.",
-          "action": "READ",
-          "intent": "connection",
-          "outputs": [
-            "connectionState"
-          ]
-        },
-        {
-          "text": "선택한 장비의 운영 상태와 현재 LOT를 알려 주세요.",
-          "action": "READ",
-          "intent": "operational",
-          "outputs": [
-            "operationalState",
-            "lotStatus"
-          ]
-        }
-      ],
-      "definitionCommunications": [
-        {
-          "text": "선택한 장비 모델의 메시지 정의를 보여 주세요.",
-          "action": "READ",
-          "intent": "modelDefinition",
-          "outputs": [
-            "secsMessage",
-            "socketMessage",
-            "mesMessage"
-          ]
-        },
-        {
-          "text": "선택한 장비의 어제 통신 기록을 보여 주세요.",
-          "action": "READ",
-          "intent": "communications",
-          "outputs": [
-            "communications"
-          ]
-        }
-      ],
-      "demoFlows": [
-        {
-          "text": "선택한 장비의 데모 실행 기록을 보여 주세요.",
-          "action": "READ",
-          "intent": "demoScenario",
-          "outputs": [
-            "runId"
-          ]
-        },
-        {
-          "text": "선택한 장비 모델의 작업 흐름을 보여 주세요.",
-          "action": "READ",
-          "intent": "flows",
-          "outputs": [
-            "workflowName",
-            "messageName"
-          ]
-        }
-      ],
-      "permissionExplanation": [
-        {
-          "text": "제가 지금 실제로 가진 권한을 알려 주세요.",
-          "action": "READ",
-          "intent": "permissions",
-          "outputs": [
-            "permissionCodes"
-          ]
-        },
-        {
-          "text": "화면에 적힌 권한 코드의 뜻을 알려 주세요.",
-          "action": "EXPLAIN",
-          "intent": "explain",
-          "outputs": [
-            "guidance"
-          ]
-        }
-      ],
-      "howToAdminHowTo": [
-        {
-          "text": "선택한 장비의 모델을 새로 등록하는 방법을 알려 주세요.",
-          "action": "HOW_TO",
-          "intent": "howTo",
-          "outputs": [
-            "guidance"
-          ]
-        },
-        {
-          "text": "운영 DB를 백업하는 절차를 알려 주세요.",
-          "action": "HOW_TO",
-          "intent": "adminHowTo",
-          "outputs": [
-            "guidance"
-          ]
-        }
-      ]
-    }
-  },
-  "precedents": {
-    "sha256": "1dfaed74db20c6160b280f06c038343a46c120496b00324d4005f53498053a7a"
-  },
-  "documents": {
-    "document.user": {
-      "topics": [
-        "데모 대기 초과·실행 실패·남은 실행 확인",
-        "배포 대기·취소 대상 문제 확인",
-        "설비 연결·명령 문제 확인",
-        "Live-Map 표시·조작 문제 확인",
-        "TC 설비·포트·배포·작업 상태값",
-        "TC 구성 요소·용어",
-        "TC 지원 범위·하지 않는 일",
-        "공통 FAQ·오해 정정",
-        "데모 실행",
-        "배포 등록·실행·이력·재실행",
-        "DLQ·격리 설비·Repair Task",
-        "DLQ·격리 조회와 처리 문제 점검",
-        "설비 시작·종료·재연결·PLC 폴링",
-        "설비 모델·파라미터·JAR 갱신",
-        "설비 등록·설정 변경·삭제",
-        "오류 메시지·코드별 의미와 조치",
-        "Flow 액션·메시지 종류",
-        "처음 쓰는 사람 안내",
-        "Live-Map 배치·구조물 편집",
-        "Live-Map 상태 보기",
-        "로그인·메뉴·화면 공통 조작",
-        "로그인·권한·화면 오류",
-        "Lot·Carrier·작업과 MES·WM 흐름",
-        "메시지 전송 결과·통신 로그 조회",
-        "모델 상세와 Flow 편집",
-        "모델·Flow 처리",
-        "모델·플러그인 적용 제약",
-        "모델 등록·branch·삭제",
-        "권한 코드",
-        "PLC·Modbus 레지스터·데이터 타입",
-        "PLC 연결·폴링 TIMEOUT·디코드 문제 구별",
-        "화면 안내와 실제 동작이 다른 곳",
-        "SECS·HSMS 메시지·타이머",
-        "SECS·HSMS 세션·SELECT·설비 식별 문제 해결",
-        "Socket 프레임·파싱 규칙",
-        "Socket 프레임 손상·매치 반복·첫 메시지 유실 구별",
-        "사용자·그룹·권한 관리"
-      ]
-    },
-    "document.admin": {
-      "topics": [
-        "TC 조정 작업·소유권·복구 필요 확인",
-        "TC 백업·복구",
-        "TC 앱·Secret·Helm 설정 항목",
-        "TC DB 테이블",
-        "TC 설치·기동·정지·확장",
-        "TC 플랫폼 자원·인증서·기동 장애 진단",
-        "TC 보안 운영",
-        "TC 업그레이드·되돌림·설정 변경 반영",
-        "조정 작업의 보상 미확정·원장 후퇴 진단",
-        "일상 점검과 운영 로그 조회",
-        "HTTP API",
-        "장애 문의 때 넘길 근거·인계",
-        "Kafka 토픽·메시지 계약",
-        "메트릭·대시보드·알람"
-      ]
-    }
-  }
-}
+{"timezone":"Asia/Seoul",
+"limits":{"needs":4,"tools":12,"perTool":6,"supplements":1,"searchRounds":2},
+"comparison":"parallel",
+"identifiers":{"EQP":{"explicit":"(?<![a-zA-Z0-9_-])(?!rt-\\d{8}-)(?![A-Z]+(?:_[A-Z]+)+(?:이|가|으로|로)?\\s*(?:때문|인[해한]|사유|이유|에러|오류|예외|코드))(?!(?<=파라미터 )[A-Z]+(?:_[A-Z]+)+(?![A-Z0-9_-]))(?:(?=[A-Z0-9_-]{1,64}(?![A-Z0-9_-]))[A-Z][A-Z0-9]*[_-][A-Z0-9][A-Z0-9_-]*|(?<=[\\\"“])[^\\n\\\"”]{1,64}(?=[\\\"”])|[가-힣]{2,64}(?=\\s+(?:설비|장비)))","reference":"(?!ALL$)(?=.*\\S)[^\\x00-\\x1f\\x7f]{1,64}"},"EQP_SCOPE":{"explicit":"(?<![a-zA-Z0-9_-])(?!rt-\\d{8}-)(?![A-Z]+(?:_[A-Z]+)+(?:이|가|으로|로)?\\s*(?:때문|인[해한]|사유|이유|에러|오류|예외|코드))(?!(?<=파라미터 )[A-Z]+(?:_[A-Z]+)+(?![A-Z0-9_-]))(?:(?=[A-Z0-9_-]{1,64}(?![A-Z0-9_-]))[A-Z][A-Z0-9]*[_-][A-Z0-9][A-Z0-9_-]*|(?<=[\\\"“])[^\\n\\\"”]{1,64}(?=[\\\"”])|[가-힣]{2,64}(?=\\s+(?:설비|장비)))","reference":"(?=.*\\S)[^\\x00-\\x1f\\x7f]{1,64}","aliases":{"ALL":["전체 설비","모든 설비","설비 전체","전체 장비","모든 장비","장비 전체"]}},"LINE":{"explicit":"(?<![A-Za-z0-9_-])(?:[A-Z0-9]+[_-]LINE(?:[_-][A-Z0-9]+)?|LINE[_-][A-Z0-9]+|[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+)*(?=\\s*라인(?:의|에|쪽|\\s+(?:설비|장비|전체|현황|대수))))(?![A-Za-z0-9_-])","reference":"[A-Za-z0-9가-힣][A-Za-z0-9가-힣_. -]{0,63}","aliases":{"ALL":["전체 라인","모든 라인","라인 전체","전 라인"]}},"SERVICE":{"explicit":"(?<![A-Za-z0-9_.-])tc-(?:gateway|business|ui-backend|ui-front|simulator)(?![A-Za-z0-9_-])","reference":"ALL|tc-(?:gateway|business|ui-backend|ui-front|simulator)","aliases":{"ALL":["TC 서버 전체","전체 서버","모든 서버","서버 전체","전체 서비스","모든 서비스"],"tc-gateway":["게이트웨이","gateway","TC 게이트웨이","TC gateway"],"tc-business":["비즈니스","business","TC 비즈니스","TC business"],"tc-ui-backend":["UI 백엔드","화면 백엔드","백엔드","UI backend","backend","화면 서버","UI 서버"],"tc-ui-front":["화면 프론트","UI 프론트","프론트","프론트엔드","화면 프론트엔드","UI 프론트엔드","frontend","UI frontend","tc-ui-frontend"],"tc-simulator":["시뮬레이터","simulator","TC 시뮬레이터","TC simulator"]}},"TRACE":{"explicit":"(?<![0-9A-Za-z_-])(?-i:[0-9a-f]{16,32})(?![0-9A-Za-z_-])","reference":"(?-i:[0-9a-f]{16,32})"},"SYMBOL":{"explicit":"(?<![A-Za-z0-9_.@-])(?-i:[A-Z][a-z][a-z0-9]*(?:[A-Z][A-Za-z0-9]*)+(?:\\.[A-Za-z_][A-Za-z0-9_]*)?|[a-z]+[a-z0-9]*(?:[A-Z][A-Za-z0-9]*)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[a-z][a-z0-9_-]*(?:\\.[a-z][A-Za-z0-9_-]*)+|[A-Za-z_][A-Za-z0-9_]{2,127}(?=(?:\\(\\))?\\s*(?:메서드|메소드|함수|클래스|인터페이스|method|function|class)))(?![A-Za-z0-9_-])","reference":"[A-Za-z_][A-Za-z0-9_.$-]{2,127}"}},
+"contrasts":{"enabled":false,"pairs":{}},
+"precedents":{"sha256":"492bf2b2cf0dfffbac99fa6250b562c78eacaf0de2dc9fc103a1dfc53731d2cf"},
+"documents":{"document.user":{"topics":["데모 대기 초과·실행 실패·남은 실행 확인","배포 대기·취소 대상 문제 확인","설비 연결·명령 문제 확인","Live-Map 표시·조작 문제 확인","TC 설비·포트·배포·작업 상태값","TC 구성 요소·용어","TC 지원 범위·하지 않는 일","공통 FAQ·오해 정정","데모 실행","배포 등록·실행·이력·재실행","DLQ·격리 설비·Repair Task","DLQ·격리 조회와 처리 문제 점검","설비 시작·종료·재연결·PLC 폴링","설비 모델·파라미터·JAR 갱신","설비 등록·설정 변경·삭제","오류 메시지·코드별 의미와 조치","Flow 액션·메시지 종류","처음 쓰는 사람 안내","Live-Map 배치·구조물 편집","Live-Map 상태 보기","로그인·메뉴·화면 공통 조작","로그인·권한·화면 오류","Lot·Carrier·작업과 MES·WM 흐름","메시지 전송 결과·통신 로그 조회","모델 상세와 Flow 편집","모델·Flow 처리","모델·플러그인 적용 제약","모델 등록·branch·삭제","권한 코드","PLC·Modbus 레지스터·데이터 타입","PLC 연결·폴링 TIMEOUT·디코드 문제 구별","화면 안내와 실제 동작이 다른 곳","SECS·HSMS 메시지·타이머","SECS·HSMS 세션·SELECT·설비 식별 문제 해결","Socket 프레임·파싱 규칙","Socket 프레임 손상·매치 반복·첫 메시지 유실 구별","사용자·그룹·권한 관리"]},"document.admin":{"topics":["TC 조정 작업·소유권·복구 필요 확인","TC 백업·복구","TC 앱·Secret·Helm 설정 항목","TC DB 테이블","TC 설치·기동·정지·확장","TC 플랫폼 자원·인증서·기동 장애 진단","TC 보안 운영","TC 업그레이드·되돌림·설정 변경 반영","조정 작업의 보상 미확정·원장 후퇴 진단","일상 점검과 운영 로그 조회","HTTP API","장애 문의 때 넘길 근거·인계","Kafka 토픽·메시지 계약","메트릭·대시보드·알람"]}},
+"intents":{
+"connection":{"action":"READ","description":"마지막으로 관측한 접속·연결 여부를 읽습니다. 진행 작업이나 LOT는 운영 상태입니다. 지난 시각의 연결 상태는 돌려주지 않습니다.","targetType":"EQP","byTarget":{"LINE":"fleet"},"periodRequired":false,"fields":["target"],"operations":["COMPARE"],"matches":["연결\\s*(?:상태|여부|관측)|연결\\s*(?:됐|돼|되었|되어|된(?!\\s*메시지))|접속\\s*(?:상태|여부|돼|되어\\s*있)|(?:마지막|실제)\\s*(?:연결|링크\\s*상태|접속)(?![가-힣]*(?:\\s*IP|\\s*설정))|관측된\\s*연결|연결이\\s*관측된\\s*상태"],"evidence":[["관측|설비|장비|EQP[-_]","접속\\s*(?:중|했|하|돼|되어|됐|되었)|붙어\\s*있|온라인|연결이\\s*(?:돼|되)"]],"tool":"tc.eqp.getConnectionState","document":null,"source":"tc.eqp.getConnectionState","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,
+"outputs":{
+"connectionState":{"path":"runtimeState.connectionState","kind":"string","unit":"string","cardinality":"single","selectors":["ONLY"],"evidence":"row","description":"마지막 관측 연결 상태","displayValues":{"ONLINE":"연결됨","STARTED":"연결됨","REMOTE":"연결됨","OFFLINE":"연결 끊김","ENDED":"연결 끊김","DISCONNECTED":"연결 끊김","NOT_REPORTED":"상태 기록 없음"},"valueAliases":{"ONLINE":["온라인","(?:연결|접속)(?:은|이|도)?\\s*(?:돼|되어)(?=\\s*있(?:어|나|니|습니까|는지))","연결(?:은|이|도)?\\s*(?:(?:돼|되어)\\s*있는|됐는데|되었는데)","접속(?:된|\\s*중|(?:돼|되어)\\s*있는)","붙어\\s*있는"],"OFFLINE":["오프라인","(?:(?:연결|접속)(?:은|이|도)?\\s*)?끊겨(?=\\s*있(?:어|나|니|습니까|는지))","(?:(?:연결|접속)이?\\s*)?(?:끊어진|끊겨\\s*있는)","접속이?\\s*끊긴","(?:연결|접속)(?:은|이|도)?\\s*끊겼는데"],"NOT_REPORTED":["상태\\s*기록이?\\s*없는","상태를\\s*모르는"]},"matches":[]}}},
+"operational":{"action":"READ","description":"설비 하나의 운영·제어 상태, 진행 작업, 현재 LOT와 캐리어를 읽습니다. 접속 여부만 묻는 경우 연결, 이름을 대지 않은 여러 설비의 현황은 fleet입니다.","targetType":"EQP","byTarget":{"LINE":"fleet"},"periodRequired":false,"fields":["target"],"operations":[],"matches":["운영\\s*(?:상태|정보)|(?:현재|진행\\s*(?:중인)?)\\s*작업|작업\\s*(?:번호|ID)|(?:현재\\s*)?(?<![A-Za-z0-9_-])LOT(?![A-Za-z0-9_-])","(?:제어|희망|목표)\\s*상태"],"evidence":[["설비|장비|EQP[-_]|지금|현재","돌아가|가동\\s*중|수행\\s*중|처리\\s*중|어떤\\s*작업"]],"tool":"tc.eqp.getOperationalSnapshot","document":null,"source":"tc.eqp.getOperationalSnapshot","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,
+"outputs":{
+"operationalState":{"path":"runtimeState.eqpState","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"관측 운영 상태","matches":["운[영용]\\s*상태|가동\\s*(?:중|상태|여부)"]},
+"lotStatus":{"path":"lotStatus","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"현재 LOT 상태","matches":["LOT(?!\\s*(?:ID|아이디|번호|이름|의?\\s*(?:캐리어|carrier)))"]},
+"activeWorks":{"path":"activeWorks","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"row","description":"진행 작업의 식별자","matches":["(?:현재|진행\\s*(?:중인)?)\\s*작업|작업\\s*(?:번호|ID|목록)|(?:실행|처리|수행)\\s*중(?:인)?\\s*작업|(?:어떤|무슨)\\s*작업(?:을)?\\s*(?:하|(?:수행|처리)\\s*중)"]},
+"lotId":{"path":"currentLot.lotId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"현재 LOT ID","matches":["(?:LOT|로트)\\s*(?:ID|아이디|번호|이름)"]},
+"carrierId":{"path":"currentLot.carrierId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"현재 LOT의 캐리어","matches":["(?:LOT\\s*)?(?:캐리어|carrier)(?:\\s*(?:ID|아이디|번호))?"]},
+"controlState":{"path":"runtimeState.controlState","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"제어 상태","displayValues":{"REMOTE":"원격","LOCAL":"로컬","OFFLINE":"오프라인","DOWN":"정지","DISCONNECTED":"통신 끊김"},"valueAliases":{"REMOTE":["리모트"],"DISCONNECTED":["통신이?\\s*(?:끊긴|끊어진)"]},"matches":["제어\\s*(?:상태|모드)|control\\s*state"]},
+"desiredState":{"path":"runtimeState.desiredState","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"희망 상태","displayValues":{"STARTED":"시작됨","ENDED":"종료됨"},"matches":["(?:희망|목표)\\s*상태|desired\\s*state"]}}},
+"registration":{"action":"READ","description":"설비 하나에 저장된 등록·설정 값을 읽습니다. 접속 주소와 통신 포트 번호, 통신 방식·타이머·소켓·PLC 설정, 라인, 붙어 있는 모델과 JAR, 로그 설정입니다. 실제 접속 여부는 연결, 캐리어가 놓이는 물류 포트는 ports, 설비 파라미터 값은 parameters입니다.","targetType":"EQP","periodRequired":false,"fields":["target"],"operations":[],"matches":["등록\\s*(?:IP|포트|정보|값)|설비\\s*(?:설정|등록\\s*값)","통신\\s*포트|(?:디바이스|유닛)\\s*(?:ID|아이디|번호)|링크\\s*테스트|하트\\s*비트|keep\\s*-?\\s*alive|문자\\s*셋|프레임\\s*크기|폴링\\s*(?:그룹|타임아웃)|(?<![A-Za-z0-9])T[35678]\\s*(?:값|타임아웃|설정)|로그\\s*(?:보관|보존)\\s*(?:기간|일수)|통신\\s*(?:방식이|모드)|(?:게이트웨이|gateway|비즈니스|business)\\s*JAR"],"evidence":[["저장|설정|등록|입력해\\s*둔|적어\\s*둔","주소|IP|포트"]],"tool":"tc.eqp.readRegistration","document":null,"source":"tc.eqp.readRegistration","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"returns":"주소·포트, 통신 방식과 모드, 사용·개발 여부, 라인, 모델 이름·버전·상태, 적용 파라미터 버전, JAR 파일, HSMS 디바이스 ID·T3~T8·링크 테스트, 소켓 문자셋·하트비트·타임아웃, PLC 유닛·폴링, 재연결 횟수, 로그 수준·보관 기간",
+"outputs":{
+"ip":{"path":"eqpIp","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"설비 등록 IP","matches":["IP|아이피|주소|등록\\s*(?:정보|값)"]},
+"port":{"path":"eqpPort","kind":"integer","unit":"integer","cardinality":"multiple","selectors":[],"evidence":"row","description":"설비 등록 포트","matches":["포트|등록\\s*(?:정보|값)"]},
+"commInterface":{"path":"commInterface","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"통신 방식","displayValues":{"SECS":"HSMS","SOCKET":"소켓","PLC":"PLC"},"matches":["통신\\s*(?:방식|인터페이스|종류)|인터페이스"]},
+"commMode":{"path":"commMode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"통신 모드","displayValues":{"ACTIVE":"ACTIVE","PASSIVE":"PASSIVE"},"matches":["(?:통신|접속|연결)\\s*모드|active|passive|액티브|패시브"]},
+"enabled":{"path":"enabled","kind":"boolean","unit":"boolean","cardinality":"multiple","selectors":[],"evidence":"complete","description":"사용 여부","valueAliases":{"true":["사용\\s*중","활성(?:화)?"],"false":["사용\\s*(?:중지|안\\s*하는|안\\s*함)","안\\s*쓰는","미사용","비활성(?:화)?","막(?:힌|아\\s*(?:놓은|둔))","꺼(?:진|\\s*(?:놓은|둔))"]},"matches":["사용\\s*(?:여부|중지|설정|중|안\\s*하(?=[고는나])|하지\\s*않)|안\\s*쓰(?=[고는나])|활성(?:화)?\\s*(?:여부|상태)?|막(?:아|혀)\\s*(?:놓|놨|둔|뒀|있)|꺼\\s*(?:놓|놨|둔|뒀)|enabled"]},
+"isDev":{"path":"isDev","kind":"boolean","unit":"boolean","cardinality":"multiple","selectors":[],"evidence":"complete","description":"개발용 여부","matches":["개발\\s*(?:용|설비|장비|여부)|is\\s*dev"]},
+"lineCode":{"path":"line.lineCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"라인 코드","matches":["라인(?!\\s*(?:이름|명))"]},
+"lineName":{"path":"line.lineName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"라인 이름","matches":["라인(?!\\s*코드)"]},
+"modelName":{"path":"model.modelName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 이름","matches":["모델\\s*(?:이름|명)|(?:어떤|어느|무슨)\\s*모델|모델(?=[이은을]|\\s*(?:뭐|무엇))"]},
+"modelVersion":{"path":"model.modelVersion","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 버전","matches":["모델[^,.?!]{0,8}?버전|버전"]},
+"modelStatus":{"path":"model.status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 상태","displayValues":{"DEVELOP":"개발","OPERATE":"운영","DEPRECATED":"사용 중단"},"matches":["모델[^,.?!]{0,12}?상태|상태"]},
+"appliedParamVersion":{"path":"appliedParamVersion","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"적용된 파라미터 버전","matches":["파라미터\\s*버전"]},
+"gatewayJar":{"path":"gatewayJar.jarFileName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"Gateway JAR","matches":["(?:gateway|게이트웨이)\\s*JAR|JAR(?:\\s*파일)?|자르\\s*파일"]},
+"businessJar":{"path":"businessJar.jarFileName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"Business JAR","matches":["(?:business|비즈니스)\\s*JAR|JAR(?:\\s*파일)?|자르\\s*파일"]},
+"routePartition":{"path":"routePartition","kind":"integer","unit":"integer","cardinality":"multiple","selectors":[],"evidence":"complete","description":"라우팅 파티션","matches":["파티션|partition"]},
+"deviceId":{"path":"hsms.deviceId","kind":"integer","unit":"integer","cardinality":"multiple","selectors":[],"evidence":"complete","description":"디바이스 ID","matches":["(?:디바이스|device|장치)\\s*(?:ID|아이디|번호)"]},
+"t3":{"path":"hsms.t3Timeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"T3 타임아웃","matches":["(?<![A-Za-z0-9])T3(?![0-9])"]},
+"t5":{"path":"hsms.t5Timeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"T5 타임아웃","matches":["(?<![A-Za-z0-9])T5(?![0-9])"]},
+"t6":{"path":"hsms.t6Timeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"T6 타임아웃","matches":["(?<![A-Za-z0-9])T6(?![0-9])"]},
+"t7":{"path":"hsms.t7Timeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"T7 타임아웃","matches":["(?<![A-Za-z0-9])T7(?![0-9])"]},
+"t8":{"path":"hsms.t8Timeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"T8 타임아웃","matches":["(?<![A-Za-z0-9])T8(?![0-9])"]},
+"linkTestEnabled":{"path":"hsms.linkTestEnabled","kind":"boolean","unit":"boolean","cardinality":"multiple","selectors":[],"evidence":"complete","description":"링크 테스트 사용","matches":["(?:링크|link)\\s*(?:테스트|test)(?!\\s*(?:주기|간격|시간))"]},
+"linkTestInterval":{"path":"hsms.linkTestInterval","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"링크 테스트 주기","matches":["(?:링크|link)\\s*(?:테스트|test)[^,.?!]{0,8}?(?:주기|간격)"]},
+"maxMsgBytes":{"path":"hsms.maxMsgBytes","kind":"integer","unit":"바이트","cardinality":"multiple","selectors":[],"evidence":"complete","description":"최대 메시지 크기","matches":["(?:최대\\s*)?메시지\\s*(?:크기|길이|용량)"]},
+"socketType":{"path":"socket.socketProtocolType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"소켓 타입","matches":["(?:소켓|socket)\\s*(?:타입|유형|종류|방식|프로토콜|type)"]},
+"charset":{"path":"socket.charset","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"문자셋","matches":["문자\\s*(?:셋|집합|코드)|charset|인코딩"]},
+"heartbeatEnabled":{"path":"socket.heartbeatEnabled","kind":"boolean","unit":"boolean","cardinality":"multiple","selectors":[],"evidence":"complete","description":"하트비트 사용","matches":["(?:하트\\s*비트|heart\\s*beat)(?!\\s*(?:주기|간격))"]},
+"heartbeatInterval":{"path":"socket.heartbeatInterval","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"하트비트 주기","matches":["(?:하트\\s*비트|heart\\s*beat)[^,.?!]{0,8}?(?:주기|간격)"]},
+"keepAliveEnabled":{"path":"socket.keepAliveEnabled","kind":"boolean","unit":"boolean","cardinality":"multiple","selectors":[],"evidence":"complete","description":"keep-alive 사용","matches":["keep\\s*-?\\s*alive|킵\\s*얼라이브"]},
+"maxFrameSize":{"path":"socket.maxFrameSizeBytes","kind":"integer","unit":"바이트","cardinality":"multiple","selectors":[],"evidence":"complete","description":"최대 프레임 크기","matches":["(?:최대\\s*)?(?:프레임|frame)\\s*(?:크기|길이|size)"]},
+"readTimeout":{"path":"socket.readTimeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"읽기 타임아웃","matches":["(?:읽기|수신|read)\\s*(?:[·,/와및]\\s*(?:쓰기|송신|write)\\s*)?(?:타임\\s*아웃|timeout|제한\\s*시간)"]},
+"writeTimeout":{"path":"socket.writeTimeout","kind":"integer","unit":"초","cardinality":"multiple","selectors":[],"evidence":"complete","description":"쓰기 타임아웃","matches":["(?:쓰기|송신|write)\\s*(?:[·,/와및]\\s*(?:읽기|수신|read)\\s*)?(?:타임\\s*아웃|timeout|제한\\s*시간)"]},
+"plcProtocol":{"path":"plc.plcProtocol","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"PLC 프로토콜","matches":["(?:PLC\\s*)?(?:프로토콜|protocol)"]},
+"plcTransport":{"path":"plc.transport","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"PLC 전송 방식","matches":["전송\\s*(?:방식|계층)|transport"]},
+"plcUnitId":{"path":"plc.unitId","kind":"integer","unit":"integer","cardinality":"multiple","selectors":[],"evidence":"complete","description":"PLC 유닛 ID","matches":["(?:유닛|unit)\\s*(?:ID|아이디|번호)"]},
+"pollGroups":{"path":"plc.enabledPollGroups","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"complete","description":"폴링 그룹","matches":["(?:폴링|poll)\\s*(?:그룹|group)"]},
+"pollTimeout":{"path":"plc.pollTimeoutMs","kind":"integer","unit":"ms","cardinality":"multiple","selectors":[],"evidence":"complete","description":"폴링 타임아웃","matches":["(?:폴링|poll)\\s*(?:타임\\s*아웃|timeout|제한\\s*시간)"]},
+"reconnectMaxRetries":{"path":"plc.reconnectMaxRetries","kind":"integer","unit":"회","cardinality":"multiple","selectors":[],"evidence":"complete","description":"재연결 최대 횟수","matches":["재(?:연결|접속)[^,.?!]{0,6}?(?:횟수|재?시도)"]},
+"logLevel":{"path":"logPolicy.logLevel","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그 수준","matches":["로그\\s*(?:레벨|수준)"]},
+"logPath":{"path":"logPolicy.logPath","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그 경로","matches":["로그\\s*(?:경로|폴더|디렉터리)"]},
+"logRetentionDays":{"path":"logPolicy.logRetentionDays","kind":"integer","unit":"일","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그 보관 기간","matches":["로그\\s*(?:보관|보존)(?:\\s*(?:기간|일수))?"]}}},
+"modelDefinition":{"action":"READ","description":"설비에 붙은 모델에 정의된 메시지 종류·형식과 모델 파라미터를 읽습니다. 실제로 주고받은 메시지는 통신 조회, 설비마다 넣어 쓰는 파라미터 값은 parameters입니다.","targetType":"EQP","periodRequired":false,"fields":["target"],"operations":[],"matches":["모델\\s*(?:정의|메시지)|메시지\\s*정의","(?:모델(?:\\s*규격)?(?:에서|에|의)?\\s*(?:(?:등록|정의|저장)된\\s*)?|등록된\\s*)(?:SECS|SOCKET|MES)(?:\\s*(?:와|과|및)\\s*(?:SECS|SOCKET|MES))*\\s*(?:메시지|이름)","(?:SECS|SOCKET|MES)\\s*(?:(?:메시지|이름)\\s*)?정의","모델(?:에|의|에서)?\\s*(?:정의(?:된|상)?\\s*|등록된\\s*)?파라미터|모델\\s*정의(?:상|의|에)?[^,.?!]{0,20}?파라미터"],"evidence":[["모델|스키마|규격","정의|메시지\\s*(?:종류|형식)|어떤\\s*메시지|(?:SECS|SOCKET|MES)\\s*(?:메시지|이름)"]],"tool":"tc.model.read","document":null,"source":"tc.model.read","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"mixedRows":true,
+"outputs":{
+"secsMessage":{"path":"row.secsMsgName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"등록 SECS 메시지","matches":["SECS|메시지\\s*정의"]},
+"socketMessage":{"path":"row.socketMsgName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"등록 SOCKET 메시지","matches":["SOCKET|메시지\\s*정의"]},
+"mesMessage":{"path":"row.mesMsgName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"등록 MES 메시지","matches":["MES|메시지\\s*정의"]},
+"modelParameter":{"path":"row.paramName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 파라미터","matches":["(?:모델\\s*)?파라미터"]},
+"modelParameterValue":{"path":"row.paramValue","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 파라미터 값","matches":["파라미터[^.?!]{0,12}?값|정의\\s*값|(?:이름|명)\\s*[·,/과와]?\\s*값"]},
+"maker":{"path":"maker","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"제조사","matches":["제조사|메이커|maker|만든\\s*(?:회사|곳|업체)"]},
+"definedModelVersion":{"path":"modelVersion","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 정의 버전","matches":["모델[^,.?!]{0,8}?버전|버전"]},
+"definedModelStatus":{"path":"status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"모델 정의 상태","displayValues":{"DEVELOP":"개발","OPERATE":"운영","DEPRECATED":"사용 중단"},"matches":["모델[^,.?!]{0,12}?상태|상태","확정본|초안"]}}},
+"permissions":{"action":"READ","description":"로그인한 본인이 가진 실제 권한을 읽습니다. 지금 가진 권한만 있고 지난 권한은 없습니다. 권한 코드 자체의 뜻은 설명입니다.","targetType":null,"periodRequired":false,"fields":[],"operations":[],"matches":["(?:내|제\\s+|본인(?:의)?|제가|내가|나는)\\s*(?:현재\\s+)?(?:(?:TC|(?:(?:로그인한?|로그인\\s*중인|현재)\\s*)?계정(?:에(?:서)?|의)?(?:\\s*(?:등록|부여)된)?|로그인|실제|가진)\\s*)?권한(?:\\s*코드)?","(?:내|제|본인(?:의)?)\\s*계정(?=(?:과|와|이랑|랑|\\s+및)\\s+[^,.;?!\\n]{1,56}?의\\s*(?:TC\\s*)?권한(?:\\s*코드)?(?:을|를)?\\s+(?:각각|따로|별도로))","실제로?\\s*(?:계정\\s*권한|부여된\\s*권한)"],"evidence":[["제\\s*계정|내\\s*계정|로그인한\\s*사용자|내가|제가","허용된\\s*권한|부여된\\s*권한|접근\\s*권한|어떤\\s*권한|가진\\s*권한"]],"tool":"tc.auth.myPermissions","document":null,"source":"tc.auth.myPermissions","resourceArgument":null,"maxMinutes":44640,"maxOffset":1440,"ownOnly":{"own":["(?<![가-힣A-Za-z0-9_])(?:제(?=\\s|가|게|\\s*(?:계정|권한))|내(?=\\s|가|게|계정|권한)|저(?=의|는|도|만|에게|한테|와|랑|하고|\\s)|나(?=의|는|도|만|에게|한테|와|랑|하고)|본인)","(?<![이가]\\s)로그인한(?=\\s*(?:계정|사용자))","(?<![A-Za-z])my(?=\\s)"],"others":["(?<![가-힣A-Za-z0-9_])[가-힣]{1,4}\\s?(?:대리|과장|차장|부장|사원|주임|선임|수석|팀장|파트장|실장|그룹장|반장|센터장|본부장|상무|전무|매니저|엔지니어|연구원)(?:님)?(?=[들의에한께이가은는도만과와랑하, ?]|$)","(?<![가-힣A-Za-z0-9_])(?:(?![제내각])[가-힣]\\s?(?:담당자|담당|관리자|운영자|책임|이사|기사|프로)|[가-힣]{2,4}\\s?(?:님|씨)|담당자(?=[들의에한께가는은도와과랑]))","(?<![가-힣A-Za-z0-9_])(?:(?:저희|우리|옆|다른|같은)\\s*(?:팀|부서|파트)\\s*)?(?:동료|팀원|부하\\s*직원|직원|후배|선배|상사|사수|상대방|타인|남(?=의))","(?<![가-힣A-Za-z0-9_])(?:(?:다른|타|모든|전체)\\s*(?:사용자|사람|직원|담당자|작업자|운영자|관리자|계정|분)|(?:그|저|이)\\s*(?:사람|분|직원|사용자)|누구|누가|사용자(?=들|별)|(?:저희|우리|옆|다른)\\s*(?:팀|부서|파트))","(?<![A-Za-z0-9_.-])(?<!제 )(?<!내 )(?<!본인 )(?=[A-Za-z0-9._-]*[a-z0-9_])[A-Za-z][A-Za-z0-9._-]*(?=\\s*(?:계정|사용자|아이디|ID(?![A-Za-z])|님|씨))","(?<![A-Za-z0-9_.-])(?<!제 )(?<!내 )(?<!본인 )[a-z][a-z_-]*[0-9.][a-z0-9._-]*(?=\\s*(?:의|에게|한테|은|는|이|가|도|과|와|랑|권한))","(?<![가-힣A-Za-z0-9_])(?:근무자|작업자|근무조|인원)(?:들)?(?=[의에한께이가은는도과와랑하 ]|$)","(?<![A-Za-z0-9_.-])(?:user|account)\\s+(?!permissions?(?![a-z])|have(?![a-z])|has(?![a-z]))[a-z][a-z0-9._-]*|(?<![A-Za-z0-9_.-])(?!(?:my|user|what|who|it|that|let|tc)')[A-Za-z][A-Za-z0-9._-]*'s(?=\\s)"],"maybeOthers":["(?<![A-Za-z0-9_.-])(?<!제 )(?<!내 )(?<!본인 )[A-Za-z]+_?[0-9]+(?![A-Za-z0-9_-])(?!\\s*(?:설비|장비))","(?<![가-힣A-Za-z0-9_])담당자(?=\\s*권한)","(?<![가-힣A-Za-z0-9_])(?!이[러번어전후미]|정[해상]|조회|서[비버]|배포|우리|주[어요]|고유|임[시의]|신[규청]|전[체부사]|하나|강제|유효|장비|문서)[김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민][가-힣](?![의한로된에적씩할별은는를을])[가-힣](?=(?:의|에게|한테)?\\s*(?:TC\\s*)?(?:계정|권한))"],"things":["권한","permissions?(?![a-z])"],"notice":"다른 사용자의 권한은 조회할 수 없고, 로그인한 본인의 권한만 조회합니다."},
+"outputs":{
+"permissionCodes":{"path":"permissionCodes","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"row","description":"본인의 활성 권한 코드","valueFormat":"[A-Z]+(?:_[A-Z]+)*","matches":[]}}},
+"demoScenario":{"action":"READ","description":"설비가 대상에 포함된 데모·시뮬레이터 실행 기록을 읽습니다. 카탈로그 존재를 설비 연결로 단정하지 않으며 모델 Flow와 구분합니다. 시나리오 버전은 돌려주지 않습니다.","targetType":"EQP","periodRequired":false,"fields":["target"],"operations":[],"matches":["데모|시뮬레이터|simulator|demo\\s*run"],"evidence":[["설비|장비|EQP[-_]|[A-Z]+_[0-9]+","데모|시뮬레이터|simulator"]],"tool":"tc.demo.scenarios","document":null,"source":"tc.demo.scenarios","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"companions":["runId","scenarioId","mode","runState","createdAt"],
+"outputs":{
+"runId":{"path":"runId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"데모 실행 ID","matches":["실행\\s*(?:ID|기록|이력|식별\\s*(?:자|번호))|실행(?:의|에\\s*대해)\\s*(?:ID|식별\\s*(?:자|번호))|(?:어느|어떤|무슨)\\s+ID"]},
+"scenarioId":{"path":"scenarioId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"실행한 시나리오 ID","matches":["시나리오"]},
+"mode":{"path":"mode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"데모 실행 모드","matches":["모드"]},
+"runState":{"path":"runState","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"데모 실행 상태","matches":["상태|결과|COMPLETED"]},
+"createdAt":{"path":"createdAt","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"데모 실행 생성 시각","matches":["언제|시각|날짜|실행\\s*시간"]}}},
+"flows":{"action":"READ","description":"설비의 현재 모델에 등록된 Flow(워크플로)의 업무 이름과 그 업무에 대응·매핑된 메시지 이름을 짝지어 읽습니다.","targetType":"EQP","periodRequired":false,"fields":["target"],"operations":[],"matches":["모델(?:의|에(?:서)?)?\\s*Flow|Flow(?:에(?:서)?|의)?\\s*(?:이름|조회|목록|업무\\s*(?:이름|명)|작업\\s*(?:이름|명)|대응하는\\s*메시지)|(?:모델(?:에|의)\\s*)?작업\\s*흐름"],"evidence":[["모델|설비|장비","업무\\s*(?:흐름|플로우)|플로우\\s*(?:이름|목록)|작업\\s*흐름"],["\\bFlow","(?:매핑|대응|연결)된\\s*메시지|메시지\\s*(?:명|이름)|작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)"]],"tool":"tc.model.flows","document":null,"source":"tc.model.flows","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"companions":["workflowName","messageName"],
+"outputs":{
+"workflowName":{"path":"identity.workflowName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"등록 Flow 작업명","matches":["작업\\s*(?:명|이름)|워크\\s*플로우?\\s*(?:명|이름)|Flow(?:\\s*의)?\\s*(?:이름|명칭)|Flow|(?:작업|업무)\\s*흐름|업무\\s*(?:명|이름|목록)|업무\\s*플로우?|워크\\s*플로우?"]},
+"messageName":{"path":"identity.messageName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"등록 Flow 메시지명","matches":["(?:매핑|대응|연결)된\\s*메시지|메시지\\s*(?:명|이름)|Flow(?!(?:\\s*의)?\\s*(?:이름|명칭))|작업\\s*흐름"]}}},
+"communications":{"action":"READ","description":"설비와 TC가 실제로 주고받은 통신 메시지의 이름·시각·방향·본문과 건수를 읽습니다. '통신 로그'도 이것입니다. 설비와 기간을 지정하며 지난 날짜도 조회합니다. TC 프로그램이 남긴 서버 로그는 equipmentLogs입니다.","targetType":"EQP","periodRequired":true,"fields":["target","period"],"operations":["COMPARE","SUM","DIFFERENCE"],"matches":["(?:실제\\s*)?통신\\s*(?:기록|로그|이벤트|발생|시각|건수|내역|수(?=[은는이가을를도]|\\s|[,.?!]|$))","(?:마지막|첫|최초)\\s*통신","통신\\s*몇\\s*건","(?:(?:실제로?\\s*)?(?:수신|송신|송수신)(?:한|된|했던)?|(?:실[제재]로?\\s*)?(?:받은|보낸|오간)|(?:받았|보냈)다고\\s*기록한)\\s*(?:메시지|패킷|이벤트|이름)","실[제재]\\s*(?:통신(?:이|의)?|메시지\\s*(?:수|이름))|(?:처음|마지막|맨\\s*먼저)\\s*통신한\\s*시각|통신의\\s*(?:최초|첫|마지막)\\s*시각","주고\\s*받은\\s*메시지|오고\\s*간\\s*메시지","통신(?:을|를)?\\s*(?:좀\\s*)?(?:보여|알려|조회(?=해|하|할)|뽑|확인해)"],"evidence":[["주고\\s*받|오고\\s*간|송수신|보내고\\s*받","메시지|패킷|데이터"]],"tool":"tc.commLogs.search","document":null,"source":"tc.commLogs.search","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"summary":{"count":"total.count","first":"total.firstAt","last":"total.lastAt"},"companions":["communications","occurredAt","direction","commSource"],
+"outputs":{
+"communications":{"path":"messageName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"통신 메시지 이름","matches":["(?:기록|관측)(?:된|한)\\s*(?:통신\\s*)?메시지|기록|로그|이벤트|내역|메시지(?:의)?\\s*(?:이름|명칭|명(?=$|[^가-힣]|[은는이가을를와과도만]))|(?:어떤|무슨)\\s*메시지|이름(?=(?:과|이랑)\\s*시각)","통신(?:을|를)?\\s*(?:좀\\s*)?(?:보여|알려|조회(?=해|하|할)|뽑|확인해)"]},
+"occurredAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"통신 이벤트 발생 시각","matches":["마지막|최종|최초|첫\\s*통신|발생\\s*시각|통신\\s*시각|시간\\s*순|발생\\s*순서|(?<=이름과 )시각|(?<=이름이랑 )시각|(?:수신|송신|송수신)(?:한|된)?\\s*(?:시각|시점)"]},
+"count":{"path":null,"kind":"integer","unit":"건","cardinality":"single","selectors":[],"evidence":"count","description":"통신 건수","matches":["건수|몇\\s*건|개수|(?:통신|메시지)\\s*수(?=[은는이가을를도]|\\s|[,.?!]|$)|count","몇\\s*개|얼마나\\s*많|(?<![\\w-])\\d+\\s*건(?:을|이|인지|\\s*(?:이상|이하|초과|미만))"]},
+"direction":{"path":"direction","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"방향","displayValues":{"RECV":"수신","SEND":"송신"},"valueAliases":{"RECV":["TC(?:가|에서|쪽에서)(?:(?![이가]\\s)[^,.?!]){0,24}?(?<![가-힣])(?<!주고 )(받은|수신한|받았다고\\s*기록[한된])(?!\\s*(?:메시지|요청|명령|전문)(?:에|의)\\s*(?:대한\\s*)?(?:응답|답))","{target}(?:이|가|에서|쪽에서)(?:(?![이가]\\s)[^,.?!]){0,24}?(?<![가-힣])(?<!주고 )(보낸|송신한|발신한|보냈다고\\s*기록[한된])(?!\\s*(?:메시지|요청|명령|전문)(?:에|의)\\s*(?:대한\\s*)?(?:응답|답))","{target}(?:에서|에게서|한테서|으로부터|로부터)(?:(?![이가]\\s)[^,.?!]){0,24}?(?<![가-힣])(?<!주고 )(받은|수신한|받았다고\\s*기록[한된])(?!\\s*(?:메시지|요청|명령|전문)(?:에|의)\\s*(?:대한\\s*)?(?:응답|답))"],"SEND":["TC(?:가|에서|쪽에서)(?:(?![이가]\\s)[^,.?!]){0,24}?(?<![가-힣])(?<!주고 )(보낸|송신한|발신한|보냈다고\\s*기록[한된])(?!\\s*(?:메시지|요청|명령|전문)(?:에|의)\\s*(?:대한\\s*)?(?:응답|답))","{target}(?:이|가)(?:(?![이가]\\s)[^,.?!]){0,24}?(?<![가-힣])(?<!주고 )(받은|수신한|받았다고\\s*기록[한된])(?!\\s*(?:메시지|요청|명령|전문)(?:에|의)\\s*(?:대한\\s*)?(?:응답|답))","{target}(?:으로|로|에|에게|한테)(?:(?![이가]\\s)[^,.?!]){0,24}?(?<![가-힣])(?<!주고 )(보낸|송신한|발신한|보냈다고\\s*기록[한된])(?!\\s*(?:메시지|요청|명령|전문)(?:에|의)\\s*(?:대한\\s*)?(?:응답|답))"]},"matches":["방향|(?:수신|송신)인지"]},
+"payload":{"path":"payload","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"통신 본문","matches":["본문|페이로드|payload|(?:메시지|통신)\\s*내용"]},
+"commSource":{"path":"source","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"출처","displayValues":{"gateway":"Gateway","business":"Business"},"matches":["출처"]}}},
+"dlq":{"action":"READ","description":"처리에 실패해 데드레터 큐(DLQ)에 들어간 메시지의 사유·메시지 이름·시각·단계·출처·건수를 읽습니다. 설비와 기간을 지정하며 지난 날짜도 조회합니다. 원인 조사와 구분합니다.","targetType":"EQP","periodRequired":true,"fields":["target","period"],"operations":[],"matches":["DLQ|데드\\s*레터(?:\\s*큐)?|디엘큐|처리\\s*실패(?:한|된)?\\s*(?:메시지|항목|건|내역|목록|기록)"],"evidence":[["데드[\\s-]*레터|격리\\s*큐","항목|쌓|들어|조회|목록"]],"tool":"tc.dlq.list","document":null,"source":"tc.dlq.list","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"summary":{"count":"total.count","first":"total.firstAt","last":"total.lastAt"},"companions":["entries","failedAt","failedMessage","failedStage"],
+"outputs":{
+"entries":{"path":"entry.reasonCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"DLQ 항목","matches":["DLQ|데드\\s*레터|항목|사유\\s*코드|(?:처리에?\\s*)?실패(?:한|된)?\\s*(?:목록|내역|기록)|디엘큐|실패\\s*(?:사유|이유)|왜\\s*실패"]},
+"reasonMessage":{"path":"entry.reasonMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"DLQ 사유 내용","matches":["사유\\s*(?:내용|메시지|설명|문구)|(?:실패\\s*)(?:사유|이유)|왜\\s*실패"]},
+"failedMessage":{"path":"entry.messageName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"실패한 메시지 이름","matches":["실패한\\s*메시지|메시지\\s*(?:이름|명)"]},
+"failedAt":{"path":"entry.occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"실패 시각","matches":["(?:실패|적재)(?:한|된)?\\s*(?:시각|시간|시점)|언제\\s*(?:실패|쌓)"]},
+"failedStage":{"path":"entry.stage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"실패 단계","matches":["(?:실패\\s*)?단계"]},
+"dlqTraceId":{"path":"entry.traceId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"DLQ 추적 ID","matches":["추적\\s*(?:ID|번호)|trace"]},
+"dlqSource":{"path":"source","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"DLQ 출처","matches":["출처|(?:게이트웨이|gateway|비즈니스|business)(?:\\s*(?:것|쪽|껀|거))?\\s*인지"],"displayValues":{"gateway":"Gateway","business":"Business"}},
+"dlqCount":{"path":null,"kind":"integer","unit":"건","cardinality":"single","selectors":[],"evidence":"count","description":"DLQ 건수","matches":["건수|몇\\s*(?:건|개)|개수"]}}},
+"explain":{"action":"EXPLAIN","description":"업무 용어·권한 코드의 뜻과 화면 기능의 차이·규칙을 문서로 설명합니다.","targetType":null,"periodRequired":false,"fields":[],"operations":[],"matches":["권한\\s*(?:코드|이름)|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐|(?:DLQ|권한(?:\\s*코드)?)(?:가|의)?\\s*(?:뜻|의미|어떤\\s*(?:의미|역할))","(?:어떤|무슨)\\s*차이|어떻게\\s*다른|어떤\\s*처리가\\s*되는지|(?:조회할|판단할)\\s*근거|(?:화면|메뉴)에서\\s*(?:각각\\s*)?무엇을\\s*볼\\s*수"],"evidence":[["차이|구분","화면|버튼|메뉴|기능|누르는|코드|용어|알람|경고","설명|뭐|알려|어떻"],["용어|권한|코드","뜻하|무엇을\\s*가리|의미하"],["(?:어떤|무슨)\\s*(?:작업|기능|접근|행위|동작)|무엇을","허용(?:하|되)|(?:할|쓸)\\s*수\\s*있","코드(?:인|예|입|이|\\b)"]],"tool":null,"document":"document.user","source":"document.user","resourceArgument":null,"maxMinutes":44640,"maxOffset":1440,
+"outputs":{
+"guidance":{"path":null,"kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"document","description":"등록 문서의 관련 절","matches":[]}}},
+"howTo":{"action":"HOW_TO","description":"화면·절차의 이용 방법, 버튼이나 메뉴 위치, 작업 순서를 문서로 안내합니다.","targetType":null,"periodRequired":false,"fields":[],"operations":[],"matches":["사용법|이용\\s*방법|어떻게\\s*(?:사용|조회)|설정\\s*방법|방법|절차|(?:확인|조회|이용|사용)하는\\s*법|보는\\s*법","어디(?:서|에서)\\s*(?:확인|보고|보는|조회를|시작)|(?:들어가|여|확인하|바꾸)는\\s*(?:메뉴|화면|위치|경로|순서)|(?:메뉴|화면)는?\\s*어디(?:인지|[에요])","어떤\\s*(?:화면|메뉴|탭)을?\\s*(?:여|열|누르)|무엇을\\s*눌러야|어떻게\\s*(?:구별|구분)하는지"],"evidence":[["어디|어떻게|어느\\s*메뉴|어떤\\s*순서|절차","누르|클릭|열|찾|설정|취소|사용(?!하는\\s*(?:작업|메시지|이름|번호))|접속|조회"],["(?:어느|어떤)\\s*(?:(?:행|목록|항목)\\s*)?(?:메뉴|카드|탭|버튼|화면)|(?:행|항목)\\s*메뉴","누르|눌|클릭|열|찾"]],"tool":null,"document":"document.user","source":"document.user","resourceArgument":null,"maxMinutes":44640,"maxOffset":1440,
+"outputs":{
+"guidance":{"path":null,"kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"document","description":"등록 문서의 관련 절","matches":[]}}},
+"adminHowTo":{"action":"HOW_TO","description":"TC 운영자의 설치·백업·복원·업그레이드·설정(Secret·Helm)·보안·일상 점검·메트릭·DB·HTTP API·Kafka 계약을 관리자 문서로 안내합니다.","targetType":null,"periodRequired":false,"fields":[],"operations":[],"matches":["(?:백업|복원|업그레이드|롤백|release|설치|Secret|Helm|ConfigMap|인증서|Kafka|토픽|메트릭|Grafana|(?<![A-Za-z])DB(?![A-Za-z])|테이블|스키마|HTTP|조정\\s*작업|소유권|epoch|운영\\s*로그|일상\\s*점검|자격\\s*교체|보안\\s*운영|인계|장애\\s*문의|Redis|migration)[^.?!,\\n]{0,15}?(?:사용법|이용\\s*방법|설정\\s*방법|방법|절차|순서|무슨\\s*뜻|란\\s*무엇|의미가\\s*뭐)"],"evidence":[["백업|복원|업그레이드|롤백|release|설치|Secret|Helm|ConfigMap|인증서|Kafka|토픽|메트릭|Grafana|(?<![A-Za-z])DB(?![A-Za-z])|테이블|스키마|HTTP|조정\\s*작업|소유권|epoch|운영\\s*로그|일상\\s*점검|자격\\s*교체|보안\\s*운영|인계|장애\\s*문의|Redis|migration","알려|설명|어떻게|무엇|뭐|어디|어느|확인|보여|정리"],["백업본|백업\\s*파일|(?:데이터베이스|DB)\\s*복구","(?:어떤|무슨)\\s*(?:서버|서비스|프로세스|앱)|내려야|종료해야|중지해야"]],"tool":null,"document":"document.admin","source":"document.admin","resourceArgument":null,"maxMinutes":44640,"maxOffset":1440,
+"outputs":{
+"guidance":{"path":null,"kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"document","description":"등록 문서의 관련 절","matches":[]}}},
+"investigate":{"action":"INVESTIGATE","description":"설비에서 실제로 난 통신 장애·오류·멈춤·지연의 사실과 원인을 조사합니다. 통신 기록에서 시작해 DLQ·서버 로그·추적·코드·배포를 이어서 봅니다. 설비와 기간을 지정하며 지난 날짜도 조사합니다. 설비가 아니라 TC 서버의 오류 원인은 investigateService입니다.","targetType":"EQP","byTarget":{"SERVICE":"investigateService"},"periodRequired":true,"fields":["target","period"],"operations":[],"matches":["장애\\s*(?:발생|원인|조사)|통신\\s*장애|(?:통신|수신|송신)\\s*(?:기록|로그)[^;?!]{0,22}?(?:뭐가|무엇이|어떤)\\s*문제"],"evidence":[["끊겼|끊긴|끊어졌|연결이\\s*안\\s*됐|통신이\\s*실패","까닭|이유|원인|왜|조사"]],"tool":"tc.commLogs.search","document":null,"source":"tc.commLogs.search","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"optionalDocument":"document.user","summary":{"count":"total.count","first":"total.firstAt","last":"total.lastAt"},
+"followUps":[
+{"id":"dlq","tool":"tc.dlq.list","source":"tc.dlq.list","resourceArgument":"eqp","description":"처리 실패 내역","input":[{"value":"target"}],"window":{"mode":"request"},"limit":1,"summary":{"count":"total.count","first":"total.firstAt","last":"total.lastAt"},"problem":{"reasonCode":[],"reasonMessage":[]},"outputs":{"messageName":{"path":"entry.messageName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"메시지 이름","matches":[]},"failedAt":{"path":"entry.occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"row","description":"실패 시각","matches":[]},"stage":{"path":"entry.stage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"실패 단계","matches":[]},"reasonCode":{"path":"entry.reasonCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"사유 코드","matches":[]},"reasonMessage":{"path":"entry.reasonMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"실패 사유","matches":[]},"traceId":{"path":"entry.traceId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"추적 ID","matches":[]}}},
+{"id":"logs","tool":"tc.logs.equipment","source":"tc.logs.equipment","resourceArgument":"eqp","description":"서버 로그","input":[{"value":"target"}],"window":{"mode":"request"},"limit":1,"problem":{"level":["ERROR","FATAL"],"exceptionType":[]},"outputs":{"service":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"서비스","matches":[]},"loggedAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"row","description":"기록 시각","matches":[]},"level":{"path":"level","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"수준","matches":[],"displayValues":{"ERROR":"오류","FATAL":"치명적 오류","WARN":"경고","INFO":"정보","DEBUG":"디버그","TRACE":"상세"}},"eventCode":{"path":"eventCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"이벤트 코드","matches":[]},"exceptionType":{"path":"exceptionType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"예외","matches":[]},"message":{"path":"message","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"로그 본문","matches":[]},"traceId":{"path":"traceId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"추적 ID","matches":[]}}},
+{"id":"trace","tool":"tc.traces.read","source":"tc.traces.read","resourceArgument":"trace","description":"처리 추적","input":[{"step":"logs","output":"traceId","pattern":"^([0-9a-f]{16,32})$"},{"step":"dlq","output":"traceId","pattern":"^([0-9a-f]{16,32})$"}],"limit":2,"problem":{"status":["ERROR"],"errorMessage":[]},"outputs":{"service":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"서비스","matches":[]},"startedAt":{"path":"startedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"row","description":"시작 시각","matches":[]},"operation":{"path":"operation","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"처리 구간","matches":[]},"duration":{"path":"durationMs","kind":"integer","unit":"ms","cardinality":"multiple","selectors":[],"evidence":"row","description":"걸린 시간","matches":[]},"status":{"path":"status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"결과","matches":[],"displayValues":{"OK":"정상","ERROR":"오류","UNSET":"정상(결과 표시 없음)"}},"errorMessage":{"path":"errorMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"오류 내용","matches":[]}}},
+{"id":"code","tool":"tc.code.search","source":"tc.code.search","resourceArgument":"symbol","description":"관련 코드","input":[{"step":"logs","output":"message","pattern":"\\bat (com\\.nori\\.[A-Za-z0-9_.$]+)\\("},{"step":"trace","output":"errorMessage","pattern":"\\bat (com\\.nori\\.[A-Za-z0-9_.$]+)\\("},{"step":"logs","output":"eventCode"},{"step":"dlq","output":"reasonCode"}],"limit":2,"outputs":{"repository":{"path":"repository","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"저장소","matches":[]},"path":{"path":"path","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"파일","matches":[]},"line":{"path":"startLine","kind":"integer","unit":"줄","cardinality":"multiple","selectors":[],"evidence":"row","description":"줄 번호","matches":[]},"snippet":{"path":"snippet","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"코드","matches":[]}}},
+{"id":"deploys","tool":"tc.deploys.history","source":"tc.deploys.history","resourceArgument":"scope","description":"배포","input":[{"value":"target"}],"window":{"mode":"request","beforeMinutes":10080},"limit":1,"outputs":{"deployName":{"path":"deployName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"배포 이름","matches":[]},"createdAt":{"path":"createdAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"row","description":"배포 시각","matches":[]},"status":{"path":"deployStatus","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"배포 상태","matches":[],"displayValues":{"PLANNING":"계획 중","READY":"준비","RUNNING":"진행 중","COMPLETED":"완료","PARTIAL_FAILED":"일부 실패","FAILED":"실패","CANCELED":"취소"}},"model":{"path":"modelName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"모델","matches":[]},"version":{"path":"modelVersion","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"모델 버전","matches":[]},"targetStatus":{"path":"target.status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"이 설비의 결과","matches":[],"displayValues":{"PENDING":"대기","NO_CHANGE":"변경 없음","RUNNING":"진행 중","COMPLETED":"완료","FAILED":"실패","ROLLING_BACK":"되돌리는 중","ROLLED_BACK":"되돌림","COMPENSATION_FAILED":"되돌리기 실패","CANCELED":"취소"}},"targetError":{"path":"target.errorMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"배포 오류","matches":[]}}}],
+"outputs":{
+"observations":{"path":"messageName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"발생 시점 통신 관측 자료","matches":[]}}},
+"parameters":{"action":"READ","description":"설비 하나에 넣어 쓰는 설비 파라미터의 이름·값·버전·적용 여부·설명·갱신 시각을 읽습니다. 모델에 정의된 파라미터는 modelDefinition, 통신·타이머 같은 등록 설정은 registration입니다.","targetType":"EQP","periodRequired":false,"fields":["target"],"operations":[],"matches":["(?<!모델 )(?<!모델)파라미터|parameter"],"tool":"tc.eqp.readParameters","document":null,"source":"tc.eqp.readParameters","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"companions":["paramName","paramValue","paramVersion","currentlyApplied"],
+"outputs":{
+"paramName":{"path":"paramName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"파라미터 이름","matches":["(?:설비\\s*)?파라미터|parameter"]},
+"paramValue":{"path":"paramValue","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"파라미터 값","matches":["(?<!적용)(?<!변경)값|얼마|몇으로|value"]},
+"paramVersion":{"path":"paramVersion","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"파라미터 버전","matches":["(?:파라미터\\s*)?버전"]},
+"currentlyApplied":{"path":"currentlyApplied","kind":"boolean","unit":"boolean","cardinality":"multiple","selectors":[],"evidence":"row","description":"적용 여부","valueAliases":{"true":["적용\\s*중","적용(?:돼|되어)\\s*있는"],"false":["안\\s*먹(?:은|힌)"]},"matches":["적용(?!\\s*(?:시각|버전))"]},
+"paramDescription":{"path":"description","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"파라미터 설명","matches":["설명|용도|무엇에\\s*쓰|뭐에\\s*쓰"]},
+"paramUpdatedAt":{"path":"updatedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"파라미터 갱신 시각","matches":["(?:갱신|변경|수정|업데이트|바뀐|고친)(?:된|한)?\\s*(?:시각|시간|일시|날짜|시점)|언제\\s*(?:바뀌|바꾸|바꿨|변경|수정|갱신)|(?:바뀐|변경된|갱신된|수정된)\\s*(?:게|건|것)"]}}},
+"ports":{"action":"READ","description":"설비 하나의 물류 포트(로드·언로드 포트)와 거기 놓인 캐리어의 지금 상태를 읽습니다. 접속 주소의 통신 포트 번호는 registration입니다.","targetType":"EQP","periodRequired":false,"fields":["target"],"operations":[],"matches":["(?:언?로드|물류)\\s*포트|load\\s*port|(?:포트|port)(?:별|마다|에\\s*(?:놓|올)|(?:들)?(?:의|은|는|이|가)?\\s*(?:현재\\s*|지금\\s*)?(?:상태|state|캐리어))|캐리어[^,.?!]{0,8}?(?:상태|종류|유형|타입)|(?:FOUP|카세트)"],"tool":"tc.eqp.readPorts","document":null,"source":"tc.eqp.readPorts","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"companions":["portId","portState","portType","portCarrierId","carrierState"],
+"outputs":{
+"portId":{"path":"portId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"포트 번호","matches":["(?:언?로드\\s*|물류\\s*)?(?:포트|port)(?!\\s*(?:유형|종류|타입))"]},
+"portState":{"path":"portState","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"포트 상태","matches":["(?:언?로드\\s*|물류\\s*)?(?:포트|port)(?:별|마다|들)?(?:의|은|는|이|가)?\\s*(?:현재\\s*|지금\\s*)?(?:상태|state)|(?<!캐리어 )(?<!캐리어)상태|state"]},
+"portType":{"path":"portType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"포트 유형","displayValues":{"LOAD_PORT":"로드 포트","UNLOAD_PORT":"언로드 포트","INTERNAL_BUFFER":"내부 버퍼","OTHER":"기타"},"matches":["(?:언?로드\\s*|물류\\s*)?(?:포트|port)\\s*(?:유형|종류|타입)"]},
+"portCarrierId":{"path":"carrierId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"놓인 캐리어","matches":["캐리어(?:\\s*(?:ID|아이디|번호))?|물고\\s*있|(?:놓|올라|실)[가-힣]*\\s*(?:있|온|와)"]},
+"carrierState":{"path":"carrierState","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"캐리어 상태","displayValues":{"CLAMPED":"고정됨","UNCLAMPED":"고정 해제됨","OPENED":"열림","CLOSED":"닫힘","UNKNOWN":"알 수 없음"},"valueAliases":{"UNKNOWN":["알\\s*수\\s*없는"]},"matches":["캐리어[^,.?!]{0,8}?상태"]},
+"carrierType":{"path":"carrierType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"캐리어 종류","displayValues":{"FOUP":"FOUP","CASSETTE":"카세트","WAFER_BOX":"웨이퍼 박스","TRAY":"트레이","OTHER":"기타"},"matches":["(?:캐리어[^,.?!]{0,8}?)?(?:종류|유형|타입)|(?:FOUP|카세트)인지"]}}},
+"fleet":{"action":"READ","description":"여러 설비의 지금 현황을 읽습니다. 전체나 라인의 설비가 몇 대인지, 연결·운영 상태·통신 방식·사용 여부별로 어떤 설비가 몇 대인지 답합니다. 이름을 댄 설비는 둘 이상이어도 connection·operational입니다.","targetType":"LINE","periodRequired":false,"fields":["target"],"operations":[],"matches":["(?:설비|장비)(?:들|가|는|은|이)?\\s*(?:모두|전부|총|각각|전체)?\\s*몇\\s*대|몇\\s*대|(?:설비|장비)\\s*(?:대수|현황)|(?:어떤|어느|무슨)\\s*(?:설비|장비)(?:들)?[이가은]?\\s*(?:연결|접속|끊|가동|멈|서|돌|사용)|(?:설비|장비)들(?![가-힣]*\\s*(?:이력|로그))|(?:상태|방식)별\\s*(?:로\\s*)?(?:대수|설비|장비)"],"tool":"tc.eqp.overview","document":null,"source":"tc.eqp.overview","resourceArgument":"scope","maxMinutes":44640,"maxOffset":1440,"defaultTarget":"ALL","mixedRows":true,"returns":"전체 설비 수, 연결 상태·운영 상태·통신 방식·사용 여부마다 설비 수와 설비 ID","companions":["connectionCount","connectionEqps","stateCount","stateEqps","interfaceCount","interfaceEqps","useCount","useEqps"],
+"outputs":{
+"totalCount":{"path":"total.count","kind":"integer","unit":"대","cardinality":"multiple","selectors":[],"evidence":"row","description":"전체 설비 수","matches":["(?:설비|장비)[가는은이]?\\s*(?:모두|전부|총|다\\s*합쳐|전체)?\\s*몇\\s*대|(?:전체|총|모두|전부)\\s*(?:설비\\s*|장비\\s*)?(?:대수|몇\\s*대)|(?:설비|장비)\\s*(?:총\\s*)?(?:대수|수)(?=[은는이가을를도와과랑]|하고|\\s|$)"]},
+"connectionSummary":{"path":"byConnection.state","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"연결 상태","displayValues":{"ONLINE":"연결됨","STARTED":"연결됨","REMOTE":"연결됨","OFFLINE":"연결 끊김","ENDED":"연결 끊김","DISCONNECTED":"연결 끊김","NOT_REPORTED":"상태 기록 없음"},"valueAliases":{"ONLINE":["온라인","(?:연결|접속)(?:은|이|도)?\\s*(?:돼|되어)(?=\\s*있(?:어|나|니|습니까|는지))","연결(?:은|이|도)?\\s*(?:(?:돼|되어)\\s*있는|됐는데|되었는데)","접속(?:된|\\s*중|(?:돼|되어)\\s*있는)","붙어\\s*있는"],"OFFLINE":["오프라인","(?:(?:연결|접속)(?:은|이|도)?\\s*)?끊겨(?=\\s*있(?:어|나|니|습니까|는지))","(?:(?:연결|접속)이?\\s*)?(?:끊어진|끊겨\\s*있는)","접속이?\\s*끊긴","(?:연결|접속)(?:은|이|도)?\\s*끊겼는데"],"NOT_REPORTED":["상태\\s*기록이?\\s*없는","상태를\\s*모르는"]},"matches":["(?:연결|접속)(?:\\s*상태)?|끊[긴김겼어]|온라인|오프라인|online|offline"]},
+"connectionCount":{"path":"byConnection.count","kind":"integer","unit":"대","cardinality":"multiple","selectors":[],"evidence":"complete","description":"연결 상태별 설비 수","matches":[]},
+"connectionEqps":{"path":"byConnection.eqpIds","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"complete","description":"연결 상태별 설비","matches":[]},
+"stateSummary":{"path":"byEqpState.state","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"운영 상태","displayValues":{"RUN":"가동","IDLE":"대기","DOWN":"정지","PAUSE":"일시 정지","MAINTENANCE":"정비","SERVICE_UNAVAILABLE":"서비스 불가"},"valueAliases":{"RUN":["돌고\\s*있는","돌아가(?:는|고\\s*있는)"],"IDLE":["유휴","놀고\\s*있는"],"DOWN":["다운","멈춘","멈춰\\s*있는"],"PAUSE":["일시\\s*중지","잠시\\s*멈춘"],"MAINTENANCE":["점검\\s*중"],"SERVICE_UNAVAILABLE":["서비스\\s*(?:불가능|중단)"]},"matches":["운영\\s*상태|(?<!연결 )(?<!연결)(?<!접속 )(?<!접속)상태|가동|유휴|idle|(?<![A-Za-z])run(?![A-Za-z])|down|다운|놀고\\s*있|돌고\\s*있|정지|멈[춘춰췄]|서\\s*있|정비|돌아가"]},
+"stateCount":{"path":"byEqpState.count","kind":"integer","unit":"대","cardinality":"multiple","selectors":[],"evidence":"complete","description":"운영 상태별 설비 수","matches":[]},
+"stateEqps":{"path":"byEqpState.eqpIds","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"complete","description":"운영 상태별 설비","matches":[]},
+"interfaceSummary":{"path":"byInterface.state","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"통신 방식","displayValues":{"SECS":"HSMS","SOCKET":"소켓","PLC":"PLC"},"matches":["통신\\s*(?:방식|인터페이스|종류)|HSMS|SECS|PLC|소켓|socket"]},
+"interfaceCount":{"path":"byInterface.count","kind":"integer","unit":"대","cardinality":"multiple","selectors":[],"evidence":"complete","description":"통신 방식별 설비 수","matches":[]},
+"interfaceEqps":{"path":"byInterface.eqpIds","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"complete","description":"통신 방식별 설비","matches":[]},
+"useSummary":{"path":"byUse.state","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"사용 여부","displayValues":{"ENABLED":"사용","DISABLED":"사용 안 함"},"valueAliases":{"ENABLED":["활성(?:화)?"],"DISABLED":["사용\\s*중지","사용\\s*안\\s*하는","사용하지\\s*않는","안\\s*쓰는","쓰지\\s*않는","미사용","비활성(?:화)?","막아\\s*(?:놓은|둔)","꺼\\s*(?:놓은|둔)"]},"matches":["사용\\s*(?:여부|중지|안|하지|으로|중)|미사용|비활성|활성화|enabled|disabled"]},
+"useCount":{"path":"byUse.count","kind":"integer","unit":"대","cardinality":"multiple","selectors":[],"evidence":"complete","description":"사용 여부별 설비 수","matches":[]},
+"useEqps":{"path":"byUse.eqpIds","kind":"strings","unit":"strings","cardinality":"multiple","selectors":[],"evidence":"complete","description":"사용 여부별 설비","matches":[]}}},
+"deployHistory":{"action":"READ","description":"실제로 한 배포의 이력을 읽습니다. 배포 이름·상태·시각·모델 버전·JAR와 대상 설비별 결과·오류입니다. 설비 하나나 전체를 조회합니다. 화면에서 배포하거나 이력을 보는 방법은 howTo, 배포를 해 달라는 말은 UNSUPPORTED입니다.","targetType":"EQP_SCOPE","periodRequired":true,"fields":["target","period"],"operations":[],"matches":["(?:마지막|최근|실패한|성공한)\\s*배포|배포\\s*(?:(?:목록|명단|리스트|list|현황|이력|내역|기록)|결과|시각|상태|이름|대상|날짜|언제)|배포(?:한|된|했던)\\s*(?:거|것|건|모델|버전|JAR|설비|날|시각)|언제\\s*배포|(?:돌고|진행)[^,.?!]{0,6}?배포|배포\\s*(?:있|몇)"],"tool":"tc.deploys.history","document":null,"source":"tc.deploys.history","resourceArgument":"scope","maxMinutes":44640,"maxOffset":1440,"defaultMinutes":43200,"defaultTarget":"ALL","mixedRows":true,"companions":["deployName","deployStatus","deployedAt","deployTarget","deployTargetStatus","deployCounts"],
+"outputs":{
+"deployName":{"path":"deployName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"배포 이름","matches":["배포\\s*(?:이름|명|건|(?:목록|명단|리스트|list|현황|이력|내역|기록))|배포(?=[은는이가을를도]|\\s|$)|deploy"]},
+"deployStatus":{"path":"deployStatus","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"배포 상태","displayValues":{"PLANNING":"계획 중","READY":"준비","RUNNING":"진행 중","COMPLETED":"완료","PARTIAL_FAILED":"일부 실패","FAILED":"실패","CANCELED":"취소"},"valueAliases":{"PLANNING":["계획"],"READY":["대기"],"RUNNING":["진행되고\\s*있는","(?:실행|수행)\\s*중","돌고\\s*있는"],"COMPLETED":["성공"],"PARTIAL_FAILED":["일부만?\\s*실패","부분\\s*실패"],"FAILED":["(?:오류|에러)가?\\s*난"]},"matches":["(?:배포\\s*)?(?:상태|결과)|성공|(?:돌고|진행\\s*중|실행\\s*중)"]},
+"deployedAt":{"path":"startedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"배포 시각","matches":["배포(?:한|된|를\\s*(?:시작)?한)?\\s*(?:시각|시간|일시|날짜|시점)|언제\\s*(?:배포|돌)|배포[^,.?!]{0,6}?언제"]},
+"deployModel":{"path":"modelVersion","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"배포 모델 버전","matches":["(?:모델\\s*)?버전|모델"]},
+"deployModelName":{"path":"modelName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"배포 모델","matches":["모델\\s*(?:이름|명)|(?:어떤|어느|무슨)\\s*모델"]},
+"deployJar":{"path":"businessJarName","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"배포 JAR","matches":["JAR(?:\\s*파일)?|자르\\s*파일"]},
+"deployTarget":{"path":"target.eqpId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"대상 설비","matches":["대상(?:\\s*(?:설비|장비))?(?!\\s*(?:수|대수))|설비별|장비별|(?:어느|어떤)\\s*(?:설비|장비)|어디\\s*어디"]},
+"deployTargetStatus":{"path":"target.status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"설비별 결과","displayValues":{"PENDING":"대기","NO_CHANGE":"변경 없음","RUNNING":"진행 중","COMPLETED":"완료","FAILED":"실패","ROLLING_BACK":"되돌리는 중","ROLLED_BACK":"되돌림","COMPENSATION_FAILED":"되돌리기 실패","CANCELED":"취소"},"valueAliases":{"NO_CHANGE":["안\\s*바뀐","바뀌지\\s*않은"],"RUNNING":["진행되고\\s*있는","(?:실행|수행)\\s*중","돌고\\s*있는"],"COMPLETED":["성공"],"FAILED":["(?:오류|에러)가?\\s*난"],"ROLLING_BACK":["롤백\\s*중","되돌리고\\s*있는"],"ROLLED_BACK":["롤백"],"COMPENSATION_FAILED":["롤백에?\\s*실패","되돌리기에\\s*실패","되돌리지\\s*못한"]},"matches":["(?:설비|장비|대상)(?:별|마다)\\s*(?:로\\s*)?(?:성공|실패|결과|상태)[^,.?!]{0,8}"]},
+"deployError":{"path":"target.errorMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"배포 오류","matches":["배포\\s*(?:오류|에러)|(?:오류|에러|실패)\\s*(?:내용|메시지|문구|이유|사유|원인)|왜\\s*실패"]},
+"deployCounts":{"path":"targets.total","kind":"integer","unit":"대","cardinality":"multiple","selectors":[],"evidence":"complete","description":"대상 설비 수","matches":["대상(?:\\s*설비)?\\s*(?:수|대수)|몇\\s*대"]},
+"deployCreatedAt":{"path":"createdAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"complete","description":"배포 등록 시각","matches":["(?:배포\\s*)?(?:등록|생성)(?:한|된)?\\s*(?:시각|시간|일시|날짜|시점)"]},
+"deployFinishedAt":{"path":"finishedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"complete","description":"배포 종료 시각","matches":["(?:배포\\s*)?(?:종료|완료|끝난)(?:된|한)?\\s*(?:시각|시간|일시|날짜|시점)|언제\\s*끝"]}}},
+"quarantine":{"action":"READ","description":"지금 격리된 설비와 격리 사유·시각을 읽습니다. 지난 시점의 격리 목록은 돌려주지 않습니다. 격리의 뜻이나 푸는 방법은 explain·howTo입니다.","targetType":"EQP_SCOPE","periodRequired":false,"fields":["target"],"operations":[],"matches":["격리(?:된|돼|되어|됐|중인)?\\s*(?:설비|장비|eqp|(?:목록|명단|리스트|list|현황|이력|내역|기록)|사유|이유|시각|시작|대수|상태|여부|거|것)|격리(?:됐|돼|되어|되었)|quarantine"],"tool":"tc.eqp.quarantine","document":null,"source":"tc.eqp.quarantine","resourceArgument":"scope","maxMinutes":44640,"maxOffset":1440,"defaultTarget":"ALL","companions":["quarantinedEqp","quarantineReason","quarantinedAt"],
+"outputs":{
+"quarantinedEqp":{"path":"eqpId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"격리 설비","matches":["격리(?:된|돼|되어|됐|중인)?[^,.?!]{0,4}?(?:설비|장비|eqp|(?:목록|명단|리스트|list|현황|이력|내역|기록)|대수|여부)|격리(?:됐|돼|되어|되었)|quarantine"]},
+"quarantineReason":{"path":"reasonCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"격리 사유","matches":["(?:격리\\s*)?(?:사유|이유|reason)|왜\\s*격리"]},
+"quarantineMessage":{"path":"reasonMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"격리 사유 내용","matches":["사유\\s*(?:내용|설명|문구|메시지)"]},
+"quarantinedAt":{"path":"quarantinedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"격리 시각","matches":["(?:격리\\s*|시작\\s*)+(?:시각|시간|일시|날짜|시점)|(?:시각|일시|시점)|언제"]}}},
+"repairTasks":{"action":"READ","description":"지금 남아 있는 복구 작업(Repair Task)의 번호·대상 설비·할 조치·오류·생성 시각을 읽습니다. 건수도 여기서 셉니다. Repair Task의 뜻과 처리 방법은 explain·howTo입니다.","targetType":"EQP_SCOPE","periodRequired":false,"fields":["target"],"operations":[],"matches":["(?:repair\\s*task|리페어\\s*(?:태스크|작업)|복구\\s*(?:작업|태스크))"],"tool":"tc.eqp.repairTasks","document":null,"source":"tc.eqp.repairTasks","resourceArgument":"scope","maxMinutes":44640,"maxOffset":1440,"defaultTarget":"ALL","companions":["repairTaskId","repairEqp","repairAction","repairCreatedAt"],
+"outputs":{
+"repairTaskId":{"path":"taskId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"복구 작업 번호","matches":["(?:repair\\s*task|리페어\\s*(?:태스크|작업)|복구\\s*(?:작업|태스크))(?:\\s*(?:ID|아이디|번호|(?:목록|명단|리스트|list|현황|이력|내역|기록)))?|(?:작업\\s*)?(?:ID|번호)"]},
+"repairEqp":{"path":"eqpId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"대상 설비","matches":["대상\\s*(?:설비|장비)|(?:설비|장비)별|(?:어느|어떤|무슨)\\s*(?:설비|장비)"]},
+"repairAction":{"path":"repairAction","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"할 조치","displayValues":{"DB_DELETE":"DB에서 삭제","DB_RESTORE":"DB 값 되돌리기","RUNTIME_CREATE":"실행 중인 설비 다시 만들기","RUNTIME_UPDATE":"실행 중인 설비 설정 맞추기","RUNTIME_DELETE":"실행 중인 설비 내리기","JAR_RELOAD":"JAR 다시 불러오기"},"valueAliases":{"DB_DELETE":["DB\\s*삭제","DB에서\\s*지우(?:는|기)"],"DB_RESTORE":["DB\\s*(?:값을?\\s*)?(?:되돌리(?:는|기)|복원)"],"RUNTIME_CREATE":["설비를?\\s*(?:다시\\s*만드는|다시\\s*만들기|재생성)"],"RUNTIME_UPDATE":["(?:설비\\s*)?설정을?\\s*맞추(?:는|기)"],"RUNTIME_DELETE":["설비를?\\s*내리(?:는|기)"],"JAR_RELOAD":["JAR를?\\s*다시\\s*(?:불러오는|읽기|읽는)","JAR\\s*리로드"]},"matches":["조치|뭐(?:를|\\s*)?\\s*해야|무엇을\\s*해야|할\\s*일|action"]},
+"repairError":{"path":"errorMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"복구 작업 오류","matches":["오류|에러|(?:실패\\s*)?(?:사유|이유|원인)"]},
+"repairCreatedAt":{"path":"createdAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"복구 작업 생성 시각","matches":["(?:생성|만들어진|생긴)[^,.?!]{0,4}?(?:시각|시간|일시|날짜|시점)|(?:생긴|만들어진)\\s*(?:게|것)|언제|(?:시각|일시|시점)"]}}},
+"serverErrors":{"action":"READ","description":"TC 서버(gateway·business·화면 백엔드·프론트·시뮬레이터)가 남긴 경고·오류 로그와 그 건수를 그대로 읽습니다. 왜 났는지 알아봐 달라면 investigateService, 설비 이름을 댄 로그는 equipmentLogs입니다.","targetType":"SERVICE","byTarget":{"EQP":"equipmentLogs"},"periodRequired":true,"fields":["target","period"],"operations":[],"matches":["(?:서버|서비스|게이트웨이|gateway|비즈니스|business|백엔드|backend|프론트(?:엔드)?|시뮬레이터)(?:들)?(?:에서|에|의|가|이)?\\s*(?:난\\s*|뜬\\s*|찍힌\\s*|마지막\\s*|최근\\s*|첫\\s*)?(?:에러|오류|경고|예외|error|warn(?:ing)?|exception)|서버\\s*(?:에러|오류|경고|예외|error|warn(?:ing)?|exception)|(?<![A-Za-z])[A-Z][A-Za-z]+Exception"],"tool":"tc.logs.errors","document":null,"source":"tc.logs.errors","resourceArgument":"service","maxMinutes":44640,"maxOffset":1440,"defaultMinutes":1440,"defaultTarget":"ALL","summary":{"count":"total.count","first":"total.firstAt","last":"total.lastAt"},"companions":["errorAt","errorService","errorLevel","errorCode","exceptionType"],
+"outputs":{
+"errorMessage":{"path":"message","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"오류 로그","matches":["(?:에러|오류|경고|예외|error|warn(?:ing)?|exception)(?:들)?(?:\\s*(?:로그|문구|원문|메시지|기록))?|(?:로그|문구|원문|메시지|기록)"]},
+"errorLevel":{"path":"level","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"오류 수준","displayValues":{"ERROR":"오류","WARN":"경고","FATAL":"치명적 오류"},"valueAliases":{"ERROR":["에러"],"WARN":["warning","워닝"],"FATAL":["치명적인?\\s*(?:오류|에러)"]},"matches":["레벨|수준|level"]},
+"exceptionType":{"path":"exceptionType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"예외 이름","matches":["예외(?:\\s*(?:이름|종류|타입))?|(?<![A-Za-z])[A-Z][A-Za-z]+Exception|exception"]},
+"errorCode":{"path":"eventCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"이벤트 코드","matches":["(?:이벤트|오류|에러)\\s*코드|event\\s*code"]},
+"errorAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"오류 발생 시각","matches":["(?:(?:에러|오류|경고|예외|error|warn(?:ing)?|exception)|발생)[^,.?!]{0,4}?(?:시각|시간|일시|날짜|시점)|언제|몇\\s*시|(?:시각|일시|시점)"]},
+"errorService":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"오류가 난 서비스","matches":["(?:어느|어떤|무슨)\\s*(?:서비스|서버)|(?:서비스|서버)별"]},
+"errorCount":{"path":null,"kind":"integer","unit":"건","cardinality":"single","selectors":[],"evidence":"count","description":"오류 건수","matches":["건수|몇\\s*(?:건|개|번)|개수|횟수"]}}},
+"serverLogs":{"action":"READ","description":"TC 서버가 남긴 모든 로그를 수준과 상관없이 시간순으로 읽습니다. 경고·오류만 찾으면 serverErrors, 설비 이름을 댄 로그는 equipmentLogs입니다. TC가 아닌 시스템의 로그는 OUT_OF_SCOPE입니다.","targetType":"SERVICE","byTarget":{"EQP":"equipmentLogs"},"periodRequired":true,"fields":["target","period"],"operations":[],"matches":["(?:서버|서비스|게이트웨이|gateway|비즈니스|business|백엔드|backend|프론트(?:엔드)?|시뮬레이터)(?:쪽|의|가\\s*남긴)?\\s*(?:서버\\s*)?(?:access\\s*|실행\\s*|전체\\s*)?로그|access\\s*로그"],"tool":"tc.logs.service","document":null,"source":"tc.logs.service","resourceArgument":"service","maxMinutes":44640,"maxOffset":1440,"defaultMinutes":60,"defaultTarget":"ALL","companions":["logAt","logLevel","logService","logMessage"],
+"outputs":{
+"logMessage":{"path":"message","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"서버 로그","matches":["(?:서버\\s*)?로그(?!\\s*(?:레벨|수준))"]},
+"logLevel":{"path":"level","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그 수준","displayValues":{"FATAL":"치명적 오류","ERROR":"오류","WARN":"경고","INFO":"정보","DEBUG":"디버그","TRACE":"상세"},"valueAliases":{"ERROR":["에러"],"WARN":["warning","워닝"],"FATAL":["치명적인?\\s*(?:오류|에러)"]},"matches":["(?:로그\\s*)?(?:레벨|수준|level)"]},
+"logAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"서버 로그 시각","matches":["(?:시각|일시|시점)|언제|몇\\s*시|마지막\\s*로그"]},
+"logService":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그를 남긴 서비스","matches":["(?:어느|어떤|무슨)\\s*(?:서비스|서버)|(?:서비스|서버)별"]}}},
+"equipmentLogs":{"action":"READ","description":"설비 하나의 이름이 나오는 TC 서버 로그를 읽습니다. TC 프로그램이 그 설비를 처리하며 남긴 글입니다. 설비와 주고받은 메시지 기록이나 '통신 로그'는 communications, 원인을 알아봐 달라면 investigate입니다.","targetType":"EQP","byTarget":{"SERVICE":"serverLogs"},"periodRequired":true,"fields":["target","period"],"operations":[],"matches":["서버\\s*(?:쪽\\s*)?(?:에\\s*남은\\s*|에러\\s*|오류\\s*|경고\\s*)?로그|서버\\s*(?:에러|오류|경고|예외|error|warn(?:ing)?|exception)\\s*(?:로그|문구)|(?:TC\\s*)?(?:서버|프로그램)[이가에]\\s*[^,.?!]{0,8}?(?:남긴|남은|적은|쓴|찍힌|찍은|기록한)|처리\\s*(?:기록|로그)"],"tool":"tc.logs.equipment","document":null,"source":"tc.logs.equipment","resourceArgument":"eqp","maxMinutes":44640,"maxOffset":1440,"defaultMinutes":1440,"companions":["eqpLogAt","eqpLogLevel","eqpLogService","eqpLogMessage"],
+"outputs":{
+"eqpLogMessage":{"path":"message","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"설비 관련 서버 로그","matches":["로그|(?:처리\\s*)?기록|문구|원문"]},
+"eqpLogLevel":{"path":"level","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그 수준","displayValues":{"FATAL":"치명적 오류","ERROR":"오류","WARN":"경고","INFO":"정보","DEBUG":"디버그","TRACE":"상세"},"valueAliases":{"ERROR":["에러"],"WARN":["warning","워닝"],"FATAL":["치명적인?\\s*(?:오류|에러)"]},"matches":["(?:로그\\s*)?(?:레벨|수준|level)"]},
+"eqpLogAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"설비 관련 서버 로그 시각","matches":["(?:시각|일시|시점)|언제|몇\\s*시|마지막(?:으로)?\\s*로그"]},
+"eqpLogService":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"로그를 남긴 서비스","matches":["(?:어느|어떤|무슨)\\s*(?:서비스|서버)|(?:서비스|서버)별"]},
+"eqpLogCode":{"path":"eventCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"이벤트 코드","matches":["이벤트\\s*코드|event\\s*code"]},
+"eqpLogException":{"path":"exceptionType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"예외 이름","matches":["예외(?:\\s*(?:이름|종류|타입))?"]}}},
+"trace":{"action":"READ","description":"추적 ID 하나의 처리 구간(span)마다 걸린 시간·상태·오류 문구를 읽습니다. 추적 ID를 모르고 최근 요청을 찾는 것은 traceSearch입니다.","targetType":"TRACE","byTarget":{"SERVICE":"traceSearch"},"periodRequired":false,"fields":["target"],"operations":[],"matches":["(?:추적|트레이스|trace)(?!\\s*(?:검색|목록))|처리\\s*구간|구간(?:별|마다)|span"],"tool":"tc.traces.read","document":null,"source":"tc.traces.read","resourceArgument":"trace","maxMinutes":44640,"maxOffset":1440,"companions":["spanOperation","spanService","spanDuration","spanStatus","spanError"],
+"outputs":{
+"spanOperation":{"path":"operation","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"처리 구간","matches":["(?:처리\\s*)?구간|span|단계"]},
+"spanService":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"구간을 처리한 서비스","matches":["(?:어느|어떤|무슨)\\s*(?:서비스|서버)|(?:서비스|서버)별"]},
+"spanDuration":{"path":"durationMs","kind":"integer","unit":"ms","cardinality":"multiple","selectors":[],"evidence":"row","description":"걸린 시간","matches":["(?:(?:걸린|소요|처리|쓴)\\s*(?:된\\s*)?시간|(?:구간|단계)(?:별|마다)\\s*시간|시간(?=\\s*(?:은|이)?\\s*몇\\s*ms)|몇\\s*(?:ms|초|밀리초)|duration|(?:오래|얼마나|길게)\\s*걸|(?:넘게|이상)\\s*걸)"]},
+"spanStatus":{"path":"status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"구간 상태","displayValues":{"OK":"정상","ERROR":"오류","UNSET":"정상(결과 표시 없음)"},"valueAliases":{"OK":["성공","정상적으로\\s*(?:끝난|처리된)","잘\\s*끝난"],"ERROR":["에러","실패"]},"matches":["상태(?:값)?|에러\\s*난|오류\\s*난|실패한|정상"]},
+"spanError":{"path":"errorMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"구간 오류","matches":["(?:오류|에러|실패|error)\\s*(?:메시지|문구|내용|원문|이유)"]},
+"spanStartedAt":{"path":"startedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"구간 시작 시각","matches":["(?:시작|발생)(?:한|된)?\\s*(?:시각|시간|일시|날짜|시점)|언제\\s*시작"]}}},
+"traceSearch":{"action":"READ","description":"최근에 TC 서버가 처리한 요청의 추적 목록을 읽습니다. 요청마다 걸린 시간·성공 여부·추적 ID이며, 느린 요청이나 실패한 요청을 찾을 때 씁니다. 추적 ID를 적은 질문은 trace입니다.","targetType":"SERVICE","byTarget":{"TRACE":"trace"},"periodRequired":true,"fields":["target","period"],"operations":[],"matches":["(?:요청|호출)(?:들)?(?:\\s*(?:중|가운데|추적|목록|처리)|[이가은는]?\\s*[^,.?!]{0,12}?(?:걸|끝|느|실패))|(?:추적|trace|트레이스)\\s*(?:검색|목록|상태)|느린\\s*(?:요청|호출)|실패한\\s*(?:요청|호출)"],"tool":"tc.traces.search","document":null,"source":"tc.traces.search","resourceArgument":"service","maxMinutes":44640,"maxOffset":1440,"defaultMinutes":60,"defaultTarget":"ALL","companions":["tracedOperation","tracedAt","tracedDuration","tracedStatus","tracedId"],
+"outputs":{
+"tracedOperation":{"path":"operation","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"요청","matches":["요청(?:들)?(?!\\s*추적)|호출"]},
+"tracedDuration":{"path":"durationMs","kind":"integer","unit":"ms","cardinality":"multiple","selectors":[],"evidence":"row","description":"걸린 시간","matches":["(?:(?:걸린|소요|처리|쓴)\\s*(?:된\\s*)?시간|(?:구간|단계)(?:별|마다)\\s*시간|시간(?=\\s*(?:은|이)?\\s*몇\\s*ms)|몇\\s*(?:ms|초|밀리초)|duration|(?:오래|얼마나|길게)\\s*걸|(?:넘게|이상)\\s*걸)"]},
+"tracedStatus":{"path":"status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"요청 결과","displayValues":{"OK":"정상","ERROR":"오류","UNSET":"정상(결과 표시 없음)"},"valueAliases":{"OK":["성공","정상적으로\\s*(?:끝난|처리된)","잘\\s*끝난"],"ERROR":["에러","실패"]},"matches":["(?:추적\\s*)?상태|정상|성공|실패한|끝났"]},
+"tracedId":{"path":"traceId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"추적 ID","matches":["(?:추적|trace|트레이스)\\s*(?:ID|아이디|번호)|(?<![A-Za-z])id(?![A-Za-z])|추적(?=[을를])"]},
+"tracedAt":{"path":"startedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":["ONLY","LATEST","EARLIEST"],"evidence":"complete","description":"요청 시각","matches":["(?:요청|시작|들어온)\\s*(?:시각|시간|일시|날짜|시점)|언제"]},
+"tracedService":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"요청을 받은 서비스","matches":["(?:어느|어떤|무슨)\\s*(?:서비스|서버)|(?:서비스|서버)별"]}}},
+"code":{"action":"READ","description":"TC 소스 코드에서 클래스·메서드·이벤트 코드·설정 키 이름을 찾아 코드 조각과 파일 경로를 읽습니다. 오류 코드의 뜻과 조치는 explain, 사용자가 짠 다른 프로그램의 코드는 OUT_OF_SCOPE입니다.","targetType":"SYMBOL","periodRequired":false,"fields":["target"],"operations":[],"matches":["소스(?:\\s*(?:코드|위치|파일))?|(?:원본|원천)\\s*코드|구현(?:부|\\s*코드|된\\s*(?:곳|데|위치))|코드\\s*(?:조각|에서|위치|보여|좀)|(?:클래스|메서드|메소드|함수)(?:\\s*파일)?|source\\s*code"],"tool":"tc.code.search","document":null,"source":"tc.code.search","resourceArgument":"symbol","maxMinutes":44640,"maxOffset":1440,"companions":["codePath","codeRepository","codeLine"],
+"outputs":{
+"codeSnippet":{"path":"snippet","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"코드 조각","matches":["소스(?:\\s*코드)?(?!\\s*(?:위치|파일))|(?:원본\\s*)?코드(?:\\s*조각)?(?!에서)|구현부|어떻게\\s*(?:짜|구현|돼)"]},
+"codePath":{"path":"path","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"소스 파일","matches":["파일(?:\\s*(?:경로|이름|명))?|경로|(?:소스\\s*|코드\\s*)?위치|(?:쓰는|구현된|있는)\\s*(?:데|곳)|어디(?:에|서)?"]},
+"codeRepository":{"path":"repository","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"저장소","matches":["저장소|레포|repo(?:sitory)?"]},
+"codeLine":{"path":"startLine","kind":"integer","unit":"줄","cardinality":"multiple","selectors":[],"evidence":"complete","description":"시작 줄","matches":["몇\\s*(?:번째\\s*)?줄|줄\\s*번호"]}}},
+"investigateService":{"action":"INVESTIGATE","description":"TC 서버(gateway·business·화면 백엔드·프론트·시뮬레이터)에서 난 오류나 문제의 사실과 원인을 조사합니다. 경고·오류 로그에서 시작해 추적·코드·앞뒤 로그를 이어서 봅니다. 로그나 건수만 보여 달라면 serverErrors, 설비의 장애 원인은 investigate입니다.","targetType":"SERVICE","byTarget":{"EQP":"investigate"},"periodRequired":true,"fields":["target","period"],"operations":[],"matches":["(?:서버|서비스|게이트웨이|gateway|비즈니스|business|백엔드|backend|프론트(?:엔드)?|시뮬레이터)[^,.?!]{0,24}?(?:왜|원인|이유|까닭|배경|무슨\\s*(?:문제|일)|추적해|조사)"],"tool":"tc.logs.errors","document":null,"source":"tc.logs.errors","resourceArgument":"service","maxMinutes":44640,"maxOffset":1440,"defaultMinutes":1440,"defaultTarget":"ALL","summary":{"count":"total.count","first":"total.firstAt","last":"total.lastAt"},"optionalDocument":"document.user","problem":{"level":["ERROR","WARN","FATAL"]},"returns":"문제를 기록한 서버 로그와 이어서 확인한 추적·코드·앞뒤 로그",
+"followUps":[
+{"id":"trace","tool":"tc.traces.read","source":"tc.traces.read","resourceArgument":"trace","description":"처리 추적","input":[{"step":"main","output":"traceId","pattern":"^([0-9a-f]{16,32})$"}],"limit":2,"problem":{"status":["ERROR"],"errorMessage":[]},"outputs":{"service":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"서비스","matches":[]},"startedAt":{"path":"startedAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"row","description":"시작 시각","matches":[]},"operation":{"path":"operation","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"처리 구간","matches":[]},"duration":{"path":"durationMs","kind":"integer","unit":"ms","cardinality":"multiple","selectors":[],"evidence":"row","description":"걸린 시간","matches":[]},"status":{"path":"status","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"결과","matches":[],"displayValues":{"OK":"정상","ERROR":"오류","UNSET":"정상(결과 표시 없음)"}},"errorMessage":{"path":"errorMessage","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"오류 내용","matches":[]}}},
+{"id":"code","tool":"tc.code.search","source":"tc.code.search","resourceArgument":"symbol","description":"관련 코드","input":[{"step":"main","output":"serviceObservations","pattern":"\\bat (com\\.nori\\.[A-Za-z0-9_.$]+)\\("},{"step":"trace","output":"errorMessage","pattern":"\\bat (com\\.nori\\.[A-Za-z0-9_.$]+)\\("},{"step":"main","output":"eventCode"}],"limit":2,"outputs":{"repository":{"path":"repository","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"저장소","matches":[]},"path":{"path":"path","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"파일","matches":[]},"line":{"path":"startLine","kind":"integer","unit":"줄","cardinality":"multiple","selectors":[],"evidence":"row","description":"줄 번호","matches":[]},"snippet":{"path":"snippet","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"코드","matches":[]}}},
+{"id":"logs","tool":"tc.logs.service","source":"tc.logs.service","resourceArgument":"service","description":"오류 앞의 서버 로그","input":[{"step":"main","output":"service"}],"window":{"mode":"around","output":"errorAt","beforeMinutes":5,"afterMinutes":1},"limit":2,"problem":{"level":["ERROR","FATAL"],"exceptionType":[]},"outputs":{"service":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"서비스","matches":[]},"loggedAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"row","description":"기록 시각","matches":[]},"level":{"path":"level","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"수준","matches":[],"displayValues":{"ERROR":"오류","FATAL":"치명적 오류","WARN":"경고","INFO":"정보","DEBUG":"디버그","TRACE":"상세"}},"eventCode":{"path":"eventCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"이벤트 코드","matches":[]},"exceptionType":{"path":"exceptionType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"예외","matches":[]},"message":{"path":"message","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"로그 본문","matches":[]}}}],
+"outputs":{
+"serviceObservations":{"path":"message","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"row","description":"오류 로그","matches":[]},
+"service":{"path":"service","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"서비스","matches":[]},
+"errorAt":{"path":"occurredAt","kind":"instant","unit":"instant","cardinality":"multiple","selectors":[],"evidence":"complete","description":"오류 발생 시각","matches":[]},
+"level":{"path":"level","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"수준","displayValues":{"ERROR":"오류","WARN":"경고","FATAL":"치명적 오류"},"matches":[]},
+"eventCode":{"path":"eventCode","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"이벤트 코드","matches":[]},
+"exceptionType":{"path":"exceptionType","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"예외","matches":[]},
+"traceId":{"path":"traceId","kind":"string","unit":"string","cardinality":"multiple","selectors":[],"evidence":"complete","description":"추적 ID","matches":[]}}}}}

@@ -1,18 +1,27 @@
 """대상 유형의 별칭, 기본 대상, 종류가 섞인 행의 등록 형식을 확인합니다."""
 
+import json
 from datetime import UTC, datetime
 
 import pytest
-from conftest import workflow
+import yaml
+from conftest import CONFIG_ROOT, TC_TOOLS
 from wide import SUMMARY, failures, load, raw
 
 from nori_ai_broker.references import resolve_references
+from nori_ai_broker.registration import HostRegistration, _workflow
 from nori_ai_broker.understanding.reading import instructions
 
 
 def test_new_keys_are_optional() -> None:
-    registration = workflow("tc")
-    assert dict(registration.aliases) == {}
+    value = yaml.safe_load((CONFIG_ROOT / "tc.yaml").read_text("utf-8"))
+    for identifier in value["identifiers"].values():
+        identifier.pop("aliases", None)
+    for intent in value["intents"].values():
+        for key in ("defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns"):
+            intent.pop(key, None)
+    registration = _workflow(json.dumps(value, ensure_ascii=False).encode(), HostRegistration("", "", "", "", "", 8, "", TC_TOOLS))[0]
+    assert not any(registration.aliases.values())
     assert all(rule.default_target is None and not rule.mixed_rows and rule.default_minutes is None and not rule.summary
                and rule.returns is None for rule in registration.intents.values())
 

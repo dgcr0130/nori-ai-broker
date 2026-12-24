@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 from classified import graph, row
-from conftest import CONFIG_ROOT, TC_TOOLS, workflow
+from conftest import CONFIG_ROOT, TC_TOOLS
 from test_prior_times import MINE, ask, reply
 
 from nori_ai_broker import execution
@@ -269,7 +269,7 @@ def test_the_model_is_not_given_values_it_could_give_to_another_person(monkeypat
 def test_without_the_keys_nothing_changes(monkeypatch: pytest.MonkeyPatch, question: str) -> None:
     registration = registered()
     rule = registration.intents["permissions"]
-    assert rule == workflow("tc").intents["permissions"] and rule.own_only is None and rule.outputs["permissionCodes"].value_format is None
+    assert rule.own_only is None and rule.outputs["permissionCodes"].value_format is None
     text, calls, _ = told(monkeypatch, question, *CODES, registration=registration)
     assert calls == 1 and "없습니다(전체 2개)" in text and "다른 사용자" not in text
 

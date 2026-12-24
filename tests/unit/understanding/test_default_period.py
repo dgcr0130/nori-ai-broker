@@ -287,9 +287,13 @@ def test_period_taken_from_an_earlier_query_is_not_replaced() -> None:
     first, second = planned(graph(window + question, WIDE, row(window, "failures", "tc-gateway"), following))
     assert "periodSource" not in first["inputs"][0] | second["inputs"][0] and second["dependsOn"] == [0]
     assert second["inputs"][0]["period"]["from"]["binding"]["selector"] == "LATEST"
-    # 앞 조회의 기간을 말하지 않았으면 기본 기간으로 사건을 고르지 않고 확인합니다.
+    # 이어받는 말은 뒤 조회의 기간이므로, 앞 조회의 기간을 말하지 않았으면 앞 조회는 기본 기간으로 읽고 그 사실을 답에 적습니다.
     first, second = planned(graph(question, WIDE, row(question, "failures", "tc-gateway"), following))
-    assert first["inputs"][0]["error"] == "TIME_WINDOW_REQUIRED" and "periodSource" not in first["inputs"][0]
+    assert first["inputs"][0]["periodSource"] == "DEFAULT" and "periodSource" not in second["inputs"][0] and second["dependsOn"] == [0]
+    # 앞 조회가 고른 시각이 없으면 "그때"가 무엇인지 모르므로 기본 기간으로 읽지 않습니다.
+    unpicked = "게이트웨이의 장애를 알려 줘. 그 시각부터 30분 동안 비즈니스 에러 로그도 보여 줘"
+    first, *_ = planned(graph(unpicked, WIDE, row(unpicked, "failures", "tc-gateway"), following))
+    assert first["inputs"][0]["error"] == "TIME_WINDOW_REQUIRED"
 
 
 def test_compared_queries_share_the_default() -> None:

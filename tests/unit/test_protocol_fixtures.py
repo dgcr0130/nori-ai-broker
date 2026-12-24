@@ -12,7 +12,7 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "protocol-v2"
 DIGESTS = {
     "contract-s1.json": "d2f2edf9af0d55750785782bc42064a06b902c6dbf02ac8d3233064c06d076b0",
     "contract-header.json": "c4b1f501f57f5ffc9cec9be14a7996e5e369645fccdae32d69e8834046563a8e",
-    "contract-tc.json": "f74e4968207a57dcbce0b1f2f8ae54e68bfa372c20e19e5b1833e808ae6341ea",
+    "contract-tc.json": "02e73da5d5e9cb924b0c229227ad093ce33d35e157cc3ed156b2e72528d9762e",
     "decision-request.json": "de37706bf401a22c8e7287dd73ad7728b6c533d2af21ce1ffdc30973eefde0cb",
     "decision-response-allow.json": "2b741a7490ca62d5b93a6da0965134e18858c64cc4162de86382281226044618",
     "decision-response-mixed.json": "f81ba3ef6f69d7d5fec4cbbca821b711d1afa362c546ff5401a68a8d6caa8938",

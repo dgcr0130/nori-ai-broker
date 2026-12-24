@@ -871,7 +871,14 @@ def _guarded(text: Text, expectation: Expectation, documented: bool) -> list[str
     # 목록의 한 칸이 비었다는 '값 없음'은 자료가 없다는 말이 아닙니다
     certain = _blank(text.certain, r"값\s*없음")
     problems = []
-    if not expectation.unsure_allowed and (spans := [span for span in _spans(text.body, f"{_UNSURE}|{_DENIED}") if mine(span)]):
+    # 조회한 기록의 원문에 든 '받지 못했습니다'와, 긴 목록을 줄였다는 말은 확인하지 못했다는 말이 아닙니다
+    body = text.body
+    for value in expectation.known.texts[1:]:
+        if value in body and re.search(_UNSURE, value):
+            body = body.replace(value, " " * len(value))
+    if any(isinstance(check, Rows) and check.noted for requirement in expectation.requirements for option in requirement.options for check in option):
+        body = _blank(body, r"외\s*\d+건은\s*길이\s*제한으로\s*표시하지\s*않았습니다")
+    if not expectation.unsure_allowed and (spans := [span for span in _spans(body, f"{_UNSURE}|{_DENIED}") if mine(span)]):
         problems.append(f"필요 없는 불확실 문구: {text.slice(text.within(text.sentences, spans[0][0])).strip()}")
     verdicts = [(span, _truly_absent(text, expectation, span)) for span in _spans(certain, _NONE.replace("|아닙니다", "")) if mine(span)]
     if spans := [span for span, right in verdicts if right is False or right is None and not expectation.absent_allowed]:
@@ -1230,7 +1237,7 @@ def _styled(text: Text, expectation: Expectation) -> list[str]:
 _RECORD_SAYS = re.compile(r"‘(?P<said>[^\n]*?)’\s*(?:이?라고|이?라는)")
 # 도구마다 그 자료를 부르는 말입니다. '사유 코드', '추적 ID', '통신 로그'처럼 칸이나 다른 자료를 이르는 말은 뺍니다
 _NAMED = {tool: "|".join(X.SOURCES[intent] for intent, (used, _) in X.OUTPUTS.items() if used == tool and not intent.startswith("investigate"))
-          for tool, _ in X.OUTPUTS.values()}
+          for tool, _ in X.OUTPUTS.values()} | {"tc.logs.errors": r"(?:오류|에러|경고|예외)\s*로그"}  # '오류 기록'은 어느 자료에서나 문제를 기록한 행을 이르는 말입니다
 _NOT_NAMED = (r"(?:사유|이벤트|오류|에러|예외|상태|권한|응답|통신)\s*$", r"\s*(?:ID|아이디|번호|식별자)")
 _TROUBLE = r"오류|에러|예외|실패|문제|이상"
 _NOT_FOUND = r"(?:찾|발견하|발견되|확인되|보이)지\s*(?:는\s*)?(?:못|않)"
@@ -1346,7 +1353,8 @@ class _Trail:
         before = [mention for mention in mentions if mention[1] <= place]
         if not before or before[-1][2] not in self.followed:
             return None
-        return self._chosen(before[-1][2], self.body[before[-1][0]:place], owners), self.body[before[-1][1]:place]
+        # 조회한 값은 '처리 추적(6af…)'처럼 뒤에도, 'tc-gateway의 서버 로그'처럼 앞에도 적습니다
+        return self._chosen(before[-1][2], self.body[sentence[0]:place], owners), self.body[before[-1][1]:place]
 
     def _count(self, sentence, owners, mentions, span, value):
         said = self._said_of(sentence, owners, mentions, span[0])

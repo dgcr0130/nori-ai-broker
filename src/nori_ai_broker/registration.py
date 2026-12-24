@@ -20,7 +20,7 @@ PERMISSION = re.compile(r"[A-Z0-9_]{1,64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 PRIVATE_KEY_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
 REVISION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
-MAX_WORKFLOW_BYTES = 64 * 1024
+MAX_WORKFLOW_BYTES = 128 * 1024
 HOST_TOKEN = re.compile(r"[!-~]{16,4096}")
 MAX_MINUTES = 527040
 MAIN_STEP = "main"  # 이어서 하는 조회가 조사 의도 자신의 결과를 가리키는 이름
@@ -61,6 +61,7 @@ class OutputRule:
     matches: tuple[str, ...]
     display_values: Mapping[str, str] = field(default_factory=dict)
     value_format: str | None = None  # 이 칸에 들어갈 수 있는 이름의 형식. 질문이 부른 다른 이름을 이 칸에서 찾지 않습니다
+    value_aliases: Mapping[str | bool, tuple[str, ...]] = field(default_factory=dict)  # 질문이 값을 부르는 다른 말. "{target}"은 조회 대상을 적은 자리입니다
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,7 @@ class IntentRule:
     problem: Mapping[str, tuple[str, ...]] = field(default_factory=dict)  # 문제를 기록한 행을 알아보는 산출물과 그 값. 값을 적지 않으면 값이 있는 행 모두입니다
     follow_ups: tuple["FollowUp", ...] = ()  # 조사할 때 앞에서 본 값으로 이어서 하는 조회
     own_only: OwnOnly | None = None  # 로그인한 본인의 것만 읽는 조회에서 다른 사람을 알아보는 말과 안내
+    by_target: Mapping[str, str] = field(default_factory=dict)  # 받지 않는 유형의 대상만 골랐을 때 대신 쓰는 의도. 분류 요청에는 넣지 않습니다
 
 
 @dataclass(frozen=True)
@@ -194,7 +196,7 @@ def _outputs(items, schema, tool):
     for output_id, output in items.items():
         if not isinstance(output, dict):
             raise ValueError
-        _keys({name: value for name, value in output.items() if name not in {"displayValues", "valueFormat"}},
+        _keys({name: value for name, value in output.items() if name not in {"displayValues", "valueFormat", "valueAliases"}},
               "path kind unit cardinality selectors evidence description matches")
         kind, evidence, path_ = output["kind"], output["evidence"], output["path"]
         selectors = _strings(output["selectors"], {"ONLY", "EARLIEST", "LATEST"})
@@ -216,8 +218,19 @@ def _outputs(items, schema, tool):
             raise ValueError
         outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
                                        frozenset(selectors), evidence, output["description"], _patterns(output["matches"]),
-                                       MappingProxyType(display_values), value_format)
+                                       MappingProxyType(display_values), value_format,
+                                       _value_aliases(output["valueAliases"], kind, display_values) if "valueAliases" in output else MappingProxyType({}))
     return MappingProxyType(outputs)
+
+
+def _value_aliases(value, kind, display_values):
+    known = {"true": True, "false": False} if kind == "boolean" else {name: name for name in display_values}
+    if not isinstance(value, dict) or not value or not value.keys() <= known.keys():
+        raise ValueError
+    for expressions in value.values():
+        if not _patterns([expression.replace("{target}", "x") for expression in _strings(expressions)]):
+            raise ValueError
+    return MappingProxyType({known[name]: tuple(expressions) for name, expressions in value.items()})
 
 
 def _summary(value, schema):
@@ -401,6 +414,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
             "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions", "problem", "followUps", "ownOnly",
+            "byTarget",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -496,6 +510,10 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             if action != "READ" or tool is None or target is not None:
                 raise ValueError
             own_only = _own_only(item["ownOnly"])
+        by_target = item.get("byTarget", {})
+        if (not isinstance(by_target, dict) or "byTarget" in item and not by_target
+                or any(kind not in identifiers or kind == target or not isinstance(name, str) for kind, name in by_target.items())):
+            raise ValueError
         conditions = []
         raw_conditions = item.get("conditions", [])
         if not isinstance(raw_conditions, list) or len(raw_conditions) > 4:
@@ -520,9 +538,13 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             _limit(item["maxMinutes"], MAX_MINUTES), _limit(item["maxOffset"], 10080, 0), outputs,
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
             MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, summary, returns, companions,
-            problem, follow_ups, own_only,
+            problem, follow_ups, own_only, MappingProxyType(dict(by_target)),
         )
     for intent in intents.values():
+        for kind, name in intent.by_target.items():
+            # 대신 쓸 의도는 그 유형의 대상을 받고 하는 일이 같아야 합니다.
+            if name not in intents or intents[name].target_type != kind or intents[name].action != intent.action:
+                raise ValueError
         for condition in intent.conditions:
             output = intents[condition.intent].outputs[condition.output]
             expected_type = {"string": str, "integer": int, "boolean": bool}.get(output.kind)

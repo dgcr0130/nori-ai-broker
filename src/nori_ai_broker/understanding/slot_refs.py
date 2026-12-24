@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterator
 
 from ..registration import IntentRule, WorkflowRegistration
-from .mentions import _DOCUMENT_TARGET_BASIS, _TARGET_NOUN, _TYPE_NOUNS
+from .mentions import _DOCUMENT_TARGET_BASIS, _TARGET_NOUN, _TYPE_NOUNS, fits_target_type
 from .types import (
     SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy, Dependency, DocMarker,
     DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason, Origin, OutputSlot,
@@ -393,8 +393,8 @@ def _document_target_dependency(mention: Mention, term: TargetTerm, draft: Draft
                      (*producer.anchors, mention.id), None, Dependency(producer.id, output, Selector.ONLY, 0))
 
 
-def _target_refs(context: ApprovedContext, target_type: str, kind: RefKind) -> tuple[ContextRef, ...]:
-    return tuple(ref for ref in _refs(context, RefTag.TARGET, kind) if ref.target_type == target_type)
+def _target_refs(context: ApprovedContext, target_type: str, kind: RefKind, registration: WorkflowRegistration) -> tuple[ContextRef, ...]:
+    return tuple(ref for ref in _refs(context, RefTag.TARGET, kind) if fits_target_type(ref.target_type, ref.target, target_type, registration))
 
 
 def _context_target(ref: ContextRef, source: Source, evidence: tuple[str, ...]) -> SlotValue[str]:
@@ -403,13 +403,13 @@ def _context_target(ref: ContextRef, source: Source, evidence: tuple[str, ...]) 
     return _fixed(ref.target, source, (*evidence, ref.id), ref.id)
 
 
-def _anaphor(mention: Mention, term: TargetTerm, text: TextAnalysis,
-             context: ApprovedContext) -> SlotValue[str] | None:
+def _anaphor(mention: Mention, term: TargetTerm, text: TextAnalysis, context: ApprovedContext,
+             registration: WorkflowRegistration) -> SlotValue[str] | None:
     if term.count not in (None, 1):
         return None
     clause = text.clause(mention.clause).span
     if _HISTORY_MODIFIER.search(text.question[clause.start:mention.span.start]):
-        refs = tuple(ref for ref in _target_refs(context, term.target_type, RefKind.HISTORY) if ref.target)
+        refs = tuple(ref for ref in _target_refs(context, term.target_type, RefKind.HISTORY, registration) if ref.target)
         return _context_target(refs[0], Source.HISTORY, (mention.id,)) if len(refs) == 1 else None
     prior = tuple((item.id, item.payload.value) for item in text.of_type(MentionType.TARGET)
                   if item.span.end <= mention.span.start and _active(item, text)
@@ -419,11 +419,11 @@ def _anaphor(mention: Mention, term: TargetTerm, text: TextAnalysis,
         id_, value = prior[0]
         return _fixed(value, Source.EXPLICIT, (mention.id, id_))
     if not prior:
-        requested = _target_refs(context, term.target_type, RefKind.REQUEST)
+        requested = _target_refs(context, term.target_type, RefKind.REQUEST, registration)
         if requested:
             return _context_target(requested[0], Source.REQUEST, (mention.id,)) if (
                 len(requested) == 1 and requested[0].target) else None
-        refs = _target_refs(context, term.target_type, RefKind.HISTORY)
+        refs = _target_refs(context, term.target_type, RefKind.HISTORY, registration)
         if len(refs) == 1 and refs[0].target:
             return _context_target(refs[0], Source.HISTORY, (mention.id,))
     return None
@@ -451,12 +451,12 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
         if term.kind == TargetKind.EXPLICIT and term.value is not None:
             choices[mention.id] = _fixed(term.value, Source.EXPLICIT, anchor)
         elif term.kind == TargetKind.REQUEST:
-            refs = _target_refs(context, target_type, RefKind.REQUEST)
+            refs = _target_refs(context, target_type, RefKind.REQUEST, registration)
             if len(refs) != 1 or not refs[0].target:
                 return _empty(SlotStatus.UNRESOLVED, anchor)
             choices[mention.id] = _context_target(refs[0], Source.REQUEST, anchor)
         elif term.kind == TargetKind.HISTORY:
-            refs = tuple(ref for ref in _target_refs(context, target_type, RefKind.HISTORY) if ref.target)
+            refs = tuple(ref for ref in _target_refs(context, target_type, RefKind.HISTORY, registration) if ref.target)
             if len(refs) > 1 and _RECENT_TARGET.search(mention.span.text(text.question)):
                 recent = min(ref.order for ref in refs)
                 refs = tuple(ref for ref in refs if ref.order == recent)
@@ -471,7 +471,7 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
             dependency = _producer_evidence(mention, text, registration, producer_intents)
             if dependency:
                 return _empty(SlotStatus.INVALID, dependency, Source.DEPENDENCY)
-            resolved = _anaphor(mention, term, text, context)
+            resolved = _anaphor(mention, term, text, context, registration)
             if resolved is not None:
                 choices[mention.id] = resolved
 
@@ -486,16 +486,17 @@ def default_target(rule: IntentRule) -> SlotValue[str]:
     return _fixed(rule.default_target, Source.DEFAULT, ())
 
 
-def _refers(mention: Mention, term: TargetTerm, text: TextAnalysis, context: ApprovedContext) -> bool:
+def _refers(mention: Mention, term: TargetTerm, text: TextAnalysis, context: ApprovedContext,
+            registration: WorkflowRegistration) -> bool:
     if term.kind == TargetKind.EXPLICIT:
         return True
     if term.kind == TargetKind.ANAPHOR:
-        return _anaphor(mention, term, text, context) is not None
-    return bool(_target_refs(context, term.target_type, RefKind(term.kind.value)))
+        return _anaphor(mention, term, text, context, registration) is not None
+    return bool(_target_refs(context, term.target_type, RefKind(term.kind.value), registration))
 
 
 def unnamed_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
-                   target_type: str) -> bool:
+                   target_type: str, registration: WorkflowRegistration) -> bool:
     """질문이 이 요구의 대상을 말하지도 가리키지도 않았는지 봅니다. 다른 요구의 구간에만 적힌 말은 그 요구의 것입니다."""
     others = tuple(other for other in drafts if other.id != draft.id)
     claimed = {anchor for other in others for anchor in other.anchors}
@@ -511,7 +512,7 @@ def unnamed_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
         return False
     pointed = (Span(*match.span()) for pattern in (_POINTED_TARGET, _UNSELECTED_TARGET)
                for match in pattern.finditer(text.question))
-    return not any(own(span) and not any(mention.span.overlaps(span) and _refers(mention, term, text, context)
+    return not any(own(span) and not any(mention.span.overlaps(span) and _refers(mention, term, text, context, registration)
                                          for mention, term in targets) for span in pointed)
 
 
@@ -739,6 +740,18 @@ def _displayed_absence(draft: Draft, text: TextAnalysis) -> set[tuple[str, str]]
     return outputs
 
 
+def _taken_over(mention: Mention, term: OutputTerm, intent: str, text: TextAnalysis, registration: WorkflowRegistration) -> set[str]:
+    """대상의 유형 때문에 이 기능이 대신하는 기능의 항목으로만 읽힌 말을 이 기능의 항목으로 읽습니다.
+
+    "OAK-N10 관련 서버 예외"의 "예외"는 서버 오류의 말이지만 설비 로그로 답합니다.
+    """
+    if not term.outputs or not all(intent in registration.intents[owner].by_target.values() for owner, _ in term.outputs):
+        return set()
+    said = mention.span.text(text.question)
+    return {name for name, output in registration.intents[intent].outputs.items()
+            if any(re.fullmatch(pattern, said, re.I) for pattern in output.matches)}
+
+
 def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration,
                     ) -> tuple[OutputSlot, ...]:
     """6.3. 원문이 가리킨 항목을 정합니다. 없으면 앞의 같은 기능이 가리킨 항목, 그것도 없으면 기록 항목 전체입니다."""
@@ -786,7 +799,8 @@ def resolve_outputs(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis,
         blocked = _BLOCKED - {NonRequestReason.EXCLUDED} if state == OutputState.EXCLUDED else _BLOCKED
         if _marked(mention, text).intersection(blocked):
             continue
-        names = {name for intent, name in mention.payload.outputs if intent == draft.intent and name in rule.outputs}
+        names = ({name for intent, name in mention.payload.outputs if intent == draft.intent and name in rule.outputs}
+                 or _taken_over(mention, mention.payload, draft.intent, text, registration))
         if state == OutputState.POSITIVE and names:
             positive_terms.append((mention, names))
         else:

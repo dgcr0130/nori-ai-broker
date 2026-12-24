@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ..registration import IntentRule, WorkflowRegistration
+from .mentions import called_as
 from .types import (
     SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, Condition, ConditionTerm,
     DecidedBy, Dependency, DistributiveKind, DistributiveTerm, Draft, IntentTerm,
@@ -79,6 +80,9 @@ _PERIOD_WORD = re.compile("|".join((
 # "5시까지"처럼 오전인지 오후인지 말하지 않은 시각입니다.
 _HALF_DAY_UNSAID = re.compile(r"(?<![\d:])(?:[1-9]|1[0-2])\s*시(?!간)")
 _HALF_DAY_SAID = re.compile(r"새벽|아침|오전|낮|오후|저녁|밤")
+# "1초 넘게 걸린"의 1초는 조회할 기간이 아니라 걸린 시간의 기준입니다.
+_THRESHOLD = re.compile(r"\d[\d.,]*\s*(?:초|분|시간|ms|밀리초)\s*(?:을|를|이|가|보다)?\s*(?:넘|이상|이하|초과|미만|안에|이내|오래|길)[^,.?!]{0,6}?(?:걸[린리렸]|소요|지연|느[린리])"
+                        r"|(?:걸린\s*시간|소요\s*시간|응답\s*시간|지연)(?:이|은|가|는)?\s*\d[\d.,]*\s*(?:초|분|시간|ms|밀리초)")
 _TWO_INSTANTS = re.compile(r"(?:두|2\s*개의)\s*(?:시각|시점|시간)\s*사이")
 
 
@@ -271,18 +275,31 @@ def _covered(question: str, spans: Iterable[Span]) -> str:
     return question
 
 
-def _period_spoken(text: TextAnalysis) -> bool:
+def _followers(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> tuple[Span, ...]:
+    """이 요구가 고른 시각을 "그때부터"처럼 이어받아 자기 기간으로 쓰는 뒤 요구의 구간입니다. 그 말은 이 요구의 기간이 아닙니다."""
+    picked = [mention.span.end for mention in text.of_type(MentionType.VALUE) if mention.id in draft.anchors and draft.span.covers(mention.span)
+              and _value_term(mention).selector is not None and not _value_term(mention).anaphor and _value_term(mention).edge == ValueEdge.NONE]
+    if not picked:
+        return ()
+    return tuple(other.span for other in drafts if other.span.start >= draft.span.end and any(
+        _value_term(mention).anaphor and other.span.covers(mention.span) for mention in text.of_type(MentionType.VALUE)))
+
+
+def _period_spoken(text: TextAnalysis, followers: tuple[Span, ...]) -> bool:
     """질문이 기간이나 다른 조회의 시각을 말했는지 봅니다. 틀린 날짜와 해석하지 못한 말도 말한 것입니다."""
     if text.of_type(MentionType.PERIOD) or any(
-        term.anaphor or term.edge != ValueEdge.NONE for term in map(_value_term, text.of_type(MentionType.VALUE))
+        (term.anaphor or term.edge != ValueEdge.NONE) and not any(span.covers(mention.span) for span in followers)
+        for mention in text.of_type(MentionType.VALUE) for term in (_value_term(mention),)
     ):
         return True
-    return _PERIOD_WORD.search(_outside_names(text)) is not None
+    words = _outside_names(text)
+    words = _covered(words, (*followers, *(Span(*match.span()) for match in _THRESHOLD.finditer(words))))
+    return _PERIOD_WORD.search(words) is not None
 
 
-def default_period(rule: IntentRule, text: TextAnalysis, context: ApprovedContext) -> PeriodSlots | None:
+def default_period(rule: IntentRule, draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext) -> PeriodSlots | None:
     """질문이 기간을 전혀 말하지 않았을 때 쓰는 등록된 기본 기간입니다."""
-    if rule.default_minutes is None or _period_spoken(text):
+    if rule.default_minutes is None or _period_spoken(text, _followers(draft, drafts, text)):
         return None
     end = context.reference_time
     return PeriodSlots(_default_edge(end - timedelta(minutes=rule.default_minutes)), _default_edge(end))
@@ -622,7 +639,7 @@ def _target_values(mention: Mention, text: TextAnalysis) -> frozenset[tuple[str,
     term = mention.payload
     if isinstance(term, TargetTerm):
         value = term.value if term.value is not None else mention.span.text(text.question)
-        return frozenset({(term.target_type, value.casefold())})
+        return frozenset({(called_as(term.target_type), value.casefold())})
     return frozenset()
 
 

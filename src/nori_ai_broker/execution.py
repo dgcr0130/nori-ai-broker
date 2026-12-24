@@ -1,13 +1,14 @@
 import asyncio
 import re
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4, uuid5
 
 from psycopg.types.json import Jsonb
 
-from .answer_check import asked_names, asked_values, pointed_labels, question_words, row_by_row, shown_labels, told_when_empty
-from .answers import _exact_time, calculated_values, last_row_is_read, matched_rows, named_values
+from .answer_check import asked_names, pointed_labels, question_words, row_by_row, shown_labels, told_when_empty
+from .answers import NAME_LABEL, _exact_time, calculated_values, last_row_is_read, matched_rows, named_values, plain_label
 from .authorization import (
     ExecutionIdentity, Purpose, Scope, active_source_scopes, aggregate, approve_use, decide_scopes,
     permission_error, select_source_scopes, source_candidates,
@@ -22,6 +23,7 @@ from .references import MOMENT, ContractError, _canonical_time, _valid_window, r
 from .registration import WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, _add_stage, current_time, owned_job
+from .understanding.asked import asked_edges, asked_filters, counted_apart, crossed_filters, names_edge_row, row_nouns, time_words, value_columns, value_names
 from .understanding.context import approved_context
 from .understanding.convert import to_plan
 from .understanding.graph import build_graph
@@ -617,12 +619,38 @@ def _ends(summary, output, values):
     return ends
 
 
+def _not_in_period(item, moments, period):
+    """행의 시각이 모두 조회 기간 밖인지입니다.
+
+    시각이 여럿인 행은 시작과 끝이 있는 일이라, 기간과 겹치면 기간 밖의 시각도 그 행의 값입니다. 아직 없는 시각이 있으면 끝나지 않은 일입니다.
+    """
+    held = [_time(value, UTC) for path in moments if (value := _value(item, path)) is not None]
+    start, end = (_time(edge, UTC) for edge in period)
+    return bool(held) and (min(held) >= end or len(held) == len(moments) and max(held) < start)
+
+
+def _cut_groups(rows, target):
+    """전체를 조회할 때 `targets.total`처럼 원천이 센 수보다 적게 받은 하위 행의 묶음(`target`)입니다. 대상 하나를 조회하면 그 대상의 행만 옵니다."""
+    if target != "ALL":
+        return set()
+    totals, read = Counter(), Counter()
+    for item in rows:
+        for name, value in item["values"].items():
+            if isinstance(value, dict):
+                read[name] += 1
+                if name.endswith("s") and type(total := value.get("total")) is int:
+                    totals[name[:-1]] += total
+    return {name for name, total in totals.items() if total > read[name]}
+
+
 def _data_facts(result, rule, requested, target, period):
     complete = _complete_result(result)
     scopes = result["scopes"]
     summary = _summary(result, rule, period)
     # 요약 항목은 자료 행이 아닙니다. 필드가 일부 빠져 쓰지 못해도 행으로 세지 않습니다.
     rows = [item for item in result["items"] if not rule.summary or item["ref"] != SUMMARY_REF]
+    moments = {output.path for output in rule.outputs.values() if output.kind == "instant" and output.path is not None}
+    cut_groups = _cut_groups(rows, target)
     facts = {}
     for output_id in requested:
         output = rule.outputs[output_id]
@@ -646,7 +674,7 @@ def _data_facts(result, rule, requested, target, period):
                     if not rule.mixed_rows:
                         blank.append(item["ref"])
                     continue
-                if output.kind == "instant" and period and not _time(period[0], UTC) <= _time(value, UTC) < _time(period[1], UTC):
+                if output.kind == "instant" and period and _not_in_period(item, moments if len(moments) > 1 else {output.path}, period):
                     complete = False
                     continue
                 protected = [scope for scope in scopes if scope["rowId"] is None or scope["rowId"] == item["ref"]
@@ -655,9 +683,10 @@ def _data_facts(result, rule, requested, target, period):
                     values.append({"value": value, "row": item["ref"], "scopes": protected,
                                    "field": output.path, "sourceValue": _value(item, output.path),
                                    "observedAt": result.get("observedAt")})
-        whole = counted or complete and (output.evidence == "count" or len(values) + other_rows == len(rows))
+        cut = output.path is not None and output.path.split(".")[0] in cut_groups
+        whole = counted or complete and not cut and (output.evidence == "count" or len(values) + other_rows == len(rows))
         # 값이 빈 행까지 모두 읽었는지입니다. 선행값으로 쓸 때의 complete와 달리 답이 "일부"인지 정하는 데만 씁니다.
-        read = whole or complete and len(values) + other_rows + empty_rows == len(rows)
+        read = whole or complete and not cut and len(values) + other_rows + empty_rows == len(rows)
         ends = _ends(summary, output, values)
         if ends and not values:
             # 행의 시각을 하나도 못 읽었으면 확인한 시각은 처음과 마지막뿐입니다.
@@ -667,7 +696,8 @@ def _data_facts(result, rule, requested, target, period):
                                 "complete": whole, "read": read,
                                 "source": rule.source, "target": target, "period": period, "label": output.description,
                                 "displayValues": dict(output.display_values),
-                                "completeScopes": scopes if complete and not counted else [],
+                                "completeScopes": scopes if complete and not counted and not cut else [],
+                                **({"cut": True} if cut else {}),
                                 **({"blankRows": blank} if blank and read else {}),
                                 **({"unblank": True} if read and output.path is not None and not blank and all(map(_filled, rows)) else {}),
                                 **({"summary": True} if counted else {}),
@@ -675,6 +705,15 @@ def _data_facts(result, rule, requested, target, period):
                                 **({"matched": {"value": summary["count"]["value"], "scopes": summary["count"]["scopes"]}}
                                    if ends and "count" in summary else {})}
     return facts
+
+
+def _settle_last(fact, result, below):
+    """최신순 목록이 잘렸어도 못 읽은 구간이 모두 읽은 행보다 앞이면, 읽은 가장 늦은 시각이 마지막입니다."""
+    values = fact["values"]
+    if fact["complete"] or "ends" in fact or len(values) != len(result["items"]) - len(below) or not last_row_is_read(result | {"facts": {"last": fact}}, values, []):
+        return
+    last = max(values, key=lambda value: _time(value["value"], UTC))
+    fact["ends"] = {"LATEST": last | {"matchedRows": [value["row"] for value in values if _time(value["value"], UTC) == _time(last["value"], UTC)]}}
 
 
 def _show_ends(fact, selectors, filters):
@@ -685,9 +724,9 @@ def _show_ends(fact, selectors, filters):
         fact["displaySelectors"] = list(selectors)
     ends = fact.get("ends", {})
     # 요약은 모든 행의 시각이라, 조건에 맞는 행만 물었으면 쓰지 못합니다.
-    if selectors and not filters and all(selector in ends for selector in selectors):
-        fact.update(values=[ends[selector] | {"selector": selector} for selector in selectors],
-                    complete=True, completeScopes=[], summary=True)
+    if not filters and (known := [selector for selector in selectors if selector in ends]):
+        fact.update(values=[ends[selector] | {"selector": selector} for selector in known],
+                    complete=True, completeScopes=[], summary=True, **({"unsettled": left} if (left := [selector for selector in selectors if selector not in ends]) else {}))
 
 
 COMPANION_ROWS = 30  # 묻지 않은 칸은 행이 이보다 많으면 질문이 가리킬 때만 남깁니다
@@ -720,6 +759,55 @@ def _spoken(item, question):
     return text
 
 
+def _numbered(label, fact):
+    """"포트 번호"의 값 2를 "2번 포트"나 "포트 2"로 부른 표기입니다."""
+    noun = NAME_LABEL.sub("", label)
+    if fact is None or noun == label or fact["kind"] not in {"string", "integer"}:
+        return {}
+    values = {value["value"] for value in fact["values"] if re.fullmatch(r"\d{1,3}", str(value["value"]))}
+    return {value: (f"{value}번 {noun}", f"{noun} {value}번", f"{noun} {value}") for value in values}
+
+
+def _rows_below(rule, facts, items):
+    """배포의 대상 설비(`target`)처럼 다른 행(`targets`)에 딸린 하위 행과 그 윗 행입니다. 답에서 윗 행의 건수로 세지 않습니다.
+
+    윗 행은 같은 번호나 이름을 가진 행입니다. 하나로 정해지지 않으면 None입니다.
+    """
+    groups = {name: output.path.split(".")[0] for name, output in rule.outputs.items() if output.path and "." in output.path}
+    below = {value["row"] for name, group in groups.items() if f"{group}s" in groups.values() and name in facts for value in facts[name]["values"]}
+    values = {item["ref"]: item["values"] for item in items}
+    found = {}
+    for row in sorted(below):
+        own = {name: value for name, value in values[row].items() if isinstance(value, (str, int))}
+        above = [ref for ref, held in values.items() if ref not in below and own and all(held.get(name) == value for name, value in own.items())]
+        found[row] = above[0] if len(above) == 1 else None
+    return found
+
+
+def _same_label(output, values, text):
+    """질문이 부른 표시값에 드는 원래 값 전부입니다. 원래 값을 그대로 적었으면 그 값만 묻는 것입니다.
+
+    "정상(결과 표시 없음)"의 괄호는 덧붙인 설명이라 "정상"에 듭니다.
+    """
+    shown = output.display_values
+    called = {shown[value] for value in values
+              if isinstance(value, str) and value in shown and not re.search(rf"(?<![A-Za-z0-9_]){re.escape(value)}(?![A-Za-z0-9_])", text, re.IGNORECASE)}
+    return list(dict.fromkeys([*values, *(value for value, label in shown.items() if label in called or plain_label(label) in called)]))
+
+
+def _named_beside(rule, order, reads, text):
+    """함께 읽지 않은 칸의 값을 질문이 그대로 적었으면 그 칸과 값입니다. "GW_READ_TIMEOUT 서버 오류"는 이벤트 코드를 함께 보여 주지 않는 조회에서도 조건입니다."""
+    others = [name for name, output in rule.outputs.items()
+              if name not in order and output.path is not None and output.kind == "string" and not output.display_values]
+    found = {}
+    for read in reads if others else ():
+        if "request" in read:
+            for name, fact in _data_facts(read["result"], read["rule"], others, read["request"]["target"], read["request"]["period"]).items():
+                found.setdefault(name, {}).update({value: (value,) for value in named_values(fact)
+                                                   if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(value)}(?![A-Za-z0-9_-])", text)})
+    return {name: values for name, values in found.items() if values}
+
+
 def _asked(rule, registration, item, question, reads, completed):
     """질문의 이 요구 부분이 가리킨 칸, 값의 조건, 이름입니다. 조건은 여러 조회에 똑같이 적용합니다."""
     targets = [*item.get("planTargets", ()), *(read["target"] for read in reads),
@@ -732,38 +820,63 @@ def _asked(rule, registration, item, question, reads, completed):
     if rule.companions:
         requested = dict.fromkeys(name for read in reads for name in read["requested"] if rule.outputs[name].path is not None)
         order = list(dict.fromkeys([*requested, *rule.companions]))
-        columns = {name: {raw: (raw, shown) for raw, shown in rule.outputs[name].display_values.items()} for name in order}
+        words = {name: {} for name in order}
         for name in order:
             for read in reads:
-                for value in named_values({**read["companions"], **read["facts"]}.get(name)):
-                    columns[name].setdefault(value, (value,))
-        filters, text = asked_values(text, columns)
-        pointed = [entry["output"] for entry in filters] + pointed_labels(text, {name: rule.outputs[name].description for name in order})
+                fact = {**read["companions"], **read["facts"]}.get(name)
+                for value in named_values(fact):
+                    words[name].setdefault(value, (value,))
+                words[name] |= _numbered(rule.outputs[name].description, fact)
+        said = text
+        words |= _named_beside(rule, order, reads, text)
+        # 함께 읽지 않은 칸의 값도 조건으로 말할 수 있습니다. 그 칸은 조건을 본 뒤 같은 응답에서 읽습니다.
+        columns = value_columns(rule, dict.fromkeys([*order, *value_names(rule), *words]), words)
+        filters, which, text = asked_filters(text, columns, row_nouns(rule), time_words(rule))
+        filters = [entry | {"values": _same_label(rule.outputs[entry["output"]], entry["values"], said)} for entry in filters]
+        pointed = [entry["output"] for entry in filters] + which + pointed_labels(text, {name: rule.outputs[name].description for name in order})
+        edges = asked_edges(text, rule)
+        apart, crossed = counted_apart(text, rule, requested, filters), crossed_filters(text, rule, filters)
         asked = {**({"filters": filters} if filters else {}), **({"pointed": list(dict.fromkeys(pointed))} if pointed else {}),
+                 **({"edges": edges} if edges else {}), **({"edgeRow": True} if edges and names_edge_row(said) else {}), **({"apart": apart} if apart else {}), **({"crossed": crossed} if crossed else {}),
+                 # 종류가 섞인 결과에서 "설비 몇 대고 다 연결돼 있어?"처럼 값이 무엇인지 함께 물은 칸입니다.
+                 **({"also": also} if rule.mixed_rows and (also := [name for name in which if name not in requested]) else {}),
                  **({"rowByRow": True} if row_by_row(text) else {})}
+    held = {entry["output"] for entry in asked.get("filters", ())}
     exact, dropped = shown_labels(text, {name: output.description for name, output in called.items()},
                                   {name: output.matches for name, output in called.items()})
     if "pointed" in asked:
         asked["pointed"] = [name for name in asked["pointed"] if name not in dropped]
-    asked |= {**({"exact": True} if exact and rule.companions else {}), **({"dropped": dropped} if dropped and not item["operation"] else {})}
-    found = asked_names(text, _vocabulary(registration))
+    asked |= {**({"exact": True} if exact and rule.companions and not (held and set(asked.get("pointed", ())) <= held) else {}), **({"dropped": dropped} if dropped and not item["operation"] else {})}
+    vocabulary = _vocabulary(registration)
+    # "NullPointerException"처럼 낱말을 이어 쓴 이름은 숫자나 밑줄이 없어도 자료의 이름입니다.
+    joined = [name for name in re.findall(r"(?<![A-Za-z0-9_.$])[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+(?![A-Za-z0-9_])", text) if name.casefold() not in vocabulary]
+    found = list(dict.fromkeys([*asked_names(text, vocabulary), *joined]))
     if "planTargets" not in item:
         # 질문의 다른 요구가 어떤 대상을 조회하는지 모르므로, 대상 이름일 수 있는 말은 자료의 이름으로 보지 않습니다.
         found = [name for name in found if not any(re.fullmatch(pattern, name) for pattern in registration.identifier_patterns.values())]
     if found and rule.companions and all(rule.outputs[name].kind in {"integer", "instant"} for read in reads for name in read["requested"]):
         # 건수나 시각을 물으며 부른 이름이 읽은 값에 없으면, 그 이름의 행만 묻는 조건입니다. 모든 행의 건수나 시각으로 답하지 않습니다.
-        named = next((name for name in order if not rule.outputs[name].display_values and any(re.search("[A-Za-z]", value) for value in columns[name])), None)
+        named = next((name for name in order if not rule.outputs[name].display_values and any(re.search("[A-Za-z]", value) for value in words[name])), None)
         if named and named not in [entry["output"] for entry in asked.get("filters", [])]:
             asked["filters"] = [*asked.get("filters", []), {"output": named, "values": found, "excluded": False}]
             found = []
     return asked | ({"names": found} if found else {})
 
 
-def _kept_companions(read, asked):
+def _sought(registration, item, question):
+    """원인을 물은 이벤트 코드나 예외의 이름입니다. 조사한 자료에 없으면 없다고 답합니다."""
+    targets = {values["target"] for values in item["inputs"]}
+    found = re.findall(r"(?<![A-Za-z0-9_-])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){2,}|(?:[A-Z][a-z0-9]+)+(?:Exception|Error))(?![A-Za-z0-9_-])", _spoken(item, question))
+    return [name for name in dict.fromkeys(found) if name not in targets and not any(name in names for names in registration.aliases.values())]
+
+
+def _kept_companions(read, asked, below):
     """함께 읽은 칸 가운데 저장할 것입니다. 행이 많으면 질문이 가리킨 칸과, 조건에 맞는 행의 나머지 칸만 남깁니다.
 
     "이름만"이라고 했으면 가리킨 칸만, "이름은 빼고"라고 했으면 그 칸을 빼고 남깁니다. 조건을 보는 칸은 언제나 남깁니다.
     """
+    if asked.get("crossed"):
+        return read["companions"]  # 조건마다 맞는 묶음이 달라, 두 조건에 모두 맞는 행으로 줄이면 이름을 겹쳐 볼 수 없습니다
     unseen = _unseen(read, asked)
     needed = {entry["output"] for entry in asked.get("filters", ())}
     companions = {name: fact for name, fact in read["companions"].items() if name not in unseen or name in needed}
@@ -774,6 +887,8 @@ def _kept_companions(read, asked):
         return {name: fact for name, fact in companions.items() if name in asked.get("pointed", ())}
     rows, _ = matched_rows(read, filters)
     rows, conditions = set(rows), {entry["output"] for entry in filters}
+    # 배포에 딸린 대상 설비와, 대상 설비가 딸린 배포는 함께 보여 줍니다.
+    rows |= {row for row, above in below.items() if above in rows} | {below[row] for row in rows if below.get(row)}
     return {name: fact if name in conditions else fact | {"values": values, "complete": False, "read": False}
             for name, fact in companions.items()
             if (values := [value for value in fact["values"] if value["row"] in rows]) or name in conditions}
@@ -791,7 +906,7 @@ def _pick_rows(facts, companions, selectors):
 
     골라낸 행의 시각을 산출물 ID와 함께 돌려주며, 그 행을 읽지 못했으면 아무것도 바꾸지 않고 None입니다.
     """
-    name, source = next(((name, fact) for name, fact in (*facts.items(), *companions.items()) if fact["kind"] == "instant" and fact["period"]
+    name, source = next(((name, fact) for name, fact in (*facts.items(), *companions.items()) if fact["kind"] == "instant"
                          and (fact["complete"] or all(selector in fact.get("ends", {}) for selector in selectors))), (None, None))
     named = [fact for fact in facts.values() if fact["kind"] != "instant" and "rowIds" not in fact["values"][0] and not fact.get("summary")]
     if source is None or not named:
@@ -866,7 +981,7 @@ def _selected(bind, completed, question, rule):
         chosen, protected = ends[selector], []
     else:
         settled = fact["complete"] or selector == "LATEST" and fact.get("lastRead", False)
-        if not settled or not fact["period"] or not values:
+        if not settled or not values:
             return None
         ordered = sorted(values, key=lambda row: _time(row["value"], UTC), reverse=selector == "LATEST")
         if len(ordered) > 1 and _time(ordered[0]["value"], UTC) == _time(ordered[1]["value"], UTC):
@@ -900,6 +1015,15 @@ def _whose(rule, item, question):
     return asked_whose(_spoken(item, question) if len(item.get("requirements", ())) > 1 else question, rule.own_only)
 
 
+def _holds(condition, value, completed):
+    """앞 조회의 값이 조건의 값인지입니다. 원래 값이 달라도 표시값이 같으면 같은 상태입니다."""
+    wanted = condition["equals"]
+    if type(value) is not type(wanted):
+        return False
+    shown = completed[condition["producerNeed"]]["facts"].get(condition["output"], {}).get("displayValues", {})
+    return value == wanted or value in shown and shown[value] == shown.get(wanted)
+
+
 def _unmet(item, completed, question, rule, registration):
     """앞 조회의 값을 확정했지만 조건과 달라 조회하지 않는 경우의 그 값들입니다."""
     unmet, scopes = [], []
@@ -907,7 +1031,7 @@ def _unmet(item, completed, question, rule, registration):
         matched = _selected(condition, completed, question, rule)
         if matched is None:
             return None
-        if type(matched[0]) is type(condition["equals"]) and matched[0] == condition["equals"]:
+        if _holds(condition, matched[0], completed):
             continue
         output = registration.intents[completed[condition["producerNeed"]]["intent"]].outputs[condition["output"]]
         unmet.append({"label": output.description, "value": matched[0], "shown": output.display_values.get(matched[0])})
@@ -950,7 +1074,7 @@ def _call_inputs(item, values, rule, completed, question):
     target, period = values["target"], values["period"]
     for index, condition in enumerate(item.get("conditions", [])):
         matched = _selected(condition, completed, question, rule)
-        if matched is None or type(matched[0]) is not type(condition["equals"]) or matched[0] != condition["equals"]:
+        if matched is None or not _holds(condition, matched[0], completed):
             return None
         _, protected, binding = matched
         scopes.extend(protected)
@@ -1089,6 +1213,13 @@ def _compare(requirement, operands):
     return values
 
 
+def _is_producer(item):
+    """다른 요구가 이 요구의 값을 쓰는지입니다."""
+    others = item.get("requirements", ())
+    place = next((place for place, other in enumerate(others) if other["id"] == item["id"]), None)
+    return place is not None and any(place in other["dependsOn"] for other in others)
+
+
 async def _execute_need(store, job, registration, item, completed, question):
     rule = registration.intents.get(item["intent"])
     if rule and rule.action == "READ" and item["outputs"] and not item["operation"]:
@@ -1115,6 +1246,8 @@ async def _execute_need(store, job, registration, item, completed, question):
         return document_result(job, rule, item, {"error": "RAG_UNAVAILABLE"})
     if rule.action == "INVESTIGATE":
         need["investigation"] = True
+        if sought := _sought(registration, item, question):
+            need["sought"] = sought
     absent = set()  # 종류가 섞인 결과를 모두 읽어 한 행도 없음을 확인한 산출물
 
     async def read(position, values):
@@ -1152,7 +1285,8 @@ async def _execute_need(store, job, registration, item, completed, question):
         if "operand" in read:
             return read["operand"]
         request, result, source, requested = (read[name] for name in ("request", "result", "rule", "requested"))
-        facts, companions, filters = read["facts"], _kept_companions(read, asked), asked.get("filters", [])
+        below = _rows_below(source, {**read["companions"], **read["facts"]}, result["items"]) if source.mixed_rows else {}
+        facts, companions, filters = read["facts"], _kept_companions(read, asked, below), asked.get("filters", [])
         # 모두 읽었는데 어느 행에도 값이 없는 산출물입니다. 답에서 없음으로 확정합니다.
         empty = [name for name in requested if (path := source.outputs[name].path) is not None
                  and all(_value(row, path) is None for row in result["items"])] if _complete_result(result) else []
@@ -1160,7 +1294,14 @@ async def _execute_need(store, job, registration, item, completed, question):
             absent.update(empty)
         shown = [] if "step" in read else [item["displaySelector"]] if item.get("displaySelector") else item.get("displaySelectors", [])
         edges = [selector for selector in shown if selector != "ONLY"]
-        picked = _pick_rows(facts, read["companions"], edges) if edges and not filters and not item["operation"] else None
+        if "LATEST" in edges and not filters:
+            for name, fact in (*facts.items(), *read["companions"].items()):
+                if fact["kind"] == "instant" and "LATEST" in source.outputs[name].selectors:
+                    _settle_last(fact, result, below)
+        picked = None
+        if edges and not filters and not item["operation"]:
+            # 처음과 마지막 가운데 하나만 확정되면 그 행만 고르고 나머지는 답에서 확정하지 못했다고 적습니다.
+            picked = next(filter(None, (_pick_rows(facts, read["companions"], chosen) for chosen in (edges, *([[edge] for edge in edges] if len(edges) > 1 else [])))), None)
         if picked and picked[0] not in facts:
             companions = companions | dict([picked])
         for name, fact in facts.items():
@@ -1170,8 +1311,17 @@ async def _execute_need(store, job, registration, item, completed, question):
         for fact in companions.values():
             for name in ("ends", "matched", "blankRows"):
                 fact.pop(name, None)
+        found = {selector for fact in facts.values() for selector in fact.get("picked", ())}
+        unsettled = [edge for edge in need.get("edges", ()) if not filters and edge not in found and _data_rows(facts.values())
+                     and not any(fact["kind"] == "instant" for fact in facts.values())]
+        for name, source_fact in read["companions"].items() if unsettled else ():
+            # 그 행은 읽지 못했어도 요약의 처음·마지막 시각은 확정된 값입니다.
+            if source_fact["kind"] == "instant" and (known := [edge for edge in unsettled if edge in source_fact.get("ends", {})]):
+                facts[name] = {key: value for key, value in source_fact.items() if key not in {"blankRows", "unblank"}}
+                _show_ends(facts[name], known, filters)
+                companions = {other: fact for other, fact in companions.items() if other != name}
         # 요약으로 모두 확정했거나 물은 행을 골라 읽었으면 행 목록이 잘린 것은 이 요구가 못 읽은 것이 아닙니다.
-        settled = (result["status"] == "PARTIAL" and bool(requested) and not filters
+        settled = (result["status"] == "PARTIAL" and bool(requested) and not filters and not unsettled and not any(fact.get("unsettled") for fact in facts.values())
                    and all(facts.get(name, {}).get("summary") or facts.get(name, {}).get("picked") for name in requested))
         if request.get("documents"):
             for fact in (*facts.values(), *companions.values()):
@@ -1185,6 +1335,7 @@ async def _execute_need(store, job, registration, item, completed, question):
                 **({"companions": companions} if companions else {}),
                 "inputScopes": request["scopes"],
                 **({"eventRecords": events} if events else {}),
+                **({"belowRows": below} if below else {}), **({"unsettled": unsettled} if unsettled else {}),
                 **({"documents": request["documents"]} if request.get("documents") else {}),
                 "scopes": list({Scope.load(scope): scope for scope in request["scopes"] + result["scopes"]}.values()),
                 "warnings": result["warnings"], "retention": result["retention"], "missingFields": result["missingFields"],
@@ -1216,8 +1367,31 @@ async def _execute_need(store, job, registration, item, completed, question):
     # 같은 도구 상한의 왼쪽 피연산자 우선순위를 보존합니다.
     reads = [await read(position, values) for position, values in enumerate(item["inputs"])]
     asked = _asked(rule, registration, item, question, reads, completed) if rule.action == "READ" else {}
+    for source in reads:
+        # 조건으로 말한 칸을 함께 읽지 않았으면 같은 응답에서 읽습니다.
+        if "request" in source and (unread := [entry["output"] for entry in asked.get("filters", ()) if entry["output"] not in {**source["facts"], **source["companions"]}]):
+            source["companions"] |= _data_facts(source["result"], source["rule"], unread, source["request"]["target"], source["request"]["period"])
     if whose and "names" in asked:
         asked["names"] = [name for name in asked["names"] if name not in whose.names]
+    row_asked, also = asked.pop("edgeRow", False), asked.pop("also", [])
+    if edges := asked.pop("edges", None):
+        # 앞 조회의 값으로 쓰는 요구나 계산은 행을 골라내지 않습니다.
+        if not item["operation"] and not _is_producer(item):
+            chosen = [item["displaySelector"]] if item.get("displaySelector") else item.get("displaySelectors", [])
+            chosen = [*chosen, *edges]
+            item = item | {"displaySelector": None, "displaySelectors": [*(edge for edge in ("EARLIEST", "LATEST") if edge in chosen), *(["ONLY"] if "ONLY" in chosen else [])]}
+            need |= {"edges": edges, **({"edgeRow": True} if row_asked else {})}
+            named = next((name for name, output in rule.outputs.items() if output.evidence == "row" and output.path is not None), None)
+            if row_asked and named and item["outputs"] and all(rule.outputs[name].kind == "instant" for name in item["outputs"]):
+                also = [*also, named]  # 계획이 시각만 골랐어도 그 행이 무엇인지 물었으면 이름을 함께 답합니다
+    if also and not item["operation"]:
+        item = item | {"outputs": [*item["outputs"], *also]}
+        need["requested"] = item["outputs"] + item["missingOutputs"]
+        for source in reads:
+            if "request" in source:
+                source["requested"] = [*source["requested"], *also]
+                source["facts"] |= _data_facts(source["result"], source["rule"], also, source["request"]["target"], source["request"]["period"])
+                source["companions"] = {name: fact for name, fact in source["companions"].items() if name not in also}
     need.update(asked)
     if left := [name for name in item["outputs"] if name not in asked.get("dropped", ())]:
         # 빼 달라고 한 칸은 계획이 골랐어도 묻지 않은 것입니다. 남는 칸이 없으면 계획을 따릅니다.
@@ -1520,6 +1694,7 @@ async def _current_results(store, job, gathered):
                 # 볼 수 없게 된 값으로 정한 대상·기간과 그 값을 담은 결속도 남기지 않습니다.
                 inputs.append(operand | {"status": error, "facts": {}, "scopes": [], "eventRecords": [], "target": None, "period": None,
                                          "bindings": {}, "inputScopes": [], "companions": {}, "unmet": None,
+                                         **({"belowRows": {}} if "belowRows" in operand else {}),
                                          **({"observed": None} if "observed" in operand else {}), **({"origin": None, "arguments": {}} if "step" in operand else {})})
                 current.pop("confirmedPeriod", None)
                 continue

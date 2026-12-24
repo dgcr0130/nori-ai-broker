@@ -57,7 +57,7 @@ def item(result: dict[str, JsonValue], position: int = 0) -> dict[str, JsonValue
     assert isinstance(requirements, list)
     requirement = requirements[position]
     assert isinstance(requirement, dict)
-    assert set(requirement) - {"error", "displaySelector", "optionalDocument", "supplementalTool"} == {
+    assert set(requirement) - {"error", "displaySelector", "displaySelectors", "optionalDocument", "supplementalTool"} == {
         "id", "index", "intent", "span", "outputs", "dependsOn", "resumeNeedId",
         "missingOutputs", "operation", "inputs", "conditions",
     }
@@ -142,7 +142,8 @@ def test_dependent_period_keeps_each_extremum_producer_and_signed_offset(split_p
         assert item(result)["displaySelector"] == "EARLIEST"
         assert item(result, 1)["displaySelector"] == "LATEST"
     else:
-        assert "displaySelector" not in item(result)
+        # 통신 조회는 요약으로 처음과 마지막을 함께 확정합니다.
+        assert "displaySelector" not in item(result) and item(result)["displaySelectors"] == ["EARLIEST", "LATEST"]
     assert item(result, len(producers))["dependsOn"] == list(range(len(producers)))
     assert item(result, len(producers))["inputs"] == [input_value("ETCH-RILL", {
         "from": {"kind": "DEPENDENCY", "binding": binding(0, "EARLIEST", start_offset)},
