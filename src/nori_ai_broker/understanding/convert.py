@@ -81,7 +81,7 @@ def _target(slot: SlotValue[str], references: References, positions: dict[str, i
             elif row.get("type") == target_type:
                 value = row.get("value")
         return (value, None) if isinstance(value, str) else (None, "RESOURCE_NOT_FOUND")
-    if slot.source != Source.EXPLICIT or slot.value is None or target_type is None:
+    if slot.source not in {Source.EXPLICIT, Source.DEFAULT} or slot.value is None or target_type is None:
         raise ValueError("확정된 대상 칸에 식별자나 대상 유형이 없습니다")
     marker = fingerprint(slot.value)
     if marker in blocked.get(target_type, []):
@@ -106,7 +106,7 @@ def _edge(slot: SlotValue[datetime], references: References, positions: dict[str
         if isinstance(values, list) and len(values) == 2 and isinstance(value := values[edge_index], str):
             return value
         return None
-    if slot.source != Source.EXPLICIT or slot.value is None:
+    if slot.source not in {Source.EXPLICIT, Source.DEFAULT} or slot.value is None:
         raise ValueError("확정된 기간 경계에 시각이 없습니다")
     delta = slot.value - EPOCH
     return _canonical_time((delta.days * 86_400 + delta.seconds, delta.microseconds * 1_000))
@@ -115,7 +115,8 @@ def _edge(slot: SlotValue[datetime], references: References, positions: dict[str
 def _period(slots: PeriodSlots, references: References, positions: dict[str, int],
             max_minutes: int) -> tuple[JsonValue, str | None]:
     statuses = {slots.start.status, slots.end.status}
-    if statuses == {SlotStatus.INVALID} and slots.start.source == slots.end.source == Source.EXPLICIT:
+    if (statuses == {SlotStatus.INVALID} and slots.start.source == Source.EXPLICIT
+            and slots.end.source in {Source.EXPLICIT, Source.DEFAULT}):
         start_time, end_time = slots.start.value, slots.end.value
         # 명시 기간의 상한 초과는 실행기의 기간 확인으로 전달합니다.
         if (start_time is not None and end_time is not None
@@ -185,7 +186,12 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
         if period_error is None:
             statuses.update((period_slots.start.status, period_slots.end.status))
         inputs.append({"target": target, "period": period, "error": target_error or period_error,
-                       "output": output, "role": role.value if role is not None else None})
+                       "output": output, "role": role.value if role is not None else None,
+                       **({"targetSource": target_slot.source.value} if target_slot.source == Source.DEFAULT else {}),
+                       **({"periodSource": period_slots.end.source.value} if period_slots.end.source == Source.DEFAULT else {}),
+                       **({"periodSpoken": "START"} if period_slots.end.source == Source.DEFAULT
+                          and period_slots.start.source != Source.DEFAULT else {}),
+                       **({"periodIgnored": True} if "period" not in rule.fields and period_slots.start.evidence else {})})
 
     conditions: list[JsonValue] = []
     for condition in need.conditions:
@@ -209,6 +215,9 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
     if len(selectors) == 1:
         selector, = selectors
         item["displaySelector"] = selector.value
+    elif selectors and rule.summary:
+        # 요약 항목이 있는 도구는 처음과 마지막을 함께 확정할 수 있습니다.
+        item["displaySelectors"] = sorted(selector.value for selector in selectors)
     return item
 
 

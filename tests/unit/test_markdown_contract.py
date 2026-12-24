@@ -139,14 +139,23 @@ def test_registered_systems_cannot_overlap_source_prefixes_in_the_same_bucket(re
     path.write_text(json.dumps(config), encoding="utf-8")
     assert len(RegistrationRevision.from_file(path).systems) == 2
 
-def test_actual_document_sha_survives_only_in_an_authorized_source_location():
+def _mask_also(monkeypatch, value):
+    """가림 규칙은 이제 문서 지문과 요구 ID를 가리지 않으므로, 규칙에 걸린 경우를 만들어 정해진 자리의 예외를 확인합니다."""
+    from nori_ai_broker import jobs
+    from nori_ai_broker.wire import mask_text
+
+    assert mask_text(value) == value
+    monkeypatch.setattr(jobs, "mask_text", lambda text: mask_text(text.replace(value, "010-1234-5678")))
+    assert jobs.mask_text(value) != value
+
+
+def test_actual_document_sha_survives_only_in_an_authorized_source_location(monkeypatch):
     from copy import deepcopy
 
     from nori_ai_broker.jobs import Outcome
-    from nori_ai_broker.wire import mask_text
 
     revision = "46c142cfc4b20f168463052f25a89d470081e943106be71a7f5d889570c8451f"
-    assert mask_text(revision) != revision
+    _mask_also(monkeypatch, revision)
     location = {"bucket": "nori-tc", "objectKey": "00.rag/user/common-faq.md", "revision": revision,
                 "section": "사용 방법", "lineFrom": 9, "lineTo": 14}
     metadata = {"sourceType": "DOCUMENT", "location": location, "title": "승인된 문서"}
@@ -169,14 +178,13 @@ def test_actual_document_sha_survives_only_in_an_authorized_source_location():
         Outcome("SUCCEEDED", "SUCCESS", assistant_text=revision, source_dependencies=dependencies)
 
 
-def test_requirement_uuid_is_exempt_only_in_the_structured_identifier_field():
+def test_requirement_uuid_is_exempt_only_in_the_structured_identifier_field(monkeypatch):
     from uuid import NAMESPACE_URL, uuid5
 
     from nori_ai_broker.jobs import Outcome
-    from nori_ai_broker.wire import mask_text
 
     identifier = str(uuid5(NAMESPACE_URL, "phase5-testing/238/need/0"))
-    assert mask_text(identifier) != identifier
+    _mask_also(monkeypatch, identifier)
     entry = {"id": identifier, "intent": "howTo", "status": "SUCCESS"}
     stored = Outcome("SUCCEEDED", "SUCCESS", payload={"requirements": [entry]}).response()
     assert stored["payload"]["requirements"][0]["id"] == identifier

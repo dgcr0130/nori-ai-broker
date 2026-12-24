@@ -120,7 +120,7 @@ def instructions(registration: WorkflowRegistration) -> str:
         rule = registration.intents[name]
         line = f"- {name} ({_ACTIONS[rule.action]}): {rule.description}"
         if rule.action in {"READ", "INVESTIGATE"}:
-            line += f" 돌려주는 값: {', '.join(output.description for output in rule.outputs.values())}."
+            line += f" 돌려주는 값: {rule.returns or ', '.join(output.description for output in rule.outputs.values())}."
         elif rule.document is not None and registration.documents.get(rule.document):
             if rule.document in listed:
                 line += f" 문서 주제: 위 {listed[rule.document]} 줄과 같음"
@@ -141,14 +141,17 @@ def _subjects(text: TextAnalysis, context: ApprovedContext) -> tuple[str, ...]:
 def _times(text: TextAnalysis) -> dict[str, tuple[str, ...]]:
     """서로 다른 기간에 이름을 붙입니다. '어제'가 더 좁은 기간을 품으면 좁은 기간만 남깁니다."""
     windows: dict[tuple[object, object], list[str]] = {}
+    narrowed: set[str] = set()  # "어제 …의 밤 11시부터 새벽 2시까지"의 '어제'
     for mention in text.of_type(MentionType.PERIOD):
         term = mention.payload
         if (isinstance(term, PeriodTerm) and term.kind == PeriodKind.EXPLICIT and term.edge == PeriodEdge.WINDOW
                 and term.status == ParseStatus.VALUE and term.start is not None and term.end is not None):
             windows.setdefault((term.start, term.end), []).append(mention.id)
-    kept = [ids for (start, end), ids in windows.items() if not (end - start == _DAY and any(
+            if term.relative_to is not None and term.end - term.start < _DAY:
+                narrowed.add(term.relative_to)
+    kept = [ids for (start, end), ids in windows.items() if not (end - start == _DAY and (not narrowed.isdisjoint(ids) or any(
         other != (start, end) and other[0] >= start and other[1] <= end for other in windows
-    ))]
+    )))]
     result = {f"T{index}": tuple(ids) for index, ids in enumerate(kept, 1)}
     if _FOLLOWING_WORDS.search(text.question) or text.of_type(MentionType.VALUE):
         result[FOLLOWING] = ()

@@ -1,7 +1,7 @@
 """모델이 적은 요구를 서버가 정리하고 세는 규칙을 확인합니다."""
 
 import pytest
-from classified import REFERENCE, SEOUL, row
+from classified import REFERENCE, SEOUL, context, row
 from conftest import workflow
 
 from nori_ai_broker.understanding.mentions import analyze_text
@@ -16,7 +16,7 @@ COMM = "communications"
 def counted(question: str, *rows: ReadNeed, system: str = "tc") -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
     registration = workflow(system)
     text = analyze_text(question, registration, SEOUL, REFERENCE)
-    return [(need.intent, need.subjects, need.times) for need in settle(text, rows, registration)]
+    return [(need.intent, need.subjects, need.times) for need in settle(text, context(), rows, registration)]
 
 
 def located(question: str, *requests: str) -> list[str | None]:
@@ -261,7 +261,7 @@ def test_earlier_read_in_the_same_row_is_its_own_need() -> None:
 
 
 def settled(question: str, *rows: ReadNeed) -> tuple[CountedNeed, ...]:
-    return settle(analyze_text(question, TC, SEOUL, REFERENCE), rows, TC)
+    return settle(analyze_text(question, TC, SEOUL, REFERENCE), context(), rows, TC)
 
 
 @pytest.mark.parametrize(("calc", "kind"), [("비교", OperationKind.COMPARE), ("합계", OperationKind.SUM),

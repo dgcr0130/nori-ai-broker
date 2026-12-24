@@ -90,6 +90,11 @@ class IntentRule:
     relation_fields: Mapping[str, str] = field(default_factory=dict)
     source_grants: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     evidence: tuple[tuple[str, ...], ...] = ()
+    default_target: str | None = None  # 질문이 대상을 말하지 않았을 때 쓰는 값
+    mixed_rows: bool = False  # 한 결과에 종류가 다른 행이 섞여 있어 산출물이 없는 행이 정상입니다
+    default_minutes: int | None = None  # 질문이 기간을 말하지 않았을 때 기준 시각에서 거슬러 읽는 길이
+    summary: Mapping[str, str] = field(default_factory=dict)  # 구간 전체의 건수·처음·마지막을 담는 요약 항목의 경로
+    returns: str | None = None  # 기능 목록에서 출력 설명 대신 쓰는 글
 
 
 @dataclass(frozen=True)
@@ -107,7 +112,17 @@ class WorkflowRegistration:
     contrast_enabled: bool
     contrast_pairs: Mapping[str, tuple[dict, dict]]
     documents: Mapping[str, tuple[str, ...]]  # 문서 도구별 주제 제목. documents 절이 없으면 비어 있습니다
+    aliases: Mapping[str, Mapping[str, tuple[str, ...]]]  # 대상 유형 → 정식 값 → 질문에 쓰는 표현
     precedents: PrecedentCorpus | None = field(default=None, repr=False)
+
+    def canonical(self, target_type: str, value: str) -> str:
+        return _canonical(self.aliases.get(target_type, {}), value)
+
+
+def _canonical(aliases: Mapping[str, tuple[str, ...]], value: str) -> str:
+    """정식 값과 대소문자만 다르면 정식 값으로 맞춥니다."""
+    folded = value.casefold()
+    return next((name for name in aliases if name.casefold() == folded), value)
 
 
 def _keys(value, required):
@@ -136,6 +151,24 @@ def _limit(value, maximum, minimum=1):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError
     return value
+
+
+def _aliases(value, reference):
+    if not isinstance(value, dict) or len(value) > 64 or any(not re.fullmatch(reference, name, flags=re.I) for name in value):
+        raise ValueError
+    owners = {name.casefold(): name for name in value}
+    if len(owners) != len(value):
+        raise ValueError
+    used = set()
+    for name, expressions in value.items():
+        if len(_strings(expressions)) > 16:
+            raise ValueError
+        for expression in map(str.casefold, expressions):
+            # 한 표현이 두 정식 값을 가리키면 어느 대상인지 정할 수 없습니다.
+            if expression in used or owners.get(expression, name) != name:
+                raise ValueError
+            used.add(expression)
+    return MappingProxyType({name: tuple(expressions) for name, expressions in value.items()})
 
 
 class _UniqueYaml(yaml.SafeLoader):
@@ -172,14 +205,20 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         raise ValueError
     lexical = {}
     references = {}
+    aliases = {}
     for name, identifier in identifiers.items():
         if isinstance(identifier, str):
             lexical[name] = references[name] = identifier
-        else:
-            _keys(identifier, "explicit reference")
+        elif isinstance(identifier, dict):
+            _keys({key: value for key, value in identifier.items() if key != "aliases"}, "explicit reference")
             lexical[name], references[name] = identifier["explicit"], identifier["reference"]
+        else:
+            raise ValueError
     _patterns(list(dict.fromkeys(lexical.values())))
     _patterns(list(dict.fromkeys(references.values())))
+    for name, identifier in identifiers.items():
+        if isinstance(identifier, dict) and "aliases" in identifier:
+            aliases[name] = _aliases(identifier["aliases"], references[name])
     intents = {}
     if not isinstance(raw["intents"], dict) or not raw["intents"] or len(raw["intents"]) > 48:
         raise ValueError
@@ -188,7 +227,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             raise ValueError
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
-            "evidence",
+            "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -199,6 +238,24 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             raise ValueError
         contract = host.tools.get(tool or document) if host else None
         if contract is None:
+            raise ValueError
+        default_target, mixed_rows = item.get("defaultTarget"), item.get("mixedRows", False)
+        if "defaultTarget" in item:
+            if (target is None or not isinstance(default_target, str)
+                    or not re.fullmatch(references[target], default_target, flags=re.I)):
+                raise ValueError
+            default_target = _canonical(aliases.get(target, {}), default_target)
+        if type(mixed_rows) is not bool:
+            raise ValueError
+        default_minutes = None
+        if "defaultMinutes" in item:
+            if tool is None or not item["periodRequired"] or "period" not in item["fields"]:
+                raise ValueError
+            default_minutes = _limit(item["defaultMinutes"], _limit(item["maxMinutes"], 527040))
+        returns = item.get("returns")
+        # 기능 목록은 한 기능이 한 줄이고, 돌려주는 값은 조회 기능에만 적습니다.
+        if "returns" in item and (action not in {"READ", "INVESTIGATE"} or not isinstance(returns, str)
+                                  or not returns.strip() or len(returns) > 300 or not returns.isprintable()):
             raise ValueError
         optional_document = item.get("optionalDocument")
         if optional_document is not None and (tool is None or not isinstance(optional_document, str)
@@ -219,6 +276,13 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         if not isinstance(item["outputs"], dict) or not item["outputs"]:
             raise ValueError
         schema = dict(entry.split(":") for entry in contract.output_schema.split(",") if ":" in entry)
+        summary = item.get("summary", {})
+        if "summary" in item:
+            _keys(summary, "count first last")
+            if (tool is None or any(not isinstance(path_name, str) for path_name in summary.values())
+                    or [schema.get(summary[name]) for name in ("count", "first", "last")] != ["integer", "instant", "instant"]
+                    or summary["first"] == summary["last"]):
+                raise ValueError
         source_permissions = _strings(item.get("sourcePermissions", []))
         if len(source_permissions) > 64 or any(not PERMISSION.fullmatch(code) for code in source_permissions):
             raise ValueError
@@ -265,6 +329,9 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             outputs[output_id] = OutputRule(path_, kind, output["unit"], output["cardinality"],
                                            frozenset(selectors), evidence, output["description"], _patterns(output["matches"]),
                                            MappingProxyType(display_values))
+        # 처음·마지막을 고를 시각이 둘 이상이면 요약의 시각이 어느 산출물의 것인지 정할 수 없습니다.
+        if summary and sum(bool({"EARLIEST", "LATEST"} & output.selectors) for output in outputs.values()) > 1:
+            raise ValueError
         _strings([item["description"], item["source"]])
         conditions = []
         raw_conditions = item.get("conditions", [])
@@ -289,7 +356,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             _patterns(item["matches"]), tool, document, item["source"], argument,
             _limit(item["maxMinutes"], 527040), _limit(item["maxOffset"], 10080, 0), MappingProxyType(outputs),
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
-            MappingProxyType(grants), evidence,
+            MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, MappingProxyType(summary), returns,
         )
     for intent in intents.values():
         for condition in intent.conditions:
@@ -328,7 +395,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         raw["timezone"], _limit(limits["needs"], 4), _limit(limits["tools"], 12),
         _limit(limits["perTool"], 3), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
-        MappingProxyType(pairs), documents, precedents,
+        MappingProxyType(pairs), documents, MappingProxyType(aliases), precedents,
     ), sha256(data).hexdigest()
 
 

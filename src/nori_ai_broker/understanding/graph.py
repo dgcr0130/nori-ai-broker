@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 
 from ..registration import WorkflowRegistration
 from .needs import CLARIFY, FOLLOWING, CountedNeed, ReadNeed
 from .operations import OperationDraft, build_operations, requested_operation, resolve_operation, usable_mentions
 from .reading import Choices
-from .slot_period import resolve_conditions, resolve_period, resolve_selectors, undecided_periods
-from .slot_refs import resolve_outputs, resolve_presentation, resolve_resume, resolve_target
+from .slot_period import (
+    default_period, resolve_conditions, resolve_period, resolve_selectors, undecided_periods, until_now,
+)
+from .slot_refs import (
+    default_target, resolve_outputs, resolve_presentation, resolve_resume, resolve_target, unnamed_target,
+)
 from .types import (
     SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ContextRef, DecidedBy, Draft, IntentTerm, Mention, MentionType,
     Need, NeedKind, Origin, OutputSlot, OutputTerm, PeriodEdge, PeriodKind, PeriodSlots, PeriodTerm, RefKind, RefTag,
@@ -43,6 +48,11 @@ def _explicit(mention: Mention) -> str | None:
     return term.value if isinstance(term, TargetTerm) and term.kind == TargetKind.EXPLICIT else None
 
 
+def _typed(mention: Mention, target_type: str) -> bool:
+    term = mention.payload
+    return isinstance(term, TargetTerm) and term.target_type == target_type
+
+
 def _nearest(mentions: tuple[Mention, ...], span: Span) -> Mention | None:
     """요구 구간 안, 바로 앞, 뒤의 순서로 가장 가까운 언급을 고릅니다."""
     return min(mentions, default=None, key=lambda item: (
@@ -57,6 +67,17 @@ def _accepts_period(intent: str, registration: WorkflowRegistration) -> bool:
 
 def _subject_mentions(need: CountedNeed, span: Span, active: tuple[Mention, ...],
                       registration: WorkflowRegistration) -> tuple[Mention, ...]:
+    rule = registration.intents.get(need.intent)
+    if rule is None or rule.target_type is None:
+        return ()
+    chosen = (_nearest(tuple(item for item in active if _explicit(item) == subject and _typed(item, rule.target_type)), span)
+              for subject in need.subjects)
+    return tuple(item for item in chosen if item is not None)
+
+
+def _strays(need: CountedNeed, span: Span, active: tuple[Mention, ...], registration: WorkflowRegistration
+            ) -> tuple[Mention, ...]:
+    """모델이 다른 유형의 대상만 골랐으면 그 언급을 근거로 남겨 확인을 요청합니다."""
     rule = registration.intents.get(need.intent)
     if rule is None or rule.target_type is None:
         return ()
@@ -166,15 +187,16 @@ def _drafts(counted: tuple[CountedNeed, ...], found: Choices, text: TextAnalysis
         ))
         own = (item for item in active if span.covers(item.span) and item.id not in others
                and _belongs(item, need, subjects, windows, producer, any(map(span.covers, undecided))))
-        anchors = sorted(dict.fromkeys((*own, *subjects, *windows)), key=lambda item: item.span)
+        strays = () if subjects else _strays(need, span, active, registration)
+        anchors = sorted(dict.fromkeys((*own, *subjects, *strays, *windows)), key=lambda item: item.span)
         origin = Origin.OPERATION if need.operands else Origin.PRODUCER if producer else Origin.TERM
         result.append(Draft(f"n{index + 1}", need.intent, tuple(item.id for item in anchors),
                             _clause(span, need.intent, text, active).id, span, origin))
     return tuple(result)
 
 
-def _operation(need: CountedNeed, draft: Draft, operations: tuple[OperationDraft, ...], text: TextAnalysis
-               ) -> OperationDraft | None:
+def _operation(need: CountedNeed, draft: Draft, drafts: tuple[Draft, ...], operations: tuple[OperationDraft, ...],
+               text: TextAnalysis, context: ApprovedContext, registration: WorkflowRegistration) -> OperationDraft | None:
     kind = need.source.calculation
     if not need.operands or kind is None:
         return None
@@ -183,7 +205,12 @@ def _operation(need: CountedNeed, draft: Draft, operations: tuple[OperationDraft
     if named is not None:
         return named
     mentions = tuple(text.mention(anchor) for anchor in draft.anchors)
-    return requested_operation(kind, draft, tuple(item for item in mentions if _explicit(item) in need.subjects),
+    rule = registration.intents[need.intent]
+    targets = tuple(item for item in mentions if _explicit(item) in need.subjects)
+    if not targets and (rule.default_target is None or rule.target_type is None
+                        or not unnamed_target(draft, drafts, text, context, rule.target_type)):
+        return None
+    return requested_operation(kind, draft, targets,
                                tuple(item for item in mentions if isinstance(term := item.payload, PeriodTerm)
                                      and term.edge == PeriodEdge.WINDOW), text)
 
@@ -196,13 +223,26 @@ def _unusable(evidence: tuple[str, ...]) -> SlotStatus:
     return SlotStatus.INVALID if evidence else SlotStatus.ABSENT
 
 
-def _unusable_period(draft: Draft, drafts: tuple[Draft, ...], found: Choices, text: TextAnalysis,
-                     registration: WorkflowRegistration) -> PeriodSlots:
-    """기간을 받지 않는 기능에 다른 요구가 쓰지 않는 기간이 적혀 있으면 확인이 필요합니다."""
-    used = {anchor for other in drafts if _accepts_period(other.intent, registration) for anchor in other.anchors}
-    named = {identifier for group in found.times.values() for identifier in group}
-    evidence = () if undecided_periods(text) else tuple(anchor for anchor in draft.anchors if anchor in named - used)
-    slot = _empty(_unusable(evidence), evidence)
+def _ignored_period(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, registration: WorkflowRegistration
+                    ) -> PeriodSlots:
+    """기간을 받지 않는 조회는 기간 없이 실행하고, 그 구절에 적힌 기간을 적용하지 못한 근거로 남깁니다."""
+    others = tuple(other for other in drafts if _accepts_period(other.intent, registration) or other.intent in SPECIAL_INTENTS)
+    own = tuple(map(text.mention, draft.anchors))
+    asked = max((item.span.start for item in own if item.type == MentionType.INTENT), default=draft.span.start)
+
+    def belongs_elsewhere(period: Mention) -> bool:
+        """다른 요구가 쓰는 기간입니다. "어제 연결 상태와 통신 건수"처럼 이 조회 앞에 적은 기간은 함께 말한 것으로 봅니다."""
+        term = period.payload
+        assert isinstance(term, PeriodTerm)
+        if term.kind == PeriodKind.HISTORY or term.relative_to is not None:
+            # "그 시간", "당시"는 다른 요구에 적은 기간을 다시 가리킵니다.
+            return any(text.mention(anchor).type == MentionType.PERIOD for other in others for anchor in other.anchors)
+        users = tuple(other for other in others if period.id in other.anchors)
+        return bool(users) and (period.span.end > asked or any(user.span.covers(period.span) for user in users))
+
+    evidence = () if undecided_periods(text) else tuple(
+        item.id for item in own if item.type == MentionType.PERIOD and not belongs_elsewhere(item))
+    slot = _empty(SlotStatus.ABSENT, evidence)
     return PeriodSlots(slot, slot)
 
 
@@ -218,7 +258,9 @@ def _unusable_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis
 
 def _referred_target(target: SlotValue[str], need: CountedNeed, target_type: str, context: ApprovedContext) -> SlotValue[str]:
     """원문에 이름이 없는 대상을 모델이 승인 문맥의 값으로 골랐으면 그 참조에 결속합니다."""
-    if target.status != SlotStatus.UNRESOLVED or len(need.subjects) != 1:
+    # 유형이 다른 대상만 적혀 있어도 모델이 고른 이 유형의 승인 대상이 있으면 그 대상을 씁니다.
+    other_type = target.status == SlotStatus.INVALID and target.source == Source.NONE
+    if target.status != SlotStatus.UNRESOLVED and not other_type or len(need.subjects) != 1:
         return target
     refs = tuple(ref for ref in context.refs if ref.tag == RefTag.TARGET and ref.target_type == target_type
                  and ref.target == need.subjects[0])
@@ -251,6 +293,12 @@ def _resumed(need: Need, ref: ContextRef, text: TextAnalysis, registration: Work
     return replace(need, target=target, period=period, outputs=outputs)
 
 
+def _with_default(period: PeriodSlots, fallback: PeriodSlots | None) -> PeriodSlots:
+    """어떤 근거도 붙지 않은 빈 기간에만 기본 기간을 씁니다."""
+    unsaid: SlotValue[datetime] = _empty(SlotStatus.UNRESOLVED)
+    return fallback if fallback is not None and period == PeriodSlots(unsaid, unsaid) else period
+
+
 def _kind(intent: str, operation: OperationDraft | None, registration: WorkflowRegistration) -> NeedKind:
     if intent in SPECIAL_INTENTS:
         return NeedKind(intent)
@@ -259,7 +307,7 @@ def _kind(intent: str, operation: OperationDraft | None, registration: WorkflowR
     return NeedKind.DOC if registration.intents[intent].action in {"EXPLAIN", "HOW_TO"} else NeedKind.READ
 
 
-def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operation: OperationDraft | None, found: Choices,
+def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operation: OperationDraft | None,
           text: TextAnalysis, context: ApprovedContext, registration: WorkflowRegistration) -> Need:
     absent: SlotValue[str] = _empty(SlotStatus.ABSENT)
     need = Need(draft.id, _kind(draft.intent, operation, registration), draft.intent, draft.anchors, draft.clause, draft.span,
@@ -271,20 +319,35 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
         return need
     need = replace(need, conditions=resolve_conditions(draft, drafts, text, registration),
                    outputs=resolve_outputs(draft, drafts, text, registration))
+    ref = next((ref for ref in context.refs if ref.tag == RefTag.RESUME and ref.id == need.resume.ref), None)
+    # 앞에서 기간을 되물었는데 이번에도 말하지 않았으면 다시 확인합니다.
+    fallback = default_period(rule, text, context) if ref is None or "period" not in ref.missing else None
+    reads = rule.action in {"READ", "INVESTIGATE"}
+    ignored = _ignored_period(draft, drafts, text, registration) if reads and "period" not in rule.fields else None
     if operation is not None:
         resolved = resolve_operation(operation, drafts, text, context, registration)
+        resolved = replace(resolved, operands=tuple(
+            replace(operand, period=ignored or until_now(_with_default(operand.period, fallback), rule, text, context))
+            for operand in resolved.operands))
         fixed = tuple(dict.fromkeys(OutputSlot(slot.value, slot.status, slot.decided_by)
                                     for operand in resolved.operands if (slot := operand.output).value is not None))
         return replace(need, operation=resolved, outputs=fixed or need.outputs)
+    unnamed = False
     if rule.target_type is not None:
-        target = _referred_target(resolve_target(draft, drafts, text, context, registration), counted, rule.target_type, context)
+        target = resolve_target(draft, drafts, text, context, registration)
+        unnamed = (rule.default_target is not None and target.status == SlotStatus.UNRESOLVED and not target.evidence
+                   and unnamed_target(draft, drafts, text, context, rule.target_type))
+        if not unnamed:
+            target = _referred_target(target, counted, rule.target_type, context)
     else:
-        target = (_unusable_target(draft, drafts, text, registration) if rule.action in {"READ", "INVESTIGATE"} else absent)
-    period = (resolve_period(draft, drafts, text, context, registration) if "period" in rule.fields
-              else _unusable_period(draft, drafts, found, text, registration))
-    need = replace(need, target=target, period=period)
-    ref = next((ref for ref in context.refs if ref.tag == RefTag.RESUME and ref.id == need.resume.ref), None)
-    return _resumed(need, ref, text, registration) if ref is not None else need
+        target = _unusable_target(draft, drafts, text, registration) if reads else absent
+    need = replace(need, target=target, period=ignored or resolve_period(draft, drafts, text, context, registration))
+    if ref is not None:
+        need = _resumed(need, ref, text, registration)
+    need = replace(need, period=until_now(_with_default(need.period, fallback), rule, text, context))
+    if unnamed and need.target.status == SlotStatus.UNRESOLVED and (ref is None or "target" not in ref.missing):
+        need = replace(need, target=default_target(rule))
+    return need
 
 
 def _bound(needs: tuple[Need, ...]) -> tuple[Need, ...]:
@@ -319,8 +382,9 @@ def build_graph(text: TextAnalysis, context: ApprovedContext, counted: tuple[Cou
     active = usable_mentions(text)
     candidates = build_operations(text, registration)
     drafts = _drafts(counted, found, text, active, context, registration)
-    operations = tuple(_operation(need, draft, candidates, text) for need, draft in zip(counted, drafts, strict=True))
-    needs = _bound(tuple(_need(draft, drafts, need, operation, found, text, context, registration)
+    operations = tuple(_operation(need, draft, drafts, candidates, text, context, registration)
+                       for need, draft in zip(counted, drafts, strict=True))
+    needs = _bound(tuple(_need(draft, drafts, need, operation, text, context, registration)
                          for draft, need, operation in zip(drafts, counted, operations, strict=True)))
     overflow = needs[registration.max_needs].span if len(needs) > registration.max_needs else None
     return RequirementGraph(needs if overflow is None else (), presentation, overflow)

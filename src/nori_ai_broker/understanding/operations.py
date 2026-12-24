@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from ..registration import IntentRule, WorkflowRegistration
 from .slot_period import resolve_period
-from .slot_refs import resolve_target
+from .slot_refs import default_target, resolve_target
 from .types import (
     ApprovedContext, Clause, DecidedBy, DistributiveKind, DistributiveTerm, Draft, IntentTerm, Mention, MentionType, NonRequestReason, OffsetStatus, Operand,
     OperandRole, Operation, OperationKind, OperationTerm, Origin, OutputState, OutputTerm, ParseStatus, PeriodEdge,
@@ -419,10 +419,13 @@ def build_operations(text: TextAnalysis, registration: WorkflowRegistration) -> 
 
 def requested_operation(kind: OperationKind, draft: Draft, targets: tuple[Mention, ...], windows: tuple[Mention, ...],
                         text: TextAnalysis) -> OperationDraft | None:
-    """모델이 읽은 대상과 기간으로 계산을 구성합니다. 계산을 요청하는 말투를 서버가 알아보지 못했을 때 씁니다."""
-    by_period = len(targets) == 1
+    """모델이 읽은 대상과 기간으로 계산을 구성합니다. 계산을 요청하는 말투를 서버가 알아보지 못했을 때 씁니다.
+
+    targets가 비어 있으면 의도의 기본 대상을 기간마다 계산합니다.
+    """
+    by_period = len(targets) < 2
     positions = tuple(item.span for item in (windows if by_period else targets))
-    if len(positions) < 2 or not targets:
+    if len(positions) < 2:
         return None
     active = usable_mentions(text)
     local = tuple(item for item in active if draft.span.covers(item.span))
@@ -537,7 +540,7 @@ def _target_windows(scope: Scope, text: TextAnalysis) -> tuple[tuple[Mention, ..
     return tuple(tuple(group) for group in groups)
 
 
-def _operand_period(operation: OperationDraft, index: int, target: Mention, window: tuple[Mention, ...],
+def _operand_period(operation: OperationDraft, index: int, target: Mention | None, window: tuple[Mention, ...],
                     drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
                     registration: WorkflowRegistration) -> PeriodSlots:
     rule = registration.intents[operation.intent]
@@ -546,7 +549,8 @@ def _operand_period(operation: OperationDraft, index: int, target: Mention, wind
     anchors = tuple(item.id for item in relevant if item.type == MentionType.PERIOD)
     clause_id = f"{operation.id}/{index}"
     home = text.clause(operation.clause)
-    draft = Draft(clause_id, operation.intent, (target.id, *anchors), clause_id, operation.span, Origin.OPERATION)
+    draft = Draft(clause_id, operation.intent, (*((target.id,) if target else ()), *anchors), clause_id, operation.span,
+                  Origin.OPERATION)
     boundary_ids = {item.id for item in relevant if item.type == MentionType.VALUE}
     local_text = replace(
         text, clauses=(*text.clauses, Clause(clause_id, operation.span, home.mood)),
@@ -561,21 +565,25 @@ def resolve_operation(operation: OperationDraft, drafts: tuple[Draft, ...], text
     scope = operation.scope
     rule = registration.intents[operation.intent]
     output = _operation_output(scope, operation.intent, operation.kind, rule, operation.trigger, text.question)
+    targets: tuple[Mention | None, ...]
     if operation.operand_targets:
-        targets = tuple(text.mention(identifier) for identifier in operation.operand_targets)
-        windows = _target_windows(replace(scope, targets=targets), text)
+        named = tuple(text.mention(identifier) for identifier in operation.operand_targets)
+        targets, windows = named, _target_windows(replace(scope, targets=named), text)
     else:
         period_ids = set(operation.operand_periods)
         windows = tuple(window for window in scope.windows if all(
             item.id in period_ids for item in window if item.type == MentionType.PERIOD
         ))
-        targets = scope.targets * len(windows)
+        targets = (scope.targets or (None,)) * len(windows)
     roles = (None,) * len(targets) if operation.status == SlotStatus.HELD else operation.roles
     operands: list[Operand] = []
     for index, (role, target, window) in enumerate(zip(roles, targets, windows, strict=True), 1):
-        target_draft = Draft(f"{operation.id}/{index}/target", operation.intent, (target.id,),
-                             target.clause, target.span, Origin.OPERATION)
-        slot = resolve_target(target_draft, drafts, text, context, registration)
+        if target is None:
+            slot = default_target(rule)
+        else:
+            target_draft = Draft(f"{operation.id}/{index}/target", operation.intent, (target.id,),
+                                 target.clause, target.span, Origin.OPERATION)
+            slot = resolve_target(target_draft, drafts, text, context, registration)
         period = _operand_period(operation, index, target, window, drafts, text, context, registration)
         operands.append(Operand(role, slot, period, output))
     if operation.kind == OperationKind.DIFFERENCE and operation.status == SlotStatus.FIXED:

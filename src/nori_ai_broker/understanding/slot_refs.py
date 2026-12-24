@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterator
 
 from ..registration import IntentRule, WorkflowRegistration
-from .mentions import _DOCUMENT_TARGET_BASIS
+from .mentions import _DOCUMENT_TARGET_BASIS, _TARGET_NOUN, _TYPE_NOUNS
 from .types import (
     SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy, Dependency, DocMarker,
     DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason, Origin, OutputSlot,
@@ -34,6 +34,16 @@ _DECLARED_TARGET = re.compile(r"\s*(?:입니다|이에요|예요|이다)\s*$")
 _UNSELECTED_TARGET = re.compile(
     r"(?:설비|장비|대상)(?:은|는|이|가|을|를)\s+(?:아직\s+)?"
     r"(?:(?:못|안)\s*(?:고르|고른|골랐|정하|정한|정했|선택)|(?:고르|정하|선택하)(?:지\s*(?:않|못)|기\s*전))"
+)
+_ANY_NOUN = "|".join((_TARGET_NOUN, *_TYPE_NOUNS.values()))
+# "이 설비", "아까 말한 장비", "거기"처럼 대상을 가리키는 말과 "3번 라인"처럼 등록 형식이 아닌 이름입니다.
+_POINTED_TARGET = re.compile(
+    rf"(?<![가-힣])(?:(?:이|그|저|해당|같은|동일한|위|직전|이전)\s*(?:(?:\d+|한|두|세|네|여러)\s*)?(?:상대\s*)?(?:{_ANY_NOUN})"
+    r"|(?:아까|앞서|앞에서|방금|먼저|조금\s*전에?|직전에?|이전에?|전에)\s+(?:[제내]가\s+)?"
+    r"(?:말|언급|얘기|이야기|물어|물은|묻|문의|조회|확인|검색|본|봤|보던|고른|선택|지정|알려|보여|찾)[가-힣]*(?:\s+[가-힣]+)?\s+"
+    rf"(?:{_ANY_NOUN})"
+    r"|(?:거기|그쪽|저쪽|저기)(?:의|에서|에는|에|도|는)?(?=\s|$)|(?:그거|그것|이거|이것)의(?=\s))"
+    r"|(?<![\w:.-])(?:[A-Za-z]+\d+[A-Za-z0-9]*|\d+(?:\s*번)?|[A-Z])\s*(?:설비|장비|라인)|(?<![\w-])\d+\s*호기"
 )
 _POSSESSIVE = re.compile(r"(?:의|에서)\s*")
 _EXCEPT = re.compile(r"\s*(?:말고|빼고|제외하고)(?=\s|$)")
@@ -432,7 +442,8 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
                 if isinstance(item.payload, TargetTerm) and item.payload.target_type == target_type]
     evidence = tuple(item.id for item in mentions)
     if mentions and not matching:
-        return _empty(SlotStatus.INVALID, evidence)
+        # 기본 대상이 있는 의도에서 다른 유형의 대상은 이 의도의 대상을 말한 것이 아닙니다.
+        return _empty(SlotStatus.INVALID, evidence) if rule.default_target is None else _empty(SlotStatus.UNRESOLVED)
 
     choices: dict[str, SlotValue[str]] = {}
     for mention, term in matching:
@@ -467,6 +478,41 @@ def resolve_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, 
     if len(choices) == 1:
         return next(iter(choices.values()))
     return _empty(SlotStatus.UNRESOLVED, evidence)
+
+
+def default_target(rule: IntentRule) -> SlotValue[str]:
+    if rule.default_target is None:
+        raise ValueError("기본 대상이 없는 의도입니다")
+    return _fixed(rule.default_target, Source.DEFAULT, ())
+
+
+def _refers(mention: Mention, term: TargetTerm, text: TextAnalysis, context: ApprovedContext) -> bool:
+    if term.kind == TargetKind.EXPLICIT:
+        return True
+    if term.kind == TargetKind.ANAPHOR:
+        return _anaphor(mention, term, text, context) is not None
+    return bool(_target_refs(context, term.target_type, RefKind(term.kind.value)))
+
+
+def unnamed_target(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
+                   target_type: str) -> bool:
+    """질문이 이 요구의 대상을 말하지도 가리키지도 않았는지 봅니다. 다른 요구의 구간에만 적힌 말은 그 요구의 것입니다."""
+    others = tuple(other for other in drafts if other.id != draft.id)
+    claimed = {anchor for other in others for anchor in other.anchors}
+
+    def own(span: Span) -> bool:
+        return ((draft.span.covers(span) or not any(other.span.covers(span) for other in others))
+                and not any(record.reason in _BLOCKED and record.span.covers(span) for record in text.non_requests))
+
+    targets = tuple((mention, mention.payload) for mention in text.of_type(MentionType.TARGET)
+                    if isinstance(mention.payload, TargetTerm))
+    if any(term.target_type == target_type and mention.id not in claimed and own(mention.span)
+           and not _is_target_label(mention, draft.intent, text) for mention, term in targets):
+        return False
+    pointed = (Span(*match.span()) for pattern in (_POINTED_TARGET, _UNSELECTED_TARGET)
+               for match in pattern.finditer(text.question))
+    return not any(own(span) and not any(mention.span.overlaps(span) and _refers(mention, term, text, context)
+                                         for mention, term in targets) for span in pointed)
 
 
 def _preceding_background(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis) -> set[str]:

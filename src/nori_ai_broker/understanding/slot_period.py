@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -40,6 +41,28 @@ _OFFSET_FROM_START = re.compile(r"부터\s*\d+\s*분(?:\s*\d+\s*초)?\s*(?:뒤|�
 _PERIOD_NOUN = re.compile(r"(?:기간|시간대?|구간|범위)")
 _UNDECIDED = re.compile(r"미정|(?:안|못)\s*(?:정|결정|선택)|(?:정하|정해지|결정하|결정되|선택하)지\s*(?:않|못)")
 _EXISTENCE = re.compile(r"(?:있|없)(?:다면|으면)$")
+# 기간 파서가 시각으로 바꾸지 못하는 말까지 모아, 질문이 기간을 말했는지만 가립니다. 넓게 잡아 틀리면 되묻습니다.
+_UNIT = (r"(?:초|분|시|일|주|개월|달|월|분기|년|해)"
+         r"(?=간|전|후|뒤|동안|부터|까지|에|의|치|내|이내|대|쯤|정도|경|짜리|이|은|는|을|를|만|로|날|반|째|[^가-힣]|$)")
+_AFTER_EVENT = r"(?=에|의|부터|까지|로|마다|[^가-힣]|$)"
+_PERIOD_WORD = re.compile("|".join((
+    rf"(?<![A-Za-z\d_-])\d[\d.,]*\s*{_UNIT}",
+    rf"(?<![가-힣])(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|열한|열두|반|몇)\s*(?:시간|(?!시){_UNIT})",
+    r"(?<![가-힣])(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|열한|열두)\s*시(?=에|부터|까지|쯤|경|반|\s*\d)",
+    r"며칠\s*(?:간|동안|전|사이|새|치)|하루|이틀|사흘|나흘|닷새|열흘|보름|일주일|반나절|종일",
+    r"오늘|어제|그제|그저께|내일|모레|금일|전일|작일|당일|익일|전날|간밤|어젯밤|새벽|아침|오전|오후|저녁|정오|자정|야간|주간",
+    r"(?<![가-힣])(?:밤|낮)(?=에|부터|까지|동안|[^가-힣]|$)",
+    r"지난|저번|이번\s*(?:주|달|월|분기|해|년)|올해|작년|금년|금주|금월|전주|전월|당월|연초|연말|월초|월말|주초|주말|평일|[월화수목금토일]요일",
+    r"방금|아까|앞서|요즘|요새|근래|최근\s*들어|얼마\s*전|동안|여태|(?:지금|현재|이제)까지|처음부터",
+    r"(?<!에)이전(?!트)|이후|이래로|고\s*나서|직전|직후|전후|앞뒤|당시|그때",
+    rf"(?<![가-힣])(?:그|이|해당|같은|동일한)\s*(?:시각|시점|시간|구간|날|때|무렵|즈음|뒤|후|전){_AFTER_EVENT}",
+    rf"[가-힣]\s*(?:후|무렵|즈음){_AFTER_EVENT}|[가-힣]\s+(?:뒤|전|때){_AFTER_EVENT}|[가-힣](?<=[한된난은긴진친킨낸인])\s+다음{_AFTER_EVENT}",
+    r"기간|시간대(?!별)|시간\s*범위|(?:조회|특정|일정)\s*구간|같은\s*(?:조건|범위)|똑같|동일하게|마찬가지",
+    r"\d{1,2}:\d{2}|\d{4}\s*[-./]\s*\d{1,2}|(?<![\w./-])\d{1,2}\s*/\s*\d{1,2}(?![\w./-])",
+    r"(?<![A-Za-z\d_-])\d+\s*(?:h|hrs?|d|w|m|mins?)(?![A-Za-z\d])",
+    r"(?<![A-Za-z])(?:today|yesterday|tonight|last|past|previous|since|during|between|before|after|ago|hours?|minutes?|days?"
+    r"|weeks?|months?|morning|afternoon|evening)(?![A-Za-z])",
+)), re.I)
 _TWO_INSTANTS = re.compile(r"(?:두|2\s*개의)\s*(?:시각|시점|시간)\s*사이")
 
 
@@ -218,6 +241,60 @@ def undecided_periods(text: TextAnalysis) -> tuple[Span, ...]:
     return tuple(found)
 
 
+def _outside_names(text: TextAnalysis) -> str:
+    """대상 이름을 가린 질문입니다. 이름에 든 글자는 기간이 아닙니다."""
+    return _covered(text.question, (item.span for item in text.of_type(MentionType.TARGET)
+                                    if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT))
+
+
+def _covered(question: str, spans: Iterable[Span]) -> str:
+    for span in spans:
+        question = question[:span.start] + "·" * (span.end - span.start) + question[span.end:]
+    return question
+
+
+def _period_spoken(text: TextAnalysis) -> bool:
+    """질문이 기간이나 다른 조회의 시각을 말했는지 봅니다. 틀린 날짜와 해석하지 못한 말도 말한 것입니다."""
+    if text.of_type(MentionType.PERIOD) or any(
+        term.anaphor or term.edge != ValueEdge.NONE for term in map(_value_term, text.of_type(MentionType.VALUE))
+    ):
+        return True
+    return _PERIOD_WORD.search(_outside_names(text)) is not None
+
+
+def default_period(rule: IntentRule, text: TextAnalysis, context: ApprovedContext) -> PeriodSlots | None:
+    """질문이 기간을 전혀 말하지 않았을 때 쓰는 등록된 기본 기간입니다."""
+    if rule.default_minutes is None or _period_spoken(text):
+        return None
+    end = context.reference_time
+    return PeriodSlots(_default_edge(end - timedelta(minutes=rule.default_minutes)), _default_edge(end))
+
+
+def _default_edge(value: datetime) -> SlotValue[datetime]:
+    return SlotValue(value, Source.DEFAULT, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE, (), None, None)
+
+
+def until_now(period: PeriodSlots, rule: IntentRule, text: TextAnalysis, context: ApprovedContext) -> PeriodSlots:
+    """"어제 9시부터"처럼 시작만 말한 기간을 지금까지로 채웁니다. 끝을 말한 흔적이 있으면 확인하도록 비워 둡니다."""
+    start = period.start
+    if (start.source != Source.EXPLICIT or start.value is None or period.end != _empty(SlotStatus.UNRESOLVED)
+            or start.value >= context.reference_time or _end_spoken(text)):
+        return period
+    end = _default_edge(context.reference_time)
+    if window_valid(start.value, context.reference_time, rule.max_minutes):
+        return PeriodSlots(start, end)
+    return PeriodSlots(replace(start, status=SlotStatus.INVALID), replace(end, status=SlotStatus.INVALID))
+
+
+def _end_spoken(text: TextAnalysis) -> bool:
+    periods = text.of_type(MentionType.PERIOD)
+    if (any(_period_edge(item, text) not in _START_EDGES or _period_term(item).status == ParseStatus.UNPARSED for item in periods)
+            or any(term.anaphor or term.edge != ValueEdge.NONE for term in map(_value_term, text.of_type(MentionType.VALUE)))):
+        return True
+    rest = _covered(_outside_names(text), (item.span for item in periods))
+    return _UNDECIDED.search(rest) is not None or "까지" in rest or _PERIOD_WORD.search(rest) is not None
+
+
 def _current_snapshot_day(period: Mention, draft: Draft, text: TextAnalysis, rule: IntentRule | None) -> bool:
     if (rule is None or rule.action != "READ" or "period" in rule.fields
             or period.span.text(text.question) != "오늘"):
@@ -374,7 +451,7 @@ def _narrowed_windows(periods: tuple[Mention, ...], text: TextAnalysis,
         left, right = parent.start.astimezone(zone), parent.end.astimezone(zone)
         if (left.time() == right.time() == datetime.min.time()
                 and right.date() - left.date() == timedelta(days=1)
-                and parent.start <= term.start < term.end <= parent.end
+                and parent.start <= term.start <= parent.end
                 and term.end - term.start < parent.end - parent.start
                 and not _JOIN.search(text.question[base.span.end:item.span.start])):
             bases.add(base.id)
@@ -479,6 +556,8 @@ def _dates(mention: Mention, text: TextAnalysis, zone: ZoneInfo | timezone) -> t
     if clock is None:
         return None, None
     shift = date - clock.astimezone(zone).date()
+    if shift == timedelta(days=-1):
+        return term.start, term.end  # "어제 …의 밤 12시"는 그날에 이어지는 다음 날 0시입니다.
     start = None if term.start is None else (term.start.astimezone(zone) + shift).astimezone(term.start.tzinfo)
     end = None if term.end is None else (term.end.astimezone(zone) + shift).astimezone(term.end.tzinfo)
     return start, end

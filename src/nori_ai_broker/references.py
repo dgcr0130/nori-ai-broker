@@ -38,7 +38,7 @@ def resolve_references[T](
     reference = admitted if seconds is None else EPOCH + timedelta(seconds=seconds, microseconds=nanos // 1000)
     candidates = {}
     for item in cast(list[dict[str, str]], fields.get("resourceRefs") or []):
-        target_type, value = item["type"], item["ref"]
+        target_type, value = item["type"], registration.canonical(item["type"], item["ref"])
         pattern = registration.reference_patterns.get(target_type)
         if pattern is None:
             continue

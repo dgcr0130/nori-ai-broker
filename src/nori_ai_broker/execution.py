@@ -195,7 +195,8 @@ async def _prompt_history(store, job, registration, history, verdicts):
                     item = inputs[0]
                     for tag in ("target", "period"):
                         value = item.get(tag)
-                        if value is not None:
+                        # 기본 대상은 사용자가 말한 대상이 아니므로 다음 질문의 "그 설비"가 가리키지 않습니다.
+                        if value is not None and not (tag == "target" and item.get("targetSource") == "DEFAULT"):
                             entry["references"].append({
                                 "tag": tag, "kind": "HISTORY", "value": value,
                                 "type": tool.target_type if tag == "target" else None,
@@ -511,7 +512,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
         rows = parse_reading(raw, request)
     except ReadingError as error:
         raise ContractError("분류 응답 계약을 충족하지 않습니다") from error
-    graph = build_graph(text, context, settle(text, rows, registration), choices(text, context), registration)
+    graph = build_graph(text, context, settle(text, context, rows, registration), choices(text, context), registration)
     result = to_plan(graph, registration, refs, preparation["blocked"],
                      preparation.get("blockedUnknown", {}), job["id"], job["request_fields"].get("options") or {})
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.
@@ -557,22 +558,70 @@ def _value(row, path):
     return value
 
 
+def _complete_result(result):
+    return (result["status"] in {"SUCCESS", "EMPTY"} and not result["warnings"] and not result["missingFields"]
+            and not any((result["retention"] or {}).values()))
+
+
+SUMMARY_REF = "summary"  # 호스트가 구간 전체를 셌을 때만 주는 요약 항목의 ref
+
+
+def _summary(result, rule, period):
+    """요약 항목의 건수·처음·마지막입니다. 호스트가 뺀 필드는 없는 것으로 봅니다."""
+    item = next((item for item in result["items"] if item["ref"] == SUMMARY_REF), None) if rule.summary else None
+    if item is None:
+        return {}
+    found = {}
+    for name, path in rule.summary.items():
+        value = _value(item, path)
+        protected = [scope for scope in result["scopes"] if scope["rowId"] == SUMMARY_REF and scope["fieldId"] == path]
+        if value is not None and protected:
+            found[name] = {"value": value, "row": SUMMARY_REF, "scopes": protected, "field": path, "sourceValue": value,
+                           "observedAt": result.get("observedAt")}
+    # 조회한 구간 밖의 시각이 있으면 그 구간을 센 요약이 아닙니다.
+    if period and any(not _time(period[0], UTC) <= _time(found[name]["value"], UTC) < _time(period[1], UTC)
+                      for name in ("first", "last") if name in found):
+        return {}
+    return found
+
+
+def _ends(summary, output, values):
+    """처음·마지막 시각입니다. 같은 시각의 행을 읽었으면 그 행도 근거로 남깁니다."""
+    ends = {}
+    for name, selector in (("first", "EARLIEST"), ("last", "LATEST")):
+        if name not in summary or selector not in output.selectors:
+            continue
+        end = summary[name]
+        rows = [value for value in values if _time(value["value"], UTC) == _time(end["value"], UTC)]
+        scopes = {Scope.load(scope): scope for value in (end, *rows) for scope in value["scopes"]}
+        ends[selector] = end | {"scopes": list(scopes.values()), **({"matchedRows": [value["row"] for value in rows]} if rows else {})}
+    return ends
+
+
 def _data_facts(result, rule, requested, target, period):
-    complete = (result["status"] in {"SUCCESS", "EMPTY"} and not result["warnings"] and not result["missingFields"]
-                and not any((result["retention"] or {}).values()))
+    complete = _complete_result(result)
     scopes = result["scopes"]
+    summary = _summary(result, rule, period)
+    # 요약 항목은 자료 행이 아닙니다. 필드가 일부 빠져 쓰지 못해도 행으로 세지 않습니다.
+    rows = [item for item in result["items"] if not rule.summary or item["ref"] != SUMMARY_REF]
     facts = {}
     for output_id in requested:
         output = rule.outputs[output_id]
         values = []
-        if output.evidence == "count" and complete:
-            values.append({"value": len(result["items"]), "row": None, "scopes": scopes,
-                           "rowIds": [item["ref"] for item in result["items"]], "field": output_id,
+        other_rows = 0
+        counted = output.evidence == "count" and "count" in summary
+        if counted:
+            values.append(summary["count"])
+        elif output.evidence == "count" and complete:
+            values.append({"value": len(rows), "row": None, "scopes": scopes,
+                           "rowIds": [item["ref"] for item in rows], "field": output_id,
                            "observedAt": result.get("observedAt")})
         if output.path is not None:
-            for item in result["items"]:
+            for item in rows:
                 value = _value(item, output.path)
                 if value is None:
+                    # 종류가 섞인 결과에서 이 산출물이 없는 행은 못 읽은 행이 아니라 다른 종류의 행입니다.
+                    other_rows += rule.mixed_rows
                     continue
                 if output.kind == "instant" and period and not _time(period[0], UTC) <= _time(value, UTC) < _time(period[1], UTC):
                     complete = False
@@ -583,13 +632,29 @@ def _data_facts(result, rule, requested, target, period):
                     values.append({"value": value, "row": item["ref"], "scopes": protected,
                                    "field": output.path, "sourceValue": _value(item, output.path),
                                    "observedAt": result.get("observedAt")})
+        whole = counted or complete and (output.evidence == "count" or len(values) + other_rows == len(rows))
+        ends = _ends(summary, output, values)
+        if ends and not values:
+            # 행의 시각을 하나도 못 읽었으면 확인한 시각은 처음과 마지막뿐입니다.
+            values, whole = list(ends.values()), False
         if values:
             facts[output_id] = {"values": values, "unit": output.unit, "kind": output.kind,
-                                "complete": complete and (output.evidence == "count" or len(values) == len(result["items"])),
+                                "complete": whole,
                                 "source": rule.source, "target": target, "period": period, "label": output.description,
                                 "displayValues": dict(output.display_values),
-                                "completeScopes": scopes if complete else []}
+                                "completeScopes": scopes if complete and not counted else [],
+                                **({"summary": True} if counted else {}), **({"ends": ends} if ends else {})}
     return facts
+
+
+def _show_ends(fact, selectors):
+    """질문이 처음·마지막만 물었으면 행 대신 요약의 시각을 보여 줍니다. 행 목록이 잘려도 이 시각은 확정입니다."""
+    if len(selectors) == 1:
+        fact["displaySelector"] = selectors[0]
+    ends = fact.get("ends", {})
+    if selectors and all(selector in ends for selector in selectors):
+        fact.update(values=[ends[selector] | {"selector": selector} for selector in selectors],
+                    complete=True, completeScopes=[], summary=True)
 
 
 def _event_records(result, rule, target, period):
@@ -620,10 +685,16 @@ def _selected(bind, completed, question, rule):
         return None
     fact = facts[0]
     values, selector = fact["values"], bind["selector"]
+    ends, protected = fact.get("ends", {}), fact["completeScopes"]
     if selector == "ONLY":
         if len(values) != 1 or not fact["complete"]:
             return None
+        # 처음이나 마지막만 남긴 사실은 두 시각이 같을 때만 하나뿐인 값입니다.
+        if fact.get("summary") and ends and (len(ends) != 2 or len({_time(end["value"], UTC) for end in ends.values()}) != 1):
+            return None
         chosen = values[0]
+    elif selector in ends:
+        chosen, protected = ends[selector], []
     else:
         if not fact["complete"] or not fact["period"]:
             return None
@@ -638,12 +709,17 @@ def _selected(bind, completed, question, rule):
     if minutes:
         seconds, nanos = _time(value, UTC)
         value = _canonical_time((seconds + minutes * 60, nanos))
-    return value, chosen["scopes"] + fact["completeScopes"], {
+    return value, chosen["scopes"] + protected, {
         "producer": producer["id"], "output": bind["output"], "selector": selector,
         "row": chosen["row"], "source": fact["source"], "unit": fact["unit"], "kind": fact["kind"],
         "offset": minutes, "value": value, "revision": producer["revision"],
         **({"documents": chosen["documents"]} if chosen.get("documents") else {}),
     }
+
+
+def _default_sources(values):
+    """기본 대상·기본 기간을 썼거나 말한 기간을 적용하지 못했으면 계획부터 원장과 사실까지 그 표시를 남깁니다."""
+    return {name: values[name] for name in ("targetSource", "periodSource", "periodSpoken", "periodIgnored") if name in values}
 
 
 def _call_inputs(item, values, rule, completed, question):
@@ -684,7 +760,7 @@ def _call_inputs(item, values, rule, completed, question):
     documents = list(values.get("refDocuments", [])) + [ref for bound in bindings.values()
                                                           for ref in bound.get("documents", [])]
     return {"tool": rule.tool, "arguments": arguments, "targets": targets, "target": target, "period": period,
-            "bindings": bindings, "scopes": list({Scope.load(scope): scope for scope in scopes}.values()),
+            "bindings": bindings, "scopes": list({Scope.load(scope): scope for scope in scopes}.values()), **_default_sources(values),
             **({"documents": documents} if documents else {})}
 
 
@@ -774,11 +850,13 @@ async def _execute_need(store, job, registration, item, completed, question):
         return document_result(job, rule, item, {"error": "RAG_UNAVAILABLE"})
     if rule.action == "INVESTIGATE":
         need["investigation"] = True
+    absent = set()  # 종류가 섞인 결과를 모두 읽어 한 행도 없음을 확인한 산출물
 
     async def operand(position, values):
         error = values["error"]
         if error:
-            return {"status": error, "target": values["target"], "period": values["period"], "facts": {}, "scopes": []}
+            return {"status": error, "target": values["target"], "period": values["period"], "facts": {}, "scopes": [],
+                    **_default_sources(values)}
         request = _call_inputs(item, values, rule, completed, question)
         if request is None:
             return {"status": "DEPENDENCY_UNVERIFIED", "target": None, "period": None, "facts": {}, "scopes": []}
@@ -793,18 +871,25 @@ async def _execute_need(store, job, registration, item, completed, question):
                 source = replace(rule, source=alternate["tool"])
         requested = [values["output"]] if values["output"] else item["outputs"]
         facts = _data_facts(result, source, requested, request["target"], request["period"]) if result["status"] in USABLE else {}
-        selector = item.get("displaySelector")
-        if selector:
-            for name, fact in facts.items():
-                if fact["kind"] == "instant" and selector in source.outputs[name].selectors:
-                    fact["displaySelector"] = selector
+        if rule.mixed_rows and _complete_result(result):
+            absent.update(name for name in requested if (path := rule.outputs[name].path) is not None
+                          and all(_value(row, path) is None for row in result["items"]))
+        shown = [item["displaySelector"]] if item.get("displaySelector") else item.get("displaySelectors", [])
+        for name, fact in facts.items():
+            fact.update(_default_sources(request))
+            if fact["kind"] == "instant":
+                _show_ends(fact, [selector for selector in shown if selector in source.outputs[name].selectors])
+        # 요약으로 모두 확정했으면 행 목록이 잘린 것은 이 요구가 못 읽은 것이 아닙니다.
+        settled = (result["status"] == "PARTIAL" and bool(requested)
+                   and all(facts.get(name, {}).get("summary") for name in requested))
         if request.get("documents"):
             for fact in facts.values():
-                for value in fact["values"]:
+                for value in [*fact["values"], *fact.get("ends", {}).values()]:
                     value["documents"] = request["documents"]
                     value["scopes"] = list({Scope.load(scope): scope for scope in value["scopes"] + request["scopes"]}.values())
         events = _event_records(result, source, request["target"], request["period"])
-        return {"status": result["status"], "target": request["target"], "period": request["period"],
+        return {"status": result["status"], "target": request["target"], "period": request["period"], **_default_sources(request),
+                **({"settled": True} if settled else {}),
                 "bindings": request["bindings"], "facts": facts, "role": values["role"],
                 "inputScopes": request["scopes"],
                 **({"eventRecords": events} if events else {}),
@@ -825,17 +910,17 @@ async def _execute_need(store, job, registration, item, completed, question):
         if failure in {"RESOURCE_NOT_FOUND", "TIME_WINDOW_REQUIRED"}:
             field = "target" if failure == "RESOURCE_NOT_FOUND" else "period"
             need["clarification"].append(field)
-            if field == "target" and result["period"] is not None:
+            if field == "target" and result["period"] is not None and ("periodSource" not in result or "periodSpoken" in result):
                 need["confirmedPeriod"] = result["period"]
         if failure not in {"SUCCESS", "EMPTY"}:
             if failure == "PERMISSION_UNAVAILABLE" or "PERMISSION_UNAVAILABLE" in result.get("warnings", []):
                 need["error"] = "PERMISSION_UNAVAILABLE"
-            else:
+            elif not result.get("settled"):
                 need["error"] = need["error"] or failure
     need["comparison"] = _compare(item, need["inputs"])
     if item["operation"] and need["comparison"] is None and need["error"] is None:
         need["error"] = "DEPENDENCY_UNVERIFIED"
-    if not item["operation"] and item["outputs"] and not set(item["outputs"]) <= need["facts"].keys():
+    if not item["operation"] and item["outputs"] and not set(item["outputs"]) <= need["facts"].keys() | absent:
         if any(result["status"] != "EMPTY" for result in need["inputs"]):
             # 읽은 자료에 요청 산출물이 없으면(값 없음·필드 차단) 확인 불가인 일부 결과이며 선행값·보존 범위 실패가 아닙니다.
             need["error"] = need["error"] or "PARTIAL"
@@ -1088,7 +1173,9 @@ async def _current_results(store, job, gathered):
                     else:
                         dropped.append(verdict)
                 if values:
-                    facts[name] = fact | {"values": values, "complete": fact["complete"] and len(values) == len(fact["values"])}
+                    # 선행값으로 쓰려고 남긴 요약의 시각은 조회가 끝난 뒤 쓰이지 않으므로 다시 확인한 결과에 남기지 않습니다.
+                    facts[name] = {key: value for key, value in fact.items() if key != "ends"} | {
+                        "values": values, "complete": fact["complete"] and len(values) == len(fact["values"])}
             allowed = [scope for fact in facts.values() for value in fact["values"] for scope in value["scopes"]]
             for event in operand.get("eventRecords", []):
                 verdict = _verdict(event["scopes"], verdicts)
@@ -1124,7 +1211,7 @@ async def _current_results(store, job, gathered):
                 current["supplement"] = supplemental_result({"error": permission_error(verdict)})
         if "PERMISSION_UNAVAILABLE" in rejected:
             current["error"] = "PERMISSION_UNAVAILABLE"
-        elif rejected or any(item["status"] in {"DENIED", "PARTIAL"} for item in inputs):
+        elif rejected or any(item["status"] in {"DENIED", "PARTIAL"} and not item.get("settled") for item in inputs):
             current["error"] = current["error"] or "DENIED"
         needs.append(current)
     return gathered | {"requirements": needs, "hasFacts": any(need["facts"] for need in needs)}

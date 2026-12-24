@@ -84,7 +84,7 @@ def test_field_and_document_values_are_normalized_against_selected_source():
 
 
 def test_canonical_row_digest_is_only_preserved_in_its_approved_tool_and_field():
-    row_id = "comm:gateway:" + "a" * 26 + "01012345678" + "b" * 27
+    row_id = "comm:tel01012345678:" + "a" * 64
     assert mask_text(row_id) != row_id
     instant = "2026-12-08T13:37:33.180591667Z"
     assert mask_text(instant) != instant

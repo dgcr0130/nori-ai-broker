@@ -100,11 +100,29 @@ _COMPARISON_CONTEXT = re.compile(r"[^.!?。;\n]*(?:대조|비교)")
 _NUMBER = r"[1-9]\d*|첫(?:째)?|한|두|둘째|둘|세|셋째|셋|네|넷째|넷"
 _NUMBERS = {"첫": 1, "첫째": 1, "한": 1, "두": 2, "둘째": 2, "둘": 2,
             "세": 3, "셋째": 3, "셋": 3, "네": 4, "넷째": 4, "넷": 4}
-_TARGETS = (
-    (TargetKind.REQUEST, re.compile(rf"(?:{_SCREEN_SELECTION}|{_SELECTION})[ \t]*{_TARGET_NOUN}")),
-    (TargetKind.HISTORY, re.compile(rf"(?:직전(?:에)?|앞서|아까|이전(?:에)?)\s*(?:조회한|확인한|조회했던)\s*{_TARGET_NOUN}")),
-    (TargetKind.ANAPHOR, re.compile(rf"(?:그|해당|같은)\s*(?:(?P<count>{_NUMBER})\s*)?(?:상대\s*)?{_TARGET_NOUN}")),
-)
+# 대상 유형마다 부르는 명사입니다. 여기에 없는 유형은 설비로 읽습니다.
+_TYPE_NOUNS = {"SERVICE": r"(?:서비스|서버)", "LINE": r"(?:라인)", "TRACE": r"(?:추적|트레이스|trace)",
+               "SYMBOL": r"(?:코드|클래스|함수|메서드)"}
+
+
+def _target_references(noun: str, start: str) -> tuple[tuple[TargetKind, re.Pattern[str]], ...]:
+    return (
+        (TargetKind.REQUEST, re.compile(rf"{start}(?:{_SCREEN_SELECTION}|{_SELECTION})[ \t]*{noun}")),
+        (TargetKind.HISTORY, re.compile(rf"{start}(?:직전(?:에)?|앞서|아까|이전(?:에)?)\s*(?:조회한|확인한|조회했던)\s*{noun}")),
+        (TargetKind.ANAPHOR, re.compile(rf"{start}(?:그|해당|같은)\s*(?:(?P<count>{_NUMBER})\s*)?(?:상대\s*)?{noun}")),
+    )
+
+
+_TARGETS = _target_references(_TARGET_NOUN, "")
+# "로그 서비스"의 "그 서비스"는 가리키는 말이 아닙니다.
+_TYPED_TARGETS = {name: _target_references(noun, r"(?<![가-힣])") for name, noun in _TYPE_NOUNS.items()}
+
+# 등록한 이름은 다른 낱말의 일부가 아니어야 합니다. 뒤에는 조사와 서술격 어미가 붙을 수 있습니다.
+_NAME_START = r"(?<![\w$])(?<!\w-)(?<![A-Za-z0-9_]\.)"
+_NAME_TAIL = (r"(?:들|쪽|측)?별?(?:(?:에서|에게|한테|에|으로|로|부터|까지|보다|처럼|마다|하고|이랑|랑|와|과|이나|나|이든|든|밖에|만"
+              r"|도|의|은|는|이|가|을|를|요){0,3}|이?(?:라는|란|라고|고|며|지만|야|에요)|예요|입니다|인데(?:요)?|인가(?:요)?|인지"
+              r"|말고|빼고|제외하고)")
+_NAME_END = rf"(?!-\w|\.[A-Za-z0-9_])(?={_NAME_TAIL}(?![\w$]))"
 
 _SELECTORS = (
     (Selector.EARLIEST, r"처음(?:으로)?|첫(?:\s*번째)?|최초(?:로)?|(?:가장|제일)\s*(?:먼저|이르\w*)"),
@@ -248,10 +266,10 @@ def _span(match: re.Match[str]) -> Span:
     return Span(*match.span())
 
 
-def _mask(question: str, spans: tuple[Span, ...]) -> str:
+def _mask(question: str, spans: tuple[Span, ...], cover: str) -> str:
     chars = list(question)
     for span in spans:
-        chars[span.start:span.end] = " " * (span.end - span.start)
+        chars[span.start:span.end] = cover * (span.end - span.start)
     return "".join(chars)
 
 
@@ -427,7 +445,7 @@ def _nominal_requests(question: str, clauses: tuple[Clause, ...], registration: 
         return clauses
     if _CONDITION.search(question) or _EXCLUDED.search(question) or _CANCELLED.search(question):
         return clauses
-    semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)))
+    semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)), " ")
 
     def nominal(span: Span) -> bool:
         owners = [rule for rule in registration.intents.values() if _term_matches(rule.matches, semantic, span)]
@@ -481,7 +499,7 @@ def _quoted(question: str) -> tuple[tuple[Span, ...], tuple[Span, ...]]:
 
 def _cancelled(question: str, clauses: tuple[Clause, ...], quoted: tuple[Span, ...],
                targets: list[_Hit]) -> tuple[Span, ...]:
-    active = _mask(question, quoted)
+    active = _mask(question, quoted, " ")
     spans: set[Span] = set()
     for index, clause in enumerate(clauses):
         left, right = clause.span.start, clause.span.end
@@ -502,28 +520,70 @@ def _cancelled(question: str, clauses: tuple[Clause, ...], quoted: tuple[Span, .
     return tuple(sorted(spans))
 
 
+def _named_targets(question: str, registration: WorkflowRegistration,
+                   explicit: dict[str, tuple[re.Match[str], ...]]) -> dict[str, tuple[tuple[Span, str], ...]]:
+    """등록한 표현이나 정식 값으로 적은 대상을 정식 값과 함께 찾습니다. 같은 유형끼리 겹치면 긴 표현을 씁니다."""
+    result: dict[str, tuple[tuple[Span, str], ...]] = {}
+    for target_type, aliases in registration.aliases.items():
+        written = {(_span(match), value) for value, expressions in aliases.items() for expression in expressions
+                   for match in re.finditer(_NAME_START + re.escape(expression) + _NAME_END, question, re.I)}
+        found = written | {(_span(match), registration.canonical(target_type, match.group())) for match in explicit[target_type]
+                           if not any(_same_name(question, _span(match), span) for span, _ in written)}
+        kept: list[tuple[Span, str]] = []
+        for span, value in sorted(found, key=lambda item: (item[0].start - item[0].end, item[0])):
+            if not any(span.overlaps(other) for other, _ in kept):
+                kept.append((span, value))
+        result[target_type] = tuple(item for item in kept if item in written or item[1] in aliases)
+    return result
+
+
+def _same_name(question: str, span: Span, name: Span) -> bool:
+    """식별자 정규식이 이름 뒤의 조사까지 함께 읽었어도 같은 이름입니다."""
+    return span.start == name.start and span.end >= name.end and bool(
+        re.fullmatch(_NAME_TAIL, question[name.end:span.end]))
+
+
+def _names_other(question: str, span: Span, target_type: str, named: dict[str, tuple[tuple[Span, str], ...]]) -> bool:
+    """정규식이 읽은 자리가 등록된 이름의 자리인지 봅니다. "게이트웨이 설비"처럼 바로 뒤에 자기 유형을 적었으면 아닙니다."""
+    labelled = re.compile(rf"\s*{_TYPE_NOUNS.get(target_type, _TARGET_NOUN)}").match(question, span.end)
+    return any(
+        span.overlaps(name) and (_same_name(question, span, name) or not span.covers(name))
+        and not (owner != target_type and span == name and labelled)
+        for owner, names in named.items() for name, _ in names
+    )
+
+
 def _targets(question: str, registration: WorkflowRegistration, commands: tuple[Span, ...]) -> list[_Hit]:
     targets: list[_Hit] = []
-    for target_type, pattern in registration.identifier_patterns.items():
+    explicit = {target_type: tuple(re.finditer(pattern, question, re.I))
+                for target_type, pattern in registration.identifier_patterns.items()}
+    named = _named_targets(question, registration, explicit)
+    places = {target_type: {_span(match) for match in found} for target_type, found in explicit.items()}
+    for target_type, found in explicit.items():
         references = [_Hit(MentionType.TARGET, _span(match), TargetTerm(kind, target_type, None,
                            _number(match.groupdict().get("count"))))
-                      for kind, regex in _TARGETS for match in regex.finditer(question)]
+                      for kind, regex in _TYPED_TARGETS.get(target_type, _TARGETS) for match in regex.finditer(question)]
         targets.extend(references)
-        matches = tuple(match for match in re.finditer(pattern, question, re.I)
+        matches = tuple(match for match in found
                         if (match.start() > 0 and question[match.start() - 1] in '"“'
                             or not _TARGET_MODIFIER.fullmatch(match.group()))
                         and not any(span.overlaps(_span(match)) for span in commands)
-                        and not any(item.span.overlaps(_span(match)) for item in references))
+                        and not any(item.span.overlaps(_span(match)) for item in references)
+                        and not _names_other(question, _span(match), target_type, named))
         targets.extend(_Hit(MentionType.TARGET, _span(match), TargetTerm(TargetKind.EXPLICIT, target_type, match.group(), None))
                        for match in matches
                        if (match.start() > 0 and question[match.start() - 1] in '"“'
-                           or not _different_target_type(question, match.end(), target_type, registration)
-                           and not _is_field_value(question, match, matches, registration)))
+                           or not _different_target_type(question, _span(match), target_type, places, registration)
+                           and not _is_field_value(question, match, matches, target_type, registration)))
+        targets.extend(_Hit(MentionType.TARGET, span, TargetTerm(TargetKind.EXPLICIT, target_type, value, None))
+                       for span, value in named.get(target_type, ())
+                       if not any(command.overlaps(span) for command in commands))
     return targets
 
 
 def _is_field_value(question: str, match: re.Match[str], candidates: tuple[re.Match[str], ...],
-                    registration: WorkflowRegistration) -> bool:
+                    target_type: str, registration: WorkflowRegistration) -> bool:
+    own_noun = re.compile(_TYPE_NOUNS.get(target_type, _TARGET_NOUN), re.I)
     suffix = question[match.end():]
     prefix = question[:match.start()]
     if re.fullmatch(r"[가-힣]+", match.group()) and _DISTRIBUTED_TARGET.match(suffix):
@@ -574,7 +634,9 @@ def _is_field_value(question: str, match: re.Match[str], candidates: tuple[re.Ma
                         _term_matches(output.matches, before, Span(0, len(before)))
                     )):
                 return True
-            if before and any(_FIELD_SUFFIX.search(term.text(before)) and _FIELD_GAP.fullmatch(before[term.end:])
+            # "추적 ID 4bf9…"처럼 자기 유형의 이름표 뒤에 적은 값은 다른 항목의 값이 아니라 대상입니다.
+            if before and any(_FIELD_SUFFIX.search(label := term.text(before)) and not own_noun.search(label)
+                              and _FIELD_GAP.fullmatch(before[term.end:])
                               for term in _term_matches(output.matches, before, Span(0, len(before)))):
                 return True
             if suffix.startswith(("라는 ", "이라는 ")) and any(
@@ -584,9 +646,15 @@ def _is_field_value(question: str, match: re.Match[str], candidates: tuple[re.Ma
     return False
 
 
-def _different_target_type(question: str, end: int, target_type: str, registration: WorkflowRegistration) -> bool:
-    if not (following := _ADJACENT_NOUN.match(question, end)):
+def _different_target_type(question: str, span: Span, target_type: str, places: dict[str, set[Span]],
+                           registration: WorkflowRegistration) -> bool:
+    if not (following := _ADJACENT_NOUN.match(question, span.end)):
         return False
+
+    def taken(owners: set[str | None]) -> bool:
+        # 뒤 명사의 유형이 이 식별자를 자기 대상으로 읽지 못하면 두 유형을 함께 적은 것입니다.
+        return any(owner is None or span in places[owner] for owner in owners)
+
     start = following.start("noun")
     matches: dict[str | None, int] = {}
     for rule in registration.intents.values():
@@ -596,7 +664,8 @@ def _different_target_type(question: str, end: int, target_type: str, registrati
         if length:
             matches[rule.target_type] = max(matches.get(rule.target_type, 0), length)
     if matches:
-        return matches.get(target_type, 0) < max(matches.values())
+        nearest = {owner for owner, length in matches.items() if length == max(matches.values())}
+        return target_type not in nearest and taken(nearest)
     # 문맥 전체가 필요한 정규식의 명사도 등록 설명과 어휘가 일치하면 유형을 가릅니다.
     types: set[str | None] = set()
     for rule in registration.intents.values():
@@ -608,7 +677,7 @@ def _different_target_type(question: str, end: int, target_type: str, registrati
         if any(re.fullmatch(re.escape(word) + _POSTPOSITION, following["noun"], re.I)
                for word in lexemes & descriptions):
             types.add(rule.target_type)
-    return bool(types) and target_type not in types
+    return target_type not in types and taken(types)
 
 
 def _matches(patterns: tuple[str, ...], question: str, span: Span) -> set[Span]:
@@ -1173,11 +1242,12 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
                  reference: datetime) -> TextAnalysis:
     """마스킹한 현재 질문에서 절, 모든 유형의 언급, 문법상 확실한 비요청 기록을 결정적으로 만듭니다."""
     quoted, commands = _quoted(question)
-    periods = find_periods(question, zone, reference)
     targets = _targets(question, registration, commands)
-    quoted_identifiers = {Span(item.span.start - 1, item.span.end + 1) for item in targets
-                          if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT
-                          and 0 < item.span.start and item.span.end < len(question)}
+    names = tuple(item.span for item in targets
+                  if isinstance(item.payload, TargetTerm) and item.payload.kind == TargetKind.EXPLICIT)
+    # 이름에 든 글자를 기간으로 읽지 않습니다.
+    periods = find_periods(_mask(question, names, "x"), zone, reference)
+    quoted_identifiers = {Span(span.start - 1, span.end + 1) for span in names if 0 < span.start and span.end < len(question)}
     quoted = tuple(span for span in quoted if span not in quoted_identifiers)
     write_matches = tuple(_WRITE.finditer(question))
     clauses = _clauses(question, (*quoted, *(period.span for period in periods), *(item.span for item in targets),
@@ -1187,7 +1257,7 @@ def analyze_text(question: str, registration: WorkflowRegistration, zone: ZoneIn
                     if clause.mood == ClauseMood.BACKGROUND and _answer_format_request(question, clause)
                     else clause for clause in clauses)
     cancelled = _cancelled(question, clauses, quoted, targets)
-    semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)))
+    semantic = _mask(question, tuple(_span(match) for match in _IDENTIFIER_WORD.finditer(question)), " ")
     excluded = tuple(_span(match) for match in _EXCLUDED.finditer(question))
     instants = {(name, output_name): output for name, rule in registration.intents.items()
                 for output_name, output in rule.outputs.items() if output.kind == "instant" and output.selectors}

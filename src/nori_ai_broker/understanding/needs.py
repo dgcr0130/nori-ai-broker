@@ -8,7 +8,9 @@ from dataclasses import dataclass, replace
 from itertools import product
 
 from ..registration import IntentRule, WorkflowRegistration
-from .types import ConditionTerm, MentionType, OperationKind, Span, TextAnalysis
+from .types import (
+    ApprovedContext, ConditionTerm, MentionType, OperationKind, RefTag, Span, TargetTerm, TextAnalysis,
+)
 
 
 FOLLOWING = "앞결과"
@@ -275,23 +277,28 @@ def _measured(text: str, rule: IntentRule) -> frozenset[str]:
                      and any(re.search(pattern, text, re.I) for pattern in output.matches))
 
 
-def _asked_part(item: CountedNeed, subjects: frozenset[str]) -> str:
+def _asked_part(item: CountedNeed, subjects: frozenset[str], written: Mapping[str, tuple[str, ...]]) -> str:
     """"A의 통신 시각과 B의 통신 건수"처럼 한 구절에 여러 대상을 적었으면 그 대상 이름부터 다음 대상 이름 앞까지입니다."""
     text = item.source.text
-    start = text.find(item.subjects[0]) if item.subjects else -1
+
+    def places(subject: str, start: int) -> list[int]:
+        return [at for name in written.get(subject, (subject,)) if (at := text.find(name, start)) >= 0]
+
+    start = min(places(item.subjects[0], 0), default=-1) if item.subjects else -1
     if start < 0:
         return text
-    return text[start:min((at for subject in subjects - {*item.subjects} if (at := text.find(subject, start)) >= 0), default=len(text))]
+    return text[start:min((at for subject in subjects - {*item.subjects} for at in places(subject, start)), default=len(text))]
 
 
-def _incomparable(row: ReadNeed, times: tuple[str, ...], same: list[CountedNeed], rule: IntentRule) -> bool:
+def _incomparable(row: ReadNeed, times: tuple[str, ...], same: list[CountedNeed], rule: IntentRule,
+                  written: Mapping[str, tuple[str, ...]]) -> bool:
     """앞에서 따로 읽은 시각과 건수처럼 단위가 다른 값끼리의 합계·차이입니다."""
     if row.calculation not in {OperationKind.SUM, OperationKind.DIFFERENCE}:
         return False
     operands = _pairs(row.subjects, times)
     used = [item for item in same if not times and len(row.subjects) < 2 or _pairs(item.subjects, item.times) & operands]
     subjects = frozenset(subject for item in used for subject in item.subjects)
-    units = [_measured(_asked_part(item, subjects), rule) for item in used]
+    units = [_measured(_asked_part(item, subjects, written), rule) for item in used]
     return len(set(units)) > 1 and all(len(unit) == 1 for unit in units)
 
 
@@ -344,8 +351,12 @@ def _joined_refusals(counted: list[CountedNeed]) -> tuple[CountedNeed, ...]:
     return tuple(result)
 
 
-def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
-    """기능·대상·기간이 같으면 요구 하나, 등록된 계산은 하나, 등록되지 않은 합계·차이는 범위 밖 하나로 셉니다. 대상을 받지 않는 기능은 대상으로 나누지 않습니다."""
+def count(rows: tuple[ReadNeed, ...], written: Mapping[str, tuple[str, ...]], registration: WorkflowRegistration
+          ) -> tuple[CountedNeed, ...]:
+    """기능·대상·기간이 같으면 요구 하나, 등록된 계산은 하나, 등록되지 않은 합계·차이는 범위 밖 하나로 셉니다. 대상을 받지 않는 기능은 대상으로 나누지 않습니다.
+
+    written은 대상마다 질문에 적힌 표현입니다.
+    """
     result: list[CountedNeed] = []
     for row in rows:
         rule = registration.intents.get(row.intent)
@@ -357,7 +368,8 @@ def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tup
         times = row.times if rule.period_required else ()
         if rule.action == "READ" and row.calculation is not None:
             if row.calculation.value in rule.operations:
-                if _incomparable(row, times, [item for item in result if item.intent == row.intent and not item.operands], rule):
+                if _incomparable(row, times, [item for item in result if item.intent == row.intent and not item.operands],
+                                 rule, written):
                     result.append(CountedNeed(row, OUT_OF_SCOPE, (), ()))
                     continue
                 if _calculated(row, times, result):
@@ -378,8 +390,44 @@ def count(rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tup
     return _joined_refusals(result)
 
 
-def settle(text: TextAnalysis, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration) -> tuple[CountedNeed, ...]:
+def _own_subjects(rows: tuple[ReadNeed, ...], text: TextAnalysis, context: ApprovedContext,
+                  registration: WorkflowRegistration) -> tuple[ReadNeed, ...]:
+    """한 질문에 유형이 다른 대상이 함께 있으면 요구마다 자기 기능의 유형만 남깁니다.
+
+    맞는 대상이 없으면 기본 대상이 있는 기능은 대상을 비우고, 없는 기능은 확인을 요청하도록 하나를 남깁니다.
+    """
+    types: dict[str, set[str | None]] = {}
+    for mention in text.of_type(MentionType.TARGET):
+        term = mention.payload
+        assert isinstance(term, TargetTerm)
+        if term.value is not None:
+            types.setdefault(term.value, set()).add(term.target_type)
+    for ref in context.refs:
+        if ref.tag == RefTag.TARGET and ref.target is not None:
+            types.setdefault(ref.target, set()).add(ref.target_type)
+    result: list[ReadNeed] = []
+    for row in rows:
+        rule = registration.intents.get(row.intent)
+        if rule is not None and rule.target_type is not None:
+            own = tuple(subject for subject in row.subjects if rule.target_type in types.get(subject, {rule.target_type}))
+            row = replace(row, subjects=own if own or rule.default_target is not None else row.subjects[:1])
+        result.append(row)
+    return tuple(result)
+
+
+def _written(text: TextAnalysis) -> dict[str, tuple[str, ...]]:
+    names: dict[str, tuple[str, ...]] = {}
+    for mention in text.of_type(MentionType.TARGET):
+        term = mention.payload
+        if isinstance(term, TargetTerm) and term.value is not None:
+            names[term.value] = (*names.get(term.value, ()), mention.span.text(text.question))
+    return names
+
+
+def settle(text: TextAnalysis, context: ApprovedContext, rows: tuple[ReadNeed, ...], registration: WorkflowRegistration
+           ) -> tuple[CountedNeed, ...]:
     reads = _reads(registration)
     located = _one_question(text.question, locate(text.question, rows), registration)
     read = _conditioned(_completed(_restored(located, registration, reads), reads), text, reads)
-    return count(tuple(row for row in read if not _attached(row, read, registration, reads)), registration)
+    kept = tuple(row for row in read if not _attached(row, read, registration, reads))
+    return count(_own_subjects(kept, text, context, registration), _written(text), registration)

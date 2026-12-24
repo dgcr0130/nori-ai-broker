@@ -828,23 +828,23 @@ def test_background_window_applies_to_the_request(question: str, asked: Asked, e
     assert _window(need) == expected
 
 
-@pytest.mark.parametrize(("question", "asked", "status"), [
+@pytest.mark.parametrize(("question", "asked", "ignored"), [
     ("LINE-NEON의 등록 IP와 11월 12일 오전 8시부터 9시까지 통신 건수를 알려 주세요.",
-     (("registration", "LINE-NEON의", "LINE-NEON"), ("communications", "11월 12일 오전", "LINE-NEON")), SlotStatus.ABSENT),
+     (("registration", "LINE-NEON의", "LINE-NEON"), ("communications", "11월 12일 오전", "LINE-NEON")), False),
     ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 통신 건수와 현재 등록 포트를 알려 주세요.",
-     (("communications", "11월 12일 오전", "LINE-NEON"), ("registration", "현재 등록 포트", "LINE-NEON")), SlotStatus.ABSENT),
+     (("communications", "11월 12일 오전", "LINE-NEON"), ("registration", "현재 등록 포트", "LINE-NEON")), False),
     ("11월 12일 오전 8시부터 9시까지 LINE-NEON의 등록 포트를 알려 주세요.",
-     (("registration", "11월 12일 오전", "LINE-NEON"),), SlotStatus.INVALID),
+     (("registration", "11월 12일 오전", "LINE-NEON"),), True),
     # TC-0641
     (_question_and_needs("TC-0641")[0],
-     (("registration", "PACK-H7의 등록", "PACK-H7"), ("communications", "2026년 11월 25일", "PACK-H7")), SlotStatus.ABSENT),
+     (("registration", "PACK-H7의 등록", "PACK-H7"), ("communications", "2026년 11월 25일", "PACK-H7")), False),
 ])
-def test_window_is_invalid_only_when_no_other_request_uses_it(
-    question: str, asked: tuple[Asked, ...], status: SlotStatus,
+def test_window_is_ignored_only_when_no_other_request_uses_it(
+    question: str, asked: tuple[Asked, ...], ignored: bool,
 ) -> None:
     result = graph(question, TC, *_asked(*asked))
     period = only(result, "registration").period
-    assert (period.start.status, period.end.status) == (status, status)
+    assert period.start.status == period.end.status == SlotStatus.ABSENT and bool(period.start.evidence) == ignored
     assert all(need.period.start.status == SlotStatus.FIXED for need in result.needs if need.intent == "communications")
 
 
@@ -949,10 +949,10 @@ def test_window_stays_with_the_timed_request(question: str, asked: tuple[Asked, 
             assert need.period.start.status == need.period.end.status == SlotStatus.ABSENT
 
 
-def test_window_directly_modifying_an_unsupported_request_remains_invalid() -> None:
+def test_window_directly_modifying_a_query_without_a_period_is_ignored() -> None:
     question = "11월 8일 오전 10시부터 11시까지 LINE-NEON의 데모 실행 결과를 알려 주세요."
     need, = graph(question, TC, row(question, "demoScenario", "LINE-NEON")).needs
-    assert need.period.start.status == need.period.end.status == SlotStatus.INVALID
+    assert need.period.start.status == need.period.end.status == SlotStatus.ABSENT and need.period.start.evidence
 
 
 def test_header_window_applies_to_two_registered_timed_requests() -> None:

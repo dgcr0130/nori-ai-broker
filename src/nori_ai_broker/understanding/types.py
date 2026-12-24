@@ -105,7 +105,7 @@ class TargetKind(StrEnum):
 class TargetTerm:
     kind: TargetKind
     target_type: str     # 등록 대상 유형(예: EQP)
-    value: str | None    # EXPLICIT이면 식별자 원문, 그 밖에는 None
+    value: str | None    # EXPLICIT이면 식별자 원문이나 등록된 정식 값, 그 밖에는 None
     count: int | None    # 지시어가 가리키는 개수("같은 두 장비"=2), 없으면 None
 
 
@@ -383,6 +383,7 @@ class Source(StrEnum):
     REQUEST = "REQUEST"
     HISTORY = "HISTORY"
     DEPENDENCY = "DEPENDENCY"
+    DEFAULT = "DEFAULT"  # 질문이 말하지 않아 등록된 기본 대상이나 기본 기간을 썼습니다
     NONE = "NONE"
 
 

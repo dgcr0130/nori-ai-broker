@@ -181,7 +181,7 @@ def _graph_unchecked(question: str, *rows: ReadNeed) -> tuple[Need, ...]:
 
     approved = context()
     text = analyze_text(question, TC, approved.zone, approved.reference_time)
-    return build_graph(text, approved, settle(text, rows, TC), choices(text, approved), TC).needs
+    return build_graph(text, approved, settle(text, approved, rows, TC), choices(text, approved), TC).needs
 
 
 def test_target_named_only_in_the_approved_context() -> None:
@@ -216,10 +216,10 @@ def test_empty_reading_becomes_a_clarification() -> None:
     assert (need.intent, need.kind) == ("CLARIFY", NeedKind.CLARIFY)
 
 
-def test_period_on_a_feature_without_one_needs_confirmation() -> None:
+def test_period_on_a_feature_without_one_is_kept_as_evidence() -> None:
     question = "어제 EQP-A1의 등록 IP를 보여 줘"
     need, = graph(question, TC, row(question, "registration", "EQP-A1")).needs
-    assert need.period.start.status == need.period.end.status == SlotStatus.INVALID
+    assert need.period.start.status == need.period.end.status == SlotStatus.ABSENT and need.period.start.evidence
 
 
 # 질문 묶음의 원문에서 요구별 대상·기간을 확인합니다.
