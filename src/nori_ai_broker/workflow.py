@@ -18,8 +18,8 @@ from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, req
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import (
-    ANSWER_WAITS, CHECK_STAGE, CHECK_WAIT_SECONDS, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, current_time, latest_calls, optional_query_stage,
-    owned_job, reserve_stages, yield_job,
+    ANSWER_WAITS, CHECK_STAGE, CHECK_WAIT_SECONDS, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
+    optional_query_stage, owned_job, reserve_stages, yield_job,
 )
 
 CHECK_POLL_SECONDS = 1
@@ -110,8 +110,8 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 pinned = await runtime(db, job["runtime_revision"])
                 remaining = (job["expires_at"] - now).total_seconds()
                 if call["stage"] in ANSWER_WAITS:
-                    # 작성이나 확인이 늦어도 작업이 끝나기 전에 서버 문장과 목록으로 답을 확정합니다.
-                    late = remaining < CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE else remaining <= FINISH_SECONDS
+                    # 끝날 만한 시간이 없는 작성이나 확인은 모델의 자리만 차지하므로 보내지 않고, 서버 문장과 목록으로 답을 확정합니다.
+                    late = remaining < (CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE else WRITING_WAIT_SECONDS)
                     remaining -= FINISH_SECONDS
                     if late:
                         await retire_call(db, call, now)

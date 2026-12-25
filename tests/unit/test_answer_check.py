@@ -332,7 +332,10 @@ GAVE_UP = {"error": "LLM_UNAVAILABLE"}
 
 
 @pytest.mark.parametrize(("stage", "left", "timeout"), [
-    ("answer.write", answers.FINISH_SECONDS + 1, 1), ("answer.write", answers.FINISH_SECONDS, None),
+    ("answer.write", scheduler.WRITING_WAIT_SECONDS, scheduler.WRITING_WAIT_SECONDS - answers.FINISH_SECONDS),
+    ("answer.write", scheduler.WRITING_WAIT_SECONDS - 1, None),
+    # 운영에서 이만큼 남았을 때 보낸 작성은 모두 답에 쓰이지 못했습니다(2026-12-25).
+    *(("answer.write", left, None) for left in (35, 34, 26, 22, 13)),
     ("answer.check", scheduler.CHECK_WAIT_SECONDS, scheduler.CHECK_WAIT_SECONDS - answers.FINISH_SECONDS),
     ("answer.check", scheduler.CHECK_WAIT_SECONDS - 1, None),
 ])

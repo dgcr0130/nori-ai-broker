@@ -102,7 +102,7 @@ def test_model_gets_the_rows_and_states_the_document_question_uses() -> None:
     _, draft = guided(runs(), down, question="담당자 test@example.com 의 EQP-A 실행 상태", labels={"memo": "메모"})
     data = json.loads(writing_input(draft)["text"])
     assert data.keys() == {"question", "groups"} and "test@example.com" not in data["question"]
-    assert [group["state"] for group in data["groups"]] == ["확인함", "확인하지 못함: 조회 권한이 없어", "확인함"]
+    assert [group["state"] for group in data["groups"]] == ["확인함", "확인하지 못함: 등록되지 않았거나 조회 권한이 없어", "확인함"]
     texts = [entry["text"] for entry in data["groups"][0]["facts"]]
     assert "실행 ID run-a5a8a854c00e, 실행 상태 CANCELED, 실행 생성 시각 2026-12-23 13:46:55" in texts
     assert "실행 전체 3건: run-a5a8a854c00e, run-b1c2d3e4f5a6, run-c9d8e7f6a5b4" in texts
@@ -421,7 +421,7 @@ def test_saved_answer_is_restyled_without_a_new_query(form: str) -> None:
              "dependencies": first.source_dependencies}
     again = restyled_result(JOB, results | {"restyled": form, "restyledSnapshot": saved, "restyledScopes": []})
     assert again.result_status == "PARTIAL" and text in again.assistant_text and again.assistant_text.count("[2]") == 1
-    assert "EQP-B의 메모는 조회 권한이 없어 확인할 수 없습니다" in again.assistant_text
+    assert "EQP-B는 등록되지 않았거나 조회 권한이 없어 메모를 확인할 수 없습니다" in again.assistant_text
     assert "확인하지 못한 요구와 범위가 있습니다" not in again.assistant_text
     assert ("- run-a5a8a854c00e" in again.assistant_text) == (form != "BRIEF")
 
@@ -448,7 +448,7 @@ def test_sentence_of_a_revoked_fact_is_dropped(monkeypatch: pytest.MonkeyPatch) 
     pair = [operand({"state": fact("연결 상태", {row: value})}, target=target)
             for row, value, target in (("a", "ONLINE", "EQP-A"), ("b", "OFFLINE", "EQP-B"))]
     results, draft = drafted(need(*pair))
-    kept = need(pair[0], operand({}, "DENIED", target="EQP-B"), requested=["state"], error="DENIED")
+    kept = need(pair[0], operand({}, "DENIED", target="EQP-B", withheld=True), requested=["state"], error="DENIED")
     reply = {"structured": {"sentences": [{"text": "EQP-B의 연결 상태는 OFFLINE입니다.", "facts": [2]},
                                           {"text": "EQP-A의 연결 상태는 ONLINE입니다.", "facts": [1]}]}}
     first, second = finish(monkeypatch, results, gathered(kept), reply, draft, registration({"state": "연결 상태"}))

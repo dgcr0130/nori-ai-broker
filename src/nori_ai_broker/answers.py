@@ -24,6 +24,7 @@ from .investigation import LONG_ID, READ_STATES
 from .json_codec import canonical_json
 from .knowledge.documents import with_document_titles
 from .references import MOMENT
+from .understanding.mentions import may_be_unregistered
 from .wire import TIME, ApiProblem, _time, mask_text
 
 WRITING_STAGE = "answer.write"
@@ -58,7 +59,11 @@ IDENTITY_LABEL = re.compile(r"(?:의)?\s+(?:식별자|이름|ID|번호|코드|�
 PROPERTY_LABEL = re.compile(r"(?:\s+(?:이름|ID|번호|코드|발생|생성|이벤트|시각|내용|본문|문구|상태|결과|방향|사유|모드|여부|값|버전|건수))+$")
 TIME_UNITS = {"ms", "s", "초", "분", "시간", "일"}
 RANKS = (("LARGEST", max, "가장 긴 값", "가장 큰 값"), ("SMALLEST", min, "가장 짧은 값", "가장 작은 값"))
+# 등록한 원래 값에 이런 코드가 있으면 오류 수준이나 요청 결과처럼 잘됐는지 아닌지를 적은 칸입니다. 방향이나 출처는 아닙니다.
+_FAILED_CODE = re.compile(r"ERROR|FAIL")
 EXTREME_WORDS = {"LATEST": ("마지막", "최근", "최종", "최신"), "EARLIEST": ("첫", "처음", "최초", "먼저")}
+# 시스템은 등록되지 않은 이름과 권한이 없는 대상을 똑같이 거절하므로, 이름을 부른 대상이면 어느 쪽인지 단정하지 않습니다.
+UNSURE_DENIED = "등록되지 않았거나 조회 권한이 없어"
 REASONS = {
     "DENIED": "조회 권한이 없어", "PERMISSION_UNAVAILABLE": "권한 확인을 일시적으로 할 수 없어",
     "SOURCE_UNAVAILABLE": "원천 시스템의 응답을 받지 못해", "TIMEOUT": "조회가 제한 시간 안에 끝나지 않아",
@@ -161,6 +166,8 @@ class Draft:
     guides: dict[str, list[str]] = field(default_factory=dict)  # 문서를 묻는 요구와, 그 요구가 값을 받아 쓴 앞 요구들
     shared: dict[int, list[int]] = field(default_factory=dict)  # 모델에 보낸 문서 조각의 사실과, 같은 조각을 찾은 다른 요구의 사실들
     researched: set[str] = field(default_factory=set)  # 이어서 조사한 요구. 문서 안내를 조사 결과 뒤에 둡니다
+    seen: frozenset[str] = frozenset()  # 자료를 읽어서, 있는 것을 확인한 대상의 이름
+    unsure: bool = False  # 이름을 잘못 적었을 수도 있는 거절을 안내했는지
     incomplete: bool = False  # 확인하지 못한 것을 안내가 아니라 조사 결과의 한 조각으로 적었는지
 
     def note(self, text):
@@ -283,6 +290,11 @@ def _others(fact, shown):
 
 def _unit(fact):
     return fact["unit"] if fact["unit"] and fact["unit"] not in TYPE_UNITS else ""
+
+
+def is_duration(fact):
+    """걸린 시간처럼 길이를 견줄 수 있는 칸인지입니다."""
+    return fact["kind"] == "integer" and fact["unit"] in TIME_UNITS
 
 
 def _raw(value):
@@ -533,12 +545,14 @@ class _Table:
         self.names = tuple(dict.fromkeys((self.target, *spoken))) if self.target else ()
         self.scope = f"{self.target}의 " if self.target else ""
         self.prefix = (f"{_between(self.period)} " if self.period else "") + self.scope
+        self.unsure = operand["status"] == "DENIED" and self._unsure(registration)
         self.complete = complete_result(operand)
         self.requested = [name for name in dict.fromkeys(need["requested"])
                           if not need.get("operation") or len(need["requested"]) == 1 or name in operand["facts"]]
         self.columns, self.counts, self.ends = {}, {}, {}
         self.hidden = 0
         self.told = set()  # 처음·마지막 문장이 값까지 말한 행
+        self.joined = {}  # 표기가 같아 한 줄로 합친 행의 칸마다의 값
         self.number = None
         self.first = len(draft.parts)
         self.picked = next((fact["picked"] for fact in operand["facts"].values() if fact.get("picked")), [])
@@ -578,6 +592,23 @@ class _Table:
                 self.hidden += 1
                 for column in self.columns.values():
                     column["cells"].pop(row, None)
+        self._shape()
+
+    def _unsure(self, registration):
+        """거절된 것이 없는 이름이어서일 수도 있는지입니다. 읽고 나서 볼 수 없게 됐거나 다른 자료를 읽은 대상, 앞 조회의 값으로 정한 대상은 있는 이름입니다."""
+        operand = self.operand
+        return (self.target is not None and self.rule is not None and operand["target"] not in self.draft.seen and "step" not in operand
+                and not operand.get("withheld") and not operand.get("retention") and not operand.get("documents") and "target" not in operand.get("bindings", {})
+                and may_be_unregistered(self.rule.target_type, operand["target"], registration))
+
+    def _refused(self, things, ending):
+        """없는 이름이거나 볼 수 없는 대상이라고 적습니다. 이름을 앞에 두어 무엇이 등록되지 않았을 수 있는지 분명히 합니다."""
+        self.draft.unsure = True
+        self.group["state"] = f"확인하지 못함: {UNSURE_DENIED}"
+        self.draft.notice(f"{_named_topic(self.target)} {UNSURE_DENIED} {things}{_josa(things, '을', '를') or ' 값을'} {ending}")
+
+    def _shape(self):
+        """읽은 칸에서 행을 가리키는 칸과 시각, 이름, 건수로 셀 행을 정합니다."""
         self.key = self._row_key()
         self.lined = any(column["beside"] and not column.get("hidden") for column in self.columns.values())  # 묻지 않은 칸까지 보여 주는 표
         self.clock = next((column for column in self.columns.values() if column["fact"]["kind"] == "instant"), None)
@@ -620,7 +651,9 @@ class _Table:
 
     def _read_companions(self):
         """묻지 않고 함께 읽은 칸입니다. 한 행이면 시각이 있는 기록이거나 질문이 가리킨 칸만 보여 줍니다."""
-        companions = {name: fact for name, fact in self.operand.get("companions", {}).items() if name not in self.operand["facts"]}
+        # 처음·마지막 시각만 요약에서 확정했으면 행마다의 시각은 함께 읽은 칸에 있습니다.
+        summed = {name for name, fact in self.operand["facts"].items() if fact.get("summary") and fact["kind"] == "instant"}
+        companions = {name: fact for name, fact in self.operand.get("companions", {}).items() if name not in self.operand["facts"] or name in summed}
         if self.picked:
             for name, fact in companions.items():
                 values = [value for value in fact["values"] if value["row"] in self.rows and _clean(value["value"])]
@@ -631,7 +664,7 @@ class _Table:
             return
         timed = any(entry["fact"]["kind"] == "instant" for entry in self.columns.values()) or any(fact["kind"] == "instant" for fact in companions.values())
         for name, fact in companions.items():
-            if name not in self.ends and (self.conditioned or not self.picked and (len(self.rows) > 1 or timed) or name in self.need.get("pointed", ())):
+            if (name not in self.ends or name in summed) and (self.conditioned or not self.picked and (len(self.rows) > 1 or timed) or name in self.need.get("pointed", ())):
                 self._read(name, fact, beside=True)
         for name in self.need.get("hidden", ()):
             if name in self.columns:
@@ -743,6 +776,7 @@ class _Table:
         if self.conditioned:
             lines.append(f"조건에 맞는지 확인한 {len(self.rows)}건을 대조했습니다.")
         lines.extend(f"[{entry['label']}] {entry['value']['value']}" for entry in self.counts.values())
+        lines.extend(self._counted_levels())
         body = "\n".join(lines)
         if len(body) > EVIDENCE_LENGTH:
             body = body[:body.rfind("\n", 0, EVIDENCE_LENGTH)] + "\n(길이 제한으로 뒤를 생략했습니다)"
@@ -1042,6 +1076,9 @@ class _Table:
                 else:
                     text = f"{read} {_topic(phrase)} {number}건입니다." if rows else f"{read} {phrase}{_josa(phrase, '을', '를')} 찾지 못했습니다."
                 self._part(self.prefix + text)
+                if counted and rows and not listed and not edges and not self.need.get("operation"):
+                    for line in self._levels(self.columns, rows, certain, 1):
+                        self._part(line)
             if not certain and (counted or ended and not rows):
                 self.draft.notice(f"{self.scope}{phrase} 건수는 {reason} 확정할 수 없습니다.")
             elif not certain and listed:
@@ -1081,7 +1118,7 @@ class _Table:
                 count = f"{phrase} {number}건"
                 # 표기가 같은 묶음이 여럿이면 수를 더해 적습니다. 묶음끼리는 겹치지 않고, 나눠 받은 묶음의 뒤 조각에는 수가 없습니다.
                 added = f" 모두 {sum(tabled['cells'][row]['value'] for row in rows if row in tabled['cells'])}{_unit(tabled['fact'])}" if tabled and len(rows) > 1 and len(choice) == 1 else ""
-                self._listing(rows, self.prefix + (phrase + added if tabled and certain else f"{count}(전체 {total}건)" if certain else f"{read} {count}"))
+                self._listing(rows, self.prefix + (phrase + added if tabled and certain else f"{count}(전체 {total}건)" if certain else f"{read} {count}"), certain)
                 self._below_part(rows, phrase)
 
     def _matched(self, choice=None):
@@ -1150,7 +1187,7 @@ class _Table:
                 self._row_fact(row)
             thing = next((column["label"] for name, column in self.columns.items() if self.rule.outputs[name].kind == "string" and not self.rule.outputs[name].display_values
                           and any(row in column["cells"] for row in found) and not any(row in column["cells"] for row in rows)), self.label(inner[0]))
-            self._listing(found, f"{self.prefix}{phrase}의 {thing} {len(found)}건")
+            self._listing(found, f"{self.prefix}{phrase}의 {thing} {len(found)}건", whole)
 
     def _noun(self):
         """행이 무엇의 기록인지 부르는 말입니다. "오류 수준 오류인 오류 수준"처럼 조건으로 쓴 칸의 이름으로 부르지 않습니다."""
@@ -1312,6 +1349,52 @@ class _Table:
                                    whole=True, zero=zero, **self._base([(entry, [value])]))
             if fact:
                 self._part(f"{self.prefix}{_topic(entry['label'])} {_measured(count, unit)}입니다.")
+        for line in self._counted_levels():
+            self._part(line)
+
+    def _counted_levels(self):
+        """건수만 물었을 때 그 건수에 덧붙일 줄입니다. 읽은 행이 없으면 비어 있습니다."""
+        if not self.counts or self.columns or self.ends or self.unmatched or self.need.get("operation"):
+            return []
+        rows = _read_rows(_row_facts(self.operand))
+        columns = {name: {"label": self.label(name), "fact": fact, "beside": True, "cells": {value["row"]: value for value in fact["values"] if _clean(value["value"])}}
+                   for name, fact in self.operand.get("companions", {}).items()}
+        return self._levels(columns, rows, self.complete and not self.hidden and _counted_total(self.operand) == len(rows), 1)
+
+    def _levels(self, columns, rows, whole, least):
+        """시각이 있는 기록을 값마다 센 줄입니다. 오류 수준이나 결과를 적은 칸을 셉니다.
+
+        값이 있는 행이 `least`보다 적은 칸은 적지 않습니다. 빠짐없이 고른 행(`whole`)이 아니거나 읽지 못한 값이 있으면 읽은 건수에서 센 것이라고 적습니다.
+        """
+        if self.clock is None and not (self.rule and any(self.rule.outputs[name].kind == "instant" for name in self.rule.companions)):
+            return []
+        conditions, many = {entry["output"] for entry in self.need.get("filters", ())}, len(rows) > MANY_ROWS
+        asked, lines = [column for column in columns.values() if not column["beside"] and not column.get("hidden")], []
+        # 이름 하나를 물었는데 행이 많으면, 물은 이름과 질문이 부른 칸도 되풀이된 값끼리 셉니다.
+        grouped = many and not conditions and self.clock is not None and len(asked) == 1 and not self.rule.mixed_rows and not self.need.get("rowByRow")
+        for name, column in columns.items():
+            if column.get("hidden") or name in conditions:
+                continue
+            # 윗 행에서 옮겨 온 값은 그 행의 것이 아닙니다.
+            held = [row for row in rows if row in column["cells"] and column["cells"][row]["row"] == row]
+            if any(map(_FAILED_CODE.search, column["fact"].get("displayValues", ()))):
+                wanted = column["beside"] or many  # 물은 칸은 행마다 보이지만, 행이 많으면 뒤가 잘릴 수 있습니다
+            else:
+                wanted = (grouped and (not column["beside"] or name in self.need.get("pointed", ()))
+                          and self._repeats(column, held, MAX_TALLIES if column["beside"] else MAX_LIST_TALLIES))
+            if not wanted or len(held) < least:
+                continue
+            hidden = {value["row"] for value in column["fact"]["values"]} - column["cells"].keys()
+            entire = whole and (len(held) == len(rows) or _whole_column(column["fact"]) and hidden.isdisjoint(rows))
+            counted = rows if entire and not self.rule.mixed_rows else held
+            lines.append(("" if entire else f"읽은 {len(counted)}건의 ") + f"{column['label']}별: {self._tallied_line(column, counted, 0)[0]}")
+        return lines
+
+    @staticmethod
+    def _repeats(column, rows, limit):
+        """몇 가지 짧은 이름이 되풀이되는 칸인지입니다."""
+        values = [column["cells"][row]["value"] for row in rows]
+        return column["fact"]["kind"] == "string" and not any(_free(value) or _is_time(value) for value in values) and 1 < len(set(values)) <= min(limit, len(values) - 1)
 
     def _part(self, text, listing=False):
         if mask_text(text) != text:
@@ -1343,9 +1426,70 @@ class _Table:
             if cell.long:
                 self._part(f"{self.prefix}{cell.label}" + self._block("원문", value["value"]), listing=True)
 
-    def _listing(self, rows=None, heading=None):
+    def _by_speed(self, rows):
+        """오래 걸린 것을 물었으면 걸린 시간이 긴 행부터, 짧은 것을 물었으면 짧은 행부터 놓습니다. 시간이 없는 행은 뒤에 둡니다."""
+        cells = next((column["cells"] for column in self.columns.values() if is_duration(column["fact"])), None)
+        if cells is None or "speed" not in self.need:
+            return rows
+        held = sorted((row for row in rows if row in cells), key=lambda row: cells[row]["value"], reverse=self.need["speed"] == "LARGEST")
+        return [*held, *(row for row in rows if row not in cells)]
+
+    def _join_same(self, rows):
+        """설비 현황처럼 상태마다 수와 이름을 묶은 자료에서, 표기가 같은 묶음과 나눠 받은 묶음의 뒤 조각을 첫 행에 합칩니다.
+
+        원래 값이 다른 묶음은 서로 겹치지 않으므로 수를 더합니다. 다 읽지 못해 더한 수를 확정할 수 없으면 원래 값이 같은 조각끼리만 합칩니다.
+        """
+        if not self.rule or not self.rule.mixed_rows or self.clock is not None:
+            return rows
+        path = {name: (output.path or "").rpartition(".")[0] for name, output in self.rule.outputs.items()}
+        listed, left = {path[name] for name, output in self.rule.outputs.items() if output.kind == "strings" and path[name]}, set()
+        for name, state in self.columns.items():
+            if path[name] not in listed or not state["fact"].get("displayValues"):
+                continue
+            beside = {other: column for other, column in self.columns.items() if path[other] == path[name] and not column.get("hidden")}
+            numbers = {other: column for other, column in beside.items() if column["fact"]["kind"] == "integer"}
+            pieces, groups = {}, {}
+            for row in rows:
+                if row in state["cells"]:
+                    pieces.setdefault(state["cells"][row]["value"], []).append(row)
+            amounts = {raw: [sum(row in column["cells"] for row in found) for column in numbers.values()] for raw, found in pieces.items()}
+            for raw, found in pieces.items():
+                shown = _shown(state["fact"], raw)[0]
+                same = [count for other, counts in amounts.items() if _shown(state["fact"], other)[0] == shown for count in counts]
+                if any(count > 1 for count in amounts[raw]):
+                    continue  # 한 묶음의 수가 여럿이면 어느 것이 맞는지 알 수 없습니다
+                whole = not numbers or self._counted(state) and all(count == 1 for count in same)
+                groups.setdefault((shown, None if whole else raw), []).extend(found)
+            for first, *others in groups.values():
+                left.update(others)
+                for other, column in beside.items() if others else ():
+                    held = [column["cells"][row] for row in (first, *others) if row in column["cells"]]
+                    if held and column["fact"]["kind"] in {"integer", "strings"}:
+                        values = [value["value"] for value in held]
+                        self.joined[other, first] = held[0] | {"value": sum(values) if other in numbers else [part for value in values for part in value]}
+        return [row for row in rows if row not in left]
+
+    def _fitted(self, row, line, room):
+        """합친 이름이 길어 자리가 모자란 행에서 들어가는 이름까지만 남긴 줄입니다. 하나도 못 넣거나 합친 행이 아니면 None입니다."""
+        for (name, joined), value in self.joined.items():
+            if joined != row or not isinstance(value["value"], list):
+                continue
+            names, number = ", ".join(value["value"]), len(value["value"])
+            unit = next((_unit(column["fact"]) for other, column in self.columns.items() if (other, row) in self.joined and column["fact"]["kind"] == "integer"), "개")
+            note = " (외 {}" + unit + "는 길이 제한으로 표시하지 않았습니다)"
+            end = names.rfind(", ", 0, max(room - (len(line) - len(names)) - len(note.format(number)), 0))
+            if end > 0:
+                return line.replace(names, names[:end] + note.format(number - names.count(", ", 0, end) - 1))
+        return None
+
+    def _listing(self, rows=None, heading=None, whole=None):
+        """행의 목록입니다. `heading`을 주면 고른 행의 목록이고, `whole`은 그 행을 빠짐없이 골랐는지이며 처음·마지막처럼 몇 행만 골랐으면 None입니다."""
         key = self.key
         rows, chosen = self._own_rows() if rows is None else rows, heading is not None
+        if not chosen and not self.picked:
+            whole = self.complete and not self.hidden and _counted_total(self.operand) in {None, len(self.rows)}
+        self.joined = {}
+        rows = self._join_same(self._by_speed(rows))
         columns = [column for column in self.columns.values() if not column.get("hidden")]
         asked = [column for column in columns if not column["beside"]]
         shared = self._shared([column["label"] for column in columns])
@@ -1357,10 +1501,14 @@ class _Table:
         lines, length, rest = [], len(heading), len(rows)
         plain = len(asked) == 1 and not any(isinstance(value["value"], list) or _long(value["value"]) for value in asked[0]["cells"].values())
         by_row = self.need.get("rowByRow", False)
-        timed = any(column["fact"]["kind"] == "instant" for column in columns)
-        if plain and (len(columns) == 1 or len(rows) > MANY_ROWS and not by_row and not timed) and not (by_row and chosen):
+        # 시각이 있는 기록과, 걸린 시간의 순서로 놓은 행은 묶지 않습니다.
+        apart = any(column["fact"]["kind"] == "instant" or "speed" in self.need and is_duration(column["fact"]) for column in columns)
+        masked = set()
+        levels = self._levels(self.columns, rows, whole, 2) if whole is not None else []
+        length += sum(len(line) + 1 for line in levels)
+        if plain and (len(columns) == 1 or len(rows) > MANY_ROWS and not by_row and not apart) and not (by_row and chosen):
             # 한 칸만 물은 목록은 한 줄로 잇고, 되풀이된 값은 건수로 묶습니다.
-            items, rest = self._tallied_line(asked[0], rows if chosen or self.units is None else self.units, length)
+            items, rest = self._tallied_line(asked[0], rows if chosen or self.units is None else self._by_speed(self.units), length)
             lines = [items]
             for column in columns if not rest else ():
                 values = {column["cells"][row]["value"] for row in rows if row in column["cells"]}
@@ -1373,15 +1521,20 @@ class _Table:
                 line = self._row_line(row, key, shared if len(columns) > 1 else "", blocks)
                 if mask_text(line) != line:
                     self.hidden, rest = self.hidden + 1, rest - 1
+                    masked.add(row)
                     continue
-                if length + len(line) > LIST_LENGTH and lines:
+                if length + len(line) > LIST_LENGTH and (fitted := self._fitted(row, line, LIST_LENGTH - length)):
+                    line = fitted
+                elif length + len(line) > LIST_LENGTH and lines:
                     break
                 lines.append(line)
                 length, rest = length + len(line) + 1, rest - 1
         if rest:
             lines.append(f"(외 {rest}건은 길이 제한으로 표시하지 않았습니다)")
+        if masked and levels:
+            levels = self._levels(self.columns, [row for row in rows if row not in masked], False, 1)
         if any(lines):
-            self._part("\n".join((heading, *lines)), listing=True)
+            self._part("\n".join((heading, *levels, *lines)), listing=True)
 
     def _own_rows(self):
         """목록에 적을 행입니다. 배포 이름만 물었을 때의 대상 설비처럼 윗 행의 값만 되풀이하는 딸린 행은 뺍니다."""
@@ -1406,10 +1559,10 @@ class _Table:
     def _row_line(self, row, key, shared, long):
         cells, blocks, head = [], "", None
         front = [column for column in (self.clock, self.title) if column and row in column["cells"]] if self.lined and self.clock else []
-        for column in self.columns.values():
+        for name, column in self.columns.items():
             if column.get("hidden"):
                 continue
-            value = column["cells"].get(row)
+            value = self.joined.get((name, row)) or column["cells"].get(row)
             label = column["label"].removeprefix(shared).strip() or column["label"]
             if value is None:
                 # 종류가 섞인 결과에서는 그 종류에 없는 산출물이므로 적지 않습니다.
@@ -1504,6 +1657,8 @@ class _Table:
                 things = "·".join(map(_thing, labels)) or "요청하신 자료"
                 self.group["state"] = "조건이 맞지 않아 조회하지 않음"
                 self.draft.note(f"{found}{_josa(found, '이어서', '여서') or '이어서'} {_topic(things)} 조회하지 않았습니다.")
+            elif self.unsure:
+                self._refused("·".join(labels) or "요청하신 자료", "확인할 수 없습니다.")
             elif status in REASONS:
                 self.group["state"] = f"확인하지 못함: {REASONS[status]}"
                 self.draft.notice(f"{self.scope}{_topic('·'.join(labels) or '요청하신 자료')} {REASONS[status]} 확인할 수 없습니다.")
@@ -1574,8 +1729,7 @@ class _Table:
                 self._crossed_parts()
             elif self.conditioned:
                 self._condition_parts()
-            detailed = not chosen and (len(self.rows) == 1 or len(self.rows) > 1 and self._calculated_facts())
-            made = [self._row_fact(row) for row in self._sent_rows()] if detailed else []
+            made = [] if chosen else self._read_facts()
             if chosen:
                 pass
             elif len(self.rows) == 1 and made[0]:
@@ -1594,6 +1748,19 @@ class _Table:
         self._defaults()
         return self
 
+
+    def _read_facts(self):
+        """서버가 센 사실을 만들고 행마다의 사실을 돌려줍니다. 행이 많으면 묻지도 가리키지도 않은 칸은 답에 보여 주기만 하고 사실로 만들지 않습니다."""
+        shown = self.columns
+        if len(self.rows) > MANY_ROWS and not self.need.get("rowByRow"):
+            self.columns = {name: column for name, column in shown.items() if not column["beside"] or name in self.need.get("pointed", ())}
+            self._shape()
+        detailed = self.columns and (len(self.rows) == 1 or len(self.rows) > 1 and self._calculated_facts())
+        made = [self._row_fact(row) for row in self._sent_rows()] if detailed else []
+        if self.columns is not shown:
+            self.columns = shown
+            self._shape()
+        return made
 
     def _sent_rows(self):
         """모델에 하나씩 보낼 행입니다. 행이 많으면 원문이 붙은 행과 질문이 이름을 부른 행만 보냅니다."""
@@ -1799,7 +1966,9 @@ class _Step(_Table):
     def _unread(self):
         status = self.operand["status"]
         named = self._with("은", "는")
-        if status not in READ_STATES:
+        if self.unsure:
+            self._refused(self.name, "확인하지 못했습니다.")
+        elif status not in READ_STATES:
             self.group["state"] = f"확인하지 못함: {REASONS.get(status, '자료를 받지 못해')}"
             self.draft.notice(f"{named} {REASONS.get(status, '자료를 받지 못해')} 확인하지 못했습니다.")
         elif not self.complete or self.seen is None:
@@ -2184,7 +2353,9 @@ def _claimed(name, need, needs, registration, question):
 
 def answer_draft(job, gathered, registration, question) -> Draft:
     """수집한 결과로 근거, 사실, 서버 문장과 목록, 안내를 만듭니다."""
-    draft = Draft(mask_text(question), needs=[need["id"] for need in gathered["requirements"]])
+    draft = Draft(mask_text(question), needs=[need["id"] for need in gathered["requirements"]],
+                  seen=frozenset(operand["target"] for need in gathered["requirements"] for operand in need["inputs"]
+                                 if operand["status"] in READ_STATES and isinstance(operand.get("target"), str)))
     for need in gathered["requirements"]:
         rule = registration.intents.get(need["intent"])
         if rule is None:
@@ -2601,6 +2772,8 @@ def _without_values(gathered, draft, baseline, details, writing_error):
         text = "\n".join([*draft.notes, *draft.notices])
         if baseline.result_status == "EMPTY":
             baseline = replace(baseline, job_status="PARTIAL", result_status="PARTIAL")
+    if draft and draft.unsure and baseline.result_status == "DENIED":
+        text = "\n".join([*draft.notes, *draft.notices])
     if text is None and baseline.result_status is not None:
         text = ("자료를 읽을 권한을 확인해 주세요." if baseline.result_status == "DENIED"
                 else "자료를 확인하는 중 문제가 발생했습니다.")

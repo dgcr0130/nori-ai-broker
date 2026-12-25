@@ -214,6 +214,7 @@ def test_a_heading_from_an_earlier_value_needs_its_approval(monkeypatch: pytest.
 @pytest.mark.parametrize(("stage", "left", "ready", "failed"), [
     ("answer.write", scheduler.WRITING_WAIT_SECONDS, True, True),
     ("answer.write", scheduler.WRITING_WAIT_SECONDS + 1, False, False),
+    *(("answer.write", left, True, True) for left in (35, 34, 26, 22, 13)),
     ("answer.check", scheduler.CHECK_WAIT_SECONDS, True, True),
     ("answer.check", scheduler.CHECK_WAIT_SECONDS + 1, False, False),
     ("classification", 1, False, False),
@@ -242,6 +243,7 @@ def test_waiting_for_the_writer_ends_before_the_job_expires(monkeypatch: pytest.
     job = {"id": UUID(int=1), "expires_at": now + timedelta(seconds=left)}
     assert asyncio.run(scheduler.reserve_stages(SimpleNamespace(execute=execute), job, SimpleNamespace(endpoints={}), now)) == (ready, None)
     assert (saved, retired) == (([({"error": "LLM_UNAVAILABLE"}, stage)], [stage]) if failed else ([], []))
-    assert scheduler.WRITING_WAIT_SECONDS > answers.FINISH_SECONDS
+    # 혼자 보낸 작성 12건 가운데 8건이 끝난 58초를 다 써도 답을 확정할 시간이 남아야 합니다.
+    assert scheduler.WRITING_WAIT_SECONDS >= answers.FINISH_SECONDS + 58
     # 실제 확인 99건 가운데 93건이 끝난 22초를 다 써도 답을 확정할 시간이 남아야 합니다.
     assert scheduler.CHECK_WAIT_SECONDS >= answers.FINISH_SECONDS + 22

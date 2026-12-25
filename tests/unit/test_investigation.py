@@ -9,13 +9,14 @@ from uuid import UUID
 
 import pytest
 from investigation_case import (
-    FROM, JOB, TO, Host, follow_ups, investigate, load, need_item, raw, recheck, reply, status, trace,
+    FROM, JOB, TO, Host, answer, follow_ups, investigate, load, need_item, raw, recheck, reply, status, trace,
 )
 
 from nori_ai_broker import execution
 from nori_ai_broker.authorization import Scope
 from nori_ai_broker.host import QueryResult
 from nori_ai_broker.knowledge.workflow import observation_request
+from nori_ai_broker.scheduler import WRITING_WAIT_SECONDS
 
 RULES = load()
 
@@ -222,6 +223,18 @@ def test_steps_go_on_without_the_main_read(monkeypatch, main, error):
     assert len(host.sent) == 7 and need["error"] == error and "logs.text" in need["facts"]
 
 
+def test_a_refused_name_may_be_unregistered(monkeypatch):
+    refused = QueryResult("DENIED")
+    need = investigate(monkeypatch, Host(RULES, talk=refused, logs=refused, deploys=refused))
+    _, result = answer(RULES, need)
+    assert result.assistant_text.startswith("B-1은 등록되지 않았거나 조회 권한이 없어 통신 기록을 확인할 수 없습니다.\n서버 로그는 조회 권한이 없어 ")
+    assert (result.job_status, result.result_status) == ("FAILED", "DENIED")
+    # 이어서 한 조회가 이 대상을 읽었으면 있는 이름입니다.
+    need = investigate(monkeypatch, Host(RULES, talk=refused))
+    text = answer(RULES, need)[1].assistant_text
+    assert "B-1의 통신 기록은 조회 권한이 없어 확인할 수 없습니다." in text and "등록되지" not in text
+
+
 def test_the_need_fails_only_when_everything_failed(monkeypatch):
     down = QueryResult("SOURCE_UNAVAILABLE")
     need = investigate(monkeypatch, Host(RULES, talk=down, logs=down, deploys=down))
@@ -351,8 +364,9 @@ def test_a_place_is_taken_once(monkeypatch):
     assert ledger.reserve() is None and len(ledger.stages) == 1
 
 
-@pytest.mark.parametrize(("left", "reason"), [(61, None), (60, None), (59, "TIME_LIMIT"), (0, "TIME_LIMIT")])
-def test_the_last_minute_is_for_writing(monkeypatch, left, reason):
+@pytest.mark.parametrize(("left", "reason"), [(WRITING_WAIT_SECONDS + 5, None), (WRITING_WAIT_SECONDS + 4, None), (WRITING_WAIT_SECONDS + 3, "TIME_LIMIT"),
+                                              (WRITING_WAIT_SECONDS, "TIME_LIMIT"), (0, "TIME_LIMIT")])
+def test_the_time_to_send_a_writing_is_left(monkeypatch, left, reason):
     ledger = Ledger(monkeypatch, left)
     assert ledger.reserve() == reason and (PLACE in ledger.stages) == (reason is None)
 

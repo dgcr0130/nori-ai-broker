@@ -8,7 +8,7 @@ from uuid import UUID, uuid4, uuid5
 from psycopg.types.json import Jsonb
 
 from .answer_check import asked_names, pointed_labels, question_words, row_by_row, shown_labels, told_when_empty
-from .answers import NAME_LABEL, _exact_time, calculated_values, last_row_is_read, matched_rows, named_values, plain_label
+from .answers import NAME_LABEL, _exact_time, calculated_values, is_duration, last_row_is_read, matched_rows, named_values, plain_label
 from .authorization import (
     ExecutionIdentity, Purpose, Scope, active_source_scopes, aggregate, approve_use, decide_scopes,
     permission_error, select_source_scopes, source_candidates,
@@ -23,7 +23,9 @@ from .references import MOMENT, ContractError, _canonical_time, _valid_window, r
 from .registration import WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, _add_stage, current_time, owned_job
-from .understanding.asked import asked_edges, asked_filters, counted_apart, crossed_filters, names_edge_row, row_nouns, time_words, value_columns, value_names
+from .understanding.asked import (
+    asked_edges, asked_filters, asked_speed, counted_apart, crossed_filters, names_edge_row, row_nouns, time_words, value_columns, value_names,
+)
 from .understanding.context import approved_context
 from .understanding.convert import to_plan
 from .understanding.graph import build_graph
@@ -524,7 +526,7 @@ async def plan_requirements(store, job, registration, preparation, raw):
     graph = build_graph(text, context, settle(text, context, rows, registration), choices(text, context), registration)
     result = to_plan(graph, registration, refs, preparation["blocked"],
                      preparation.get("blockedUnknown", {}), job["id"], job["request_fields"].get("options") or {})
-    if subjects := subject_names(text):
+    if subjects := subject_names(text, registration):
         result["subjects"] = list(subjects)
     # 분류 뒤에 철회된 자료는 계획에 남기되 어떠한 실행 입력에도 사용하지 않습니다.
     identity = ExecutionIdentity.from_job(job)
@@ -842,7 +844,7 @@ def _asked(rule, registration, item, question, reads, completed):
                  **({"edges": edges} if edges else {}), **({"edgeRow": True} if edges and names_edge_row(said) else {}), **({"apart": apart} if apart else {}), **({"crossed": crossed} if crossed else {}),
                  # 종류가 섞인 결과에서 "설비 몇 대고 다 연결돼 있어?"처럼 값이 무엇인지 함께 물은 칸입니다.
                  **({"also": also} if rule.mixed_rows and (also := [name for name in which if name not in requested]) else {}),
-                 **({"rowByRow": True} if row_by_row(text) else {})}
+                 **({"rowByRow": True} if row_by_row(text) else {}), **({"speed": speed} if (speed := asked_speed(said)) else {})}
     held = {entry["output"] for entry in asked.get("filters", ())}
     exact, dropped = shown_labels(text, {name: output.description for name, output in called.items()},
                                   {name: output.matches for name, output in called.items()})
@@ -872,21 +874,29 @@ def _sought(registration, item, question):
     return [name for name in dict.fromkeys(found) if name not in targets and not any(name in names for names in registration.aliases.values())]
 
 
+def _sorting(read, asked):
+    """오래 걸린 것이나 빨리 끝난 것을 물었을 때 행의 순서를 정할 칸입니다."""
+    return {name for name, fact in read["companions"].items() if is_duration(fact)} if asked.get("speed") else set()
+
+
 def _kept_companions(read, asked, below):
     """함께 읽은 칸 가운데 저장할 것입니다. 행이 많으면 질문이 가리킨 칸과, 조건에 맞는 행의 나머지 칸만 남깁니다.
 
-    "이름만"이라고 했으면 가리킨 칸만, "이름은 빼고"라고 했으면 그 칸을 빼고 남깁니다. 조건을 보는 칸은 언제나 남깁니다.
+    로그나 추적처럼 시각이 있는 기록은 한 줄만으로 언제 어떤 일인지 알 수 있게, 행이 많아도 모두 남깁니다.
+    "이름만"이라고 했으면 가리킨 칸만, "이름은 빼고"라고 했으면 그 칸을 빼고 남깁니다. 조건을 보거나 순서를 정하는 칸은 언제나 남깁니다.
     """
     if asked.get("crossed"):
         return read["companions"]  # 조건마다 맞는 묶음이 달라, 두 조건에 모두 맞는 행으로 줄이면 이름을 겹쳐 볼 수 없습니다
     unseen = _unseen(read, asked)
-    needed = {entry["output"] for entry in asked.get("filters", ())}
+    needed = {entry["output"] for entry in asked.get("filters", ())} | _sorting(read, asked)
     companions = {name: fact for name, fact in read["companions"].items() if name not in unseen or name in needed}
     if len(_data_rows([*read["facts"].values(), *companions.values()])) <= COMPANION_ROWS or asked.get("rowByRow"):
         return companions
     filters = asked.get("filters")
     if not filters:
-        return {name: fact for name, fact in companions.items() if name in asked.get("pointed", ())}
+        if any(fact["kind"] == "instant" for fact in (*read["facts"].values(), *read["companions"].values())):
+            return companions
+        return {name: fact for name, fact in companions.items() if name in asked.get("pointed", ()) or name in needed}
     rows, _ = matched_rows(read, filters)
     rows, conditions = set(rows), {entry["output"] for entry in filters}
     # 배포에 딸린 대상 설비와, 대상 설비가 딸린 배포는 함께 보여 줍니다.
@@ -1310,18 +1320,16 @@ async def _execute_need(store, job, registration, item, completed, question):
             fact.update(_default_sources(request))
             if fact["kind"] == "instant":
                 _show_ends(fact, [selector for selector in shown if selector in source.outputs[name].selectors], filters)
-        for fact in companions.values():
-            for name in ("ends", "matched", "blankRows"):
-                fact.pop(name, None)
+        # 아래에서 처음·마지막 시각을 다시 찾으므로 읽은 칸은 그대로 두고 저장할 칸에서만 뺍니다.
+        companions = {name: {key: value for key, value in fact.items() if key not in {"ends", "matched", "blankRows"}} for name, fact in companions.items()}
         found = {selector for fact in facts.values() for selector in fact.get("picked", ())}
         unsettled = [edge for edge in need.get("edges", ()) if not filters and edge not in found and _data_rows(facts.values())
                      and not any(fact["kind"] == "instant" for fact in facts.values())]
         for name, source_fact in read["companions"].items() if unsettled else ():
-            # 그 행은 읽지 못했어도 요약의 처음·마지막 시각은 확정된 값입니다.
+            # 그 행은 읽지 못했어도 요약의 처음·마지막 시각은 확정된 값입니다. 행마다의 시각은 함께 읽은 칸에 그대로 둡니다.
             if source_fact["kind"] == "instant" and (known := [edge for edge in unsettled if edge in source_fact.get("ends", {})]):
                 facts[name] = {key: value for key, value in source_fact.items() if key not in {"blankRows", "unblank"}}
                 _show_ends(facts[name], known, filters)
-                companions = {other: fact for other, fact in companions.items() if other != name}
         # 요약으로 모두 확정했거나 물은 행을 골라 읽었으면 행 목록이 잘린 것은 이 요구가 못 읽은 것이 아닙니다.
         settled = (result["status"] == "PARTIAL" and bool(requested) and not filters and not unsettled and not any(fact.get("unsettled") for fact in facts.values())
                    and all(facts.get(name, {}).get("summary") or facts.get(name, {}).get("picked") for name in requested))
@@ -1403,7 +1411,7 @@ async def _execute_need(store, job, registration, item, completed, question):
         for source in reads:
             if "facts" in source and not item["operation"]:
                 source["facts"] = {name: fact for name, fact in source["facts"].items() if name in source["requested"]}
-    if hidden := sorted({name for source in reads for name in _unseen(source, asked)} & {entry["output"] for entry in asked.get("filters", ())}):
+    if hidden := sorted({name for source in reads for name in _unseen(source, asked) & ({entry["output"] for entry in asked.get("filters", ())} | _sorting(source, asked))}):
         need["hidden"] = hidden
     if rule.follow_ups and rule.problem:
         reads = [inspected(source["request"], source["result"], source["rule"], source["initialStatus"]) if "request" in source else source for source in reads]
@@ -1753,6 +1761,7 @@ async def _current_results(store, job, gathered):
                 error = "PERMISSION_UNAVAILABLE" if "UNKNOWN" in dropped else "DENIED"
                 denied.append(error)
                 status = "PARTIAL" if facts or events else error
+                withheld |= status == "DENIED"
             inputs.append(operand | {"status": status, "facts": facts, "scopes": protected_args + allowed,
                                      **({"companions": companions} if "companions" in operand else {}),
                                      **({"withheld": True} if withheld else {}), **({"observed": seen} if "observed" in operand else {}),

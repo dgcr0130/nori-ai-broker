@@ -13,12 +13,13 @@ from .authorization import Scope
 from .json_codec import canonical_json
 from .references import _canonical_time, _valid_window
 from .registration import MAIN_STEP, MAX_MINUTES, FollowUp, IntentRule
+from .scheduler import WRITING_WAIT_SECONDS
 from .wire import _time, mask_text
 
 ROUNDS = 3
 KEPT_ROWS = 20  # 한 조회에서 저장하는 행. 문제를 기록한 행부터 남깁니다
 GROUPS = 6  # 내용이 같은 문제를 묶은 수
-WRITING_TIME = timedelta(seconds=60)  # 답 쓰기(가장 길었던 것이 48초)와 확정(8초)에 남기는 시간입니다
+WRITING_TIME = timedelta(seconds=WRITING_WAIT_SECONDS + 4)  # 답 쓰기를 보내는 데 필요한 시간에, 마지막 조회가 끝날 4초를 더해 남깁니다
 READ_STATES = {"SUCCESS", "EMPTY", "PARTIAL"}
 LONG_ID = re.compile(r"[0-9a-fA-F-]{16,}")
 _CODE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")  # GW_READ_TIMEOUT처럼 정해 둔 이름

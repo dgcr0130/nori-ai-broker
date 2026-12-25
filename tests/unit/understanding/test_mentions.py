@@ -1027,7 +1027,7 @@ def test_inflection_comes_from_display_label() -> None:
     ("com.nori.tc.Sender 클래스의 뜻", ()),
 ])
 def test_subject_names_are_the_targets_the_question_calls(question: str, names: tuple[str, ...]) -> None:
-    assert subject_names(_analyze(question)) == names
+    assert subject_names(_analyze(question), workflow("tc")) == names
 
 
 def test_existence_predicate_uses_registered_instant(cases: dict[str, str]) -> None:

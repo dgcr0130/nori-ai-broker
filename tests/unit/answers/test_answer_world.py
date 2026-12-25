@@ -155,3 +155,11 @@ def test_partial_state_keeps_only_the_later_rows_without_a_summary():
     (start, cut), = response.missing_ranges
     assert (response.status, response.missing, start) == ("PARTIAL", ("retention",), START) and SUMMARIZED
     assert response.items and all(item.ref != SUMMARY and item.values["occurredAt"] >= cut for item in response.items)
+
+
+@pytest.mark.parametrize(("tool", "reason"), [
+    (READ, "sourcePartial"), ("tc.eqp.overview", "byConnection"), ("tc.eqp.repairTasks", "malformedRows"), ("tc.traces.read", "foreignServices"),
+    ("tc.code.search", "lineLimit"), ("tc.model.flows", "flows.itemLimit")])
+def test_a_part_comes_with_the_reason_its_tool_sends(tool, reason):
+    response = World(states=MappingProxyType({(tool, "*"): ("PARTIAL", next(iter(TOOLS[tool][1])))})).respond(tool, _arguments(tool, FLEET[0]))
+    assert (response.status, response.missing) == ("PARTIAL", (reason,))

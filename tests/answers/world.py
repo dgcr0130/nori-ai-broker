@@ -137,7 +137,7 @@ class World:
             missing, ranges = ["retention"], [(arguments["from"], cut)]
         elif state == "PARTIAL":
             rows = tuple(_without(item, name) for item in rows)
-            missing = ["publicProjection"]
+            missing = [_PARTIAL_REASONS.get(tool, "sourcePartial")]
         summary = ()
         if tool in SUMMARIZED and rows and not missing:
             times = sorted(item.values[_time_field(tool)] for item in rows)
@@ -214,6 +214,11 @@ def _text(value):
     shown = value.astimezone(UTC)
     fraction = f".{shown.microsecond // 1000:03d}" if shown.microsecond else ""
     return shown.strftime("%Y-%m-%dT%H:%M:%S") + fraction + "Z"
+
+
+# 기간 없이 읽는 도구가 일부만 읽었을 때 보내는 사유입니다. 여기 없는 도구는 TC가 원천의 사유를 sourcePartial 하나로 바꿔 보냅니다.
+_PARTIAL_REASONS = {"tc.eqp.overview": "byConnection", "tc.eqp.quarantine": "malformedRows", "tc.eqp.repairTasks": "malformedRows",
+                    "tc.traces.read": "foreignServices", "tc.code.search": "lineLimit", "tc.model.flows": "flows.itemLimit"}
 
 
 def _without(item, name):

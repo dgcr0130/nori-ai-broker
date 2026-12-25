@@ -143,13 +143,14 @@ def test_companions_are_kept_apart_with_their_own_scopes(monkeypatch):
 
 
 @pytest.mark.parametrize(("question", "kept"), [
-    ("D-1 서류 목록", set()), ("D-1 서류의 창구실도 알려 줘", {"room"}), ("D-1에서 발송한 서류", {"way", "at", "room"}),
+    ("D-1 서류 목록", {"at", "way", "room"}), ("D-1 서류의 창구실은 빼고", {"at", "way"}), ("D-1 서류의 창구실도 알려 줘", {"at", "way", "room"}),
+    ("D-1에서 발송한 서류", {"way", "at", "room"}),
     ("D-1 서류를 빠짐없이", {"at", "way", "room"})])
-def test_long_lists_keep_only_what_the_question_points_at(monkeypatch, question, kept):
+def test_long_lists_of_records_keep_what_was_read_together(monkeypatch, question, kept):
     need = ask(monkeypatch, question, ["form"], reply(MANY))
     companions = need["inputs"][0].get("companions", {})
     assert set(companions) == kept
-    if "room" in kept and "way" in kept and "빠짐없이" not in question:
+    if "발송한" in question:
         # 조건 칸은 모든 행을 남겨야 셀 수 있고, 나머지 칸은 맞는 행만 남깁니다.
         assert len(companions["way"]["values"]) == 99 and len(companions["room"]["values"]) == 33 and not companions["room"]["read"]
 
@@ -373,10 +374,12 @@ def row_facts(draft):
     return [item for item in draft.facts if "서류 시각 " in item.text and not item.text.startswith("가장")]
 
 
-def test_long_lists_are_grouped_unless_every_row_is_wanted(monkeypatch):
+def test_long_lists_count_what_was_asked_and_show_the_rows(monkeypatch):
     question = "D-1 서류의 처리 구분도 알려 줘"
     draft, built = answer(question, ask(monkeypatch, question, ["form"], reply(MANY)))
-    assert "P-10 25건" in built.assistant_text and "처리 구분별: 접수 66건, 발송 33건" in built.assistant_text and "\n- " not in built.assistant_text
+    assert "P-10 25건" in built.assistant_text and "처리 구분별: 접수 66건, 발송 33건" in built.assistant_text and "05:59:00 P-10: 처리 구분 발송" in built.assistant_text
+    # 부르지 않은 칸은 보여 주기만 하고, 모델에 보내는 사실에는 넣지 않습니다.
+    assert not any("창구실" in fact.text for fact in draft.facts)
     assert not row_facts(draft)
     question = "D-1 서류를 빠짐없이 보여 줘"
     text = answer(question, ask(monkeypatch, question, ["form"], reply(MANY)))[1].assistant_text

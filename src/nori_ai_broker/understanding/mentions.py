@@ -90,6 +90,10 @@ _DIRECT_REQUEST = re.compile(r"(?:알려|보여|확인해|조회해|설명해|�
                              r"(?:조회|확인|검색|조사|설명|실행)(?:해|하)(?:\s|[?!.]|$)")
 _QUOTED_TASK = re.compile(r"\s*(?:(?:같은\s*말|라는\s*(?:말|문장|요청)|라고\s*(?:적혀|쓰여|표시|기재))"
                           r"|(?:은|는)?\s*(?:하지\s*말|요청은\s*취소))")
+_QUOTE_MARKS = "‘’“”\"'「」『』"
+# 시키거나 묻는 말로 끝나는 글입니다. "재시작해", "상태 보여 줘", "왜 멈췄어?"
+_ORDER = re.compile(rf"(?:{_WRITE.pattern}|{_REQUEST_END.pattern}|\?$)", re.I)
+_SHOWN_TEXT = re.compile(r"[^,.;?!？！。\n]{0,12}?(?:표시|표기|적혀|쓰여|기재|나오|나온|나와|나타|떴|뜨|뜬|떠|보이|보여)")
 _IDENTIFIER_WORD = re.compile(r"(?<![a-zA-Z0-9_-])[A-Za-z][A-Za-z0-9]+[_-][A-Za-z0-9][A-Za-z0-9_-]*")
 _ADNOMINAL = r"[가-힣]+(?:한|할|된|될|는|던|힌|른|진|긴|난|린|킨|[어아나라려]간)"
 _TARGET_MODIFIER = re.compile(rf"{_ADNOMINAL}|[가-힣]+(?:의|고|는데|지만|까지|부터|으로|과|와|해)|"
@@ -113,20 +117,24 @@ def called_as(target_type: str) -> str:
 
 # 이벤트 코드는 대문자로 시작하는 토막을 밑줄로 이은 이름입니다. "GW_READ_TIMEOUT"은 설비 이름의 모양에도 맞습니다.
 CODE_TYPE = "SYMBOL"
+_UNLISTED_TYPES = {"TRACE", CODE_TYPE}
 _CODE_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*)+")
 
 
-def may_be_code(question: str, mention: Mention) -> bool:
+def may_be_code(question: str, mention: Mention | _Hit) -> bool:
     """설비로 읽은 이름이 이벤트 코드일 수도 있는지 봅니다. "ETCH_A 설비"처럼 바로 뒤에 설비라고 적었으면 아닙니다."""
     term = mention.payload
     return (isinstance(term, TargetTerm) and term.target_type not in _TYPE_NOUNS and _CODE_NAME.fullmatch(mention.span.text(question)) is not None
             and _TARGET_LABEL.match(question, mention.span.end) is None)
 
 
-def subject_names(text: TextAnalysis) -> tuple[str, ...]:
-    """질문이 조회 대상으로 부른 이름입니다. 코드 이름과, 이벤트 코드일 수도 있는 이름은 뺍니다."""
+def subject_names(text: TextAnalysis, registration: WorkflowRegistration) -> tuple[str, ...]:
+    """질문이 조회 대상으로 부른 이름입니다. 코드 이름과, 이벤트 코드일 수도 있는 이름은 뺍니다.
+
+    `"ETCH_A1 재시작해" 같은 말`처럼 따옴표 안에서 시킨 말의 이름은 실행할 대상이 아니어서 언급에 없지만, 문서에 적히지 않는 이름인 것은 같습니다.
+    """
     return tuple(dict.fromkeys(
-        item.span.text(text.question) for item in text.of_type(MentionType.TARGET)
+        item.span.text(text.question) for item in (*text.of_type(MentionType.TARGET), *_quoted_targets(text.question, registration))
         if isinstance(term := item.payload, TargetTerm) and term.kind == TargetKind.EXPLICIT and term.target_type != CODE_TYPE
         and not may_be_code(text.question, item)))
 
@@ -138,6 +146,12 @@ def called_otherwise(question: str, mention: Mention, targets: tuple[Mention, ..
         isinstance(other.payload, TargetTerm) and other.span == mention.span and other.payload.target_type is not None
         and not _called_alike(own.target_type, other.payload.target_type)
         and re.match(rf"\s*{called_as(other.payload.target_type)}", question[mention.span.end:]) is not None for other in targets)
+
+
+def may_be_unregistered(target_type: str | None, value: str | None, registration: WorkflowRegistration) -> bool:
+    """이 대상이 시스템에 없는 이름일 수도 있는지 봅니다. 등록 파일에 적힌 서버와 전체는 있는 이름이고, 추적 ID와 코드 이름은 시스템에 등록하는 대상이 아닙니다."""
+    return (target_type is not None and value is not None and target_type not in _UNLISTED_TYPES
+            and value not in registration.aliases.get(target_type, {}))
 
 
 def _called_alike(first: str | None, second: str | None) -> bool:
@@ -546,6 +560,19 @@ def _quoted(question: str) -> tuple[tuple[Span, ...], tuple[Span, ...]]:
     quoted = {*commands, *(_span(match) for match in pairs
                           if not re.fullmatch(r"[\w–-]+", match.group()[1:-1]))}
     return tuple(sorted(quoted)), tuple(sorted(set(commands)))
+
+
+def _quoted_targets(question: str, registration: WorkflowRegistration) -> list[_Hit]:
+    """따옴표 안에서 시킨 말이 부른 대상입니다. 화면에 나온 문구를 옮긴 따옴표는, 바로 뒤에 설비나 라인이라고 적은 이름만 봅니다."""
+    quotes = _quoted(question)[1]
+    if not quotes:
+        return []
+    asked = {span for span in quotes if _ORDER.search(span.text(question).strip(_QUOTE_MARKS)) and not _SHOWN_TEXT.match(question, span.end)}
+    # 따옴표가 없을 때와 똑같이 읽도록 따옴표를 빈칸으로 바꿉니다. 글자의 자리는 그대로입니다.
+    plain = "".join(" " if letter in _QUOTE_MARKS else letter for letter in question)
+    return [item for item in _targets(plain, registration, ()) if isinstance(item.payload, TargetTerm)
+            and any(span.covers(item.span) and (span in asked or re.match(rf"\s*{called_as(item.payload.target_type)}", question[item.span.end:]))
+                    for span in quotes)]
 
 
 def _cancelled(question: str, clauses: tuple[Clause, ...], quoted: tuple[Span, ...],

@@ -244,7 +244,7 @@ def test_groups_are_not_counted_as_equipment(monkeypatch: pytest.MonkeyPatch) ->
     rows = [{"total": {"count": 4}}, *({"byConnection": {"state": state, "count": len(eqp), "eqpIds": eqp}} for state, eqp in
                                        (("OFFLINE", ["E-1", "E-2"]), ("ENDED", ["E-3"]), ("ONLINE", ["E-4"])))]
     text, _ = ask(monkeypatch, question, {FLEET: reply(FLEET, "ALL", *rows)}, row(question, "fleet", "ALL"))
-    assert "연결됨" in text and "2대" in text and "3건" not in text
+    assert "연결됨" in text and "3대" in text and "1대" in text and "3건" not in text
 
 
 def test_a_numbered_port_selects_its_row(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -6,11 +6,11 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from ..answer_check import _LEFT_OUT, asked_names, asked_values, question_words
+from ..answer_check import _LEFT_OUT, _LONGEST, _SHORTEST, asked_names, asked_values, question_words
 from ..registration import IntentRule, OutputRule, WorkflowRegistration
 from .mentions import called_as
 from .operations import usable_mentions
-from .slot_period import resolve_selectors
+from .slot_period import _THRESHOLD, resolve_selectors
 from .slot_refs import resolve_outputs
 from .types import (
     Clause, ClauseMood, ConditionTerm, Draft, IntentTerm, Mention, Origin, OutputState, OutputTerm, Selector, Span, TextAnalysis, ValueEdge,
@@ -288,6 +288,35 @@ def asked_edges(text: str, rule: IntentRule) -> list[str]:
 def names_edge_row(text: str) -> bool:
     """"마지막 메시지가 뭐야"처럼 그 행이 무엇인지 물었는지입니다. "마지막 메시지가 언제야"는 시각만 묻습니다."""
     return re.search(r"뭐|뭔|무엇|무슨|어떤|어느|이름|보여", text) is not None and re.search(r"언제|시각|시간|시점|일시", text) is None
+
+
+# "오래된 요청"은 시각 이야기이고, "빨리 알려 줘"와 "짧은 문장으로"는 답하는 방식이며, "얼마나 오래 걸렸는지"는 시간을 물을 뿐 느린 것을 고르지 않습니다.
+_NOT_SPEED = re.compile(
+    r"오래\s*(?:된|되[어었]|됐|돼|전)|얼마나\s*(?:오래|길|빨리|빠르|느리|짧)[가-힣]*"
+    r"|(?:짧게|길게|빠르게|빨리)\s*(?:(?:좀|한\s*\S+|다시)\s*)?(?=알[려리]|답|보여|설명|정리|요약|말|확인|찾|뽑|조회|부탁|적[어으]|써|봐|추려|골라)"
+    r"|(?:짧은|긴|빠른)\s*(?=문장|답|글|목록|설명|요약|보고|확인|조회|시일|이름)|(?:느리|빠르|길|짧|오래\s*걸리)지\s*(?:는|도)?\s*않[가-힣]*")
+_SLOW = re.compile(r"많이\s*걸[린리렸]|길게\s*걸[린리렸]|(?:시간|소요|지연)(?:이|은)?\s*(?:(?:가장|제일)\s*)?(?:큰|많은|심한)|지연된|병목")
+_FAST = re.compile(r"(?:빨리|금방)\s*(?:끝|처리|완료|응답|마[치친]|돌아)|적게\s*걸[린리렸]|시간(?:이|은)?\s*(?:(?:가장|제일)\s*)?(?:작은|적은)")
+_SECONDS = re.compile(r"\d[\d.,]*\s*(?:초|ms|밀리초)\s*(?:을|를|이|가|보다)?\s*(?=넘|이상|이하|초과|미만|안에|이내)", re.IGNORECASE)
+_UNDER = re.compile(r"이하|미만|안에|이내|넘지\s*않")
+_OVER = re.compile(r"넘|이상|초과|오래|길")
+
+
+def asked_speed(text: str) -> str | None:
+    """걸린 시간이 긴 것(LARGEST)이나 짧은 것(SMALLEST)을 물었는지입니다. 둘 다 말했거나 말하지 않았으면 None입니다.
+
+    "2초 넘게 걸린 요청"처럼 시간의 기준을 말했으면 그 기준에 드는 쪽입니다.
+    """
+    text = _NOT_SPEED.sub(" ", text)
+    large, small = bool(_LONGEST.search(text) or _SLOW.search(text)), bool(_SHORTEST.search(text) or _FAST.search(text))
+    for pattern in (_THRESHOLD, _SECONDS):
+        for match in pattern.finditer(text):
+            said = text[match.start():match.end() + 8]
+            if _UNDER.search(said):
+                small = True
+            elif _OVER.search(said):
+                large = True
+    return None if large == small else "LARGEST" if large else "SMALLEST"
 
 
 def counted_apart(rest: str, rule: IntentRule, names: Iterable[str], filters: list[dict]) -> list[str]:
