@@ -67,12 +67,17 @@ TOOLS = MappingProxyType({name: (tuple(inputs.split()), dict(entry.split(":") fo
     ("tc.logs.errors", "service from to", _LOG + _TOTAL),
     ("tc.logs.service", "service from to", _LOG),
     ("tc.logs.equipment", "eqp from to", _LOG),
+    ("tc.logs.searchErrors", "service text from to", _LOG + _TOTAL),
+    ("tc.logs.searchService", "service text from to", _LOG + _TOTAL),
+    ("tc.logs.searchEquipment", "eqp text from to", _LOG + _TOTAL),
     ("tc.traces.read", "trace", "durationMs:integer errorMessage:string operation:string parentSpanId:string "
      "service:string spanId:string startedAt:instant status:string"),
     ("tc.traces.search", "service from to", "durationMs:integer operation:string service:string startedAt:instant "
      "status:string traceId:string"),
     ("tc.code.search", "symbol", "commit:string endLine:integer path:string repository:string snippet:string "
      "startLine:integer"),
+    ("tc.code.read", "file", "commit:string endLine:integer path:string repository:string snippet:string "
+     "startLine:integer totalLines:integer"),
 )})
 SUMMARIZED = frozenset(name for name, (_, fields) in TOOLS.items() if "total.firstAt" in fields)
 # 응답 상태를 바꾸는 선택값입니다. 기본은 보관 기간 안의 완전한 자료입니다.
@@ -761,13 +766,35 @@ def _code(key, symbol):
     return tuple(rows)
 
 
+def _code_file(key, file):
+    """파일 하나를 40줄씩 나눈 조각입니다. 줄 범위를 말했으면 그 줄만 줍니다."""
+    path, _, lines = file.partition("#L")
+    repository, _, path = path.rpartition(":")
+    if _hash(key.seed, "file", path) % 6 == 0:
+        return ()
+    repository = repository or _pick(("nori-tc-gateway", "nori-tc-business", "nori-tc-ui-backend"), key.seed, path)
+    total = 60 + _hash(key.seed, path, "total") % 200
+    first, last = (int(part) for part in lines.split("-L")) if "-L" in lines else (int(lines), int(lines)) if lines else (1, total)
+    return tuple(_item(f"{repository}:{path}:{start}", repository=repository, path=path, startLine=start, endLine=end, totalLines=total,
+                       commit=f"{_hash(key.seed, repository):016x}"[:12], snippet="\n".join(f"call{line}();" for line in range(start, end + 1)))
+                 for start in range(first, min(last, total) + 1, 40) for end in [min(start + 39, last, total)])
+
+
+def _searched(rows, text):
+    """낱말이 모두 든 로그입니다. 수준과 서비스는 찾는 곳이 아닙니다."""
+    words = [word.casefold() for word in text.split("\n")]
+    fields = ("message", "eventCode", "exceptionType", "logger", "traceId")
+    return tuple(item for item in rows if all(any(word in (item.values.get(field) or "").casefold() for field in fields) for word in words))
+
+
 _ENTITY = {"tc.eqp.getConnectionState": _connection, "tc.eqp.getOperationalSnapshot": _operational,
            "tc.eqp.readRegistration": _registration, "tc.model.read": _model, "tc.model.flows": _flow_rows,
            "tc.demo.scenarios": _demo, "tc.eqp.readParameters": _parameters, "tc.eqp.readPorts": _ports,
            "tc.eqp.overview": _overview, "tc.eqp.quarantine": _quarantine, "tc.eqp.repairTasks": _repair_tasks,
-           "tc.traces.read": _trace, "tc.code.search": _code}
+           "tc.traces.read": _trace, "tc.code.search": _code, "tc.code.read": _code_file}
 _TIMED = {"tc.commLogs.search": _comm_logs, "tc.dlq.list": _dlq, "tc.deploys.history": _deploys, "tc.logs.errors": _error_logs,
           "tc.logs.service": _service_logs, "tc.logs.equipment": _equipment_logs, "tc.traces.search": _trace_search}
+_SEARCHED = {"tc.logs.searchErrors": "tc.logs.errors", "tc.logs.searchService": "tc.logs.service", "tc.logs.searchEquipment": "tc.logs.equipment"}
 
 
 @lru_cache(maxsize=4_096)
@@ -778,5 +805,7 @@ def _complete(key, tool, arguments):
     target = given[TOOLS[tool][0][0]]
     if tool in _ENTITY:
         return _ENTITY[tool](key, target)
+    if tool in _SEARCHED:
+        return _searched(_complete(key, _SEARCHED[tool], tuple((name, value) for name, value in arguments if name != "text")), given["text"])
     # 기준 시각보다 나중에 일어난 기록은 없습니다
     return _TIMED[tool](key, target, _instant(given["from"]), min(_instant(given["to"]), key.now))

@@ -73,6 +73,23 @@ class ConditionRule:
 
 
 @dataclass(frozen=True)
+class TextSearch:
+    """주 도구와 같은 자료에서 낱말이 든 행만 찾는 도구입니다."""
+
+    tool: str
+    summary: Mapping[str, str]  # 찾은 행 전체의 건수·처음·마지막을 담는 요약 항목의 경로
+
+
+@dataclass(frozen=True)
+class FileRead:
+    """이름이나 경로로 부른 파일을 줄 순서로 읽는 도구입니다. outputs는 역할(path·text 등)마다 읽을 필드입니다."""
+
+    tool: str
+    argument: str
+    outputs: Mapping[str, OutputRule]
+
+
+@dataclass(frozen=True)
 class IntentRule:
     action: str
     description: str
@@ -105,6 +122,8 @@ class IntentRule:
     follow_ups: tuple["FollowUp", ...] = ()  # 조사할 때 앞에서 본 값으로 이어서 하는 조회
     own_only: OwnOnly | None = None  # 로그인한 본인의 것만 읽는 조회에서 다른 사람을 알아보는 말과 안내
     by_target: Mapping[str, str] = field(default_factory=dict)  # 받지 않는 유형의 대상만 골랐을 때 대신 쓰는 의도. 분류 요청에는 넣지 않습니다
+    text_search: TextSearch | None = None  # 질문이 찾을 낱말을 말했을 때 쓰는 도구. 분류 요청에는 넣지 않습니다
+    file_read: FileRead | None = None  # 질문이 파일을 말했을 때 쓰는 도구. 분류 요청에는 넣지 않습니다
 
 
 @dataclass(frozen=True)
@@ -240,6 +259,38 @@ def _summary(value, schema):
             or value["first"] == value["last"]):
         raise ValueError
     return MappingProxyType(value)
+
+
+def _covering_tool(value, contract, host):
+    """주 도구의 출력을 모두 돌려주는 다른 도구의 계약입니다."""
+    found = host.tools.get(value) if isinstance(value, str) else None
+    if found is None or found is contract or not set(contract.output_schema.split(",")) <= set(found.output_schema.split(",")):
+        raise ValueError
+    return found, dict(entry.split(":") for entry in found.output_schema.split(","))
+
+
+def _text_search(value, argument, contract, host):
+    _keys(value, "tool summary")
+    found, schema = _covering_tool(value["tool"], contract, host)
+    period = "from:instant,to:instant"
+    if contract.input_schema != f"{argument}:string,{period}" or found.input_schema != f"{argument}:string,text:string,{period}":
+        raise ValueError
+    return TextSearch(value["tool"], _summary(value["summary"], schema))
+
+
+FILE_FIELDS = {"path": "string", "repository": "string", "commit": "string", "text": "string",
+               "start": "integer", "end": "integer", "total": "integer"}
+
+
+def _file_read(value, contract, host):
+    _keys(value, "tool fields")
+    found, schema = _covering_tool(value["tool"], contract, host)
+    argument = re.fullmatch(r"([A-Za-z0-9_]+):string", found.input_schema)
+    fields = _keys(value["fields"], " ".join(FILE_FIELDS))
+    if argument is None or any(schema.get(fields[role]) != kind for role, kind in FILE_FIELDS.items()):
+        raise ValueError
+    return FileRead(value["tool"], argument[1], MappingProxyType({
+        role: OutputRule(fields[role], kind, kind, "multiple", frozenset(), "row", role, ()) for role, kind in FILE_FIELDS.items()}))
 
 
 def _problem(value, outputs):
@@ -414,7 +465,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         _keys({name: value for name, value in item.items() if name not in {
             "optionalDocument", "supplementalTool", "conditions", "sourcePermissions", "sourceGrants", "relationFields",
             "evidence", "defaultTarget", "mixedRows", "defaultMinutes", "summary", "returns", "companions", "problem", "followUps", "ownOnly",
-            "byTarget",
+            "byTarget", "textSearch", "fileRead",
         }},
               "action description targetType periodRequired fields operations matches tool document source resourceArgument maxMinutes maxOffset outputs")
         action, target, tool, document = item["action"], item["targetType"], item["tool"], item["document"]
@@ -514,6 +565,12 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         if (not isinstance(by_target, dict) or "byTarget" in item and not by_target
                 or any(kind not in identifiers or kind == target or not isinstance(name, str) for kind, name in by_target.items())):
             raise ValueError
+        text_search = file_read = None
+        if {"textSearch", "fileRead"} & item.keys():
+            if action != "READ" or tool is None or target is None:
+                raise ValueError
+            text_search = _text_search(item["textSearch"], argument, contract, host) if "textSearch" in item else None
+            file_read = _file_read(item["fileRead"], contract, host) if "fileRead" in item else None
         conditions = []
         raw_conditions = item.get("conditions", [])
         if not isinstance(raw_conditions, list) or len(raw_conditions) > 4:
@@ -538,7 +595,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
             _limit(item["maxMinutes"], MAX_MINUTES), _limit(item["maxOffset"], 10080, 0), outputs,
             optional_document, supplemental, tuple(conditions), source_permissions, MappingProxyType(relation_fields),
             MappingProxyType(grants), evidence, default_target, mixed_rows, default_minutes, summary, returns, companions,
-            problem, follow_ups, own_only, MappingProxyType(dict(by_target)),
+            problem, follow_ups, own_only, MappingProxyType(dict(by_target)), text_search, file_read,
         )
     for intent in intents.values():
         for kind, name in intent.by_target.items():

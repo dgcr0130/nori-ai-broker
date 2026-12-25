@@ -2,7 +2,7 @@
   "queueLimit": 10,
   "systems": {
     "TC": {
-      "revision": "tc-system-11",
+      "revision": "tc-system-12",
       "issuer": "tc-ui-backend",
       "serviceTokenSha256File": "/etc/nori-broker/host/tc-service-token-sha256",
       "actorJwksFile": "/etc/nori-broker/host/tc-actor-jwks.json",
@@ -30,7 +30,7 @@
         "serviceTokenFile": "/etc/nori-broker/host/tc-gateway-token",
         "maxConcurrent": 2,
         "contractUrl": "http://tc-ui-backend.tc.svc.cluster.local:8080/internal/ai/v1/contract",
-        "contractDigest": "9ec0f62bc6a0e6c28a4fc06b2f8b32821f07868a386c659e3974eb6c169fa4ce"
+        "contractDigest": "ef15fce0837419feb407cdcc9a77aca4135a02f153bccd17792c0674593823df"
       }
     }
   }

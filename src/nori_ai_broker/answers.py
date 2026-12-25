@@ -25,6 +25,7 @@ from .json_codec import canonical_json
 from .knowledge.documents import with_document_titles
 from .references import MOMENT
 from .understanding.mentions import may_be_unregistered
+from .understanding.sought import MAX_WORDS, WORD_LENGTH, sendable
 from .wire import TIME, ApiProblem, _time, mask_text
 
 WRITING_STAGE = "answer.write"
@@ -85,6 +86,7 @@ MAX_TITLES = 3
 SHOWN_PROBLEMS, SHOWN_RELATED = 5, 3  # 조사 답에서 한 자료마다 보여 주는 문제와 관련 기록의 수
 RECORD_LENGTH = 200  # 원인으로 옮겨 적는 기록 한 줄의 길이
 AROUND_LINES = 3  # 오류가 난 줄의 앞뒤로 보여 주는 코드
+SHOWN_CODE = 9000  # 파일을 읽은 답에 보여 주는 코드의 길이
 LINE_UNIT = "줄"  # 이 단위로 등록한 수는 앞 칸들이 가리키는 파일의 줄 번호입니다
 _FRAME = re.compile(r"\(([\w$-]+\.\w+):(\d+)\)")  # 예외 기록이 가리키는 (파일:줄)
 # 모델이 받은 자료에 답이 없다고 한 문장입니다. 뒤쪽은 문서의 말일 수도 있어 근거와 맞지 않을 때만 씁니다.
@@ -532,6 +534,16 @@ def _in_order(operand, need, rule):
                       for key in ("facts", "companions") if key in operand}
 
 
+def _searched(search):
+    """무슨 낱말로 찾았는지 적는 말입니다."""
+    held, without = ("·".join(f"“{word}”" for word in search[name]) for name in ("words", "without"))
+    how = " 중 하나라도" if search["either"] else " 모두" if len(search["words"]) > 1 else ""
+    parts = [f"{held} 낱말이{how} 들어"] if held else []
+    if without:
+        return " ".join([*(f"{part}가고" for part in parts), f"{without} 낱말은 들어가지 않은"])
+    return f"{parts[0]}간"
+
+
 class _Table:
     """조회 하나의 결과를 행 단위로 묶은 것입니다."""
 
@@ -544,6 +556,8 @@ class _Table:
         spoken = registration.aliases.get(self.rule.target_type, {}).get(operand.get("target"), ()) if self.rule and self.target else ()
         self.names = tuple(dict.fromkeys((self.target, *spoken))) if self.target else ()
         self.scope = f"{self.target}의 " if self.target else ""
+        self.search = operand.get("search")
+        self.scope += f"{_searched(self.search)} " if self.search else ""
         self.prefix = (f"{_between(self.period)} " if self.period else "") + self.scope
         self.unsure = operand["status"] == "DENIED" and self._unsure(registration)
         self.complete = complete_result(operand)
@@ -776,6 +790,7 @@ class _Table:
         if self.conditioned:
             lines.append(f"조건에 맞는지 확인한 {len(self.rows)}건을 대조했습니다.")
         lines.extend(f"[{entry['label']}] {entry['value']['value']}" for entry in self.counts.values())
+        lines.extend(filter(None, [self._searched_total()]))
         lines.extend(self._counted_levels())
         body = "\n".join(lines)
         if len(body) > EVIDENCE_LENGTH:
@@ -1352,6 +1367,31 @@ class _Table:
         for line in self._counted_levels():
             self._part(line)
 
+    def _searched_total(self):
+        """행을 다 받지 못했어도 호스트가 구간 전체를 센, 낱말이 든 기록의 건수와 처음·마지막 시각입니다."""
+        total = (self.search or {}).get("total")
+        if not total or self.counts or self.conditioned or self.picked:
+            return None
+        if self.complete:
+            # 여러 행은 목록의 머리가 건수를 적습니다. 한 행은 값만 적으므로 건수를 따로 적습니다.
+            return f"{self.prefix}{_topic(self._noun())} 모두 1건입니다." if total["count"]["value"] == 1 else None
+        ends = [f"{word}은 {shown_time(total[name]['value'])}" for name, word in (("first", "처음"), ("last", "마지막")) if name in total]
+        return f"{self.prefix}{_topic(self._noun())} 모두 {total['count']['value']}건" + (f"이고, {', '.join(ends)}입니다." if ends else "입니다.")
+
+    def _searched_within(self):
+        """낱말로 찾는 조회를 쓰지 못해 받은 행 안에서만 고른 까닭과 범위입니다. 모두 받았으면 빠진 것이 없습니다."""
+        search = self.search
+        if not search or "read" not in search or self.complete:
+            return
+        if self.rule.text_search is None:
+            why = "이 자료에는 낱말로 찾는 조회가 없어 "
+        elif search["words"] and not sendable(search["words"]):
+            why = f"낱말로 찾는 조회는 {WORD_LENGTH[0]}~{WORD_LENGTH[-1]}자 낱말을 {MAX_WORDS}개까지만 받아 "
+        else:
+            why = ""
+        found = "" if self.operand["facts"] else "그 안에는 없었습니다. "
+        self.draft.notice(f"{why}먼저 받은 {search['read']}건 안에서만 골랐습니다. {found}받지 못한 기록에도 있을 수 있습니다.")
+
     def _counted_levels(self):
         """건수만 물었을 때 그 건수에 덧붙일 줄입니다. 읽은 행이 없으면 비어 있습니다."""
         if not self.counts or self.columns or self.ends or self.unmatched or self.need.get("operation"):
@@ -1666,6 +1706,7 @@ class _Table:
                 self.group["state"] = "확인하지 못함"
                 self.draft.notice(GENERAL_NOTICE)
             return
+        self._searched_within()
         reason = _reason(self.operand, self.need["error"])
         asked = [column for column in self.columns.values() if not column["beside"] and not column["fact"].get("picked")] if not self.conditioned else []
         listed = [column["label"] for column in asked if not (_whole_column(column["fact"]) and self.complete)]
@@ -1719,6 +1760,8 @@ class _Table:
         self.draft.groups.append(self.group)
         if (self.columns or self.counts or self.ends) and self._evidence():
             self._count_parts()
+            if total := self._searched_total():
+                self._part(total)
             self._end_parts()
             if asks_blanks(self.draft.question) and not self.conditioned and not self.picked:
                 self._full_parts()
@@ -2049,6 +2092,152 @@ def _not_looked(draft, steps, found):
             draft.notice(f"{named} 앞에서 찾은 기록에 조회할 값이 없어 조회하지 않았습니다.")
 
 
+class _File:
+    """코드 파일 하나를 읽은 답입니다. 줄 순서대로 적고, 묻고도 보여 주지 못한 줄이 있으면 어디인지 적습니다."""
+
+    def __init__(self, draft, job, need, operand, rule):
+        self.draft, self.job, self.need, self.operand, self.rule = draft, job, need, operand, rule
+        self.missing = set(operand["missingFields"])
+        self.complete = not self.missing and not operand.get("withheld") and complete_result(operand)
+        self.name, _, lines = operand["target"].partition("#L")
+        first, _, last = lines.partition("-L")
+        self.lines = (int(first), int(last or first)) if lines else None
+        self.last = operand["file"].get("last")  # 끝에서부터 센 줄 수
+        rows = {}
+        for role, fact in operand.get("companions", {}).items():
+            for value in fact["values"]:
+                rows.setdefault(value["row"], {})[role.removeprefix("file.")] = value["value"]
+        self.rows = [row for row in rows.values() if {"path", "repository"} <= row.keys()]
+
+    def tell_names(self, names):
+        """파일을 읽은 답에는 따로 찾을 이름이 없습니다."""
+
+    def build(self):
+        others = self.missing - {"lineRange", "lineLimit", "ambiguousFile", "publicProjection"} - {name for name in self.missing if name.endswith("itemLimit")}
+        withheld = self.operand.get("withheld", False)
+        if self.rows:
+            (self._candidates if "ambiguousFile" in self.missing else self._code)()
+        elif "lineRange" in self.missing and self.lines and not withheld:
+            self._tell(f"{self.name} 파일은 {self.lines[0]}줄보다 짧아 그 줄이 없습니다.")
+        elif self.complete:
+            self._tell(f"읽을 수 있는 소스 파일 가운데 {self.name} 파일은 없습니다.")
+            self.draft.note("1MiB가 넘는 파일과 비밀이 들 수 있는 이름의 파일은 읽지 않으므로, 그런 파일은 저장소에 있어도 찾지 못합니다.")
+        elif not others:
+            reason = "너무 긴 줄이라" if "lineLimit" in self.missing and not withheld else _reason(self.operand, self.need["error"])
+            self.draft.notice(f"{self.operand['target']}의 내용은 {reason} 보여 드리지 못했습니다.")
+        if others:
+            reason = _reason(self.operand | {"missingFields": sorted(others)}, self.need["error"])
+            self.draft.notice(f"{reason} {'같은 이름의 다른 파일이 더 있는지' if self.rows else f'{self.name} 파일이 있는지'} 확정할 수 없습니다.")
+        return self
+
+    def _tell(self, text, numbers=()):
+        self.draft.parts.append(Part(self.need["id"], text if mask_text(text) == text else GENERAL_NOTICE, numbers, listing=bool(numbers)))
+
+    def _evidence(self, title, body):
+        number = len(self.draft.evidence) + 1
+        self.draft.evidence.append({
+            "number": number, "evidenceId": _evidence_id(self.job["id"], number), "sourceType": "SYSTEM",
+            "location": {"toolId": self.rule.file_read.tool, "ref": "aggregate", "fields": [output.path for output in self.rule.file_read.outputs.values()]},
+            "title": title if mask_text(title) == title else "업무 조회", "body": body[:EVIDENCE_LENGTH]})
+        return (number,)
+
+    def _candidates(self):
+        lines = [f"- {row['repository']} 저장소의 {row['path']}" + (f" (전체 {row['total']}줄)" if "total" in row else "") for row in self.rows]
+        more = " 이상" if any(name.endswith("itemLimit") for name in self.missing) else ""
+        text = "\n".join((f"{self.name}에 맞는 파일이 {len(lines)}개{more}입니다.", *lines))
+        self._tell(text, self._evidence(f"업무 조회 · {self.name}", text))
+        self.draft.notice("어느 파일인지 저장소 이름이나 경로를 함께 말씀해 주시면 그 파일을 읽어 드립니다.")
+
+    def _code(self):
+        row = self.rows[0]
+        total = row.get("total")
+        title = f"{row['repository']} 저장소의 {row['path']}"
+        about = ", ".join(filter(None, (f"커밋 {row['commit'][:12]}" if "commit" in row else "", f"전체 {total}줄" if total is not None else "")))
+        heading = title + (f" ({about})" if about else "")
+        asked = {self.rule.outputs[name].path for name in self.need["requested"] if name in self.rule.outputs}
+        if self.rule.file_read.outputs["text"].path not in asked:
+            self._tell(f"{heading}입니다.", self._evidence(f"업무 조회 · {title}", heading))
+            return
+        parts = sorted((part for part in self.rows if {"text", "start", "end"} <= part.keys()), key=lambda part: part["start"])
+        first, last = self.lines or (1, total)
+        if self.last is not None:
+            end = total if total is not None else parts[-1]["end"] if parts else 0
+            first, last = max(end - self.last + 1, 1), end
+        last = min(last, total) if total is not None else None  # 전체 줄 수를 모르면 어디까지 빠졌는지도 모릅니다
+        shown, body, secret, position, full = [], "", [], first, False
+        whole = "\n".join(f"    {part['text']}" for part in parts)
+        clean = mask_text(whole) == whole
+        entries = []
+        for part in parts:
+            lines = part["text"].removesuffix("\n").split("\n")
+            numbered = len(lines) == part["end"] - part["start"] + 1
+            for start, end, text in ([(part["start"] + index, part["start"] + index, line) for index, line in enumerate(lines)] if numbered
+                                     else [(part["start"], part["end"], part["text"])]):
+                if end >= first:
+                    entries.append((start, end, (f"    {start}: {text}" if numbered else f"    [{start}~{end}줄]\n" + "\n".join("    " + item for item in text.splitlines())).rstrip()))
+        if self.last is not None:
+            # 끝을 물었으므로 답의 길이를 넘으면 앞에서부터 뺍니다.
+            size = 0
+            for index in range(len(entries) - 1, -1, -1):
+                size += len(entries[index][2]) + 1
+                if size > SHOWN_CODE:
+                    entries, full = entries[index + 1:], True
+                    break
+        for start, end, line in entries:
+            gap = f"    ({_line_range(position, start - 1)} 빠짐)\n" if start > position else ""
+            if self.last is None and len(body) + len(gap) + len(line) > SHOWN_CODE:
+                full = True
+                break
+            if not clean and mask_text(body + gap + line) != body + gap + line:
+                secret.append((start, end))
+                continue
+            body += gap + line + "\n"
+            shown.append((start, end))
+            position = end + 1
+        read = f"{heading} {_line_range(shown[0][0], shown[-1][1])}입니다." if shown else f"{heading}입니다."
+        self._tell(f"{read}\n{body}".rstrip(), self._evidence(f"업무 조회 · {title}", f"{heading}\n{body}"))
+        if "lineRange" in self.missing and self.last is None and self.operand["file"]["ended"] and total is not None:
+            self.draft.note(f"{self.name} 파일은 {total}줄까지여서 그 뒤의 줄은 없습니다.")
+        self._gaps(first, last, shown, secret, full)
+
+    def _gaps(self, first, last, shown, secret, full):
+        """물은 줄 가운데 보여 주지 못한 줄과 이유입니다."""
+        held = {line for start, end in shown for line in range(start, end + 1)}
+        if last is None:
+            if full or self.missing - {"lineRange"}:
+                self.draft.notice(f"{self.name} 파일의 뒷부분을 모두 읽지 못했습니다.")
+            return
+        hidden = {line for start, end in secret for line in range(start, end + 1)}
+        cut = shown[-1][1] + 1 if full and shown and self.last is None else None
+        until = max(shown[0][0] - 1, first) if full and shown and self.last is not None else last
+        left = [line for line in range(first, last + 1) if line not in held | hidden]
+        reasons = [text for name, text in (("lineLimit", "너무 긴 줄이라"), ("itemLimit", "한 번에 읽을 수 있는 분량을 넘어")) if any(item.endswith(name) for item in self.missing)]
+        # 보호 대상 표기가 있는 묶음은 본문만 빠지고 자리는 남습니다.
+        reasons += ["보호 대상 표기가 있는 부분이라"] if any("text" not in row for row in self.rows) else []
+        reasons += ["답의 길이 제한으로"] if full else []
+        if hidden:
+            self.draft.notice(f"{_joined_lines(sorted(hidden))}은 보호 대상 표기가 있어 표시하지 않았습니다.")
+        if left:
+            again = f" 이어서 보시려면 “{self.name} {cut or left[0]}~{until}줄”처럼 물어보시면 됩니다." if full and shown or any(name.endswith("itemLimit") for name in self.missing) else ""
+            self.draft.notice(f"{self.name}의 {_joined_lines(left)}은 {' 또는 '.join(reasons) or '원천에서 받지 못해'} 보여 드리지 못했습니다.{again}")
+
+
+def _line_range(first, last):
+    return f"{first}줄" if first == last else f"{first}~{last}줄"
+
+
+def _joined_lines(lines):
+    """이어지는 줄끼리 묶은 줄 번호입니다."""
+    groups = []
+    for line in lines:
+        if groups and groups[-1][1] == line - 1:
+            groups[-1][1] = line
+        else:
+            groups.append([line, line])
+    more = f" 외 {len(groups) - 5}곳" if len(groups) > 5 else ""
+    return ", ".join(_line_range(*group) for group in groups[:5]) + more
+
+
 def _operand_name(table, tables):
     if len({other.target for other in tables}) == len(tables):
         return table.target
@@ -2351,6 +2540,19 @@ def _claimed(name, need, needs, registration, question):
     return False
 
 
+def _sought_notes(draft, need):
+    """낱말과 줄을 말한 대로 조회하지 못했거나 나누어 조회한 사정입니다."""
+    read = [operand for operand in need["inputs"] if operand["status"] in READ_STATES]
+    if not need.get("operation") and sum("search" in operand for operand in read) > 1:
+        draft.note("낱말마다 따로 찾았으므로 여러 낱말이 함께 든 기록은 양쪽에 모두 나옵니다.")
+    # 읽은 칸의 값이나 이름으로 이미 거르거나 답한 말은 빼고 알립니다.
+    told = {str(value).casefold() for value in (*need.get("names", ()), *(value for entry in need.get("filters", ()) for value in entry["values"]))}
+    if read and (unread := [name for name in need.get("unread", ()) if name.casefold() not in told]):
+        draft.note(f"{'·'.join(f'“{name}”' for name in unread)} 낱말로 거르지는 않았습니다. ‘“{unread[0]}” 낱말이 들어간 로그’처럼 물어보시면 그 낱말이 든 로그만 찾습니다.")
+    if need.get("linesUnread") and read:
+        draft.note("말씀하신 줄은 골라 읽지 못하고 이름으로 찾은 코드를 보여 드립니다. “파일이름.java 100~150줄”처럼 파일 이름과 줄 번호를 함께 말씀하시면 그 줄을 읽어 드립니다.")
+
+
 def answer_draft(job, gathered, registration, question) -> Draft:
     """수집한 결과로 근거, 사실, 서버 문장과 목록, 안내를 만듭니다."""
     draft = Draft(mask_text(question), needs=[need["id"] for need in gathered["requirements"]],
@@ -2372,7 +2574,9 @@ def answer_draft(job, gathered, registration, question) -> Draft:
         else:
             # 서로 다른 묶음의 수를 하나씩 물었으면 조건마다 따로 답합니다.
             parts = [need | {"filters": [entry], **({"apart": []} if place else {})} for place, entry in enumerate(need["filters"])] if need.get("crossed") == "EACH" else [need]
-            tables = [_Table(draft, job, part, operand, registration).build() for operand in need["inputs"] for part in parts]
+            tables = [(_File(draft, job, part, operand, rule) if "file" in operand and operand["status"] in READ_STATES
+                       else _Table(draft, job, part, operand, registration)).build() for operand in need["inputs"] for part in parts]
+            _sought_notes(draft, need)
         if names := [name for name in need.get("names", ()) if not _claimed(name, need, gathered["requirements"], registration, question)]:
             for table in reversed(tables):
                 table.tell_names(names)

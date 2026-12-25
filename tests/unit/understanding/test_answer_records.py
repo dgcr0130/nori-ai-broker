@@ -5,6 +5,7 @@ import re
 import pytest
 from classified import row
 from conftest import workflow
+from searching import unsearched
 from test_prior_times import ask as asked
 from test_prior_times import reply
 
@@ -117,12 +118,15 @@ def test_the_column_of_the_condition_is_not_counted_again(monkeypatch, question)
 
 
 def test_levels_follow_another_condition(monkeypatch):
+    # 낱말로 찾는 조회가 없을 때 받은 행을 칸의 값으로 거르는 것을 봅니다. 있을 때는 test_sought.py가 봅니다.
+    monkeypatch.setattr("test_answer_records.TC", unsearched())
     rows = [item | {"eventCode": "GW_READ_TIMEOUT" if index % 2 else "GW_OTHER"} for index, item in enumerate(logs(40, 10))]
     text, lines = errors(monkeypatch, "오늘 tc-gateway에서 GW_READ_TIMEOUT 오류 로그 보여 줘", summed(rows))
     assert "20건(전체 40건)" in text and "\n오류 수준별: 오류 15건, 경고 5건\n" in text and len(lines) == 20 and "GW_OTHER" not in text
 
 
 def test_two_conditions_leave_no_level_line(monkeypatch):
+    monkeypatch.setattr("test_answer_records.TC", unsearched())
     rows = [item | {"eventCode": "GW_READ_TIMEOUT" if index % 2 else "GW_OTHER"} for index, item in enumerate(logs(40, 10))]
     text, lines = errors(monkeypatch, "오늘 tc-gateway에서 GW_READ_TIMEOUT 경고 로그 보여 줘", summed(rows))
     assert "5건(전체 40건)" in text and len(lines) == 5 and "수준별" not in text

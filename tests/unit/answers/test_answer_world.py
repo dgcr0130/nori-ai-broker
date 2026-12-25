@@ -28,7 +28,7 @@ KINDS = {"string": lambda value: isinstance(value, str) and value != "", "intege
 
 
 def _arguments(tool, target):
-    found = {"eqp": target, "scope": "ALL", "service": "tc-gateway", "trace": "9ae0c4d27b13f586", "symbol": "HsmsSession", "from": "2026-12-08T00:00:00Z", "to": END}
+    found = {"eqp": target, "scope": "ALL", "service": "tc-gateway", "trace": "9ae0c4d27b13f586", "symbol": "HsmsSession", "file": "HsmsSession.java", "text": "처리", "from": "2026-12-08T00:00:00Z", "to": END}
     return {name: found[name] for name in TOOLS[tool][0]}
 
 
@@ -47,8 +47,8 @@ def test_every_tool_answers_with_contract_fields_and_kinds(tool):
     assert filled, tool
 
 
-def test_there_are_21_tools():
-    assert len(TOOLS) == 21
+def test_there_are_25_tools():
+    assert len(TOOLS) == 25
 
 
 @pytest.mark.parametrize("tool", TOOLS)

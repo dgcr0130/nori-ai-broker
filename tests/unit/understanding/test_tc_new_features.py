@@ -5,6 +5,7 @@ import json
 import pytest
 from classified import REFERENCE, SEOUL, graph, only, row
 from conftest import workflow
+from searching import unsearched
 import test_prior_times
 from test_prior_times import COMM, DLQ, comms, dlq, reply
 
@@ -258,6 +259,8 @@ def test_a_numbered_port_selects_its_row(monkeypatch: pytest.MonkeyPatch) -> Non
     ("오늘 서버에서 난 NullPointerException만 보여 줘", "NullPointerException", "TimeoutException"),
 ])
 def test_a_joined_name_selects_its_rows(monkeypatch: pytest.MonkeyPatch, question: str, shown: str, hidden: str) -> None:
+    # 낱말로 찾는 조회가 없을 때 받은 행을 칸의 값으로 거르는 것을 봅니다. 있을 때는 test_sought.py가 봅니다.
+    monkeypatch.setattr("test_tc_new_features.TC", unsearched())
     rows = [{"occurredAt": f"2026-12-14T01:0{index}:00Z", "service": "tc-gateway", "level": "ERROR", "message": f"오류 {index}", "exceptionType": name}
             for index, name in enumerate(("TimeoutException", "NullPointerException"))]
     text, _ = ask(monkeypatch, question, {ERRORS: reply(ERRORS, "ALL", *rows)}, row(question, "serverErrors", "ALL", times=("T1",)))

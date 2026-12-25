@@ -14,6 +14,7 @@ from .reading import Choices
 from .slot_period import (
     compares_moment, default_period, resolve_conditions, resolve_period, resolve_selectors, undecided_periods, until_now,
 )
+from .sought import read_file, read_search
 from .slot_refs import (
     default_target, resolve_outputs, resolve_presentation, resolve_resume, resolve_target, unnamed_target,
 )
@@ -396,6 +397,25 @@ def _bound(needs: tuple[Need, ...]) -> tuple[Need, ...]:
     ) for need in needs)
 
 
+def _with_sought(need: Need, needs: tuple[Need, ...], text: TextAnalysis, registration: WorkflowRegistration) -> Need:
+    """질문이 말한 찾을 낱말과 코드 파일을 채웁니다. 요구가 하나면 질문 전체에서, 여럿이면 그 요구의 구간에서 읽습니다."""
+    rule = registration.intents.get(need.intent)
+    if rule is None:
+        return need
+    said = text.question if len(needs) == 1 else need.span.text(text.question)
+    if rule.file_read is not None:
+        return replace(need, file=read_file(said, need.target.value))
+
+    def targets(item: Need) -> set[str]:
+        slots = tuple(operand.target for operand in item.operation.operands) if item.operation else (item.target,)
+        return {slot.value for slot in slots if slot.value is not None}
+
+    held, others = targets(need), {value for other in needs for value in targets(other)}
+    names = held | {name for value in held for name in registration.aliases.get(rule.target_type or "", {}).get(value, ())}
+    names |= {mention.span.text(text.question) for mention in text.of_type(MentionType.TARGET) if _explicit(mention) in held}
+    return replace(need, search=read_search(said, names, others, registration, rule))
+
+
 def build_graph(text: TextAnalysis, context: ApprovedContext, counted: tuple[CountedNeed, ...], found: Choices,
                 registration: WorkflowRegistration) -> RequirementGraph:
     """센 요구의 수와 순서를 그대로 지킵니다. 여기서는 칸만 채우고 요구를 더하거나 합치지 않습니다."""
@@ -409,5 +429,6 @@ def build_graph(text: TextAnalysis, context: ApprovedContext, counted: tuple[Cou
                        for need, draft in zip(counted, drafts, strict=True))
     needs = _bound(tuple(_with_repeats(_need(draft, drafts, need, operation, text, context, registration), need, registration)
                          for draft, need, operation in zip(drafts, counted, operations, strict=True)))
+    needs = tuple(_with_sought(need, needs, text, registration) for need in needs)
     overflow = needs[registration.max_needs].span if len(needs) > registration.max_needs else None
     return RequirementGraph(needs if overflow is None else (), presentation, overflow)

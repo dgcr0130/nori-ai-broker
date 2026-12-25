@@ -7,6 +7,7 @@ import pytest
 import yaml
 from classified import REFERENCE, SEOUL, context, graph, row
 from conftest import CONFIG_ROOT, workflow
+from searching import SEARCHES, unsearched
 from test_prior_times import reply
 from test_tc_new_features import ERRORS, ask
 from test_whose import TC_TOOLS
@@ -106,8 +107,10 @@ def test_the_time_of_the_read_before_is_carried_over() -> None:
     assert second.period.start.status == SlotStatus.FIXED and second.period.start.dependency.producer == first.id
 
 
-def logs(*rows: tuple[str, str, str | None, str | None]) -> dict:
-    return {LOGS: reply(LOGS, "CVD-08", *({"occurredAt": f"2026-12-13T0{index}:00:00Z", "service": "tc-gateway", "level": level, "message": message}
+def logs(*rows: tuple[str, str, str | None, str | None], tool: str = LOGS) -> dict:
+    times = [f"2026-12-13T0{index}:00:00Z" for index in range(1, len(rows) + 1)]
+    total = [] if tool == LOGS else [{"total": {"count": len(rows), "firstAt": times[0], "lastAt": times[-1]}}]
+    return {tool: reply(tool, "CVD-08", *total, *({"occurredAt": f"2026-12-13T0{index}:00:00Z", "service": "tc-gateway", "level": level, "message": message}
                                           | ({"eventCode": code} if code else {}) | ({"exceptionType": failure} if failure else {})
                                           for index, (level, message, code, failure) in enumerate(rows, 1)))}
 
@@ -124,8 +127,23 @@ ROWS = (("WARN", "느린 응답", "POOL_WAIT_LONG", None), ("ERROR", "연결 고
     ("어제 CVD-08 서버 예외 뭐 났어", ("PoolException", "FormatException"), ("0건",)),
 ])
 def test_the_conditions_are_read_for_the_fitted_intent(monkeypatch: pytest.MonkeyPatch, question: str, shown: tuple, hidden: tuple) -> None:
+    # 낱말로 찾는 조회가 없을 때 받은 행을 칸의 값으로 거르는 것을 봅니다. 있을 때는 test_sought.py가 봅니다.
+    monkeypatch.setattr("test_tc_new_features.TC", unsearched())
     text, _ = ask(monkeypatch, question, logs(*ROWS), row(question, "serverErrors", "CVD-08", times=("T1",)))
     assert all(word in text for word in shown) and not any(word in text for word in hidden), text
+
+
+@pytest.mark.parametrize(("question", "word", "shown", "hidden"), [
+    ("어제 CVD-08 관련 서버 경고", None, ("느린 응답",), ("연결 고갈", "처리 끝", "형식 틀림")),
+    ("어제 CVD-08 관련 서버 오류", None, ("연결 고갈", "형식 틀림"), ("느린 응답", "처리 끝")),
+    ("어제 CVD-08에서 POOL_WAIT_EXPIRED 서버 오류 몇 건이야", "POOL_WAIT_EXPIRED", ("“POOL_WAIT_EXPIRED” 낱말이 들어간 설비 관련 서버 로그는 모두 1건입니다", "연결 고갈"), ("느린 응답", "형식 틀림", "처리 끝")),
+    ("어제 CVD-08에서 FormatException 난 서버 로그", "FormatException", ("“FormatException” 낱말이 들어간", "형식 틀림"), ("느린 응답", "연결 고갈", "처리 끝")),
+    ("어제 CVD-08 서버 예외 뭐 났어", None, ("PoolException", "FormatException"), ("0건",)),
+])
+def test_a_named_code_is_searched_for_the_fitted_intent(monkeypatch: pytest.MonkeyPatch, question: str, word: str | None, shown: tuple, hidden: tuple) -> None:
+    found = [item for item in ROWS if word is None or word in item]
+    text, _ = ask(monkeypatch, question, logs(*found, tool=SEARCHES["equipmentLogs"] if word else LOGS), row(question, "serverErrors", "CVD-08", times=("T1",)))
+    assert all(part in text for part in shown) and not any(part in text for part in hidden), text
 
 
 def test_a_plain_list_does_not_show_columns_nobody_asked(monkeypatch: pytest.MonkeyPatch) -> None:

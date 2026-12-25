@@ -465,6 +465,47 @@ class Condition:
 
 
 @dataclass(frozen=True)
+class Word:
+    text: str
+    start: int
+    end: int
+    stated: bool  # 따옴표로 묶었거나 "X라는 문구"처럼 글자를 말한 것인지. 이름이 아니라 찾을 글자입니다
+
+
+def distinct_words(words: tuple[Word, ...]) -> tuple[str, ...]:
+    """대소문자만 다른 낱말을 하나로 합친 글자입니다. 처음 적은 표기를 씁니다."""
+    found: dict[str, str] = {}
+    for word in words:
+        found.setdefault(word.text.casefold(), word.text)
+    return tuple(found.values())
+
+
+@dataclass(frozen=True)
+class SearchText:
+    words: tuple[Word, ...]
+    either: bool  # 낱말 가운데 하나라도 든 것을 찾는지
+    without: tuple[Word, ...]  # 들어 있지 않아야 할 낱말
+    unread: tuple[str, ...]  # 찾을 낱말인지 확실하지 않아 거르지 않은 이름
+
+    @property
+    def texts(self) -> tuple[str, ...]:
+        return distinct_words(self.words)
+
+    @property
+    def excluded(self) -> tuple[str, ...]:
+        return distinct_words(self.without)
+
+
+@dataclass(frozen=True)
+class FileText:
+    """읽을 파일 `[저장소:]파일[#L시작[-L끝]]`입니다. `ended`는 질문이 끝 줄을 말했거나 줄을 말하지 않았는지입니다."""
+
+    ref: str
+    ended: bool
+    last: int | None  # "마지막 50줄"처럼 파일의 끝에서 세어 읽을 줄 수
+
+
+@dataclass(frozen=True)
 class Need:
     id: str  # "n1"부터 원문 순서
     kind: NeedKind
@@ -479,6 +520,8 @@ class Need:
     operation: Operation | None
     conditions: tuple[Condition, ...]
     resume: SlotValue[str]  # 이어받는 미해결 요구의 ContextRef.id
+    search: SearchText | None = None  # 기록에서 찾을 낱말
+    file: FileText | None = None  # 이름이나 경로로 부른 코드 파일
 
 
 @dataclass(frozen=True)

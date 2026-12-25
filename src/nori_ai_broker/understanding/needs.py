@@ -10,6 +10,7 @@ from itertools import product
 from ..registration import IntentRule, WorkflowRegistration
 from .asked import Asked, asked_by_rows, mixes
 from .mentions import CODE_TYPE, called_otherwise, fits_target_type, may_be_code
+from .sought import read_search
 from .types import (
     ApprovedContext, ConditionTerm, Mention, MentionType, OperationKind, RefTag, Span, TargetTerm, TextAnalysis,
 )
@@ -509,6 +510,32 @@ def _fitted(rows: tuple[ReadNeed, ...], text: TextAnalysis, context: ApprovedCon
     return tuple(result)
 
 
+def _without_search_words(rows: tuple[ReadNeed, ...], text: TextAnalysis, registration: WorkflowRegistration) -> tuple[ReadNeed, ...]:
+    """"'connection refused'가 들어간 로그"의 따옴표 안처럼 찾을 낱말로 적은 이름을 대상에서 뺍니다. 빼고 나서 조회할 대상이 있을 때만 뺍니다."""
+    result: list[ReadNeed] = []
+    for row in rows:
+        rule = registration.intents.get(row.intent)
+        found = rule and rule.text_search and read_search(text.question, (), (), registration, rule)
+        if rule is not None and found:
+            words = [word for word in (*found.words, *found.without) if word.stated]
+            places = _places(text)
+            left = tuple(subject for subject in row.subjects if subject not in places or not all(
+                any(word.start <= span.start and span.end <= word.end for word in words) for span in places[subject]))
+            if rule.default_target is not None or left:
+                row = replace(row, subjects=left)
+        result.append(row)
+    return tuple(result)
+
+
+def _places(text: TextAnalysis) -> dict[str, tuple[Span, ...]]:
+    """대상의 정식 값마다 질문에 적힌 자리입니다."""
+    places: dict[str, tuple[Span, ...]] = {}
+    for mention in text.of_type(MentionType.TARGET):
+        if isinstance(term := mention.payload, TargetTerm) and term.value is not None:
+            places[term.value] = (*places.get(term.value, ()), mention.span)
+    return places
+
+
 def _own_subjects(rows: tuple[ReadNeed, ...], types: Mapping[str, set[str | None]],
                   registration: WorkflowRegistration) -> tuple[ReadNeed, ...]:
     """한 질문에 유형이 다른 대상이 함께 있으면 요구마다 자기 기능의 유형만 남깁니다.
@@ -542,7 +569,7 @@ def settle(text: TextAnalysis, context: ApprovedContext, rows: tuple[ReadNeed, .
     read = _conditioned(_completed(_restored(located, registration, reads), reads), text, reads)
     kept = tuple(row for row in read if not _attached(row, read, registration, reads))
     # 위 규칙은 구절의 낱말이 모델이 고른 기능을 부르는지로 판단하므로, 기능은 그 뒤에 바꿉니다. 대상을 버리는 규칙과 항목·조건을 읽는 규칙보다는 앞입니다.
-    kept = _fitted(kept, text, context, registration)
+    kept = _fitted(_without_search_words(kept, text, registration), text, context, registration)
     kept, written = _own_subjects(kept, _subject_types(text.of_type(MentionType.TARGET), context), registration), _written(text)
     # 대상을 받지 않는 조회에 적힌 이름은 대상이 아니라 찾을 값입니다.
     targets = {subject for row in kept if (rule := registration.intents.get(row.intent)) is not None and rule.target_type is not None

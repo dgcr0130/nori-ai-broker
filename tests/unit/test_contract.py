@@ -25,7 +25,7 @@ def system(system_id):
     ("contract-s1.json", "S1", "R_REVIEW", "7f616a31bcc78d680f33296112d08d5a9217ce3c186448d5d2d1767390937798"),
     ("contract-header.json", "HeaderExample", "DEMO_REVIEW",
      "5050a9e29525329227457a15ba0503b9750a456b555bd4eb0842a5726fa03027"),
-    ("contract-tc.json", "TC", "AI_REVIEW", "9ec0f62bc6a0e6c28a4fc06b2f8b32821f07868a386c659e3974eb6c169fa4ce"),
+    ("contract-tc.json", "TC", "AI_REVIEW", "ef15fce0837419feb407cdcc9a77aca4135a02f153bccd17792c0674593823df"),
 ])
 def test_contract_digest_goldens(name, system_id, review, digest):
     payload = fixture(name)

@@ -14,6 +14,7 @@ from ..references import _canonical_time
 from ..registration import IntentRule, WorkflowRegistration
 from ..wire import EPOCH
 from .mentions import fits_target_type
+from .sought import symbol_name
 from .types import (
     Dependency, JsonValue, Need, NeedKind, OperandRole, PeriodSlots, RefTag, RequirementGraph, Selector,
     SlotStatus, SlotValue, Source, Span,
@@ -163,7 +164,7 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
         tuple((operand.target, operand.period, operand.output.value, operand.role) for operand in operation.operands)
         if operation else ((need.target, need.period, None, None),)
     )
-    statuses = {need.target.status, need.resume.status,
+    statuses = {need.resume.status, *((need.target.status,) if need.file is None else ()),
                 *(slot.status for slot in need.selectors), *(output.status for output in need.outputs)}
     outputs = [output.name for output in need.outputs if output.status in _RESOLVED]
     missing_outputs = [output.name for output in need.outputs if output.status == SlotStatus.UNRESOLVED]
@@ -182,13 +183,16 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
     dependencies: set[int] = set()
     inputs: list[JsonValue] = []
     for target_slot, period_slots, output, role in input_slots:
-        statuses.add(target_slot.status)
+        if need.file is None:
+            statuses.add(target_slot.status)
         for slot in (target_slot, period_slots.start, period_slots.end):
             dependency = _dependency(slot)
             if dependency is not None:
                 dependencies.add(positions[dependency.producer])
-        target, target_error = _target(target_slot, references, positions, rule.target_type, registration,
-                                       blocked, blocked_unknown)
+        target, target_error = (need.file.ref, None) if need.file is not None else _target(
+            target_slot, references, positions, rule.target_type, registration, blocked, blocked_unknown)
+        if need.file is None and rule.file_read is not None and isinstance(target, str):
+            target = symbol_name(target)
         period, period_error = _period(period_slots, references, positions, rule.max_minutes)
         if period_error is None:
             statuses.update((period_slots.start.status, period_slots.end.status))
@@ -210,6 +214,12 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
         "outputs": outputs, "missingOutputs": list(dict.fromkeys(missing_outputs)), "dependsOn": sorted(dependencies),
         "operation": operation.kind.value if operation else None, "inputs": inputs, "conditions": conditions,
     })
+    if need.search is not None and (need.search.words or need.search.without):
+        item["search"] = {"words": list(need.search.texts), "either": need.search.either, "without": list(need.search.excluded)}
+    if need.search is not None and need.search.unread:
+        item["unread"] = list(need.search.unread)
+    if need.file is not None:
+        item["file"] = {"ended": need.file.ended, **({"last": need.file.last} if need.file.last is not None else {})}
     if rule.optional_document and options.get("allowKnowledge") is not False:
         item["optionalDocument"] = rule.optional_document
     if rule.supplemental_tool and registration.max_supplements:

@@ -32,6 +32,7 @@ from .understanding.graph import build_graph
 from .understanding.mentions import analyze_text, subject_names
 from .understanding.needs import settle
 from .understanding.precedents import Precedent, mask_question
+from .understanding.sought import FILE_LENGTH, says_lines, sendable
 from .understanding.reading import ReadingError, ReadingRequest, build_reading, choices, parse_reading
 from .understanding.types import SPECIAL_INTENTS, ApprovedContext, JsonValue, TextAnalysis
 from .understanding.whose import asked_whose
@@ -42,6 +43,7 @@ CLASSIFICATION = "classification"
 PLAN = "workflow.plan"
 GATHER = "workflow.gather"
 CALL_PREFIX = "workflow.read/"
+LAST_LINES = 1_000  # 파일의 끝을 다시 읽을 때 한 번에 받는 줄 수. 답에 보여 줄 수 있는 글(answers.SHOWN_CODE)보다 많습니다
 USABLE = {"SUCCESS", "EMPTY", "PARTIAL"}
 HISTORY_TURNS = 12
 CLARIFICATION_QUESTION = "확인할 대상, 기간 또는 원하는 항목을 구체적으로 알려 주세요."
@@ -818,6 +820,8 @@ def _asked(rule, registration, item, question, reads, completed):
                *(entry["target"] for need in completed.values() for entry in need["inputs"] if "step" not in entry)]
     targets = {target for target in targets if isinstance(target, str)}
     names = targets.union(*(names.get(target, ()) for names in registration.aliases.values() for target in targets))
+    # 찾은 낱말은 이미 조회의 조건입니다. 읽은 값에서 다시 찾지 않습니다.
+    names = names.union(item["search"]["words"], item["search"]["without"]) if "search" in item else names
     text = question_words(_spoken(item, question), names)
     asked = {}
     called = {name: rule.outputs[name] for name in dict.fromkeys([*(name for read in reads for name in read["requested"]), *rule.companions])}
@@ -1080,6 +1084,84 @@ def _unusable_period(values, completed, question, rule):
     return [{"label": "조회 시작 시각", "value": shown, "shown": None}], list({Scope.load(scope): scope for scope in scopes}.values())
 
 
+def _looked(item, rule):
+    """이 요구를 조회할 규칙입니다. 질문이 찾을 낱말이나 파일을 말했으면 그 도구와 그 도구의 요약을 씁니다."""
+    if "file" in item:
+        return replace(rule, tool=rule.file_read.tool, source=rule.file_read.tool, resource_argument=rule.file_read.argument)
+    search = item.get("search")
+    if search and rule.text_search and sendable(search["words"]) and not (search["either"] and item["operation"]):
+        return replace(rule, tool=rule.text_search.tool, source=rule.text_search.tool, summary=rule.text_search.summary)
+    return rule
+
+
+def _lookups(item, rule):
+    """요구가 할 조회의 입력입니다. "A나 B"처럼 하나라도 든 것을 물으면 낱말마다 따로 조회합니다."""
+    search = item.get("search")
+    if not search:
+        return item["inputs"]
+    if _looked(item, rule) is rule:
+        # 낱말을 받는 도구가 없거나 도구가 받지 않는 낱말입니다. 받은 행 안에서 고릅니다.
+        return [values | {"search": search | {"local": True}} for values in item["inputs"]]
+    groups = [[word] for word in search["words"]] if search["either"] else [search["words"]]
+    return [values | {"text": "\n".join(words), "search": search | {"words": words, "either": False}} for values in item["inputs"] for words in groups]
+
+
+def _with_words(result, search, rule, target):
+    """받은 행에서 낱말이 든 행만 남긴 결과와 받은 행의 수입니다. 요약 항목은 거르기 전의 수라 뺍니다."""
+    rows = [item for item in result["items"] if not rule.summary or item["ref"] != SUMMARY_REF]
+    # 수준처럼 원천이 정한 값과 조회 대상의 이름은 기록에 적힌 글이 아닙니다.
+    fixed = {output.path for output in rule.outputs.values() if output.display_values}
+
+    def written(values, before=""):
+        for name, value in values.items():
+            if isinstance(value, dict):
+                yield from written(value, f"{before}{name}.")
+            elif isinstance(value, str) and before + name not in fixed and value != target:
+                yield value.casefold()
+
+    def chosen(item):
+        texts = list(written(item["values"]))
+        held = [any(word.casefold() in text for text in texts) for word in search["words"]]
+        return ((any(held) if search["either"] else all(held))
+                and not any(word.casefold() in text for word in search["without"] for text in texts))
+
+    items = [item for item in rows if chosen(item)]
+    status = "EMPTY" if not items and _complete_result(result) else result["status"]
+    return result | {"items": items, "status": status}, len(rows)
+
+
+def _found_words(search, result, rule, period, read):
+    """답에 적을 찾은 낱말과, 호스트가 구간 전체를 센 수입니다."""
+    summary = _summary(result, rule, period) if not search["without"] and not search.get("local") else {}
+    return {**search, **({"total": summary} if "count" in summary else {}), **({"read": read} if read is not None else {})}
+
+
+def _file_parts(result, rule, target):
+    """파일에서 읽은 줄 묶음입니다. 역할마다 하나의 칸으로 읽습니다."""
+    roles = replace(rule, outputs=rule.file_read.outputs, summary={})
+    return {f"file.{role}": fact for role, fact in _data_facts(result, roles, list(rule.file_read.outputs), target, None).items()}
+
+
+def _last_lines(result, rule, count):
+    """파일의 끝에서 `count`줄만 남긴 결과와, 뒷부분을 받지 못했으면 다시 읽을 파일과 줄입니다."""
+    paths, missing = {role: output.path for role, output in rule.file_read.outputs.items()}, set(result["missingFields"])
+    rows = [{role: _value(item, path) for role, path in paths.items()} for item in result["items"]]
+    total = rows[0]["total"] if rows and "ambiguousFile" not in missing else None
+    if total is None:
+        return result, None
+    first = max(total - count + 1, 1)
+    held = {line for row in rows if None not in (row["text"], row["start"], row["end"]) for line in range(row["start"], row["end"] + 1)}
+    kept = result | {"items": [item for item, row in zip(result["items"], rows, strict=True) if row["end"] is None or row["end"] >= first]}
+    if held.issuperset(range(first, total + 1)) and missing <= {"itemLimit", "lineLimit"}:
+        # 받지 못한 줄은 모두 묻지 않은 앞쪽에 있습니다.
+        return kept | ({"status": "SUCCESS", "missingFields": []} if missing else {}), None
+    owner, path = rows[0]["repository"], rows[0]["path"]
+    if "itemLimit" in missing and total not in held and None not in (owner, path):
+        again = f"{owner}:{path}#L{max(first, total - LAST_LINES + 1)}-L{total}"
+        return kept, again if len(again) <= FILE_LENGTH else None
+    return kept, None
+
+
 def _call_inputs(item, values, rule, completed, question):
     scopes = list(values["refScopes"])
     bindings = {}
@@ -1107,6 +1189,8 @@ def _call_inputs(item, values, rule, completed, question):
     if not _valid_window(period, rule.max_minutes):
         return None
     arguments = {rule.resource_argument: target} if rule.resource_argument else {}
+    if "text" in values:
+        arguments["text"] = values["text"]
     if period:
         arguments.update(zip(("from", "to"), period))
     targets = [{"type": rule.target_type, "ref": target}] if target is not None else []
@@ -1200,11 +1284,11 @@ async def _reserve_call(store, job, registration, requirement, position, request
 
 def _waiting_calls(registration, item, completed):
     """아직 끝나지 않은 다른 요구가 할 조회입니다."""
-    return [(f"{CALL_PREFIX}{other['index']}/{position}", registration.intents[other["intent"]].tool)
+    return [(f"{CALL_PREFIX}{other['index']}/{position}", _looked(other, registration.intents[other["intent"]]).tool)
             for place, other in enumerate(item.get("requirements", ()))
             if place not in completed and other["index"] not in {None, item["index"]} and not other.get("error")
             and other["intent"] in registration.intents and registration.intents[other["intent"]].tool
-            for position, values in enumerate(other["inputs"]) if not values["error"]]
+            for position, values in enumerate(_lookups(other, registration.intents[other["intent"]])) if not values["error"]]
 
 
 def _compare(requirement, operands):
@@ -1260,6 +1344,11 @@ async def _execute_need(store, job, registration, item, completed, question):
         need["investigation"] = True
         if sought := _sought(registration, item, question):
             need["sought"] = sought
+    looked = _looked(item, rule)
+    if rule.file_read and "file" not in item and says_lines(_spoken(item, question)):
+        need["linesUnread"] = True
+    if "unread" in item:
+        need["unread"] = item["unread"]
     absent = set()  # 종류가 섞인 결과를 모두 읽어 한 행도 없음을 확인한 산출물
 
     async def read(position, values):
@@ -1269,7 +1358,7 @@ async def _execute_need(store, job, registration, item, completed, question):
         if error := values["error"]:
             return nothing | {"target": values["target"], "operand": {
                 "status": error, "target": values["target"], "period": values["period"], "facts": {}, "scopes": [], **_default_sources(values)}}
-        request = _call_inputs(item, values, rule, completed, question)
+        request = _call_inputs(item, values, looked, completed, question)
         if request is None:
             unmet, scopes = (_unmet(item, completed, question, rule, registration) or _unusable_period(values, completed, question, rule)
                              or (None, []))
@@ -1279,19 +1368,34 @@ async def _execute_need(store, job, registration, item, completed, question):
                 **({"unmet": unmet, "inputScopes": scopes} if unmet else {})}}
         result = await _execute_call(store, job, registration, item, position, request)
         primary = result["status"]
-        source = rule
+        source = looked
         if primary in {"SOURCE_UNAVAILABLE", "TIMEOUT"} and item.get("supplementalTool"):
             alternate = request | {"tool": item["supplementalTool"], "supplement": True}
             alternative = await _execute_call(store, job, registration, item, position, alternate)
             if alternative["status"] in USABLE:
                 result = alternative
                 source = replace(rule, source=alternate["tool"])
-        facts, companions = {}, {}
+        if result["status"] in USABLE and "last" in item.get("file", {}):
+            result, again = _last_lines(result, source, item["file"]["last"])
+            if again:
+                request = request | {"arguments": {rule.file_read.argument: again}, "targets": [entry | {"ref": again} for entry in request["targets"]], "target": again,
+                                     "scopes": list({Scope.load(scope): scope for scope in request["scopes"] + result["scopes"]}.values())}
+                refused = await _reserve_call(store, job, registration, item, f"{position}/last", request, _waiting_calls(registration, item, completed))
+                result = QueryResult(refused).stored() if refused else await _execute_call(store, job, registration, item, f"{position}/last", request)
+                primary = result["status"]
+                if result["status"] in USABLE:
+                    result, _ = _last_lines(result, source, item["file"]["last"])
+        facts, companions, sought = {}, {}, values.get("search")
+        if result["status"] in USABLE and sought:
+            received, read_rows = result, None
+            if sought.get("local") or sought["without"]:
+                result, read_rows = _with_words(result, sought, source, request["target"])
+            sought = _found_words(sought, received, source, request["period"], read_rows)
         if result["status"] in USABLE:
             facts = _data_facts(result, source, requested, request["target"], request["period"])
             companions = _data_facts(result, source, [name for name in rule.companions if name not in requested], request["target"], request["period"])
         return result | {"facts": facts, "companions": companions, "requested": requested, "target": request["target"], "role": values["role"],
-                         "request": request, "result": result, "rule": source, "initialStatus": primary}
+                         "request": request, "result": result, "rule": source, "initialStatus": primary, **({"search": sought} if sought else {})}
 
     def operand(read, asked):
         if "operand" in read:
@@ -1339,10 +1443,13 @@ async def _execute_need(store, job, registration, item, completed, question):
                     value["documents"] = request["documents"]
                     value["scopes"] = list({Scope.load(scope): scope for scope in value["scopes"] + request["scopes"]}.values())
         events = _event_records(result, source, request["target"], request["period"])
+        if "file" in item and result["status"] in USABLE:
+            companions = _file_parts(result, source, request["target"])
         return {"status": result["status"], "target": request["target"], "period": request["period"], **_default_sources(request),
                 **({"settled": True} if settled else {}), **({"absentOutputs": empty} if empty else {}),
                 "bindings": request["bindings"], "facts": facts, "role": read["role"],
                 **({"companions": companions} if companions else {}),
+                **({"search": read["search"]} if "search" in read else {}), **({"file": item["file"]} if "file" in item else {}),
                 "inputScopes": request["scopes"],
                 **({"eventRecords": events} if events else {}),
                 **({"belowRows": below} if below else {}), **({"unsettled": unsettled} if unsettled else {}),
@@ -1375,8 +1482,8 @@ async def _execute_need(store, job, registration, item, completed, question):
             need["error"] = "PARTIAL"
 
     # 같은 도구 상한의 왼쪽 피연산자 우선순위를 보존합니다.
-    reads = [await read(position, values) for position, values in enumerate(item["inputs"])]
-    asked = _asked(rule, registration, item, question, reads, completed) if rule.action == "READ" else {}
+    reads = [await read(position, values) for position, values in enumerate(_lookups(item, rule))]
+    asked = _asked(rule, registration, item, question, reads, completed) if rule.action == "READ" and "file" not in item else {}
     for source in reads:
         # 조건으로 말한 칸을 함께 읽지 않았으면 같은 응답에서 읽습니다.
         if "request" in source and (unread := [entry["output"] for entry in asked.get("filters", ()) if entry["output"] not in {**source["facts"], **source["companions"]}]):
@@ -1710,6 +1817,9 @@ async def _current_results(store, job, gathered):
                                          **({"observed": None} if "observed" in operand else {}), **({"origin": None, "arguments": {}} if "step" in operand else {})})
                 current.pop("confirmedPeriod", None)
                 continue
+            searched = operand.get("search")
+            if searched and any(_verdict(value["scopes"], verdicts) != "ALLOW" for value in searched.get("total", {}).values()):
+                operand = operand | {"search": {key: value for key, value in searched.items() if key != "total"}}
             facts, events, dropped = {}, [], []
             for name, fact in operand.get("facts", {}).items():
                 values = []
