@@ -2,7 +2,7 @@
 ```rag-meta
 유형: 개념
 적용: nori-tc-business 7db24f7466bd·nori-tc-gateway d3636ab86763·nori-tc-exec f1d5e0a8e727 소스 기준
-확인일: 2026-11-19
+확인일: 2026-12-25
 담당: TC 문서 담당
 ```
 
@@ -154,3 +154,22 @@ WM이 보낸 이벤트도 TC Business가 받는다. Business는 대상 설비의
 PLC에서는 TC가 켜진 폴링 그룹의 주기에 따라 설비 값을 읽는다. Gateway는 응답 값을 모델의 변수로 풀고 그룹의 메시지명을 붙인다. 변화가 있는 값 등 발행 조건을 만족한 응답이 업무 처리로 넘어간다.
 
 MES의 Lot 예약·시작 지시는 PLC 값 읽기와 별도 경로로 Business에 들어온다. Business는 대상 설비의 모델 흐름을 적용한다. SOCKET의 Carrier·작업 보고 순서와 PLC의 주기 값 읽기를 구별한다.
+
+## LOT와 진행 작업 번호를 AI 대화창에 묻기
+```rag-meta
+원천: nori-tc-ui-front/src/features/live-map/components/LiveMapTooltipCard.tsx @ bb6bf67849cb ; 설비 상세 전체 항목 L27~139
+원천: nori-tc-ui-front/src/i18n/locales/ko.json @ bb6bf67849cb ; 대기 문구 L415 작업 ID L1110
+원천: nori-tc-ui-front/src/features/eqp/components/EqpOperationResultBody.tsx @ bb6bf67849cb ; 명령 결과의 작업 ID L20~44
+원천: nori-tc-ui-front/src/app/App.tsx @ bb6bf67849cb ; TC 화면의 AI 대화창 L3~5
+원천: nori-ai-integration/front/src/widget.tsx @ a790f1af281a ; 대화창 여는 단추 L32~42
+원천: nori-tc-ui-backend/ui/tc-ui-core/src/main/java/com/nori/tc/ui/core/port/db/TcAiPublicTool.java @ bc4260ccff35 ; 운영 상태 조회 항목·권한 L20~24
+원천: nori-tc-ui-backend/ui/adapter/tc-ui-web-adapter/src/main/java/com/nori/tc/ui/adapters/web/ai/TcAiToolConfiguration.java @ bc4260ccff35 ; 진행 작업 번호 L128~142
+```
+
+LOT 상태나 LOT의 진행 작업 번호를 표시하는 화면은 없다. AI 대화창에서 설비 ID를 넣어 「현재 LOT 상태와 진행 작업 번호를 알려 줘」라고 물으면 조회한다.
+
+대화창은 화면 오른쪽 아래 「AI 대화 열기」로 연다. 이 조회에는 EQP_READ 권한이 필요하다.
+
+「Live-Map」의 「선택 설비」에는 포트별 캐리어 ID가 나온다. 「다음 lot 대기 중」은 IDLE 상태의 안내 문구이며 LOT 조회 결과가 아니다.
+
+설비 명령 결과의 「작업 ID」는 그 명령의 번호이며 LOT의 진행 작업 번호가 아니다.

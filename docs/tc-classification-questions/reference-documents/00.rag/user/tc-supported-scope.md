@@ -2,7 +2,7 @@
 ```rag-meta
 유형: 개념
 적용: nori-tc-ui-front 9fe69a75dcd3·nori-tc-ui-backend 985d17c604dd·nori-tc-gateway d3636ab86763·nori-tc-business 7db24f7466bd·nori-tc-simulator 5e9b02e3ae16 소스 기준
-확인일: 2026-11-19
+확인일: 2026-12-25
 담당: TC 문서 담당
 ```
 
@@ -187,3 +187,19 @@ UDP·직렬 통신이 필요한 설비는 요구 통신 방식과 설비 사양�
 배포 취소의 서버 처리는 있지만 확인한 화면에는 배포 자체를 취소하는 단추가 연결되어 있지 않다. 취소 요청은 배포 번호·대상 설비·현재 상태·시각을 운영 담당자에게 넘긴다.
 
 서버도 진행 중인 배포만 취소하며 적용이 확정된 작업이 있으면 거부한다. 화면의 실행·Hold와 취소의 차이는 `00.rag/user/deployment-workflow.md`에서 확인한다.
+
+## AI 대화창에 설비 재시작을 적으면 실행되는가
+```rag-meta
+원천: nori-tc-ui-backend/ui/tc-ui-core/src/main/java/com/nori/tc/ui/core/port/db/TcAiPublicTool.java @ bc4260ccff35 ; AI 조회 기능 전체 L16~108
+원천: nori-tc-ui-backend/ui/adapter/tc-ui-web-adapter/src/main/java/com/nori/tc/ui/adapters/web/ai/TcAiToolConfiguration.java @ bc4260ccff35 ; 조회 기능 등록 L45~105
+원천: nori-ai-broker/config/systems/tc.yaml @ cec39520634c ; 기능별 조회·안내·조사 구분 L8~239
+원천: nori-ai-broker/src/nori_ai_broker/execution.py @ cec39520634c ; 실행 요청 처리 L49 L1573~1577
+원천: nori-ai-integration/front/src/conversation.tsx @ a790f1af281a ; 지원하지 않는 요청 문구 L829~833
+원천: nori-tc-ui-front/src/features/eqp/components/EqpInfoTable.tsx @ bb6bf67849cb ; 재시작 메뉴 L265~272
+```
+
+실행되지 않는다. AI 대화창은 자료 조회, 원인 조사, 사용 방법 안내만 한다. 설비 시작·종료·재시작, 등록·설정 변경, 배포는 하지 않는다.
+
+설비 ID와 함께 「재시작해」라고 적어도 설비에 명령을 보내지 않는다. 실행을 시키는 말만 있으면 「이 요청은 현재 AI의 실행 지원 범위에 포함되지 않습니다.」가 나온다.
+
+재시작은 「설비」 화면에서 직접 한다. 절차는 `00.rag/user/equipment-commands-and-polling.md`에서 확인한다.

@@ -2,7 +2,7 @@
 ```rag-meta
 유형: 참조
 적용: nori-tc-exec f1d5e0a8e727·nori-tc-ui-front 9fe69a75dcd3·nori-tc-ui-backend 985d17c604dd 소스 기준
-확인일: 2026-11-19
+확인일: 2026-12-25
 담당: TC 문서 담당
 관련문서: 00.rag/user/user-group-and-permission-management.md
 ```
@@ -284,3 +284,42 @@ Live-Map에 진입한 계정의 배치·구조물 기능은 다음과 같다.
 | DLQ_DELETE | Gateway·Business DLQ 항목 삭제 API | 접두 /api/dlq, DELETE |
 
 이 코드는 「처리실패」 메뉴의 진입 권한과 다르다. DLQ 조회 코드는 GET에만 연결되므로 삭제 요청을 허용하지 않는다.
+
+## AI 대화창에서 물을 수 있는 자료와 필요한 권한
+```rag-meta
+원천: nori-tc-ui-backend/ui/tc-ui-core/src/main/java/com/nori/tc/ui/core/port/db/TcAiPublicTool.java @ bc4260ccff35 ; 조회 기능별 권한 L16~108
+원천: nori-tc-ui-backend/ui/tc-ui-core/src/main/java/com/nori/tc/ui/core/port/db/TcAiDocumentScope.java @ bc4260ccff35 ; 문서 권한 L9~11
+원천: nori-tc-ui-backend/ui/adapter/tc-ui-db-adapter/src/main/java/com/nori/tc/ui/adapter/db/TcAiApprovalStore.java @ bc4260ccff35 ; 권한 전부 확인 L147~155
+원천: nori-ai-broker/config/systems/tc.yaml @ cec39520634c ; 질문할 수 있는 기능 L8~239
+```
+
+AI 대화창은 로그인한 사용자의 권한으로 읽을 수 있는 자료만 답한다. 본인의 권한 목록은 따로 권한이 없어도 물을 수 있다.
+
+| 권한 | 자료 |
+|---|---|
+| EQP_READ | 설비 상태·LOT·등록 설정·파라미터·포트 |
+| MODEL_READ | 모델 정의. Flow는 EQP_READ도 필요 |
+| COMM_LOG_READ | 통신 로그 |
+| DLQ_READ | 처리실패·격리 설비·Repair Task |
+| DEPLOY_READ | 배포 이력 |
+| LIVE_MAP_DEMO_RUN_READ | 데모 실행 기록 |
+| AI_LOG_READ | 서버 로그. 설비별은 EQP_READ도 필요 |
+| AI_TRACE_READ | 처리 추적 |
+| AI_CODE_READ | TC 소스 코드 |
+| AI_DOC_READ | 사용 문서. 운영 문서는 AI_ADMIN_DOC_READ도 필요 |
+
+## AI 대화 사용자와 답변 검토자는 각각 무엇을 하는가
+```rag-meta
+원천: nori-ai-integration/front/src/conversation.tsx @ a790f1af281a ; 참고 자료·의견 L844~861
+원천: nori-ai-integration/front/src/conversation.tsx @ a790f1af281a ; 검토 단추·질문 칸 L953~956 L976~986
+원천: nori-ai-integration/front/src/review.tsx @ a790f1af281a ; 검토 상세·조치 L205~230
+원천: nori-ai-integration/backend/ai-integration-spring-boot-starter/src/main/java/com/nori/ai/integration/web/AiBrowserController.java @ a790f1af281a ; 검토 권한 판정 L78~81
+원천: nori-tc-ui-backend/ui/starter/tc-ui-backend-starter/src/main/resources/application.properties @ bc4260ccff35 ; 검토 권한 코드 L5
+원천: nori-ai-broker/src/nori_ai_broker/review.py @ cec39520634c ; 검토 권한·자료 권한 L141~160
+```
+
+AI 대화창의 일반 사용자는 질문을 보내고, 답변의 참고 자료를 펼쳐 보고, 「의견 남기기」로 의견을 보낸다.
+
+AI_REVIEW 권한이 있는 검토자는 「검토」에서 의견이 접수된 답변과 당시 근거를 확인하고, 원인을 골라 교정 내용을 제출한다. 이 권한이 없으면 「검토」가 보이지 않는다.
+
+AI_REVIEW는 다른 자료의 조회 권한을 주지 않는다. 답변에 쓰인 자료의 조회 권한도 모두 있어야 그 검토 항목을 볼 수 있다.
