@@ -14,7 +14,7 @@ from .authorization import (
     permission_error, select_source_scopes, source_candidates,
 )
 from .host import QueryResult
-from .investigation import WRITING_TIME, follow, need_facts, observed, step_records, visible_steps
+from .investigation import WRITING_TIME, follow, kept_rows, need_facts, observed, step_records, trimmed, visible_steps
 from .jobs import CommitResult, Outcome, PARTIAL_PERMISSION_TEXT, access_failure
 from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
@@ -1458,11 +1458,15 @@ async def _execute_need(store, job, registration, item, completed, question):
                 "warnings": result["warnings"], "retention": result["retention"], "missingFields": result["missingFields"],
                 "initialStatus": read["initialStatus"], **{name: read[name] for name in ("step", "origin", "arguments", "observed") if name in read}}
 
-    def inspected(request, result, source, initial):
-        """조사한 자료 하나입니다. 등록한 산출물을 모두 읽고, 문제를 기록한 행부터 남깁니다."""
+    def viewed(request, result, source, step=None, own=frozenset()):
+        """조사한 자료에서 등록한 산출물을 모두 읽은 (사실, 센 결과, 저장할 차례로 놓은 행)입니다."""
+        facts = _data_facts(result, source, list(source.outputs), request["target"], request["period"]) if result["status"] in USABLE else {}
+        return facts, *observed(source, result, facts, request["period"], step, own)
+
+    def inspected(request, result, source, initial, facts, seen, rows, chosen=()):
+        """조사한 자료 하나입니다. 답에 보여 줄 행과 문제를 기록한 행부터 남깁니다."""
         names = list(source.outputs)
-        facts = _data_facts(result, source, names, request["target"], request["period"]) if result["status"] in USABLE else {}
-        facts, seen = observed(source, result, facts, request["period"])
+        facts, seen = trimmed(facts, seen, rows, chosen)
         return result | {"facts": facts, "companions": {}, "requested": names, "target": request["target"], "role": None, "request": request,
                          "result": result, "rule": source, "initialStatus": initial, "observed": seen}
 
@@ -1471,8 +1475,18 @@ async def _execute_need(store, job, registration, item, completed, question):
         reads, skipped = await follow(
             rule, main, lambda position, request: _reserve_call(store, job, registration, item, position, request, _waiting_calls(registration, item, completed)),
             lambda position, request: _execute_call(store, job, registration, item, position, request), registration.comparison != "serial")
+        held = viewed(main["request"], main["result"], main["rule"])
+        views = [(None, main["rule"], held)]
         for found in reads:
-            seen = inspected(found["request"], found["result"], found["step"].rule, found["result"]["status"])
+            step = found["step"]
+            own = frozenset(value["value"] for value in held[0].get(step.others, {}).get("values", ())) if step.others else frozenset()
+            views.append((step, step.rule, viewed(found["request"], found["result"], step.rule, step, own)))
+        # 어느 행을 보여 줄지는 모든 자료의 문제를 시각순으로 이어 본 뒤에 정해집니다.
+        first, *chosen = kept_rows([(step, source, facts, seen) for step, source, (facts, seen, _) in views])
+        if rule.problem:
+            need["inputs"][0] = operand(inspected(main["request"], main["result"], main["rule"], main["initialStatus"], *held, first), asked)
+        for found, (_, _, view), rows in zip(reads, views[1:], chosen, strict=True):
+            seen = inspected(found["request"], found["result"], found["step"].rule, found["result"]["status"], *view, rows)
             need["inputs"].append(operand(seen | {"step": found["step"].id, "origin": found["origin"], "arguments": found["request"]["arguments"]}, {}))
         steps = need["inputs"][len(item["inputs"]):]
         need["scopes"].extend(scope for step in steps for scope in step["scopes"])
@@ -1521,7 +1535,8 @@ async def _execute_need(store, job, registration, item, completed, question):
     if hidden := sorted({name for source in reads for name in _unseen(source, asked) & ({entry["output"] for entry in asked.get("filters", ())} | _sorting(source, asked))}):
         need["hidden"] = hidden
     if rule.follow_ups and rule.problem:
-        reads = [inspected(source["request"], source["result"], source["rule"], source["initialStatus"]) if "request" in source else source for source in reads]
+        reads = [inspected(source["request"], source["result"], source["rule"], source["initialStatus"], *viewed(source["request"], source["result"], source["rule"]))
+                 if "request" in source else source for source in reads]
     for source in reads:
         result = operand(source, asked)
         need["inputs"].append(result)

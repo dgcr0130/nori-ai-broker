@@ -20,7 +20,9 @@ from .answer_check import (
     _QUOTE, CONFIRMED_NONE, CUT, MASKED, NO_VALUE, NOTHING, UNDISCLOSED, UNDISCLOSED_TEXT, Cell, Fact, Tally, asks_blanks, covers, rejection, traceable,
 )
 from .authorization import Scope
-from .investigation import LONG_ID, READ_STATES
+from .investigation import (
+    GAP_SECONDS, LONG_ID, READ_STATES, SHOWN_PROBLEMS, SHOWN_RELATED, SHOWN_STEPS, before_incident, chain_of, clue_of, flows_of, in_flow, raised, said, same_error, shown_flows,
+)
 from .json_codec import canonical_json
 from .knowledge.documents import with_document_titles
 from .references import MOMENT
@@ -83,12 +85,13 @@ GENERAL_NOTICE = "확인하지 못한 요구와 범위가 있습니다."
 NOT_IN_DOCUMENTS = "찾은 문서에서 질문에 대한 내용을 확인하지 못했습니다."
 CLOSEST_DOCUMENTS = "찾은 문서에서 질문에 꼭 맞는 답은 확인하지 못했습니다. 관련된 문서 내용은 다음과 같습니다."
 MAX_TITLES = 3
-SHOWN_PROBLEMS, SHOWN_RELATED = 5, 3  # 조사 답에서 한 자료마다 보여 주는 문제와 관련 기록의 수
 RECORD_LENGTH = 200  # 원인으로 옮겨 적는 기록 한 줄의 길이
+NAME_LENGTH = 80  # 코드가 없는 기록을 부를 때 옮겨 적는 글의 길이
 AROUND_LINES = 3  # 오류가 난 줄의 앞뒤로 보여 주는 코드
 SHOWN_CODE = 9000  # 파일을 읽은 답에 보여 주는 코드의 길이
 LINE_UNIT = "줄"  # 이 단위로 등록한 수는 앞 칸들이 가리키는 파일의 줄 번호입니다
 _FRAME = re.compile(r"\(([\w$-]+\.\w+):(\d+)\)")  # 예외 기록이 가리키는 (파일:줄)
+_COMMENT = re.compile(r"\s*(?:/\*\*?|\*/|\*|//+|#)\s?")  # 코드에서 설명을 적은 줄의 머리
 # 모델이 받은 자료에 답이 없다고 한 문장입니다. 뒤쪽은 문서의 말일 수도 있어 근거와 맞지 않을 때만 씁니다.
 _NO_SOURCE = re.compile(r"(?:자료|문서|(?:제공된|주어진|찾은|받은)\s+\S+)(?:들)?(?:에는|에서는|에서|에|만으로는|으로는|로는)\s.*(?:없습니다|없어요|않습니다|못했습니다|어렵습니다)\.?$")
 _NO_CONTENT = re.compile(r"(?:정보|내용|설명|절차|안내|방법|근거)(?:은|는|이|가|을|를)?\s*(?:\S+\s+){0,3}?(?:없습니다|없어요|않습니다|못했습니다)\.?$"
@@ -1831,6 +1834,7 @@ class _Step(_Table):
     """조사에서 본 자료 하나입니다. 문제를 기록한 행을 내용이 같은 것끼리 묶어 먼저 보여 줍니다."""
 
     def __init__(self, draft, job, need, operand, registration, rule, name):
+        self.brief = False  # 예외가 지나온 자리를 빼고 예외 앞의 글과 맨 안쪽 예외만 적는 중인지
         self.name = name
         super().__init__(draft, job, need | {"requested": list(rule.outputs)}, operand, registration, rule)
         self.group["about"] = f"{name} · {self.group['about']}"
@@ -1838,6 +1842,8 @@ class _Step(_Table):
         self.problems = (self.seen or {}).get("problems", 0)
         self.called = name
         self.line = next((column for column in self.columns.values() if column["fact"]["kind"] == "integer" and _unit(column["fact"]) == LINE_UNIT), None)
+        self.others = self.main_target = None  # 다른 서비스를 보는 단계이면 서비스를 적은 산출물의 이름과 조사 대상
+        self.explained = None  # 코드에서 찾은 (이름, 자리, 설명)
 
     def subject(self):
         return self.name
@@ -1871,17 +1877,18 @@ class _Step(_Table):
     def _with(self, closed, opened):
         return self.called + (_josa(self.name, closed, opened) or closed)
 
-    def build(self, frames=frozenset(), first=None):
-        """`frames`는 예외 기록이 가리킨 (파일, 줄)이고 `first`는 첫 문제가 기록된 시각입니다."""
+    def build(self, frames=frozenset(), first=None, marks=None):
+        """`frames`는 예외 기록이 가리킨 (파일, 줄)이고 `first`는 첫 문제가 기록된 시각입니다. `marks`는 흐름에서 보여 줄 이 자료의 행이며, 목록은 흐름이 그립니다."""
         self.draft.groups.append(self.group)
         if self.columns and self._evidence():
-            rows = self._chosen(first)
+            rows = self._chosen(first) if marks is None else [row for row in dict.fromkeys(marks) if row in self.rows]
             if self.line:
                 rows = self._around(rows, frames)
             self._found()
             for row in rows:
                 self._row_fact(row)
-            self._records(rows, first)
+            if marks is None:
+                self._records(rows, first)
         elif self.columns:
             self.hidden += 1
         elif self.operand["status"] in READ_STATES and self.seen:
@@ -1890,6 +1897,70 @@ class _Step(_Table):
         if self.hidden:
             self.draft.notice(f"{self.name}에 보호 대상 표기가 있는 {self.hidden}건은 표시하지 않아 확인할 수 없습니다.")
         return self
+
+    def build_beside(self, heading, rows):
+        """대표 사건의 앞이나 같은 때를 더 본 자료입니다. 관련된 행만 보여 주며, 없으면 억지로 넣지 않습니다."""
+        self.draft.groups.append(self.group)
+        rows = [row for row in rows if row in self.rows]
+        if rows and self._evidence():
+            self.brief = True
+            lines = [line for row in rows if (line := self.flow_line(row, "-"))]
+            for row in rows:
+                self._row_fact(row)
+            if lines:
+                self._part("\n".join((heading, *lines)), listing=True)
+        # 바로 앞의 줄은 최신 것부터 받으므로, 한 번에 받는 수를 넘어 오래된 줄이 빠진 것은 알릴 것이 아닙니다.
+        if self.operand["status"] not in READ_STATES or not heading.startswith(BEFORE_HEADING) or not _only_cut(self.operand):
+            self._unread()
+
+    def texts(self, row):
+        """그 행의 {산출물: 글}입니다."""
+        return {name: column["cells"][row]["value"] for name, column in self.columns.items() if row in column["cells"] and isinstance(column["cells"][row]["value"], str)}
+
+    def clue(self, row):
+        return clue_of(self.rule, self.texts(row))
+
+    def stated(self, row, name):
+        """기록이 말하는 문제입니다. 맨 안쪽 예외, 예외가 없으면 적은 글의 첫 줄과 그 기록의 이름(`name`)을 적습니다."""
+        text = self.clue(row).root or next((line for column in self.columns.values() if row in column["cells"] and _free(column["cells"][row]["value"])
+                                            for part in column["cells"][row]["value"].splitlines() if (line := _single_line(part))), None)
+        return f"{_quoted(text)}{_beside(name, text)}" if text else name
+
+    def called_row(self, row):
+        """기록 하나를 부르는 말입니다. 사유나 이벤트의 코드가 없으면 적은 글의 첫 줄입니다."""
+        if codes := self.clue(row).codes:
+            return codes[0]
+        text = max(self.texts(row).values(), key=lambda value: (" " in value, len(value)), default="")
+        line = next((line for part in text.splitlines() if (line := _single_line(part))), "")
+        return f"‘{line if len(line) <= NAME_LENGTH else line[:NAME_LENGTH] + '…'}’"
+
+    def flow_line(self, row, mark, name=None, more=""):
+        """흐름에서 기록 하나를 적은 줄입니다. `more`는 함께 묶은 기록의 수를 적은 글입니다."""
+        blocks = [column["label"] for column in self.columns.values() if any(_free(value["value"]) for value in column["cells"].values())]
+        self.brief = True
+        head, _, rest = self._row_line(row, self.key, "", blocks).removeprefix("- ").partition("\n")
+        self.brief = False
+        line = f"{mark} {f'[{name}] ' if name else ''}{head}{more}" + (f"\n{rest}" if rest else "")
+        if mask_text(line) != line:
+            self.hidden += 1
+            return None
+        return line
+
+    def _counted(self, column):
+        return not self.brief and super()._counted(column)  # 흐름에는 기록이 적은 것만 옮깁니다
+
+    @staticmethod
+    def _alike(group):
+        if group["count"] <= 1:
+            return ""
+        between = f", {shown_time(group['first'])}부터 {shown_time(group['last'])}까지" if "first" in group else ""
+        return f" (같은 내용 {group['count']}건{between})"
+
+    def _block(self, label, value):
+        if not self.brief:
+            return super()._block(label, value)
+        text, root = said(value), raised(value)
+        return super()._block(label, text) + (super()._block("맨 안쪽 예외", root) if root and root not in _single_line(text) else "")
 
     def _chosen(self, first):
         if self.problems:
@@ -1913,14 +1984,24 @@ class _Step(_Table):
             lines = text.split("\n") if text else []
             named = {part.rsplit("/", 1)[-1] for part in self._place(row)}
             hit = min((line for name, line in frames if name in named and start is not None and start <= line < start + len(lines)), default=None)
-            places[row] = hit
+            above, used, told = _explanation(lines, self.operand["target"]) if lines and start is not None else (0, None, "")
+            # 이름을 설명한 자리를 먼저 두고, 그 가운데 오류가 지나간 파일의 것을 앞에 둡니다.
+            places[row] = (not told, not told or not named & {name for name, _ in frames}, hit is None)
+            if told:
+                first, last, hit = above, max(used, above + 2 * AROUND_LINES), start + used
+            elif hit is not None:
+                first, last = hit - start - AROUND_LINES, hit - start + AROUND_LINES
+            elif used is not None and used > 2 * AROUND_LINES:
+                first, last, hit = used - AROUND_LINES, used + AROUND_LINES, start + used
+            else:
+                first, last = 0, 2 * AROUND_LINES
             if lines:
-                middle = hit - start if hit is not None else 0
-                kept = "\n".join(lines[max(0, middle - AROUND_LINES):middle + AROUND_LINES + 1 + (0 if hit is not None else AROUND_LINES)])
-                body["cells"][row] = body["cells"][row] | {"value": kept}
+                body["cells"][row] = body["cells"][row] | {"value": "\n".join(lines[max(0, first):last + 1])}
             if hit is not None:
                 self.line["cells"][row] = self.line["cells"][row] | {"value": hit}
-        return sorted(self.rows, key=lambda row: places[row] is None)[:SHOWN_RELATED]
+            if told and (self.explained is None or places[row] < self.explained[0]):
+                self.explained = (places[row], f"{' '.join(self._place(row))}:{hit}", told)
+        return sorted(self.rows, key=places.get)[:SHOWN_RELATED]
 
     def _place(self, row):
         """줄 번호 앞에 등록한 칸의 값입니다."""
@@ -1977,14 +2058,11 @@ class _Step(_Table):
 
     def _records(self, rows, first):
         blocks = [column["label"] for column in self.columns.values() if any(_free(value["value"]) for value in column["cells"].values())]
-        groups = {group["rows"][0]: group for group in (self.seen or {}).get("groups", ())}
+        groups = {group["rows"][0]: group for group in (self.seen or {}).get("groups", ()) if group["rows"]}
         lines = []
         for row in rows:
             head, mark, rest = self._row_line(row, self.key, "", blocks).partition("\n")
-            group = groups.get(row, {"count": 1})
-            if group["count"] > 1:
-                between = f", {shown_time(group['first'])}부터 {shown_time(group['last'])}까지" if "first" in group else ""
-                head += f" (같은 내용 {group['count']}건{between})"
+            head += self._alike(groups.get(row, {"count": 1}))
             if mask_text(head + mark + rest) != head + mark + rest:
                 self.hidden += 1
                 continue
@@ -2020,8 +2098,268 @@ class _Step(_Table):
             self.draft.notice(f"{named} {reason} {'일부만 확인했습니다' if self.columns else '확인하지 못했습니다'}.")
 
 
+def _explanation(lines, name):
+    """코드 조각에서 이름을 설명한 주석의 (첫 줄, 이름이 있는 줄, 설명)입니다. 설명이 없으면 이름이 있는 첫 줄만 돌려줍니다."""
+    used = None
+    for place, line in enumerate(lines):
+        if not re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", line) or _COMMENT.match(line):
+            continue
+        used = place if used is None else used
+        above = place - 1
+        # 이름이 문장의 가운데 줄에 있으면 그 문장이 시작하는 줄까지, 선언에 붙은 @표시는 그 위까지 올라갑니다.
+        while above >= 0 and not _COMMENT.match(lines[above]) and (lines[above].strip().startswith("@") or lines[above].strip() and lines[above].rstrip()[-1] not in ";{}"):
+            above -= 1
+        last = above
+        while above >= 0 and _COMMENT.match(lines[above]):
+            above -= 1
+        texts = []
+        for part in lines[above + 1:last + 1]:
+            part = re.sub(r"</?\w+/?>|\{@\w+ ([^}]*)\}", r"\1", _COMMENT.sub("", part, count=1).replace("*/", "")).strip()
+            if part.startswith("@"):
+                break
+            texts.append(part)
+        if told := _single_line(" ".join(texts)):
+            return above + 1, place, told if len(told) <= RECORD_LENGTH else told[:RECORD_LENGTH] + "…"
+    return 0, used, ""
+
+
+def _only_cut(operand):
+    """한 번에 받는 수를 넘어 오래된 행만 빠졌는지입니다."""
+    return operand["status"] == "PARTIAL" and not operand.get("warnings") and bool(operand.get("missingFields")) and all(
+        name == "truncatedItems" or name.endswith("itemLimit") for name in operand["missingFields"])
+
+
+BEFORE_HEADING = "사건 직전의 관련 기록"
+
+
+class _Story:
+    """조사가 찾은 문제를 시각순으로 이은 흐름과, 기록이 입증하는 만큼의 결론입니다."""
+
+    def __init__(self, draft, need, system, tables, others, before, noun):
+        self.draft, self.need, self.system = draft, need, system
+        self.others, self.before = others, before
+        self.read = tables  # 기간을 정해 문제를 읽은 자료
+        self.held = [table for table in tables if table.problems and table.seen.get("order")]
+        found = flows_of(table.seen["order"] for table in self.held)
+        self.flows, self.kinds = [flow for flow in found if self._steps(flow)], len(found)
+        self.joined, self.single = shown_flows(self.flows)
+        self.noun = noun
+
+    def _steps(self, flow):
+        """보여 줄 (자료, 행)입니다. 저장하지 않은 행은 뺍니다."""
+        return [step for step, _ in self._kinds(flow)]
+
+    def _kinds(self, flow):
+        return [((table, mark.row), mark.kind) for mark in flow.shown[:SHOWN_STEPS] if mark.row in (table := self.held[mark.kind[0]]).rows]
+
+    def marks(self, table):
+        return [row for flow in [*self.flows[:1], *self.joined, *self.single] for held, row in self._steps(flow) if held is table]
+
+    def _tell(self, text, tables=(), place=None):
+        if mask_text(text) != text:
+            self.draft.notice(GENERAL_NOTICE)
+            return
+        numbers = tuple(dict.fromkeys(table.number for table in tables if table.number))
+        self.draft.parts.insert(len(self.draft.parts) if place is None else place, Part(self.need["id"], text, tuple(sorted(numbers))))
+
+    # 결론
+
+    def conclude(self, place, codes):
+        """답의 맨 앞에 두는 결론입니다. 시작과 이어진 것을 기록으로 확정했는지 돌려줍니다."""
+        flow = self.flows[0]
+        steps = self._steps(flow)
+        used = list(dict.fromkeys(table for table, _ in steps))
+        sure, said = self._start(flow, steps, main=True)
+        told = [(said, used)]
+        whole = all(table.seen["whole"] for table in self.held)
+        reach = "" if whole else "읽은 기록에서만 "
+        first, last = (shown_time(flow.incidents[at][0].at) for at in (0, -1))
+        if len(flow.incidents) > 1:
+            shorter = f" 그중 {flow.shorter}번은 뒤의 기록 일부가 없습니다." if flow.shorter else ""
+            what = "이 순서가" if len(flow.steps) > 1 else "같은 오류가"
+            told.append((f"{what} {reach}{len(flow.incidents)}번 되풀이됐습니다(처음 {first}, 마지막 {last}).{shorter}", used))
+        alike = [incident for other in self.flows if other.steps[0] == flow.steps[0] for incident in other.incidents]
+        if len(alike) > len(flow.incidents):
+            ends = sorted((incident[0].at for incident in alike), key=lambda at: _time(at, UTC))
+            told.append((f"같은 기록으로 시작한 사건은 {reach}모두 {len(alike)}번입니다(처음 {shown_time(ends[0])}, 마지막 {shown_time(ends[-1])}).", used))
+        for table in codes:
+            if table.explained:
+                told.append((f"코드 설명에는 ‘{table.explained[2]}’라고 적혀 있습니다({table.operand['target']}, {table.explained[1]}).", [table]))
+                break
+        clues = [table.clue(row) for table, row in steps]
+        if self.others:
+            told.append(self._elsewhere(clues))
+        told.append(self._among(steps, clues))
+        if sure:
+            seen = whole and (self.others is None or self.others.seen is not None and self.others.seen["whole"])
+            told.append((f"그 앞의 원인은 읽은 {self.system}로그에 없습니다." if seen else "그 앞의 원인은 읽은 기록에서 찾지 못했습니다.", ()))
+        for at, (text, tables) in enumerate(filter(None, told)):
+            self._tell(text, tables, place + at)
+        return sure and whole
+
+    def _start(self, flow, steps, main):
+        """(시작을 확정했는지, 무엇으로 시작해 무엇이 이어졌는지)입니다. 이어진 것은 기록이 같은 예외·이유·추적을 적었을 때만 적습니다."""
+        called = [table.called_row(row) for table, row in steps]
+        # 두 자료가 같은 코드를 적었으면 어느 자료의 기록인지 함께 적습니다.
+        shared = {name for name in called if len({id(table) for other, (table, _) in zip(called, steps, strict=True) if other == name}) > 1}
+        names = [f"{table.name} {name}" if name in shared else name for name, (table, _) in zip(called, steps, strict=True)]
+        clues = [table.clue(row) for table, row in steps]
+        cut = self._unseen_before(flow)
+        opening = "읽은 기록에서 먼저 난 것은" if cut else "기록상 시작은"
+        late = f" {cut}" if cut else ""
+        if len(steps) == 1:
+            root = clues[0].root
+            if main and self.kinds > 1:
+                return False, self._apart(flow, steps[0][0].stated(steps[0][1], names[0])) + late
+            after = f" 이 기간에 난 {self.noun}은 이것뿐입니다." if len(flow.steps) == 1 and all(table.seen["whole"] for table in self.held) else ""
+            if root is None:
+                return False, f"확인된 {self.noun}은 {steps[0][0].stated(steps[0][1], names[0])}입니다.{after} 원인을 적은 예외는 기록에 없습니다.{late}"
+            return not cut, f"{opening} {steps[0][0].stated(steps[0][1], names[0])}입니다.{after}{late}"
+        found = chain_of(clues)
+        start, linked = found or (0, [])
+        root = clues[start].root
+        follow = " → ".join(names[place] for place in linked)
+        loose = [names[place] for place in range(start + 1, len(names)) if place not in linked]
+        if found and start == 0 and root:
+            rest = f" 뒤이어 난 {', '.join(loose)}까지 이어지는지는 기록으로 확인되지 않습니다." if loose else ""
+            return not cut, f"{opening} {_quoted(root)}{_beside(names[0], root)}이고, 이 때문에 {follow} 기록이 이어졌습니다.{rest}{late}"
+        text = f"먼저 난 것은 {steps[0][0].stated(steps[0][1], names[0])}입니다."
+        if found is None:
+            return False, f"{text} 뒤의 오류와 이어지는지는 기록으로 확인되지 않습니다.{late}"
+        if start:
+            text += " 뒤의 오류와 이어지는지는 기록으로 확인되지 않습니다."
+        if root:
+            return False, f"{text} 그 뒤에 {_quoted(root)}{_beside(names[start], root)} 때문에 {follow} 기록이 이어졌습니다.{late}"
+        inner = next((clues[place].root for place in linked if clues[place].root), None)
+        reason = next(iter(sorted(clues[linked[0]].reasons & (clues[start].reasons | set(clues[start].codes)))), None)
+        same = f"같은 이유({reason})로" if reason else "같은 추적으로"
+        return False, f"{text} {names[start] + '와 ' if start else ''}{follow} 기록이 {same} 이어졌습니다." + (f" 여기에 적힌 맨 안쪽 예외는 {_quoted(inner)}입니다." if inner else "") + late
+
+    def _apart(self, flow, named):
+        """여러 문제가 서로 떨어져 따로 났을 때의 결론입니다. 하나를 시작이라고 하지 않고, 가장 많이 난 것을 먼저 듭니다."""
+        same = [other for other in self.flows if other.warned == flow.warned]
+        alike = sum(other.count == flow.count for other in same)
+        which = "가장 늦게 난 것은" if flow.count == 1 and alike > 1 else "가장 많이 난 것은"
+        among = "오류 가운데 " if len(same) < len(self.flows) and not flow.warned else ""
+        if among and len(same) == 1:
+            among, which = "", "이 가운데 오류로 적힌 것은"
+        text = f"{among}{which} {named}{f' 등 {alike}가지' if flow.count > 1 and alike > 1 else ''}입니다."
+        if self.joined:
+            return text
+        return f"{self.noun}이 {self.kinds}가지 따로 났습니다. 서로 이어지는지는 기록으로 확인되지 않습니다. {text}"
+
+    def _unseen_before(self, flow):
+        """보여 줄 사건의 첫 오류보다 앞선 오류를 못 봤을 수 있으면 그 이유입니다."""
+        first = flow.shown[0]
+        for table in self.read:
+            # 최신 것부터 받다가 오래된 행만 빠졌으면, 그 행들보다 뒤에 시작한 사건의 앞은 다 읽은 것입니다.
+            oldest = min((_time(at, UTC) for _, _, at, *_ in (table.seen or {}).get("order", ())), default=None)
+            if table.seen is None or not table.seen["whole"] and not (_only_cut(table.operand) and oldest and oldest < _time(first.at, UTC) and not any(
+                    _time(mark.at, UTC) == oldest for mark in flow.shown)):
+                return "읽지 못한 기록이 있어 그보다 앞선 오류가 있는지는 확인하지 못했습니다."
+        begun = self.held[first.kind[0]].period
+        if begun and _time(first.at, UTC)[0] - _time(begun[0], UTC)[0] <= GAP_SECONDS:
+            # 조사 기간이 막 시작한 때의 오류입니다. 기간 앞을 읽어 이어진 오류가 없었을 때만 시작으로 봅니다.
+            table = self.before
+            if table is None or table.operand["status"] not in READ_STATES or table.seen is None or table.problems and _time(first.at, UTC)[0] - _time(table.seen["last"], UTC)[0] <= GAP_SECONDS:
+                return "조사 기간이 시작한 때라 그보다 앞선 오류가 있는지는 확인하지 못했습니다."
+        return ""
+
+    def _elsewhere(self, clues):
+        """대표 사건과 같은 때 다른 서비스에도 같은 오류가 났는지입니다."""
+        table, target = self.others, self.others.main_target
+        if table.operand["status"] not in READ_STATES or table.seen is None:
+            return None
+        named = table.columns.get(table.others)
+        found = {}
+        for row in self._other_rows():
+            if any(same_error(table.clue(row), clue) for clue in clues):
+                found.setdefault(_shown(named["fact"], named["cells"][row]["value"])[0], {})[table.called_row(row)] = None
+        if found:
+            named = ", ".join(f"{name} {'·'.join(rows)}" for name, rows in found.items())
+            return f"같은 때 {'·'.join(found)}에도 같은 오류가 났습니다({named}).", [table]
+        if not table.seen["whole"] or len(self._other_rows()) < len(table.seen.get("groups", ())):
+            return f"같은 때 다른 {_thing(table.label(table.others))}의 기록은 일부만 읽어 {target}에서만 났는지는 확인하지 못했습니다.", [table]
+        return f"같은 때 다른 {_thing(table.label(table.others))}에는 같은 오류가 없어 {target}에서만 났습니다.", [table]
+
+    def _other_rows(self):
+        """다른 서비스의 문제를 내용마다 하나씩, 난 순서로 놓은 행입니다."""
+        table = self.others
+        rows = [row for group in table.seen.get("groups", ()) for row in group["rows"] if row in table.rows]
+        times = table.clock["cells"] if table.clock else {}
+        return sorted((row for row in rows if table.others in table.columns and row in table.columns[table.others]["cells"]),
+                      key=lambda row: _time(times[row]["value"], UTC) if row in times else (0, 0))
+
+    def _among(self, steps, clues):
+        """모든 서비스를 조사했을 때 대표 사건이 어느 서비스에서 났는지입니다."""
+        name = self.service
+        if self.others or name is None:
+            return None
+        found = list(dict.fromkeys(_shown(table.columns[name]["fact"], table.columns[name]["cells"][row]["value"])[0] for table, row in steps
+                                   if name in table.columns and row in table.columns[name]["cells"]))
+        return (f"이 사건은 {'·'.join(found)}에서 함께 났습니다.", [table for table, _ in steps]) if len(found) > 1 else None
+
+    service = None  # 다른 서비스를 가리는 산출물의 이름
+
+    # 흐름과 근거
+
+    def show(self):
+        several = len({id(table) for flow in [*self.joined, *self.single] for table, _ in self._steps(flow)}) > 1
+        for flow in self.joined:
+            steps = self._steps(flow)
+            if flow is not self.flows[0]:
+                self._tell(self._start(flow, steps, main=False)[1], [table for table, _ in steps])
+            times = f"{len(flow.incidents)}번 되풀이, " if len(flow.incidents) > 1 else ""
+            first, last = shown_time(flow.incidents[0][0].at), shown_time(flow.incidents[-1][0].at)
+            when = f"처음 {first}, 마지막 {last}" if times else first
+            heading = f"{self._noun(several, steps[0][0])}이 난 순서({times}{when})"
+            self._list(heading, [(table, row, self._more([mark for mark in flow.latest if mark.kind == kind], "이 사건에서 "))
+                                 for (table, row), kind in self._kinds(flow)], several, len(flow.steps) - len(steps))
+        if self.single:
+            steps = [(table, row, self._more([mark for incident in flow.incidents for mark in incident])) for flow in sorted(self.single, key=lambda flow: _time(flow.shown[0].at, UTC))
+                     for table, row in self._steps(flow)]
+            self._list(("따로 난 " if self.joined and several else "") + self._noun(several, steps[0][0]) + (" 가운데 따로 난 것" if self.joined and not several else ""),
+                       steps, several, 0, numbered=False)
+        left = self.kinds - len({id(flow) for flow in [*self.flows[:1], *self.joined, *self.single]})
+        if left:
+            self._tell(f"이 밖에 다른 순서나 내용의 사건이 {left}가지 더 있습니다.", self.held)
+
+    def _noun(self, several, table):
+        return self.noun if several else f"{table.called}의 {table._trouble()}"
+
+    @staticmethod
+    def _more(marks, where=""):
+        """한 줄로 묶은 기록의 수입니다. `이름=값`의 번호만 다른 것은 내용이 같다고 하지 않습니다."""
+        if len(marks) < 2:
+            return ""
+        alike = "내용" if len({mark.group for mark in marks}) == 1 else "종류"
+        between = "" if where else f", {shown_time(marks[0].at)}부터 {shown_time(marks[-1].at)}까지"
+        return f" ({where}같은 {alike} {len(marks)}건{between})"
+
+    def _list(self, heading, steps, several, left, numbered=True):
+        lines = [line for place, (table, row, more) in enumerate(steps, 1)
+                 if (line := table.flow_line(row, f"{place}." if numbered else "-", table.name if several else None, more))]
+        if left > 0:
+            lines.append(f"(뒤의 {left}가지는 표시하지 않았습니다)")
+        numbers = tuple(sorted({table.number for table, *_ in steps if table.number}))
+        text = "\n".join((heading, *lines))
+        if len(lines) < len(steps) or mask_text(text) != text:
+            self.draft.notice(GENERAL_NOTICE)
+        if lines and mask_text(text) == text:
+            self.draft.parts.append(Part(self.need["id"], text, numbers, listing=True))
+
+
+def _quoted(text):
+    return f"‘{text if len(text) <= RECORD_LENGTH else text[:RECORD_LENGTH] + '…'}’"
+
+
+def _beside(name, root):
+    """예외를 적은 기록의 이름입니다. 예외를 그대로 이름으로 썼으면 되풀이하지 않습니다."""
+    return "" if name.strip("‘’…") in root or root.partition(":")[0] in name else f"({name})"
+
+
 def _research(draft, job, need, registration, rule):
-    """이어서 조사한 결과입니다. 확인된 문제, 이어진 근거, 기록이 말하는 원인, 확인하지 못한 단계의 순서로 적습니다."""
+    """이어서 조사한 결과입니다. 결론, 확인된 문제의 흐름, 이어진 근거, 확인하지 못한 단계의 순서로 적습니다."""
     steps, noticed = {step.id: step for step in rule.follow_ups}, len(draft.notices)
     main_name = need["labels"][0] if need["labels"] else "조사 자료"
     tables = []
@@ -2034,7 +2372,17 @@ def _research(draft, job, need, registration, rule):
     looked = [table for table in tables if isinstance(table, _Step)]
     for table in looked:
         table.call_after(main, steps[table.operand["step"]].window if "step" in table.operand else None)
-    found = [table for table in looked if table.problems]
+    beside = {table.operand["step"]: table for table in looked if "step" in table.operand and steps[table.operand["step"]].window and steps[table.operand["step"]].window.incident}
+    found = [table for table in looked if table.problems and table not in beside.values()]
+    others = next((table for name, table in beside.items() if steps[name].others), None)
+    if others:
+        others.others, others.main_target = steps[others.operand["step"]].others, main.target
+    before = next((table for name, table in beside.items() if before_incident(steps[name])), None)
+    timed = [table for table in looked if table.rule.problem and in_flow(steps.get(table.operand.get("step")))]
+    noun = "경고·오류 기록" if any(table._trouble() != "오류 기록" for table in timed) else "오류 기록"
+    system = job.get("owner_system")
+    story = _Story(draft, need, f"{system} " if system else "", timed, others, before, noun)
+    story.service = next((step.others for step in rule.follow_ups if step.others), None)
     earliest = min((table for table in found if "first" in table.seen), key=lambda table: _time(table.seen["first"], UTC), default=None)
     first = earliest.seen["first"] if earliest else None
     frames = {(name, int(line)) for table in looked for column in table.columns.values() for value in column["cells"].values()
@@ -2044,36 +2392,44 @@ def _research(draft, job, need, registration, rule):
         main.prefix = ""
     unseen, told = [name for name in need.get("sought", ()) if not any(table.holds(name) for table in tables)], len(draft.parts)
     places = {name: place for place, name in enumerate(steps)}
-    for table in sorted(tables, key=lambda table: (table not in found, places.get(table.operand.get("step"), -1))):
+    ordered = sorted((table for table in tables if table not in beside.values()), key=lambda table: (table not in story.held, table not in found, places.get(table.operand.get("step"), -1)))
+    for table in ordered[:len(story.held)]:
+        table.build(frames, first, story.marks(table))
+    story.flows and story.show()
+    for table in filter(None, (others, before)):
+        table.build_beside(*((f"같은 때 다른 {_thing(table.label(table.others))}의 {table._trouble()}", story._other_rows()[:SHOWN_PROBLEMS] if table.seen and table.others in table.columns else []) if table is others
+                             else (f"{BEFORE_HEADING}({table.name})", table.seen.get("related", ()) if table.seen else [])))
+    for table in ordered[len(story.held):]:
         table.build(frames, first) if isinstance(table, _Step) else table.build()
+    sure = bool(story.flows) and story.conclude(told, [table for table in looked if table.line])
     if unseen and read and main.number:
         names = ", ".join(unseen)
         # 읽지 못한 자료가 있으면 없다고 하지 않습니다.
         whole = all(table.complete and not table.hidden for table in tables)
         text = f"이 기간에 조사한 자료에는 {names} 기록이 없습니다" if whole else f"확인한 자료에서 {names} 기록을 찾지 못했습니다. 읽지 못한 자료가 있어 없다고 확정할 수는 없습니다"
         draft.parts.insert(told, Part(need["id"], f"{text}. 아래는 같은 기간에 확인한 다른 기록입니다.", (main.number,)))
-    said = [(text, table) for table in found if (text := table.recorded()) and mask_text(text) == text][:2]
-    for text, table in said:
+    stated = [(text, table) for table in found if (text := table.recorded()) and mask_text(text) == text][:2] if not story.flows else []
+    for text, table in stated:
         draft.parts.append(Part(need["id"], text, (table.number,)))
     for table in looked:
         # 조사 기간 앞까지 거슬러 읽은 이력입니다. 그 뒤로 첫 문제까지 빠짐없이 읽었을 때만 이어 말합니다.
         window = steps[table.operand["step"]].window if "step" in table.operand else None
-        if window is None or window.output is not None or not window.before or table.rule.problem or not table.number:
+        if window is None or window.output is not None or window.incident or not window.before or table.rule.problem or not table.number:
             continue
         times = [table.clock["cells"][row]["value"] for row in table.before(first)]
         if times and earliest.seen["whole"] and earliest.period and _time(earliest.period[0], UTC) <= _time(times[0], UTC):
             draft.parts.append(Part(need["id"], f"{table.name}({shown_time(times[0])}) 뒤에 확인된 첫 오류({shown_time(first)})가 기록되어 서로 관련됐을 가능성이 있습니다.",
                                     (table.number, earliest.number)))
-    # 기록이 입증한 인과가 있으면 원인을 확인하지 못했다고 하지 않습니다.
-    if not _events(draft, job, need) and any(table.number for table in tables):
-        draft.notices.insert(noticed, "위 기록만으로 장애 원인을 확정할 수는 없습니다." if said else "장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다.")
+    # 기록이 입증한 인과가 있으면 원인을 확인하지 못했다고 하지 않습니다. 흐름이 있으면 결론이 무엇을 확정했는지 이미 적었습니다.
+    if not _events(draft, job, need) and any(table.number for table in tables) and not story.flows:
+        draft.notices.insert(noticed, "위 기록만으로 장애 원인을 확정할 수는 없습니다." if stated else "장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다.")
     _not_looked(draft, need["steps"], bool(found))
     if read:
         draft.researched.add(need["id"])
         moved = draft.notices[noticed:]
         del draft.notices[noticed:]
         draft.parts += [Part(need["id"], text) for text in moved]
-        draft.incomplete |= bool(moved)
+        draft.incomplete |= bool(moved) or bool(story.flows) and not sure
     return tables
 
 

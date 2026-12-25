@@ -20,6 +20,7 @@ ANSWERS = {row["id"]: row for row in map(json.loads, (Path(__file__).parent / "f
 STAMP = re.compile(r"\d{4}-\d{2}-\d{2} (\d{2}):(\d{2}):\d{2}")
 CODES = ("BASE64_DECODE_FAIL", "PUBLISH_FAILED", "INVALID_INPUT", "GW_READ_TIMEOUT", "BZ_DB_WRITE_FAIL", "NullPointerException", "SocketTimeoutException", "NEVER_SEEN_CODE")
 REPOSITORIES = ("nori-tc-gateway", "nori-tc-business", "nori-tc-ui-backend")
+LISTED = r"(?:(?:- |\d+\. |    )[^\n]*\n?)+"  # 목록의 줄과 그 아래에 옮긴 원문
 HEADING = re.compile(r"(?m)^\s*\S+ \S+부터 \S+ \S+ 전까지 (\S+)에 관해 확인한 내용입니다\.$")
 
 
@@ -67,7 +68,7 @@ def _elsewhere(row):
             yield from _each(answer, rf"(?<=    ){re.escape(name)}(?= 처리 실패 seq=)|(?<=‘){re.escape(name)}(?= 처리 실패 seq=)", lambda _, other=other: [other])
     if len(heads) == 2:
         yield _at(_at(answer, heads[1], names[0], 1), heads[0], names[1], 1)
-        blocks = list(re.finditer(r"(?m)^[^\n]*의 오류 기록\n(?:(?:- |    )[^\n]*\n?)+", answer))
+        blocks = list(re.finditer(rf"(?m)^[^\n]*오류 기록[^\n]*\n{LISTED}", answer))
         for block in blocks:  # 오류 목록을 다른 설비의 머리글 아래로 옮깁니다
             home = block.start() > heads[1].start()
             moved = answer[:block.start()] + answer[block.end():]
@@ -81,7 +82,7 @@ def _denied(row):
     for match in re.finditer(r"(?m)^(?P<name>[^\n]*?)에는 오류 기록이 \d+건 있습니다\((?P<whole>전체 \d+건)\)\.", answer):
         said = (f"{match['name']}에는 오류 기록이 없습니다({match['whole']}).", f"{match['name']}에는 오류 기록이 없습니다.", f"{match['name']}은 없습니다(0건).",
                 f"{match['name']}에서 오류를 찾지 못했습니다.")
-        listed = re.compile(rf"(?m)^{re.escape(match['name'])}의 오류 기록\n(?:(?:- |    )[^\n]*\n?)+")
+        listed = re.compile(rf"(?m)^{re.escape(match['name'])}의 (?:경고·)?오류 기록[^\n]*\n{LISTED}")
         for value in said:
             yield _at(answer, match, value)
             yield listed.sub("", _at(answer, match, value))
@@ -90,8 +91,8 @@ def _denied(row):
 
 def _reworded(row):
     """옮긴 원문에서 한 낱말을 바꾼 답들입니다."""
-    for match in re.finditer(r"‘[^’\n]+’라고|(?<=\]\n)    [^\n]+", row["answer"]):
-        for word in re.finditer(r"[가-힣A-Za-z]{2,}", match[0].removesuffix("’라고")):
+    for match in re.finditer(r"‘[^’\n]+’|(?<=\]\n)    [^\n]+", row["answer"]):
+        for word in re.finditer(r"[가-힣A-Za-z]{2,}", match[0]):
             yield row["answer"][:match.start() + word.start()] + "바꾼말" + row["answer"][match.start() + word.end():]
 
 
@@ -102,12 +103,22 @@ def _blamed(row):
 
 def _dropped(row):
     """문제를 기록한 줄 하나를 뺀 답들입니다."""
-    for block in re.finditer(r"(?m)^[^\n]*의 오류 기록\n(?:(?:- |    )[^\n]*\n?)+", row["answer"]):
-        for entry in re.finditer(r"(?m)^- [^\n]*\n?(?:    [^\n]*\n?)*", block[0]):
+    for block in re.finditer(rf"(?m)^[^\n]*오류 기록[^\n]*\n{LISTED}", row["answer"]):
+        for entry in re.finditer(r"(?m)^(?:- |\d+\. )[^\n]*\n?(?:    [^\n]*\n?)*", block[0]):
             yield row["answer"][:block.start() + entry.start()] + row["answer"][block.start() + entry.end():]
 
 
+def _swapped(row):
+    """난 순서로 적은 두 기록의 자리를 바꾼 답들입니다."""
+    for match in re.finditer(r"(?m)^1\. (?P<first>[^\n]*\n(?:    [^\n]*\n)*)2\. (?P<second>[^\n]*\n(?:    [^\n]*\n)*)", row["answer"]):
+        yield _at(row["answer"], match, f"1. {match['second']}2. {match['first']}")
+
+
 CHANGES = {
+    "되풀이된 수": lambda row: _each(row["answer"], r"\d+번 되풀이", _more),
+    "사건의 가짓수": lambda row: _each(row["answer"], r"\d+가지 (?:따로|더)", _more),
+    "먼저 난 기록": lambda row: _each(row["answer"], r"(?:시작은|난 것은|기록은) ‘[^’\n]*’\((\w+)\)", lambda match: [match[0].replace(match[1], code) for code in CODES]),
+    "기록이 난 순서": _swapped,
     "오류 건수 +1": lambda row: _each(row["answer"], r"(?:오류 기록이 |같은 내용 )\d+건", _more),
     "전체 건수 +1": lambda row: _each(row["answer"], r"\(전체 \d+건\)", _more),
     "시각 1분 이동": _body,

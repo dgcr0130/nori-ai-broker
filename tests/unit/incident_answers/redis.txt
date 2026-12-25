@@ -1,0 +1,63 @@
+2026-12-25 00:00:00부터 2026-12-26 00:00:00 전까지 tc-gateway에 관해 확인한 내용입니다.
+기록상 시작은 ‘io.lettuce.core.RedisCommandTimeoutException: Command timed out after 1 second(s)’(GW_COORDINATION_SELF_FENCE)이고, 이 때문에 GW_SESSION_FENCED → GW_SELF_FENCE_QUIESCED → ‘Triggering process exit for self-restart. reason=HEARTBEAT_REDIS_UNCERTAIN’ 기록이 이어졌습니다. 뒤이어 난 GW_COORDINATION_DEREGISTER_FAILED까지 이어지는지는 기록으로 확인되지 않습니다.
+이 순서가 3번 되풀이됐습니다(처음 2026-12-25 02:09:17, 마지막 2026-12-25 15:22:21).[1]
+코드 설명에는 ‘§9.3 — Redis 응답이 timeout/unknown 이면 성공으로 추정하지 않고 즉시 self-fence 한다. 누적 임계 유예는 lease 만료 뒤에도 처리를 계속하게 만드는 정확한 원인이다.’라고 적혀 있습니다(HEARTBEAT_REDIS_UNCERTAIN, nori-tc-gateway core/coordination/GatewayCoordinationRuntime.java:137).[3]
+같은 때 tc-business·tc-ui-backend에도 같은 오류가 났습니다(tc-business BIZ_COORDINATION_HEARTBEAT_FAILED, tc-ui-backend UI_COORDINATION_SELF_FENCED).[2]
+그 앞의 원인은 읽은 TC 로그에 없습니다.
+오류 로그에는 경고·오류 기록이 15건 있습니다(전체 15건).
+
+오류 로그의 경고·오류 기록이 난 순서(3번 되풀이, 처음 2026-12-25 02:09:17, 마지막 2026-12-25 15:22:21)
+1. 2026-12-25 15:22:21 tc-gateway: 수준 오류, 이벤트 코드 GW_COORDINATION_SELF_FENCE, 예외 io.lettuce.core.RedisCommandTimeoutException
+    [오류 로그]
+    GW_COORDINATION_SELF_FENCE. sessionId=tc-gateway:14f508b4-193c-4561-9173-a6c1f2539713:203b1b44-8adf-4bd9-a0ff-c1e8cd6b3b23, reason=HEARTBEAT_REDIS_UNCERTAIN
+    [맨 안쪽 예외]
+    io.lettuce.core.RedisCommandTimeoutException: Command timed out after 1 second(s)
+2. 2026-12-25 15:22:21 tc-gateway: 수준 오류, 이벤트 코드 GW_SESSION_FENCED
+    [오류 로그]
+    GW_SESSION_FENCED. sessionId=tc-gateway:14f508b4-193c-4561-9173-a6c1f2539713:203b1b44-8adf-4bd9-a0ff-c1e8cd6b3b23, previousState=ACTIVE_SYNCED, reason=HEARTBEAT_REDIS_UNCERTAIN
+3. 2026-12-25 15:22:21 tc-gateway: 수준 오류, 이벤트 코드 GW_SELF_FENCE_QUIESCED
+    [오류 로그]
+    GW_SELF_FENCE_QUIESCED. reason=HEARTBEAT_REDIS_UNCERTAIN, closedChannels=3, elapsedMs=3, budgetMs=2000
+4. 2026-12-25 15:22:21 tc-gateway: 수준 오류
+    [오류 로그]
+    Triggering process exit for self-restart. reason=HEARTBEAT_REDIS_UNCERTAIN
+5. 2026-12-25 15:22:24 tc-gateway: 수준 경고, 이벤트 코드 GW_COORDINATION_DEREGISTER_FAILED, 예외 java.lang.IllegalStateException
+    [오류 로그]
+    GW_COORDINATION_DEREGISTER_FAILED. sessionId=tc-gateway:14f508b4-193c-4561-9173-a6c1f2539713:203b1b44-8adf-4bd9-a0ff-c1e8cd6b3b23
+    [맨 안쪽 예외]
+    java.lang.IllegalStateException: LettuceConnectionFactory has been STOPPED. Use start() to initialize it[1]
+
+같은 때 다른 서비스의 경고·오류 기록
+- 2026-12-25 15:22:21 tc-business: 수준 오류, 이벤트 코드 BIZ_COORDINATION_HEARTBEAT_FAILED, 예외 io.lettuce.core.RedisCommandTimeoutException
+    [로그 본문]
+    BIZ_COORDINATION_HEARTBEAT_FAILED. sessionId=tc-business:14f508b4-193c-4561-9173-a6c1f2539713:203b1b44-8adf-4bd9-a0ff-c1e8cd6b3b23
+    [맨 안쪽 예외]
+    io.lettuce.core.RedisCommandTimeoutException: Command timed out after 1 second(s)
+- 2026-12-25 15:22:21 tc-ui-backend: 수준 오류, 이벤트 코드 UI_COORDINATION_SELF_FENCED, 예외 io.lettuce.core.RedisCommandTimeoutException
+    [로그 본문]
+    UI_COORDINATION_SELF_FENCED. sessionId=tc-ui-backend:14f508b4-193c-4561-9173-a6c1f2539713:203b1b44-8adf-4bd9-a0ff-c1e8cd6b3b23, reason=HEARTBEAT_UNCERTAIN
+    [맨 안쪽 예외]
+    io.lettuce.core.RedisCommandTimeoutException: Command timed out after 1 second(s)[2]
+
+관련 코드(HEARTBEAT_REDIS_UNCERTAIN)
+- nori-tc-gateway core/coordination/GatewayCoordinationRuntime.java:137
+    [코드]
+                /*
+                 * §9.3 — Redis 응답이 timeout/unknown 이면 성공으로 추정하지 않고 즉시 self-fence 한다.
+                 * 누적 임계 유예는 lease 만료 뒤에도 처리를 계속하게 만드는 정확한 원인이다.
+                 */
+                fenceNow("HEARTBEAT_REDIS_UNCERTAIN", ex);
+                return;
+            }
+- nori-tc-business core/coordination/BusinessCoordinationRuntime.java:170
+    [코드]
+                // Redis 불확실성은 처리 권한 상실로 취급한다 — 첫 불확실성에서 fence 한다(§9.3).
+                session.fence("HEARTBEAT_REDIS_UNCERTAIN");[3]
+
+관련 코드(com.nori.tc.common.coordination.store.MembershipRedisStore.renewHeartbeat)
+- nori-tc-common store/MembershipRedisStore.java:114
+    [코드]
+        public boolean renewHeartbeat(final String key) {
+            return scripts.execute(RENEW, List.of(key));
+        }[4]
+처리 추적은 앞에서 찾은 기록에 조회할 값이 없어 조회하지 않았습니다.

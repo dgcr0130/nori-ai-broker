@@ -2009,7 +2009,7 @@ def replayed(expectation: Expectation, calls: Iterable[Mapping]) -> tuple[Read, 
         until = {"to": min(arguments["to"], utc_text(expectation.now), key=_instant)} if "to" in arguments else {}
         value, key = next(iter(arguments.values()), ""), (tool, tuple(sorted((arguments | until).items())))
         followed, asked[key] = not asked[key], max(0, asked[key] - 1)
-        owners = {value} & targets or {owner for read in found if any(value in text for text in _values_of(read.rows)[0]) for owner in read.owners}
+        owners = {value} & targets or value == ALL and set(targets) or {owner for read in found if any(value in text for text in _values_of(read.rows)[0]) for owner in read.owners}
         if followed and not owners:
             continue
         response = plan.world.respond(tool, arguments)

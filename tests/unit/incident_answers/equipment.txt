@@ -1,0 +1,31 @@
+2026-12-25 00:00:00부터 2026-12-26 00:00:00 전까지 TEST001에 관해 확인한 내용입니다.
+기록상 시작은 ‘org.postgresql.util.PSQLException: ERROR: deadlock detected’(서버 로그 RULE_STORE_FAILED)이고, 이 때문에 처리 실패 내역 RULE_STORE_FAILED 기록이 이어졌습니다.[1][2]
+코드 설명에는 ‘규칙 결과를 저장하지 못했다. 같은 LOT을 두 작업이 함께 고치면 난다.’라고 적혀 있습니다(RULE_STORE_FAILED, nori-tc-business store/StoreErrors.java:13).[4]
+그 앞의 원인은 읽은 TC 로그에 없습니다.
+처리 실패 내역에는 오류 기록이 1건 있습니다(전체 1건).[1]
+서버 로그에는 오류 기록이 1건 있습니다(전체 1건).[2]
+
+오류 기록이 난 순서(2026-12-25 10:00:00)
+1. [서버 로그] 2026-12-25 10:00:00 tc-business: 수준 오류, 이벤트 코드 RULE_STORE_FAILED, 예외 org.postgresql.util.PSQLException
+    [로그 본문]
+    RULE_STORE_FAILED. eqp=TEST001
+    [맨 안쪽 예외]
+    org.postgresql.util.PSQLException: ERROR: deadlock detected
+2. [처리 실패 내역] 2026-12-25 10:00:01 S6F11: 실패 단계 RULE, 사유 코드 RULE_STORE_FAILED
+    [실패 사유]
+    could not execute statement[1][2]
+처리 추적(5b8aa5a2d2c872e8321cf37308d69df2)에는 오류 기록이 1건 있습니다(전체 1건).
+
+처리 추적(5b8aa5a2d2c872e8321cf37308d69df2)의 오류 기록
+- 2026-12-25 10:00:00 tc-business: 처리 구간 rule.store, 걸린 시간 95 ms, 결과 오류
+    [오류 내용]
+    org.postgresql.util.PSQLException: ERROR: deadlock detected[3]
+발생 시점 통신 관측 자료는 없습니다(0건).
+관련 코드(com.nori.tc.business.store.RuleStore.save)는 없습니다(0건).
+
+관련 코드(RULE_STORE_FAILED)
+- nori-tc-business store/StoreErrors.java:13
+    [코드]
+        /** 규칙 결과를 저장하지 못했다. 같은 LOT을 두 작업이 함께 고치면 난다. */
+        public static final String RULE_STORE_FAILED = "RULE_STORE_FAILED";[4]
+조사 기간과 그 앞 7일의 배포는 없습니다(0건).

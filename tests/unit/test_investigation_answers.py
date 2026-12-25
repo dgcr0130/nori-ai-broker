@@ -1,4 +1,4 @@
-"""이어서 조사한 결과로 만든 답입니다. 확인된 문제, 이어진 근거, 기록이 말하는 원인, 확인하지 못한 단계의 순서와 표현을 봅니다."""
+"""이어서 조사한 결과로 만든 답입니다. 결론, 확인된 문제의 흐름, 이어진 근거, 확인하지 못한 단계의 순서와 표현을 봅니다."""
 
 import asyncio
 import json
@@ -14,6 +14,7 @@ from nori_ai_broker.answers import accepted_sentences, build_result, needs_writi
 from nori_ai_broker.host import QueryResult
 
 RULES = load()
+START = "기록상 시작은 ‘java.net.SocketTimeoutException: 응답이 없습니다’(POOL_EMPTY)"
 UNPROVEN = "위 기록만으로 장애 원인을 확정할 수는 없습니다."
 UNKNOWN = "장애 원인은 확인할 수 없습니다. 확인된 관측만 보여 드립니다."
 
@@ -32,13 +33,14 @@ def in_order(text, *words):
 def test_an_answer_goes_from_the_problem_to_its_evidence(monkeypatch):
     _, _, built = asked(monkeypatch)
     text = built.assistant_text
-    in_order(text, "2026-12-01 09:00:00부터 2026-12-01 10:00:00 전까지 B-1에 관해 확인한 내용입니다.", "서버 로그에는 오류 기록이 2건 있습니다(전체 3건).",
+    in_order(text, "2026-12-01 09:00:00부터 2026-12-01 10:00:00 전까지 B-1에 관해 확인한 내용입니다.", f"{START}입니다. 이 기간에 난 오류 기록은 이것뿐입니다.",
+             "같은 오류가 2번 되풀이됐습니다(처음 2026-12-01 09:20:00, 마지막 2026-12-01 09:30:00).", "그 앞의 원인은 읽은 로그에 없습니다.", "서버 로그에는 오류 기록이 2건 있습니다(전체 3건).",
              "- 2026-12-01 09:30:00 lab-gate: 수준 오류, 이벤트 코드 POOL_EMPTY, 예외 IllegalStateException (같은 내용 2건, 2026-12-01 09:20:00부터 2026-12-01 09:30:00까지)",
              "처리 구간 보내기, 결과 오류, 오류 내용 응답이 없습니다", "통신 기록은 HELLO입니다.", "관련 코드(com.nori.lab.Pool.take)\n- lab-gate src/com/nori/lab/Pool.java:42",
-             "첫 오류(2026-12-01 09:20:00) 직전의 배포\n- 2026-12-01 05:00:00 R-2: 배포 상태 완료",
-             "서버 로그에 ‘Caused by: java.net.SocketTimeoutException: 응답이 없습니다’라고 기록돼 있습니다.", UNPROVEN)
+             "첫 오류(2026-12-01 09:20:00) 직전의 배포\n- 2026-12-01 05:00:00 R-2: 배포 상태 완료")
     assert "R-1" not in text and "가능성" not in text and "STARTED" not in text  # 직전이 아닌 배포와 오류가 아닌 기록입니다
-    assert trace(9) not in text and built.result_status == "PARTIAL"
+    assert UNPROVEN not in text  # 기록이 시작을 말하므로 습관처럼 붙이지 않습니다
+    assert trace(9) not in text and built.result_status == "SUCCESS"
 
 
 @pytest.mark.parametrize(("name", "answers", "said"), [
@@ -60,7 +62,7 @@ def test_a_named_cause_that_was_not_recorded_is_told(monkeypatch, name, answers,
     ("OBS-1", [], "OBS-1(2026-12-01 09:01:00) 관측이 OBS-2(2026-12-01 09:05:00) 관측의 원인입니다.", None, "SUCCESS"),
     ("OBS-1", QueryResult("DENIED", (), ()), "관측의 원인입니다.", None, "PARTIAL"),
     (None, [], "관측보다 먼저 발생했습니다.", UNKNOWN, "PARTIAL"),
-    (None, LOGS, "관측보다 먼저 발생했습니다.", UNPROVEN, "PARTIAL"),
+    (None, LOGS, "관측보다 먼저 발생했습니다.", None, "SUCCESS"),
 ])
 def test_a_recorded_cause_is_not_called_unknown(monkeypatch, cause, logs, said, unknown, status):
     need = investigate(monkeypatch, Host(RULES, logs=logs, deploys=[]))
@@ -116,7 +118,8 @@ def test_a_possibility_needs_every_record_between_the_deploy_and_the_first_error
     text = asked(monkeypatch, logs=logs, deploys=[{"name": "R-3", "status": "DONE", "at": deployed}])[2].assistant_text
     line = "뒤에 확인된 첫 오류(2026-12-01 09:20:00)가 기록되어 서로 관련됐을 가능성이 있습니다."
     assert (line in text) == said, text
-    assert ("가능성" in text) == said and UNPROVEN in text
+    assert ("가능성" in text) == said and UNPROVEN not in text
+    assert f"{START}입니다." in text and ("그 앞의 원인은 읽은 로그에 없습니다." if whole else "그 앞의 원인은 읽은 기록에서 찾지 못했습니다.") in text
 
 
 def test_nothing_wrong_says_what_was_read_and_when(monkeypatch):
@@ -139,7 +142,7 @@ def test_a_partial_read_never_says_there_was_none(monkeypatch):
 
 def test_errors_are_answered_even_without_main_records(monkeypatch):
     _, _, built = asked(monkeypatch, talk=[])
-    in_order(built.assistant_text, "서버 로그에는 오류 기록이 2건 있습니다", "통신 기록은 없습니다(0건).", UNPROVEN)
+    in_order(built.assistant_text, START, "서버 로그에는 오류 기록이 2건 있습니다", "통신 기록은 없습니다(0건).")
     _, _, built = asked(monkeypatch, talk=QueryResult("DENIED"))
     assert "서버 로그에는 오류 기록이 2건 있습니다" in built.assistant_text and "조회 권한이 없어" in built.assistant_text
     assert built.result_status == "PARTIAL"
@@ -259,7 +262,7 @@ def test_a_guide_beside_an_investigation_quotes_the_lines_of_the_found_problem(m
     # 이름이 적힌 줄만 원래 순서대로 잇고, 절 이름에만 있으면 조각을 통째로 씁니다. 이름이 없는 조각과 같은 줄은 인용하지 않습니다.
     assert quoted(built) == ["POOL_EMPTY는 연결 풀이 빈 것입니다. pool_empty이면 풀의 크기를 봅니다.", "풀의 크기를 확인합니다. 창구를 다시 엽니다."]
     assert cited(built) == ["오류 표", "POOL_EMPTY 확인"] and "다른 코드" not in repr(built.evidence)
-    in_order(built.assistant_text, "서버 로그에는 오류 기록이", "라고 기록돼 있습니다.", UNPROVEN, "문서에는 ‘POOL_EMPTY")
+    in_order(built.assistant_text, START, "서버 로그에는 오류 기록이", "문서에는 ‘POOL_EMPTY")
     assert not needs_writing(draft) and not any(item.document for item in draft.facts)
     assert [item["maskedText"] for item in built.evidence if item["sourceType"] == "DOCUMENT"][0].count("\n") == 3  # 근거에는 조각 전체가 남습니다
     # 인용하지 않은 조각까지 찾은 문서의 의존은 그대로 남습니다.

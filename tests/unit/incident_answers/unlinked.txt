@@ -1,0 +1,19 @@
+2026-12-25 00:00:00부터 2026-12-26 00:00:00 전까지 tc-business에 관해 확인한 내용입니다.
+먼저 난 것은 ‘java.lang.IllegalStateException: cache is closed’(BIZ_RULE_CACHE_FAILED)입니다. 뒤의 오류와 이어지는지는 기록으로 확인되지 않습니다.[1]
+같은 때 다른 서비스에는 같은 오류가 없어 tc-business에서만 났습니다.
+오류 로그에는 경고·오류 기록이 2건 있습니다(전체 2건).
+
+오류 로그의 경고·오류 기록이 난 순서(2026-12-25 09:00:00)
+1. 2026-12-25 09:00:00 tc-business: 수준 오류, 이벤트 코드 BIZ_RULE_CACHE_FAILED, 예외 java.lang.IllegalStateException
+    [오류 로그]
+    Rule cache refresh failed
+    [맨 안쪽 예외]
+    java.lang.IllegalStateException: cache is closed
+2. 2026-12-25 09:00:04 tc-business: 수준 오류, 이벤트 코드 BIZ_HANDLE_FAILED, 예외 java.lang.NullPointerException
+    [오류 로그]
+    Message handling failed
+    [맨 안쪽 예외]
+    java.lang.NullPointerException: rule is null[1]
+관련 코드(com.nori.tc.business.rule.RuleCache.refresh)는 없습니다(0건).
+관련 코드(BIZ_RULE_CACHE_FAILED)는 없습니다(0건).
+처리 추적은 앞에서 찾은 기록에 조회할 값이 없어 조회하지 않았습니다.

@@ -83,7 +83,7 @@ def test_a_chain_is_read_answered_and_used_for_documents(investigating, database
             "scope": "ETC_001", "from": "2026-11-24T09:00:00Z", "to": "2026-12-01T09:40:00Z"}
         assert stages(database, job) == [f"workflow.read/0/{name}" for name in ("0", "code/0", "code/1", "deploys/0", "dlq/0", "logs/0", "trace/0")]
         text = result["payload"]["answer"]["text"]
-        places = [text.index(word) for word in ("POOL_EMPTY", "응답이 없습니다", "lab-gate src/Pool.java:42", "R-2", "확정할 수는 없습니다", "연결 풀의 크기를 확인합니다")]
+        places = [text.index(word) for word in ("POOL_EMPTY", "원인을 적은 예외는 기록에 없습니다", "응답이 없습니다", "lab-gate src/Pool.java:42", "R-2", "연결 풀의 크기를 확인합니다")]
         assert places == sorted(places) and result["status"] == "PARTIAL", text
         assert result["payload"]["requirements"][0]["observations"] == {"observations": ["S1F1"]}
         queries = [sent for sent in receiver.accepted[before:] if "input" in sent["data"]]

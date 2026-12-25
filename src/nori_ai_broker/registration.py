@@ -134,13 +134,16 @@ class StepInput:
     step: str | None = None
     output: str | None = None
     pattern: re.Pattern[str] | None = None  # 산출물에서 쓸 부분을 묶은 정규식
+    incident: bool = False  # 대표 사건의 행에서, 기록이 말하는 시작부터 보아 맨 먼저 나온 값 하나만 씁니다
+    thrown: bool = False  # 예외 기록에서 처음 예외를 던진 자리를 고릅니다
 
 
 @dataclass(frozen=True)
 class StepWindow:
-    output: str | None  # 이 시각의 앞뒤를 읽습니다. None이면 조사 기간입니다
+    output: str | None  # 이 시각의 앞뒤를 읽습니다. None이면 조사 기간이거나 대표 사건입니다
     before: int
     after: int
+    incident: bool = False  # 대표 사건의 첫 오류 앞뒤를 읽습니다
 
 
 @dataclass(frozen=True)
@@ -150,6 +153,7 @@ class FollowUp:
     inputs: tuple[StepInput, ...]
     window: StepWindow | None
     limit: int
+    others: str | None = None  # 이 산출물의 값이 주 조회에 없는 행만 문제로 봅니다. 같은 때 다른 서비스를 보는 단계입니다
 
 
 @dataclass(frozen=True)
@@ -310,7 +314,7 @@ def _own_only(value):
     return OwnOnly(*words, notice)
 
 
-def _follow_ups(value, target, period_required, outputs, host):
+def _follow_ups(value, target, period_required, outputs, problem, host):
     """조사에서 이어서 하는 조회입니다. 단계끼리 서로의 값을 쓸 수 있으므로 모두 읽은 뒤 참조를 확인합니다."""
     if not isinstance(value, list) or not 1 <= len(value) <= 8:
         raise ValueError
@@ -318,7 +322,7 @@ def _follow_ups(value, target, period_required, outputs, host):
     for item in value:
         if not isinstance(item, dict):
             raise ValueError
-        _keys({name: part for name, part in item.items() if name not in {"window", "problem", "summary"}},
+        _keys({name: part for name, part in item.items() if name not in {"window", "problem", "summary", "others"}},
               "id tool source resourceArgument outputs description input limit")
         name, argument = item["id"], item["resourceArgument"]
         for text in (name, item["description"], item["source"], argument):
@@ -336,15 +340,24 @@ def _follow_ups(value, target, period_required, outputs, host):
             problem=_problem(item["problem"], available[name]) if "problem" in item else MappingProxyType({}),
         )
         steps.append(FollowUp(name, rule, _step_inputs(item["input"], target), _step_window(item["window"]) if "window" in item else None,
-                              _limit(item["limit"], 3)))
+                              _limit(item["limit"], 3), item.get("others")))
+        if "others" in item:
+            _strings([item["others"]])
+    # 사건은 기간을 정해 문제를 읽는 자료의 시각으로 찾습니다.
+    timed = {name for name, noted in ((MAIN_STEP, problem), *((step.id, step.rule.problem) for step in steps if step.window and not step.window.incident))
+             if noted and any(output.kind == "instant" for output in available[name].values())}
     for step in steps:
+        if (step.window and step.window.incident and not timed or any(entry.incident and entry.step not in timed for entry in step.inputs)
+                or step.others and not (step.window and step.window.incident and step.rule.problem and all(
+                    step.others in found and found[step.others].kind == "string" for found in (available[step.id], outputs)))):
+            raise ValueError
         for source in step.inputs:
             found = available[source.step] if source.step else {}
             if source.step and (source.step == step.id or source.output not in found or found[source.output].kind != "string"):
                 raise ValueError
             if step.window and step.window.output and (step.window.output not in found or found[step.window.output].kind != "instant"):
                 raise ValueError
-        if step.window and step.window.output is None and not period_required:
+        if step.window and step.window.output is None and not step.window.incident and not period_required:
             raise ValueError
     return tuple(steps)
 
@@ -362,7 +375,7 @@ def _step_inputs(value, target):
                 raise ValueError
             inputs.append(StepInput(value=constant))
         elif isinstance(item, dict):
-            _keys({name: part for name, part in item.items() if name != "pattern"}, "step output")
+            _keys({name: part for name, part in item.items() if name not in {"pattern", "from", "match"}}, "step output")
             _strings([item["step"]])
             _strings([item["output"]])
             pattern = None
@@ -370,7 +383,9 @@ def _step_inputs(value, target):
                 pattern = re.compile(*_patterns([item["pattern"]]))
                 if pattern.groups != 1:
                     raise ValueError
-            inputs.append(StepInput(step=item["step"], output=item["output"], pattern=pattern))
+            if item.get("from", "incident") != "incident" or item.get("match", "thrown") != "thrown" or "match" in item and pattern is None:
+                raise ValueError
+            inputs.append(StepInput(step=item["step"], output=item["output"], pattern=pattern, incident="from" in item, thrown="match" in item))
         else:
             raise ValueError
     return tuple(inputs)
@@ -382,6 +397,12 @@ def _step_window(value):
     if value.get("mode") == "request":
         _keys({"beforeMinutes": 1} | value, "mode beforeMinutes")
         return StepWindow(None, _limit(value["beforeMinutes"], MAX_MINUTES) if "beforeMinutes" in value else 0, 0)
+    if value.get("mode") == "incident":
+        _keys(value, "mode beforeMinutes afterMinutes")
+        window = StepWindow(None, _limit(value["beforeMinutes"], MAX_MINUTES, 0), _limit(value["afterMinutes"], MAX_MINUTES, 0), True)
+        if not 0 < window.before + window.after <= MAX_MINUTES:
+            raise ValueError
+        return window
     _keys(value, "mode output beforeMinutes afterMinutes")
     _strings([value["output"]])
     window = StepWindow(value["output"], _limit(value["beforeMinutes"], MAX_MINUTES, 0), _limit(value["afterMinutes"], MAX_MINUTES, 0))
@@ -550,11 +571,10 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         if "followUps" in item:
             if action != "INVESTIGATE" or tool is None or item["operations"]:
                 raise ValueError
-            follow_ups = _follow_ups(item["followUps"], target, item["periodRequired"], outputs, host)
-        if "problem" in item:
-            if not follow_ups:
-                raise ValueError
-            problem = _problem(item["problem"], outputs)
+            problem = _problem(item["problem"], outputs) if "problem" in item else problem
+            follow_ups = _follow_ups(item["followUps"], target, item["periodRequired"], outputs, problem, host)
+        elif "problem" in item:
+            raise ValueError
         own_only = None
         if "ownOnly" in item:
             # 대상을 받는 조회는 다른 사람의 것도 대상으로 읽을 수 있습니다.

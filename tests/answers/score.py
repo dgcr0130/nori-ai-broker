@@ -1249,8 +1249,19 @@ _ROW_NAMES = (("entry.reasonCode", r"사유\s*코드"), ("eventCode", r"이벤�
               ("modelVersion", r"버전"))
 _LEVELS = {"FATAL": r"치명", "ERROR": r"(?<!치명적 )(?<!치명적)(?:오류|에러)", "WARN": r"경고", "INFO": r"정보", "DEBUG": r"디버그"}
 _BACK = re.compile(r"(?:앞|이전|직전)\s*(?=\d+\s*(?:일|시간|분))(?:(\d+)\s*일)?\s*(?:(\d+)\s*시간)?\s*(?:(\d+)\s*분)?")
-_ALIKE = re.compile(r"\(\s*같은\s*내용[^()\n]*\)")
+_ALIKE = re.compile(r"\(\s*(?:이 사건에서\s*)?같은\s*(?:내용|종류)[^()\n]*\)")
+_OWN_LABEL = re.compile(r"\s*(?:[-*]|\d+[.)])\s*(?P<label>\[(?P<name>[^\]\n]+)\])\s*")  # 여러 자료를 시각순으로 섞은 목록에서 줄마다 붙인 자료 이름
 _VARIES = re.compile(r"[0-9a-fA-F]{16,}|(?<![A-Za-z0-9_-])\d+(?![A-Za-z0-9_-])")
+# 조사의 결론입니다. 문제를 시각순으로 다시 세워 사건을 나눈 것과 견줍니다
+_CONCLUDES = re.compile(r"기록상 시작은|(?:읽은 기록에서 )?먼저 난 것은|확인된 (?:경고·)?오류 기록은|(?:오류 가운데 )?가장 (?:많이|늦게) 난 것|이 가운데 오류로 적힌 것은|(?:경고·)?오류 기록이 \d+가지 따로|이 순서가|같은 오류가|같은 기록으로 시작한"
+                        r"|그 앞의 원인은|같은 때 |이 사건은|이 밖에 다른 순서")
+_REPEATED = re.compile(r"(?P<count>\d+)번 되풀이(?:됐습니다)?(?:\(|, )처음 (?P<first>[-\d]+ [\d:.]+), 마지막 (?P<last>[-\d]+ [\d:.]+)\)(?:\. 그중 (?P<shorter>\d+)번은)?")
+_ALL_BEGUN = re.compile(r"사건은 (?:읽은 기록에서만 )?모두 (?P<count>\d+)번입니다\(처음 (?P<first>[-\d]+ [\d:.]+), 마지막 (?P<last>[-\d]+ [\d:.]+)\)")
+_BEGUN = re.compile(r"(?:시작은|오류 기록은|(?:난|적힌) 것은) (?:‘(?P<root>[^\n]*?)’)?(?:\(?(?P<name>[^\s()‘’]+?(?: [^\s()‘’]+?)*?|‘[^\n]*?’)\)?)?(?=입니다|이고| 등 \d+가지)")
+_FLOW_TOOLS = ("tc.dlq.list", "tc.logs.equipment", "tc.logs.errors")
+_KIND = ("service", "level", "eventCode", "exceptionType", "message", "entry.messageName", "entry.stage", "entry.reasonCode", "entry.reasonMessage")
+GAP = timedelta(seconds=30)  # 이보다 오래 떨어진 문제는 다른 사건입니다
+SHOWN_STEPS = 12  # 한 사건에서 보여 주는 기록의 수입니다. 이보다 적은 기록을 빠뜨리면 안 됩니다
 SHOWN_GROUPS = 5  # 답이 자료마다 보여 주는 문제의 수입니다. 이보다 많으면 건수로 대신할 수 있습니다
 
 
@@ -1262,6 +1273,7 @@ class _Entry:
     head: Span
     reads: tuple[X.Read, ...]
     faulty: bool  # 문제를 기록한 행의 목록입니다
+    ordered: Span | None = None  # 사건 하나를 난 순서로 적은 목록이면 그 머리글입니다
 
 
 class _Trail:
@@ -1283,18 +1295,23 @@ class _Trail:
         self.quoted: list[Span] = []  # 원문을 그대로 옮긴 자리입니다
         self.entries: list[_Entry] = []
         self.lines: list[tuple[Span, frozenset[str]]] = []  # 목록이 아닌 줄과, 그 줄이 말하는 조사 대상입니다
+        self.split: dict[frozenset[str], list[list]] = {}  # 조사 대상마다 나눈 사건입니다
+        self.unproven = False  # 원인이나 앞뒤의 관계를 기록으로 확인하지 못했다고 밝혔는지입니다
         self._split()
         for line, owners in self.lines:
+            if self._concludes(line, owners):
+                continue
             self._first(line, owners)
             for sentence in (span for span in text.sentences if line[0] <= span[0] < line[1]):
                 self._sentence(sentence, owners)
         shown = [(entry, self._entry(entry)) for entry in self.entries]
         self._omitted(shown)
+        self._in_turn(shown)
 
     # ---- 줄 나누기
 
     def _split(self):
-        owners, reads, faulty, entry = frozenset(), (), False, None
+        owners, reads, faulty, entry, ordered = frozenset(), (), False, None, None
         for line in self.text.lines:
             shown = self.text.slice(line)
             if entry and re.match(r" {4}|\t", shown):
@@ -1303,8 +1320,13 @@ class _Trail:
                 continue
             entry = None
             if _BULLET.match(shown):
-                if reads:
-                    entry = _Entry(line, line, reads, faulty)
+                label = _OWN_LABEL.match(shown)
+                named = next(iter(self._mentions((line[0] + label.start("name"), line[0] + label.end("name")))), None) if label else None
+                if own := self._chosen(named[2], "", owners) if named else reads:
+                    head = (line[0] + label.end() if named else line[0], line[1])
+                    entry = _Entry(head, head, own, faulty, ordered)
+                    if named:
+                        self.told.append((line[0], head[0]))
                     self.entries.append(entry)
                 continue
             named = frozenset(name for name in self.subjects if re.search(X._pattern(name), self.body[line[0]:line[1]]))
@@ -1312,7 +1334,8 @@ class _Trail:
             self.lines.append((line, owners))
             mention = next(reversed(self._mentions(line)), None)
             reads = self._chosen(mention[2], self.body[line[0]:line[1]], owners) if mention and mention[2] in self.followed else ()
-            faulty = bool(mention) and re.search(_TROUBLE, self.body[mention[1]:line[1]]) is not None
+            faulty = re.search(_TROUBLE, self.body[mention[1] if mention else line[0]:line[1]]) is not None
+            ordered = line if "난 순서(" in shown else None
 
     def _mentions(self, span: Span) -> list[tuple[int, int, str]]:
         found = sorted((*match.span(), tool) for tool in {read.tool for read in self.reads} | self.followed if _NAMED.get(tool) for match in _compiled(_NAMED[tool]).finditer(self.body, *span))
@@ -1322,6 +1345,8 @@ class _Trail:
     def _chosen(self, tool, phrase, owners) -> tuple[X.Read, ...]:
         """그 말이 가리키는 조회입니다. '처리 추적(6af…)'처럼 조회한 값을 말했으면 그 조회만 봅니다."""
         found = tuple(read for read in self._of(owners) if read.tool == tool)
+        beside = [read for read in found if _beside(read)]  # 같은 때 다른 서비스를 본 조회는 그렇다고 말했을 때만 가리킵니다
+        found = tuple(beside if "같은 때" in phrase else [read for read in found if read not in beside]) or found
         named = tuple(read for read in found if read.asked not in self.subjects and re.search(X._pattern(read.asked), phrase))
         return named or found
 
@@ -1330,6 +1355,128 @@ class _Trail:
 
     def _wrong(self, reason, span):
         self.problems.append(f"{reason}: {self.text.slice(span).strip().splitlines()[0]}")
+
+    # ---- 결론
+
+    def _incidents(self, owners) -> list[list]:
+        """조사 기간의 문제를 시각순으로 놓고 간격으로 나눈 사건입니다. 같은 때 다른 서비스를 본 것은 뺍니다."""
+        if owners in self.split:
+            return self.split[owners]
+        rows = [(X.moment(item), order, (read.tool, *(_VARIES.sub("#", str(item.values.get(path, ""))) for path in _KIND)), item)
+                for read in self._of(owners) if read.tool in _FLOW_TOOLS and not _beside(read)
+                for order, item in enumerate(read.rows) if _faulty(read, item)]
+        found, last = [], None
+        for row in sorted(rows, key=lambda row: row[0]):
+            if last is None or row[0] - last > GAP:
+                found.append([])
+            found[-1].append(row)
+            last = row[0]
+        self.split[owners] = found
+        return found
+
+    @staticmethod
+    def _orders(incidents) -> dict[tuple, list]:
+        found: dict[tuple, list] = {}
+        for incident in incidents:
+            found.setdefault(tuple(dict.fromkeys(row[2] for row in incident)), []).append(incident)
+        return found
+
+    @staticmethod
+    def _shortened(steps, other) -> bool:
+        """순서가 같은 사건에서 뒤의 기록 일부만 없는 사건인지입니다."""
+        rest = iter(other)
+        return len(steps) < len(other) < 2 * len(steps) and steps[0] == other[0] and all(step in rest for step in steps)
+
+    def _concludes(self, line, owners) -> bool:
+        said = self.text.body[slice(*line)]
+        if not _CONCLUDES.match(said):
+            for match in _REPEATED.finditer(said):  # 흐름의 머리글에 적은 횟수입니다
+                self._repeated(match, line, owners)
+            return False
+        self.told.append(line)
+        self.grounded.append(line)
+        self.quoted.append(line)
+        incidents = self._incidents(owners)
+        orders, whole = self._orders(incidents), all(read.whole for read in self._of(owners) if read.tool in _FLOW_TOOLS and not _beside(read))
+        kinds = sum(not any(self._shortened(steps, other) for other in orders) for steps in orders)
+        self.unproven |= re.search(r"이어지는지는 기록으로 확인되지 않습니다|원인은 [^\n]*(?:없습니다|찾지 못했습니다)|원인을 적은 예외는 기록에 없습니다", said) is not None
+        for match in _REPEATED.finditer(said):
+            self._repeated(match, line, owners)
+        for match in _ALL_BEGUN.finditer(said):
+            begun: dict[tuple, list] = {}
+            for incident in incidents:
+                begun.setdefault(incident[0][2], []).append(incident)
+            if not any(len(found) == int(match["count"]) and self._ends(match, found) for found in begun.values()):
+                self._wrong("조회 결과와 다른 되풀이 수", line)
+        if (match := re.search(r"(\d+)가지 따로 났습니다", said)) and int(match[1]) != kinds:
+            self._wrong("조회 결과와 다른 사건의 가짓수", line)
+        if (match := re.search(r"사건이 (\d+)가지 더", said)) and int(match[1]) != kinds - self._listed(line):
+            self._wrong("조회 결과와 다른 사건의 가짓수", line)
+        if "이것뿐입니다" in said and not (whole and kinds == 1) or re.search(r"원인은 [^\n]*로그에 없습니다", said) and not whole:
+            self._wrong("다 읽지 못했거나 다른 기록이 있는데 단정함", line)
+        if (match := _BEGUN.search(said)) and not self._begun(match, said, incidents):
+            self._wrong("기록에서 먼저 난 것이 아님", line)
+        self._elsewhere(said, line, owners)
+        return True
+
+    def _ends(self, match, incidents) -> bool:
+        starts = sorted(incident[0][0] for incident in incidents)
+        return all(f"{time:%Y-%m-%d %H:%M:%S}" == match[name][:19] for name, time in (("first", starts[0]), ("last", starts[-1])))
+
+    def _repeated(self, match, line, owners):
+        """'N번 되풀이(처음 A, 마지막 B)'가 순서가 같은 사건의 수와 처음·마지막 시각인지입니다."""
+        orders = self._orders(self._incidents(owners))
+        self.grounded.append((line[0] + match.start(), line[0] + match.end()))
+        for steps, found in orders.items():
+            held = found + [incident for other, more in orders.items() if self._shortened(other, steps) for incident in more]
+            if len(held) == int(match["count"]) and self._ends(match, held) and (not match["shorter"] or int(match["shorter"]) == len(held) - len(found)):
+                return
+        self._wrong("조회 결과와 다른 되풀이 수", line)
+
+    def _listed(self, line) -> int:
+        """이 줄 앞의 목록에 보여 준 사건의 가짓수입니다. 난 순서로 적은 목록은 하나로, 따로 난 것의 목록은 줄마다 셉니다."""
+        count, apart = 0, False
+        for span in (span for span in self.text.lines if span[0] < line[0]):
+            shown = self.text.slice(span)
+            if shown.endswith("확인한 내용입니다."):
+                count = 0
+            elif _BULLET.match(shown):
+                count += apart
+            elif not shown.startswith("    ") and shown.strip():
+                count, apart = count + ("난 순서(" in shown), re.search(r"(?:오류 기록|따로 난 것)$", shown) is not None
+        return count
+
+    def _begun(self, match, said, incidents) -> bool:
+        """시작이라고 한 기록이 실제로 어느 사건의 맨 앞인지와, 그 때문에 이어졌다는 기록이 같은 사건의 뒤에 있는지입니다."""
+        def holds(item, words):
+            if words.startswith("‘"):
+                return any(words.strip("‘’").removesuffix("…") in " ".join(value.split()) for value in _written_in(item, self.text.today))
+            return words.split()[-1] in {item.values.get(path) for path in ("eventCode", "entry.reasonCode")}  # 앞에 자료 이름을 붙일 수 있습니다
+
+        failed = [incident for incident in incidents if any(row[3].values.get("level") != "WARN" for row in incident)] or incidents
+        if "가장 늦게 난 것은" in said:
+            incidents = failed[-1:]
+        elif "가장 많이 난 것은" in said:
+            orders = self._orders(failed)
+            most = max(sum(map(len, found)) for found in orders.values())
+            incidents = [incident for found in orders.values() if sum(map(len, found)) == most for incident in found]
+        chained = re.search(r"이 때문에 (?P<rest>[^\n]*?) 기록이 이어졌습니다", said)
+        for incident in incidents:
+            first = incident[0][3]
+            if all(holds(first, words) for words in (match["root"] and f"‘{match['root']}", match["name"]) if words) and (not chained or all(
+                    any(holds(row[3], name) for row in incident[1:]) for name in chained["rest"].split(" → "))):
+                return True
+        return False
+
+    def _elsewhere(self, said, line, owners):
+        """같은 때 다른 서비스에도 났는지를 그때 모든 서비스를 읽은 결과와 견줍니다."""
+        reads = [read for read in self._of(owners) if _beside(read)]
+        rows = [item for read in reads for item in read.rows if item.values.get("service") not in {*self.subjects, *(read.asked for read in self.reads if not read.followed)}]
+        if match := re.match(r"같은 때 (?P<names>[\w·-]+)에도 같은 오류가 났습니다", said):
+            if any(all(item.values.get("service") != name for item in rows) for name in match["names"].split("·")):
+                self._wrong("그때 그 서비스에 기록이 없음", line)
+        elif "에서만 났습니다" in said and not all(read.whole for read in reads):
+            self._wrong("다 읽지 못했거나 다른 기록이 있는데 단정함", line)
 
     # ---- 문장으로 한 말
 
@@ -1367,7 +1514,7 @@ class _Trail:
         elif re.search(r"(?:확인한|읽은|조회한)\s*$", words):
             counts = [{len(read.rows)} for read in reads]
         else:
-            rows = [[item for item in read.rows if X.troubled(item)] if re.search(_TROUBLE, words) else read.rows for read in reads]
+            rows = [[item for item in read.rows if _faulty(read, item)] if re.search(_TROUBLE, words) else read.rows for read in reads]
             named = [token for token in _TOKEN.findall(words) if _is_identifier(token) and token not in _COMMON and all(token != read.asked for read in reads)]
             counts = [{sum(all(_row_holds(item, token) for token in named) for item in held)} | ({read.total or len(held)} if held is read.rows and not named else set())
                       for read, held in zip(reads, rows, strict=True)]
@@ -1446,7 +1593,7 @@ class _Trail:
     def _entry(self, entry) -> tuple[list, list]:
         """(그 줄이 옮긴 행들, 시각과 번호만 다르고 내용이 같은 행들)입니다."""
         self.told.append(entry.span)
-        rows = [item for read in entry.reads for item in read.rows if not entry.faulty or X.troubled(item)]
+        rows = [item for read in entry.reads for item in read.rows if not entry.faulty or _faulty(read, item)]
         alike = _ALIKE.search(self.text.body, *entry.head)
         head = (entry.head[0], alike.start() if alike else entry.head[1])
         found = [item for item in rows if self._matches(item, head, entry, False)]
@@ -1454,7 +1601,12 @@ class _Trail:
             self._wrong("조회한 기록에 없는 줄", entry.span)
             return [], []
         self.quoted.append((entry.head[1], entry.span[1]))
-        same = [item for item in rows if self._matches(item, head, entry, True)]
+        every = same = [item for item in rows if self._matches(item, head, entry, True)]
+        if alike and entry.faulty and any(read.tool in _FLOW_TOOLS for read in entry.reads):
+            # 다른 문제와 함께 난 것은 그 순서에 적으므로, 이 줄의 건수는 같은 자리(그 사건이나 따로 난 것)의 것입니다
+            held = [[row[3] for row in incident] for incident in self._incidents(frozenset()) if (any(row[3] in found for row in incident) if entry.ordered else
+                                                                                                  len({row[2] for row in incident}) == 1)]
+            same = [item for item in same if any(item in incident for incident in held)]
         if alike:
             stamps = [stamp for stamp in self.text.stamps if alike.start() <= stamp.span[0] < alike.end()]
             times = sorted(X.moment(item) for item in same)
@@ -1463,7 +1615,7 @@ class _Trail:
                     not stamp.matches(time, self.text.today) for stamp, time in zip(stamps, (times[0], times[-1]), strict=False)):
                 self._wrong("조회 결과와 다른 건수", entry.span)
             self.grounded += [span for span, _ in spans]
-        return found, same
+        return found, every
 
     def _matches(self, item, head: Span, entry, loose) -> bool:
         """한 줄에 적은 시각·이름·수·상태·원문이 모두 이 행의 값인지입니다. `loose`이면 시각과 번호는 달라도 됩니다."""
@@ -1507,7 +1659,7 @@ class _Trail:
         """문제를 기록한 행마다 시각과 코드(또는 이름)를 말했는지입니다. 내용이 같은 행과 보여 줄 수 있는 수를 넘은 행은 건수로 대신합니다."""
         for read in self.reads:
             troubles = [item for item in read.rows if X.troubled(item)]
-            if not read.followed or not troubles:
+            if not read.followed or not troubles or _beside(read):
                 continue
             entries = [found for entry, found in shown if read in entry.reads and any(item in read.rows for item in found[0])]
             exact = [item for found, _ in entries for item in found]
@@ -1518,6 +1670,24 @@ class _Trail:
                 self.problems.append(f"빠진 문제: {X.moment(missing[0])} {code}")
             elif any(item not in exact for item in troubles) and not self._totalled(read, len(troubles)):
                 self.problems.append(f"빠진 값: 문제를 기록한 전체 {len(troubles)}건이라는 말")
+
+    def _in_turn(self, shown):
+        """난 순서로 적은 목록의 줄이 한 사건의 기록을 시각순으로 하나씩 적은 것인지입니다."""
+        incidents = self._incidents(frozenset())
+        for heading in dict.fromkeys(entry.ordered for entry, _ in shown if entry.ordered):
+            rows = [[row for incident in incidents for row in incident if any(row[3] is item for item in found)] for entry, (found, _) in shown if entry.ordered == heading]
+            if not any(self._follows(rows, incident) and len(rows) == min(len({row[2] for row in incident}), SHOWN_STEPS) for incident in incidents):
+                self._wrong("기록이 난 순서와 다름", heading)
+
+    @staticmethod
+    def _follows(rows, incident) -> bool:
+        last = -1
+        for held in rows:
+            places = [place for place, row in enumerate(incident) if row in held and place > last]
+            if not places:
+                return False
+            last = places[0]
+        return True
 
     def _tells(self, line, item):
         return any(stamp.matches(X.moment(item), self.text.today) for stamp in self.text.stamps if line[0] <= stamp.span[0] < line[1] and stamp.hours is not None) and any(
@@ -1547,6 +1717,16 @@ class _Trail:
 
 # 문제 하나를 이르는 이름이 든 칸입니다
 _TELLING = ("entry.reasonCode", "entry.messageName", "eventCode", "exceptionType", "errorMessage", "operation")
+
+
+def _beside(read) -> bool:
+    """대표 사건과 같은 때 다른 서비스를 본 조회인지입니다."""
+    return read.followed and read.tool == "tc.logs.errors" and read.asked == X.ALL
+
+
+def _faulty(read, item) -> bool:
+    """오류 로그 도구는 경고와 오류만 돌려주므로 그 행은 모두 문제의 기록입니다."""
+    return read.tool == "tc.logs.errors" or X.troubled(item)
 
 
 def _numbers_in(item):
@@ -1616,14 +1796,16 @@ def score(expectation: Expectation, answer: str, criteria: Mapping[str, tuple[Cr
     problems: list[str] = []
     checked: list[Span] = []
     own = blaming = text
+    unproven = False
     if found := _trail(Text(_blank(text.body, _QUOTED), today), expectation, calls, intents):  # 이어서 한 조회의 이야기는 그 조회 결과로, 나머지는 하던 대로 봅니다
         trail, expectation = found
         problems, checked, blaming = trail.problems, trail.grounded, trail.unquoted()
-        own = told = trail.own()
+        own, unproven = trail.own(), trail.unproven
+        told = own
     for requirement in expectation.requirements:
         if documents and not entries and isinstance(requirement.options[0][0], Document):
             continue
-        tried = [[problem for check in option for problem in _check(text if isinstance(check, Document) else told, check, entries)] for option in requirement.options]
+        tried = [[problem for check in option if not (unproven and isinstance(check, Say) and check.kind == "CAUSE") for problem in _check(text if isinstance(check, Document) else told, check, entries)] for option in requirement.options]
         problems += min(tried, key=len)
     problems += _invented(text, expectation, bool(documents), calls, checked) if entries or not documents else []
     if expectation.values_allowed:
