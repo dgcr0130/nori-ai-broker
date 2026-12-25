@@ -19,7 +19,7 @@ from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, req
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import (
-    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
+    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, NEW_MODEL_STAGE, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
     optional_query_stage, owned_job, reserve_stages, yield_job,
 )
 
@@ -114,8 +114,9 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 remaining = (job["expires_at"] - now).total_seconds()
                 if call["stage"] in ANSWER_WAITS:
                     # 끝날 만한 시간이 없는 작성이나 확인은 모델의 자리만 차지하므로 보내지 않고, 서버 문장과 목록으로 답을 확정합니다.
-                    late = remaining < {CHECK_STAGE: CHECK_WAIT_SECONDS, CHANGE_STAGE: CHANGE_WAIT_SECONDS}.get(call["stage"], WRITING_WAIT_SECONDS)
-                    remaining -= FINISH_SECONDS + (CHANGE_CALL_SECONDS if call["stage"] == CHANGE_STAGE else 0)
+                    changing = call["stage"] in {CHANGE_STAGE, NEW_MODEL_STAGE}
+                    late = remaining < (CHANGE_WAIT_SECONDS if changing else CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE else WRITING_WAIT_SECONDS)
+                    remaining -= FINISH_SECONDS + (CHANGE_CALL_SECONDS if changing else 0)
                     if late:
                         await retire_call(db, call, now)
                         await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)

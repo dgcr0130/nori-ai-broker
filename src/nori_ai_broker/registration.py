@@ -20,7 +20,7 @@ PERMISSION = re.compile(r"[A-Z0-9_]{1,64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 PRIVATE_KEY_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})
 REVISION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
-MAX_WORKFLOW_BYTES = 128 * 1024
+MAX_WORKFLOW_BYTES = 256 * 1024
 HOST_TOKEN = re.compile(r"[!-~]{16,4096}")
 MAX_MINUTES = 527040
 MAIN_STEP = "main"  # 이어서 하는 조회가 조사 의도 자신의 결과를 가리키는 이름
@@ -157,33 +157,56 @@ class FollowUp:
 
 
 @dataclass(frozen=True)
+class ChangeColumn:
+    """모델의 표에서 바꿀 수 있는 칸입니다."""
+
+    label: str
+    required: bool  # 새 행에 반드시 있어야 하는지
+    values: Mapping[str, re.Pattern[str]] | None  # 정해진 값과, 그 값을 말했다고 볼 말
+    unit: str | None  # 값의 시간 단위
+    without: frozenset[str]  # 이 칸이 없는 통신 방식
+
+
+@dataclass(frozen=True)
 class ChangeKind:
     """AI로 바꿀 수 있는 모델의 표입니다."""
 
     label: str
     pattern: re.Pattern[str]
-    columns: Mapping[str, str]  # 바꿀 수 있는 칸과 사용자에게 보이는 이름
+    hints: re.Pattern[str] | None  # 이 표를 고칠 수도 있다는 말입니다. 27B에 이 종류를 보일지에만 씁니다
+    alone: re.Pattern[str] | None  # 질문에 "모델"이 없어도 이 말이 있으면 모델의 것입니다
     message: bool
+    equipment: bool  # 설비에도 같은 이름의 자료가 있어 모델의 것인지 물어야 하는지
     names: re.Pattern[str] | None  # 이 표에만 쓰는 이름의 모양
+    owner: str | None  # 행을 가리킬 때 함께 쓰는 이름(Flow의 업무, 레지스터의 그룹)
+    types: Mapping[str, re.Pattern[str]] | None  # 행을 가리킬 때 함께 쓰는 종류와, 그 종류를 말했다고 볼 말
+    columns: Mapping[str, ChangeColumn]
 
 
 @dataclass(frozen=True)
-class ClosedKind:
-    """아직 AI로 바꿀 수 없는 모델의 종류입니다."""
-
+class NewModelRules:
     pattern: re.Pattern[str]
-    alone: bool  # 질문에 "모델"이 없어도 모델의 것인 말인지
-    whole: bool  # 모델의 행이 아니라 모델 자체를 만드는 일인지
+    needed: re.Pattern[str]  # "새 모델이 필요해요"처럼 만들라는 말 없이 바랄 때
+    about: re.Pattern[str]  # 만드는 방법이나 권한처럼, 만들어 달라는 것이 아닌 말
+    branch: re.Pattern[str]
+    maker: re.Pattern[str]
+    comms: Mapping[str, re.Pattern[str]]  # 통신 방식과, 그 방식을 말했다고 볼 말
 
 
 @dataclass(frozen=True)
 class ModelChangeRules:
     """실행을 요청한 요구 가운데 모델 변경을 알아보는 말입니다. 분류 요청에는 넣지 않습니다."""
 
+    reads: frozenset[str]  # 모델의 내용을 보여 주는 조회. 바꾸라는 말을 이 조회로 읽은 요구를 바로잡습니다
     context_tool: str
     propose_tool: str
+    new_tool: str
     model: re.Pattern[str]
     edit: re.Pattern[str]
+    wish: re.Pattern[str]  # "돌게 해 줘"처럼 바꾸는 말 없이 바랄 때. 모델과 무엇을 함께 말했을 때만 봅니다
+    create: re.Pattern[str]
+    order: re.Pattern[str]  # 바꾸는 말 바로 뒤에 와서 시키는 말로 만드는 끝말. "모델"이라고 하지 않았거나 조회로 읽은 요구가 정말 시킨 말인지 볼 때 씁니다
+    display: re.Pattern[str]  # "표로 만들어 줘"처럼 모델이 아니라 답의 모양을 바꾸라는 말
     remove: re.Pattern[str]
     clear: re.Pattern[str]
     describe: re.Pattern[str]
@@ -197,11 +220,24 @@ class ModelChangeRules:
     message: re.Pattern[str]
     cancel: re.Pattern[str]
     lookup: re.Pattern[str]
+    apply: re.Pattern[str]
+    excepted: re.Pattern[str]
+    every: re.Pattern[str]
+    either: re.Pattern[str]
+    copy: re.Pattern[str]
+    comparisons: Mapping[str, re.Pattern[str]]  # 조건을 비교하는 방법과, 그 방법을 말했다고 볼 말
+    transforms: Mapping[str, re.Pattern[str]]  # 비교하거나 옮기기 전에 값을 다듬는 방법
+    outside: str  # 모델의 내용이 아닌 것을 27B에 설명하는 말
     kinds: Mapping[str, ChangeKind]
-    closed: Mapping[str, ClosedKind]
+    nodes: Mapping[str, tuple[str, ...]]  # 통신 방식마다 있는 종류
+    new_model: NewModelRules
     screen: Mapping[str, re.Pattern[str]]  # AI가 하지 않지만 화면에서 할 수 있는 일. 첫 항목은 모델 삭제입니다
     elsewhere: tuple[re.Pattern[str], ...]  # 모델 변경이 아닌 다른 실행
     words: frozenset[str]  # 이름으로 보지 않는 영문 낱말
+
+    def columns(self, node: str, comm: str) -> dict[str, ChangeColumn]:
+        """이 통신 방식의 모델에서 바꿀 수 있는 칸입니다."""
+        return {name: column for name, column in self.kinds[node].columns.items() if comm not in column.without}
 
 
 @dataclass(frozen=True)
@@ -461,38 +497,73 @@ def _step_window(value):
 
 
 def _expression(value):
-    return re.compile(_patterns([value])[0], re.IGNORECASE)
+    """질문에서 찾는 말입니다. 여러 말을 함께 적으므로 이름 목록보다 깁니다."""
+    if not isinstance(value, str) or not value.strip() or len(value) > 2_000:
+        raise ValueError
+    pattern = re.compile(value, re.IGNORECASE)
+    if pattern.match("") is not None:
+        raise ValueError
+    return pattern
 
 
-def _model_change(value, host):
+def _expressions(value):
+    if not isinstance(value, dict) or not value:
+        raise ValueError
+    _strings(list(value))
+    return MappingProxyType({name: _expression(pattern) for name, pattern in value.items()})
+
+
+def _optional(value, read):
+    return None if value is None else read(value)
+
+
+def _label(value):
+    return _strings([value])[0]
+
+
+def _change_kind(value, comms):
+    _keys(value, "label matches hints alone message equipment names owner types columns")
+    if any(type(value[name]) is not bool for name in ("message", "equipment")) or not isinstance(value["columns"], dict) or not value["columns"]:
+        raise ValueError
+    pattern = _expression(value["matches"])
+    # true는 이 종류를 부른 말이면 언제나, 글자는 그 말도 있을 때만입니다.
+    alone = pattern if value["alone"] is True else None if value["alone"] is False else _expression(value["alone"])
+    columns = {}
+    for name, column in value["columns"].items():
+        _keys(column, "label required values unit without")
+        if (type(column["required"]) is not bool or column["unit"] not in {None, "ms"} or not isinstance(column["without"], list)
+                or not set(column["without"]) < comms):
+            raise ValueError
+        columns[_label(name)] = ChangeColumn(_label(column["label"]), column["required"], _optional(column["values"], _expressions), column["unit"],
+                                             frozenset(column["without"]))
+    return ChangeKind(_label(value["label"]), pattern, _optional(value["hints"], _expression), alone, value["message"],
+                      value["equipment"], _optional(value["names"], _expression), _optional(value["owner"], _label), _optional(value["types"], _expressions),
+                      MappingProxyType(columns))
+
+
+def _model_change(value, host, intents):
     """모델 변경 요청을 알아보는 말과 도구입니다."""
-    _keys(value, "context propose model edit remove clear describe current object also reply rename equipmentParameter notModel message cancel lookup "
-                 "kinds unsupported screen elsewhere words")
-    for tool, schema in ((value["context"], "model:string,focus:string"), (value["propose"], "model:string,changes:string")):
+    words = ("model edit wish create order display remove clear describe current object also reply rename equipmentParameter notModel message cancel lookup apply except every "
+             "or copy")
+    _keys(value, f"reads context propose proposeNew {words} comparisons transforms outside kinds nodes newModel screen elsewhere words")
+    for name, schema in (("context", "model:string,focus:string"), ("propose", "model:string,changes:string"), ("proposeNew", "model:string,spec:string")):
+        tool = value[name]
         if not isinstance(tool, str) or tool not in host.tools or host.tools[tool].input_schema != schema:
             raise ValueError
-    kinds, closed = {}, {}
-    if not all(isinstance(value[name], dict) and value[name] for name in ("kinds", "unsupported", "screen")):
+    if not set(reads := _strings(value["reads"])) <= {name for name, rule in intents.items() if rule.action == "READ"}:
         raise ValueError
-    for node, kind in value["kinds"].items():
-        _keys(kind, "label matches columns message names")
-        if type(kind["message"]) is not bool or not isinstance(kind["columns"], dict) or not kind["columns"]:
-            raise ValueError
-        _strings([node, kind["label"], *kind["columns"]])
-        _strings(list(kind["columns"].values()))
-        kinds[node] = ChangeKind(kind["label"], _expression(kind["matches"]), MappingProxyType(dict(kind["columns"])), kind["message"],
-                                 _expression(kind["names"]) if kind["names"] is not None else None)
-    for label, kind in value["unsupported"].items():
-        _keys(kind, "matches alone whole")
-        if type(kind["alone"]) is not bool or type(kind["whole"]) is not bool:
-            raise ValueError
-        closed[label] = ClosedKind(_expression(kind["matches"]), kind["alone"], kind["whole"])
+    new = _keys(value["newModel"], "matches needed about branch maker comms")
+    comms = _expressions(new["comms"])
+    if not isinstance(value["kinds"], dict) or not value["kinds"] or not isinstance(value["nodes"], dict) or value["nodes"].keys() != comms.keys():
+        raise ValueError
+    kinds = {_label(node): _change_kind(kind, set(comms)) for node, kind in value["kinds"].items()}
+    if any(not set(_strings(nodes)) <= kinds.keys() for nodes in value["nodes"].values()):
+        raise ValueError
     return ModelChangeRules(
-        value["context"], value["propose"],
-        *(_expression(value[name]) for name in ("model", "edit", "remove", "clear", "describe", "current", "object", "also", "reply", "rename", "equipmentParameter",
-                                                "notModel", "message", "cancel", "lookup")),
-        MappingProxyType(kinds), MappingProxyType(closed),
-        MappingProxyType({label: _expression(pattern) for label, pattern in value["screen"].items()}),
+        frozenset(reads), value["context"], value["propose"], value["proposeNew"], *(_expression(value[name]) for name in words.split()),
+        _expressions(value["comparisons"]), _expressions(value["transforms"]), _label(value["outside"]), MappingProxyType(kinds),
+        MappingProxyType({comm: tuple(nodes) for comm, nodes in value["nodes"].items()}),
+        NewModelRules(_expression(new["matches"]), _expression(new["needed"]), _expression(new["about"]), _expression(new["branch"]), _expression(new["maker"]), comms), _expressions(value["screen"]),
         tuple(_expression(pattern) for pattern in _strings(value["elsewhere"])), frozenset(_strings(value["words"])),
     )
 
@@ -745,7 +816,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         _limit(limits["perTool"], 8), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
         MappingProxyType(pairs), documents, MappingProxyType(aliases), precedents,
-        _model_change(raw["modelChange"], host) if "modelChange" in raw else None,
+        _model_change(raw["modelChange"], host, intents) if "modelChange" in raw else None,
     ), sha256(data).hexdigest()
 
 

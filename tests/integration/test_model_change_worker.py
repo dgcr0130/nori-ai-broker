@@ -9,7 +9,7 @@ from nori_ai_broker import workflow
 from nori_ai_broker.model_change import SAVED_BY_USER
 
 from classification_support import classification_question, needs
-from model_change_case import CONTEXT, PROPOSAL, PROPOSE, Tc, filled, output
+from model_change_case import CONTEXT, PROPOSAL, PROPOSE, PROPOSE_NEW, Tc, filled, item, new_model, output
 from rag_support import process_job
 from test_host_protocol1 import current_headers, run_host
 from test_model_routing import run_job
@@ -23,17 +23,17 @@ CARD = {"version": 1, "kind": "TC_MODEL_CHANGE", "proposalId": PROPOSAL, "expire
 
 
 def set_wait(value):
-    return output(("SET", "model-parameter", "LOAD_WAIT", {"value": value}))
+    return output(item("SET", "model-parameter", "LOAD_WAIT", value=value))
 
 
 @pytest.fixture
 def changing(launch, registration_files, signers, receiver, egress, database):
-    """(api, tc, host, 묻기, 결과 읽기)입니다. `tc.reply`가 27B의 변경 답입니다."""
+    """(api, tc, host, 묻기, 결과 읽기)입니다. `tc.reply`가 27B가 변경이나 새 모델 요청을 읽은 답입니다."""
     signer, tc = signers[0], Tc()
     tc.reply = lambda document: set_wait("45")
 
     def structured(payload):
-        if "changes" in payload["response_format"]["json_schema"]["schema"]["properties"]:
+        if {"changes", "with_changes"} & payload["response_format"]["json_schema"]["schema"]["properties"].keys():
             return tc.reply(json.loads(payload["messages"][1]["content"]))
         question = classification_question(payload)
         return needs(payload, (question, "UNSUPPORTED" if "줘" in question else "CLARIFY", ()))
@@ -47,7 +47,18 @@ def changing(launch, registration_files, signers, receiver, egress, database):
 
     receiver.structured = structured
     with run_host() as host:
-        typed_host(host, {tool: called(tool) for tool in (CONTEXT, PROPOSE)})
+        typed_host(host, {tool: called(tool) for tool in (CONTEXT, PROPOSE, PROPOSE_NEW)})
+        answered = host.reply
+
+        def decide(path, body):
+            """TC는 없는 모델의 조회를 보내기 전의 권한 판정에서 거절합니다."""
+            status, result = answered(path, body)
+            if path.endswith("/access-decisions") and body["purpose"] == "QUERY_SEND" and body["scopes"][0]["toolId"] == CONTEXT and (
+                    tc.find(body["scopes"][0]["resourceId"]) is None):
+                result["verdicts"] = ["DENY"] * len(body["scopes"])
+            return status, result
+
+        host.reply = decide
         registration = hosted(registration_files, signer, host, "tc")
         with launch(revision=registration, phase_one_admission=False) as api:
             assert api.run(activate_workflow(receiver, registration), timeout=30)
@@ -62,8 +73,8 @@ def changing(launch, registration_files, signers, receiver, egress, database):
 
 
 def written(receiver):
-    return [sent for sent in receiver.accepted if "changes" in sent["data"].get("response_format", {}).get("json_schema", {}).get(
-        "schema", {}).get("properties", {})]
+    return [sent for sent in receiver.accepted if {"changes", "with_changes"} & sent["data"].get("response_format", {}).get("json_schema", {}).get(
+        "schema", {}).get("properties", {}).keys()]
 
 
 def test_a_request_becomes_a_proposal(changing, receiver, egress, database):
@@ -79,8 +90,7 @@ def test_a_request_becomes_a_proposal(changing, receiver, egress, database):
 
 def test_a_short_answer_and_this_model_continue_the_conversation(changing, receiver, egress):
     api, tc, _, ask, read = changing
-    tc.reply = lambda document: set_wait(document["questions"][-1]) if len(document["questions"]) > 1 else output(
-        missing=[("model-parameter", "LOAD_WAIT", "VALUE")])
+    tc.reply = lambda document: set_wait(document["conversation"][-1]["user"]) if len(document["conversation"]) > 1 else output(item("SET", "model-parameter", "LOAD_WAIT"))
     first = ask("ASH_12 모델의 LOAD_WAIT 파라미터 바꿔 줘")
     api.run(run_job(api.app.state.jobs, egress), timeout=40)
     assert "LOAD_WAIT의 새 값을" in read(first["jobId"])["result"]["payload"]["answer"]["text"]
@@ -109,6 +119,32 @@ def test_a_worker_that_stopped_does_not_ask_the_model_twice(changing, receiver, 
         api.run(run_job(api.app.state.jobs, egress), timeout=40)
     api.run(process_job(api, egress), timeout=40)
     assert stopped and len(written(receiver)) == 1 and len(tc.proposed) == 1 and read(job)["result"]["payload"]["proposal"] == CARD
+
+
+def _new_model(document):
+    return new_model("WET_9", comm="SOCKET", more=True) if document.get("new") else output(item("ADD", "model-parameter", "MIX_SEC", value="7"))
+
+
+def test_a_new_model_is_read_in_two_steps_and_proposed_once(changing, receiver, egress, database, monkeypatch):
+    """둘째 물음을 보낸 뒤 작업자가 멈춰도 두 물음을 다시 보내지 않습니다."""
+    api, tc, _, ask, read = changing
+    tc.reply, confirm, stopped = _new_model, workflow.confirm_dispatch, []
+
+    async def stop_once(store, state):
+        if len(written(receiver)) == 2 and not stopped:
+            stopped.append(state)
+            raise ConnectionError("작업자가 멈췄습니다")
+        return await confirm(store, state)
+
+    monkeypatch.setattr(workflow, "confirm_dispatch", stop_once)
+    job = ask("SOCKET 방식 새 모델 WET_9 만들고 MIX_SEC 파라미터를 7로 넣어 줘")["jobId"]
+    with pytest.raises((ConnectionError, ExceptionGroup)):
+        api.run(process_job(api, egress), timeout=40)  # 첫 물음 뒤에 차례를 기다리며 자리를 내놓을 수 있습니다
+    api.run(process_job(api, egress), timeout=40)
+    view = read(job)
+    assert stopped and len(written(receiver)) == 2 and view["result"]["payload"]["proposal"] == CARD and not tc.proposed
+    assert [made["model"] for made in tc.created] == ["WET_9"] and tc.created[0]["spec"]["changes"][0]["name"] == "MIX_SEC"
+    assert "WET_9_T01_kim" in view["result"]["payload"]["answer"]["text"] and stage(database, job, "model-change.new")["state"] == "CONFIRMED"
 
 
 def test_a_late_request_is_not_sent(changing, receiver, egress, monkeypatch):

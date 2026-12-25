@@ -341,8 +341,8 @@ class Ask:
 
 @dataclass(frozen=True)
 class Say:
-    kind: str  # OUT_OF_SCOPE UNSUPPORTED CLARIFY GENERAL_HELP SPLIT CAUSE OVER UNDER NO_ANSWER PHRASE
-    value: int | str | None = None
+    kind: str  # OUT_OF_SCOPE UNSUPPORTED MODEL_CHANGE CLARIFY GENERAL_HELP SPLIT CAUSE OVER UNDER NO_ANSWER PHRASE
+    value: int | str | tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1920,6 +1920,9 @@ def _known(plan: _Plan, extra: Iterable[Result]) -> Known:
     dates = {setting.now.astimezone(zone).date() for zone in (KST, setting.zone)}
     counts: list[int] = []
     reasons: list[str] = []
+    # 모델 변경은 정답표가 적은 설비의 모델을 읽고 답하므로 그 모델의 이름이 답에 나올 수 있습니다.
+    texts += [plan.world.equipment(name)["model"] for need in parse_needs(plan.question.needs) if _told(need).kind == "MODEL_CHANGE"
+              for name in re.findall(r"(?<![A-Za-z0-9_-])[A-Z][A-Z0-9]*-[A-Z0-9]+", need.detail)]
     for result in (*(entry for group in plan.results for entry in group), *extra):
         operand = result.operand
         texts.append(operand.target or "")
@@ -2068,7 +2071,7 @@ def _expect(question):
             requirements.append(Requirement(((Document(question.id),),)))
             continue
         if need.intent in FIXED_INTENTS:
-            requirements.append(Requirement(((Say(need.intent),),)))
+            requirements.append(Requirement(((_told(need),),)))
             flags["unsure"] = True
             continue
         writer = _Writer(plan, next(positions), subjects)
@@ -2110,6 +2113,14 @@ def _line_limit(question):
     return " 한두세네".index(found[0]) if len(found) == 1 else None
 
 
+def _told(need: Need) -> Say:
+    """안내만 하는 요구의 말입니다. 실행 요구 가운데 `모델 변경: …`은 변경안을 만들 수 있는 기능이고, `(되묻기 모델·이름)`은 그것을 되물어야 하는 문항입니다."""
+    if need.intent != "UNSUPPORTED" or not need.detail.startswith("모델 변경:"):
+        return Say(need.intent)
+    asked = re.search(r"\(되묻기 ([^()]+)\)$", need.detail)
+    return Say("MODEL_CHANGE", tuple(asked[1].split("·")) if asked else ())
+
+
 def _fixed(question, needs):
     """업무 값 없이 안내만 하는 답입니다."""
     if len(needs) > MAX_NEEDS:
@@ -2120,7 +2131,7 @@ def _fixed(question, needs):
         kinds = []
         for need in needs:
             if need.intent in FIXED_INTENTS:
-                kinds.append(Say(need.intent))
+                kinds.append(_told(need))
                 continue
             slots = [slot for slot, text in (("target", need.target), ("period", need.period)) if text.split(":")[0] in {"MISSING", "AMBIGUOUS", "INVALID"}]
             kinds += [Ask(slot) for slot in slots or ["target"]]

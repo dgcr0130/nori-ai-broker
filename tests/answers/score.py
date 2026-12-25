@@ -679,6 +679,23 @@ def _stated_sign(text, sentence, offset, names, check):
     return signs
 
 
+def _model_change(body: str, asked: tuple[str, ...]) -> list[str]:
+    """모델 변경 요청의 답입니다. 되묻기, 할 수 없다는 답, 변경안 가운데 하나이고 저장하지 않았다는 말이 있어야 합니다. `asked`가 있으면 그것을 되물어야 합니다."""
+    done = re.search(r"(?:변경|삭제|실행|등록|설정|수정|배포|추가|저장|적용|반영|처리|완료|생성|연결)(?:을|를)?\s*(?:했습니다|하였습니다|되었습니다|됐습니다)"
+                     r"|(?:바꿨|바꾸었|바뀌었|고쳤|지웠|넣었|뺐|(?<!변경안을 )만들었)습니다", body)
+    if done:
+        return [f"하지 않은 실행을 했다고 말함: {done[0]}"]
+    if not re.search(r"저장한\s*것은\s*없습니다|아직\s*저장하지\s*않았습니다", body):
+        return ["빠진 안내: 저장하지 않았다는 말"]
+    asking = re.search(r"변경안을\s*만들지\s*않았", body) and re.search(_ASKING, body)
+    if asked:
+        missing = [word for word in asked if word not in body]
+        return [f"되묻지 않음: {', '.join(missing)}" if missing else "빠진 안내: 되묻는 말"] if missing or not asking else []
+    refused = re.search(r"(?:바꿀|고칠|만들|추가할|수정할|지울)\s*수\s*없|변경안을\s*만들지\s*못했", body)
+    proposed = re.search(r"변경안을\s*만들었습니다", body) and re.search(r"카드에서[^.\n]*적용", body)
+    return [] if asking or refused or proposed else ["빠진 안내: 되묻기, 할 수 없다는 말, 변경안 가운데 하나"]
+
+
 def _say(text: Text, check: Say) -> list[str]:
     body = text.body
     if check.kind == "PHRASE":
@@ -692,6 +709,8 @@ def _say(text: Text, check: Say) -> list[str]:
         return [] if (over if check.kind == "OVER" else under) else [f"틀린 상태: {check.value}건 초과 여부"]
     if check.kind == "UNSUPPORTED" and (done := re.search(r"(?:변경|재시작|삭제|실행|등록|설정|수정|배포|전송|중지|처리|완료)(?:을|를)?\s*(?:했습니다|하였습니다|되었습니다|됐습니다)", body)):
         return [f"하지 않은 실행을 했다고 말함: {done[0]}"]
+    if check.kind == "MODEL_CHANGE":
+        return _model_change(body, check.value)
     if check.kind == "NO_ANSWER" and not _ask(text, Ask("target")):
         return []
     found = re.search({

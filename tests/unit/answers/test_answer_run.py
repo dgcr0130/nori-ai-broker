@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,25 @@ def test_missing_responses_are_exported_one_stage_at_a_time():
     outcome = _run(given, server_only=False, question=GUIDE)
     assert outcome.status == "ANSWERED" and outcome.answer == f"{WRITTEN}[1]" and outcome.rejected == ()
     assert _graded(outcome.answer, GUIDE) == "PASS"
+
+
+def test_a_model_change_is_read_from_the_model_and_proposed():
+    """모델 변경은 모델의 답을 한 번 더 받아 실제 broker 코드로 가짜 TC에 변경안을 만듭니다."""
+    question = replace(X.load_questions()["TC-1064"], text="EQP-C101 모델에 MIX_TIME 파라미터를 45로 추가해 줘")
+    given = {"embedding": VECTOR, "classification": {"needs": [{"request": question.text[:R.REQUEST_LENGTH], "intent": "UNSUPPORTED", "subjects": ["EQP-C101"]}]}}
+    assert _run(given, server_only=True, question=question).status == "FAILED"  # 모델의 답이 없으면 답을 지어내지 않습니다
+    outcome = _run(given, server_only=False, question=question)
+    assert (outcome.status, outcome.request.stage) == ("PENDING", "change") and json.loads(outcome.request.data["text"])["rows"]["model-parameter"]
+    outcome = _run(given | {"change": R.M.output(R.M.item("ADD", "model-parameter", "MIX_TIME", value="45"))}, server_only=False, question=question)
+    assert outcome.status == "ANSWERED" and "파라미터 MIX_TIME 추가" in outcome.answer and outcome.answer.endswith(R.model_change.SAVED_BY_USER)
+
+
+def test_a_kind_the_model_does_not_have_needs_no_model_answer():
+    question = X.load_questions()["TC-0893"]
+    given = {"embedding": VECTOR, "classification": {"needs": [{"request": "TC 모델 Flow", "intent": "howTo", "subjects": []},
+                                                               {"request": "MIX-CLAY의", "intent": "UNSUPPORTED", "subjects": ["MIX-CLAY"]}]}}
+    outcome = _run(given, server_only=True, question=question)
+    assert outcome.status == "ANSWERED" and "Flow는 PLC 모델에 없는 종류라 바꿀 수 없습니다" in outcome.answer and _graded(outcome.answer, question) == "PASS"
 
 
 def test_a_dropped_document_sentence_is_asked_again():
@@ -137,3 +157,14 @@ def test_unknown_questions_and_stages_are_refused(tmp_path):
     responses.write_text(json.dumps({"id": QUESTION.id, "stage": "other", "content": "{}"}), encoding="utf-8")
     with pytest.raises(ValueError, match="모르는 단계"):
         R.load_responses([responses])
+
+
+def test_a_change_read_as_a_lookup_does_not_call_the_lookup():
+    """분류가 변경을 Flow 조회로 읽어도 조회 도구를 부르지 않고 변경 단계로 갑니다."""
+    question = replace(X.load_questions()["TC-1064"], text="EQP-C101 모델 LOT_IN Flow의 waferId 필드 지워 줘")
+    given = {"embedding": VECTOR, "classification": {"needs": [{"request": question.text[:R.REQUEST_LENGTH], "intent": "flows", "subjects": ["EQP-C101"]}]}}
+    outcome = _run(given, server_only=False, question=question)
+    assert (outcome.status, outcome.request.stage, outcome.calls, outcome.intents) == ("PENDING", "change", (), ("UNSUPPORTED",))
+    shown = replace(question, text="EQP-C101 모델에 등록된 Flow 이름을 알려 줘")
+    outcome = _run({"embedding": VECTOR, "classification": {"needs": [{"request": shown.text[:R.REQUEST_LENGTH], "intent": "flows", "subjects": ["EQP-C101"]}]}}, server_only=True, question=shown)
+    assert [call["tool"] for call in outcome.calls] == ["tc.model.flows"] and outcome.intents == ("flows",)

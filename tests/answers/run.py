@@ -3,7 +3,8 @@
     python tests/answers/run.py --out 폴더 [--ids TC-0001,TC-0002] [--responses 응답.jsonl …] [--profiles 프로필.json]
         [--config 등록.yaml] [--server-only] [--no-check]
 
-모델 응답은 `{"id", "stage", "content"}` 줄로 넣습니다. stage는 embedding(벡터), classification, writing, check(모델이 쓴 JSON 문자열)이고
+모델 응답은 `{"id", "stage", "content"}` 줄로 넣습니다. stage는 embedding(벡터), classification, writing, check,
+change(모델 변경 요청을 읽은 답), new-model(새 모델 요청을 읽은 답)이고 벡터가 아닌 것은 모델이 쓴 JSON 문자열입니다. 단계가
 없으면 classification으로 봅니다. 아직 없는 응답은 보낼 요청문을 `requests.jsonl`에 적으므로, 밖에서 모델에 보낸 뒤 응답을 더해 다시
 돌리면 이어집니다. 답까지 만든 문항은 `answers.jsonl`에 적고 `score.py`로 채점합니다.
 `--server-only`는 작성 모델 없이 서버가 만든 글만으로 답을 냅니다. `--no-check`는 버린 문서 문장을 모델에 다시 묻지 않고 답을 냅니다.
@@ -35,11 +36,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID, uuid5
 
+import pytest
+
 import expected as X
 import score as S
 from world import KST, TOOLS, Response, World
 
-sys.path.insert(0, str(X.ROOT / "src"))
+sys.path[:0] = [str(X.ROOT / "src"), str(X.ROOT / "tests")]
+import model_change_case as M  # noqa: E402
 from nori_ai_broker import answers, execution, host, model_change  # noqa: E402
 from nori_ai_broker.json_codec import canonical_json  # noqa: E402
 from nori_ai_broker.knowledge.documents import document_titles, validate_document  # noqa: E402
@@ -47,6 +51,7 @@ from nori_ai_broker.knowledge.workflow import document_result  # noqa: E402
 from nori_ai_broker.model_contract import ModelInputError, ModelProfile  # noqa: E402
 from nori_ai_broker.references import resolve_references  # noqa: E402
 from nori_ai_broker.registration import HostRegistration, ToolContract, _workflow  # noqa: E402
+from nori_ai_broker.scheduler import CHANGE_STAGE, NEW_MODEL_STAGE  # noqa: E402
 from nori_ai_broker.understanding.context import approved_context  # noqa: E402
 from nori_ai_broker.understanding.convert import to_plan  # noqa: E402
 from nori_ai_broker.understanding.graph import build_graph  # noqa: E402
@@ -64,7 +69,7 @@ BROKER = SimpleNamespace(
     sent_facts=answers.sent_facts, to_check=answers.sentences_to_check, cited_pieces=answers.cited_pieces, fitted_check=answers.fitted_check, check_input=answers.check_input,
     supported=answers.supported_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
-    changes=model_change.planned_changes, opening=model_change.opening, without_changes=model_change.without_changes, combined=model_change.combined,
+    changes=model_change.planned_changes, opening=model_change.opening, propose=model_change.propose, without_changes=model_change.without_changes, combined=model_change.combined,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
     "call": "_execute_call", "reserve": "_reserve_call", "documents": "gather_documents", "sources": "registered_sources", "scopes": "current_source_scopes",
@@ -74,8 +79,9 @@ SYSTEM = "TC"
 JOBS = UUID("00000000-0000-4000-8000-00000000a115")
 CONTRACT = X.ROOT / "tests" / "fixtures" / "protocol-v2" / "contract-tc.json"
 CONFIG = X.ROOT / "config" / "systems" / "tc.yaml"
-MODEL_CHANGE_TOOLS = ("tc.model.changeContext", "tc.model.proposeChange")
-STAGES = ("embedding", "classification", "writing", "check")
+MODEL_CHANGE_TOOLS = ("tc.model.changeContext", "tc.model.proposeChange", "tc.model.proposeNew")
+CHANGE_STAGES = {NEW_MODEL_STAGE: "new-model", CHANGE_STAGE: "change"}
+STAGES = ("embedding", "classification", "writing", "check", *CHANGE_STAGES.values())
 
 
 @dataclass(frozen=True)
@@ -352,7 +358,11 @@ def run(question: X.Question, options: Options) -> Outcome:
 
     change = BROKER.opening(planned["modelChange"], rules.model_change) if "modelChange" in planned else None
     if "modelChange" in planned and change is None:
-        return Outcome(question.id, "FAILED", error="모델을 읽어야 하는 변경 요청입니다. 이 채점은 변경안을 만들지 않습니다", **seen)
+        change = _changed(question, options, world, planned)
+        if isinstance(change, Request) and options.server_only:
+            return Outcome(question.id, "FAILED", error="모델이 읽어야 하는 변경 요청입니다. --server-only에서는 답을 만들지 못합니다", **seen)
+        if isinstance(change, Request):
+            return Outcome(question.id, "PENDING", request=change, **seen)
     gathered, change = BROKER.without_changes(gathered, planned, change)
     if change and not gathered["requirements"]:
         return Outcome(question.id, "ANSWERED", BROKER.combined(None, change).assistant_text, **seen)
@@ -382,6 +392,41 @@ def run(question: X.Question, options: Options) -> Outcome:
     answer = result.payload.get("answer") if result.payload else None
     snapshot = gathered | {"snapshot": {"answer": answer, "evidence": list(result.evidence), "dependencies": result.source_dependencies}} if answer else None
     return Outcome(question.id, "ANSWERED", result.assistant_text or "", rejected=tuple(rejected), snapshot=snapshot, **seen)
+
+
+def _changed(question: X.Question, options: Options, world: World, planned: Mapping) -> dict | Request:
+    """모델 변경 요청의 결과이거나, 아직 없는 모델 응답의 요청입니다. 변경안은 가짜 TC에만 만듭니다."""
+    class Waiting(Exception):
+        pass
+
+    def reply(_document):
+        stage, waiting = next((name, saved["input"]) for name, saved in store.stages.items() if saved["state"] == "PENDING")
+        if (found := options.responses.get((question.id, CHANGE_STAGES[stage]))) is None:
+            raise Waiting(Request(question.id, CHANGE_STAGES[stage], waiting))
+        return found
+
+    store = M.Store(_tc(world, planned["modelChange"]["model"]), reply, config=options.profiles.get("writing"))
+    with pytest.MonkeyPatch.context() as patched:
+        store.patch(patched)
+        try:
+            return asyncio.run(BROKER.propose(store, M.JOB, M.REGISTRATION, planned, {}, store.drive))
+        except Waiting as waiting:
+            return waiting.args[0]
+
+
+def _tc(world: World, name: str | None) -> M.Tc:
+    """가상 공장의 그 설비에 연결된 모델입니다. 조회 도구가 주지 않는 칸은 비워 둡니다."""
+    if name is None:
+        return M.Tc(rows=())
+    known, rows = world.equipment(name), []
+    for item in world.complete("tc.model.read", {"eqp": name})[1:]:
+        for path, kind in (("row.secsMsgName", "secs-message"), ("row.socketMsgName", "socket-message"), ("row.mesMsgName", "mes-message")):
+            rows += [M.Made(kind, item.values[path], {"description": None})] if item.values.get(path) else []
+        rows += [M.Made("model-parameter", item.values["row.paramName"], {"value": item.values["row.paramValue"], "description": None})] if item.values.get("row.paramName") else []
+    rows += [M.Made("workflow", item.values["identity.messageName"], {}, item.values["identity.workflowName"]) for item in world.complete("tc.model.flows", {"eqp": name})]
+    comm = known["interface"]
+    held = {row.key: row for row in rows if row.node in M.RULES.nodes[comm]}
+    return M.Tc(comm, rows=held.values(), name=known["model"], known=(name,))
 
 
 def _fitted(text, context, rules, examples, profile):
@@ -425,7 +470,7 @@ def load_responses(paths) -> dict[tuple[str, str], object]:
 
 def exported(request: Request, profiles: Mapping[str, ModelProfile]) -> dict:
     """프로필이 있으면 모델 서버에 그대로 보낼 본문을, 없으면 본문을 만들기 전 입력을 적습니다."""
-    profile = profiles.get({"embedding": "query_embedding", "check": "writing"}.get(request.stage, request.stage))
+    profile = profiles.get({"embedding": "query_embedding", "check": "writing", "change": "writing", "new-model": "writing"}.get(request.stage, request.stage))
     row = {"id": request.id, "stage": request.stage}
     if profile is None:
         return row | {"data": request.data}

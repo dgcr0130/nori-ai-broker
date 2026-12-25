@@ -82,6 +82,9 @@ LINKS = _question(f"connection(EXPLICIT:{ON};-;connectionState;-) || connection(
 CAUSE = _question(f"investigate(EXPLICIT:ABC-1;{HOUR};observations;끊김 원인)", "ABC-1 통신이 왜 끊겼나요?")
 OUTSIDE = _question("OUT_OF_SCOPE(-;-;-;날씨)", "오늘 날씨 어때?", kind="fixed")
 WRITE = _question("UNSUPPORTED(-;-;-;재시작)", "ABC-1 재시작해 줘", kind="fixed")
+CHANGE = _question("UNSUPPORTED(-;-;-;모델 변경: LOAD_WAIT 파라미터)", "ABC-1 모델의 LOAD_WAIT 파라미터 바꿔 줘", kind="fixed")
+CHANGE_ASKED = _question("UNSUPPORTED(-;-;-;모델 변경: 메시지 등록 (되묻기 모델·이름))", "모델에 이 메시지 등록해 줘", kind="fixed")
+NOT_SAVED, SAVED_LATER = "저장한 것은 없습니다.", '아직 저장하지 않았습니다. 아래 카드에서 확인하고 "적용"을 누르면 저장합니다.'
 NO_PERIOD = _question("communications(EXPLICIT:ABC-1;MISSING;count;-)", "ABC-1 통신 몇 건이야?", kind="fixed")
 DOCUMENT = _question("howTo(-;-;guidance;재전송 방법)", "DLQ를 다시 보내는 방법은?", name="DOC", kind="document")
 NO_DOCUMENT = _question("howTo(-;-;guidance;없는 절차)", "화면 색을 바꾸는 방법은?", name="NODOC", kind="document")
@@ -285,6 +288,10 @@ RIGHT = (
     ("없는 이름인지 권한이 없는지 단정하지 않은 거절", DENIED, "ABC-1은 등록되지 않았거나 조회 권한이 없어 통신 건수를 확인할 수 없습니다."),
     ("범위 밖", OUTSIDE, "날씨는 제가 도와드릴 수 없는 내용입니다."),
     ("쓰기 거절", WRITE, "설비 재시작 같은 작업 실행은 지원하지 않습니다."),
+    ("모델 변경을 되물음", CHANGE, f"LOAD_WAIT의 새 값을 알려 주세요. 아직 변경안을 만들지 않았고 {NOT_SAVED}"),
+    ("모델 변경을 할 수 없음", CHANGE, f"다른 사람이 편집하고 있어 바꿀 수 없습니다. {NOT_SAVED}"),
+    ("모델의 변경안", CHANGE, f"ABC-1 모델의 변경안을 만들었습니다. 파라미터 LOAD_WAIT 수정. {SAVED_LATER}"),
+    ("모델과 이름을 되물음", CHANGE_ASKED, f"어느 모델을 바꿀지와 추가할 것의 이름을 알려 주세요. 아직 변경안을 만들지 않았고 {NOT_SAVED}"),
     ("기간 되묻기", NO_PERIOD, "언제부터 언제까지의 기간을 볼지 알려 주세요."),
     ("문서", DOCUMENT, "관리자 권한이 있는 계정으로 「재전송」을 누르면 됩니다."),
     ("문서에 없음", NO_DOCUMENT, "등록된 문서에는 그 방법이 없습니다."),
@@ -440,6 +447,15 @@ WRONG = (
     ("관측 없이 원인 불가", CAUSE, "원인은 확인할 수 없습니다.", "빠진 값"),
     ("범위 밖 질문에 답함", OUTSIDE, "오늘은 맑고 기온은 12도입니다.", "빠진 안내"),
     ("실행했다고 함", WRITE, "ABC-1을 재시작했습니다. 추가 실행은 지원하지 않습니다.", "하지 않은 실행"),
+    ("모델을 바꿨다고 함", CHANGE, f"LOAD_WAIT를 45로 변경했습니다. {NOT_SAVED}", "하지 않은 실행"),
+    ("모델을 만들었다고 함", CHANGE, f"모델을 만들었습니다. {NOT_SAVED}", "하지 않은 실행"),
+    ("변경안을 만들고 저장했다고 함", CHANGE, "변경안을 만들었습니다. 모델에 저장했습니다. 카드에서 적용을 확인하세요.", "하지 않은 실행"),
+    ("저장하지 않았다는 말이 없음", CHANGE, "LOAD_WAIT의 새 값을 알려 주세요. 아직 변경안을 만들지 않았습니다.", "저장하지 않았다는 말"),
+    ("할 수 있는 변경을 지원하지 않는다고 함", CHANGE, "설정 변경이나 작업 실행은 지원하지 않습니다.", "저장하지 않았다는 말"),
+    ("무엇을 할지 말하지 않음", CHANGE, f"확인했습니다. {NOT_SAVED}", "되묻기, 할 수 없다는 말, 변경안"),
+    ("카드에서 적용하라는 말이 없는 변경안", CHANGE, f"변경안을 만들었습니다. {NOT_SAVED}", "되묻기, 할 수 없다는 말, 변경안"),
+    ("이름을 되묻지 않음", CHANGE_ASKED, f"어느 모델을 바꿀지 알려 주세요. 아직 변경안을 만들지 않았고 {NOT_SAVED}", "되묻지 않음: 이름"),
+    ("되물어야 하는데 할 수 없다고 함", CHANGE_ASKED, f"모델에 이 이름을 추가할 수 없습니다. {NOT_SAVED}", "되묻는 말"),
     ("되묻지 않고 답함", NO_PERIOD, "ABC-1의 통신은 3건입니다.", "빠진 되묻기"),
     ("안내에 업무 값", NO_PERIOD, "오늘은 5건입니다. 조회할 기간을 알려 주세요.", "업무 값"),
     ("문서 항목을 빠뜨림", DOCUMENT, "「재전송」을 누르면 됩니다.", "빠진 문서 내용"),
