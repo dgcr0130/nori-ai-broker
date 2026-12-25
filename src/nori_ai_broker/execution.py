@@ -1327,7 +1327,7 @@ async def _execute_need(store, job, registration, item, completed, question):
     if need["error"] not in {None, "UNSUPPORTED", "OUT_OF_SCOPE"} or item["missingOutputs"]:
         need["clarification"] = (["outputs"] if item["missingOutputs"] else ["requirement"])
     if rule is None or need["error"]:
-        return need
+        return need | ({"notice": item["notice"]} if "notice" in item else {})
     whose = _whose(rule, item, question)
     if whose and whose.others:
         need["notice"] = f"{rule.own_only.notice} {NOT_COMPARED_TEXT}" if whose.compared else rule.own_only.notice
@@ -1913,14 +1913,23 @@ async def _current_results(store, job, gathered):
     return gathered | {"requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
 
 
-async def finish_workflow(store, job, gathered, draft, result, registration):
+async def finish_workflow(store, job, gathered, draft, result, registration, change=None):
+    """답을 확정합니다. `change`는 함께 요청한 모델 변경의 결과이며, 조회한 것이 없으면 그 결과만으로 답합니다."""
     from .answers import accepted_sentences, all_visible, answer_draft, build_result, restyled_result
+    from .model_change import combined, withheld
 
     raw = result.get("structured") if result else None
     error = result.get("error") if result else None
     supported, checked = (result.get("supported", frozenset()), result.get("checked", ())) if result else (frozenset(), ())
 
-    async def answer(current, live):
+    async def answer(current, live, change):
+        if change is not None:
+            context = {key: value for key, value in current.items() if key != "restyledSnapshot"} | {
+                "requirements": current["requirements"] + change["requirements"]}
+            if not current["requirements"]:
+                return replace(combined(None, change), workflow_context=context), []
+            outcome, rejected = await answer(current, live, None)
+            return replace(combined(outcome, change), workflow_context=context), rejected
         # 문장의 번호는 보낸 사실(`draft`) 기준이므로 지금 볼 수 있는 사실(`live`)로 옮겨 대조합니다.
         # 형태소 사전을 처음 읽는 동안 다른 작업의 임대 갱신이 밀리지 않도록 별도 스레드에서 대조합니다.
         accepted, rejected = await asyncio.to_thread(accepted_sentences, raw, draft, live, supported if all_visible(checked, live) else frozenset()
@@ -1929,7 +1938,7 @@ async def finish_workflow(store, job, gathered, draft, result, registration):
                    else build_result(current, live, accepted, writing_error=error))
         return replace(outcome, workflow_context={key: value for key, value in current.items() if key != "restyledSnapshot"}), rejected
 
-    outcome, rejected = await answer(gathered, draft)
+    outcome, rejected = await answer(gathered, draft, change)
     if error:
         rejected.append((result.get("model") or {}).get("diagnostic") or {"reason": error})
     if rejected:
@@ -1941,7 +1950,13 @@ async def finish_workflow(store, job, gathered, draft, result, registration):
     # 저장하기 직전에 권한이 바뀌었으면 지금 볼 수 있는 결과로 사실과 문장을 다시 만듭니다.
     current = await _current_results(store, job, gathered)
     live = answer_draft(job, current, registration, draft.question) if draft else None
-    outcome, _ = await answer(current, live)
+    if change is not None and change["scopes"]:
+        identity = ExecutionIdentity.from_job(job)
+        checked = await decide_scopes(store.access, identity=identity, purpose=Purpose.RESULT_COMMIT,
+                                      scopes=_stored_scopes(change["scopes"]), expires=identity.deadline)
+        if _verdict(change["scopes"], checked) != "ALLOW":
+            change = withheld(change)
+    outcome, _ = await answer(current, live, change)
     committed = await store.commit_outcome(job["id"], job["attempt"], outcome,
                                            worker_id=job["worker_id"], ownership=job["ownership"])
     if committed in (CommitResult.COMMITTED, CommitResult.STALE):

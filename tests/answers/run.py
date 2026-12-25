@@ -40,7 +40,7 @@ import score as S
 from world import KST, TOOLS, Response, World
 
 sys.path.insert(0, str(X.ROOT / "src"))
-from nori_ai_broker import answers, execution, host  # noqa: E402
+from nori_ai_broker import answers, execution, host, model_change  # noqa: E402
 from nori_ai_broker.json_codec import canonical_json  # noqa: E402
 from nori_ai_broker.knowledge.documents import document_titles, validate_document  # noqa: E402
 from nori_ai_broker.knowledge.workflow import document_result  # noqa: E402
@@ -64,6 +64,7 @@ BROKER = SimpleNamespace(
     sent_facts=answers.sent_facts, to_check=answers.sentences_to_check, cited_pieces=answers.cited_pieces, fitted_check=answers.fitted_check, check_input=answers.check_input,
     supported=answers.supported_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
+    changes=model_change.planned_changes, opening=model_change.opening, without_changes=model_change.without_changes, combined=model_change.combined,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
     "call": "_execute_call", "reserve": "_reserve_call", "documents": "gather_documents", "sources": "registered_sources", "scopes": "current_source_scopes",
@@ -73,6 +74,7 @@ SYSTEM = "TC"
 JOBS = UUID("00000000-0000-4000-8000-00000000a115")
 CONTRACT = X.ROOT / "tests" / "fixtures" / "protocol-v2" / "contract-tc.json"
 CONFIG = X.ROOT / "config" / "systems" / "tc.yaml"
+MODEL_CHANGE_TOOLS = ("tc.model.changeContext", "tc.model.proposeChange")
 STAGES = ("embedding", "classification", "writing", "check")
 
 
@@ -109,9 +111,9 @@ class Options:
 
 @lru_cache(maxsize=1)
 def registration(config: Path):
-    """등록 설정을 새 도구 계약으로 읽습니다. 문서 도구는 계약 시험 자료의 것을 씁니다."""
+    """등록 설정을 새 도구 계약으로 읽습니다. 문서 도구와 모델 변경 도구는 계약 시험 자료의 것을 씁니다."""
     documents = {tool["toolId"]: ToolContract(tool["inputSchema"], tool["outputSchema"], frozenset(tool["requiredPermissions"]))
-                 for tool in json.loads(CONTRACT.read_text(encoding="utf-8"))["tools"] if tool["toolId"].startswith("document.")}
+                 for tool in json.loads(CONTRACT.read_text(encoding="utf-8"))["tools"] if tool["toolId"].startswith("document.") or tool["toolId"] in MODEL_CHANGE_TOOLS}
     return _workflow(config, HostRegistration("", "", "", "", "", 8, "", _contracts() | documents))[0]
 
 
@@ -332,7 +334,7 @@ def run(question: X.Question, options: Options) -> Outcome:
     except ReadingError as error:
         return Outcome(question.id, "FAILED", error=f"분류 응답: {error}")
     graph = BROKER.graph(text, context, BROKER.settle(text, context, rows, rules), BROKER.choices(text, context), rules)
-    planned = BROKER.plan(graph, rules, refs, {}, {}, job["id"], {})
+    planned = BROKER.changes(BROKER.plan(graph, rules, refs, {}, {}, job["id"], {}), question.text, rules.model_change, job["id"])
     for item in planned["requirements"]:
         for values in item.get("inputs", ()):
             values.setdefault("refScopes", [])
@@ -347,6 +349,13 @@ def run(question: X.Question, options: Options) -> Outcome:
     seen = {"intents": intents, "calls": tuple(calls)}
     if gathered.get("restyled"):
         return Outcome(question.id, "ANSWERED", BROKER.restyled(job, gathered).assistant_text, **seen)
+
+    change = BROKER.opening(planned["modelChange"], rules.model_change) if "modelChange" in planned else None
+    if "modelChange" in planned and change is None:
+        return Outcome(question.id, "FAILED", error="모델을 읽어야 하는 변경 요청입니다. 이 채점은 변경안을 만들지 않습니다", **seen)
+    gathered, change = BROKER.without_changes(gathered, planned, change)
+    if change and not gathered["requirements"]:
+        return Outcome(question.id, "ANSWERED", BROKER.combined(None, change).assistant_text, **seen)
 
     draft = BROKER.draft(job, gathered, rules, question.text)
     accepted, rejected = [], []
@@ -367,6 +376,8 @@ def run(question: X.Question, options: Options) -> Outcome:
                 supported = BROKER.supported(checked, asked)
             accepted, rejected = BROKER.accepted(written, draft, draft, supported)
     result = BROKER.result(gathered, draft, accepted)
+    if change:
+        result = BROKER.combined(result, change)
     answer = result.payload.get("answer") if result.payload else None
     snapshot = gathered | {"snapshot": {"answer": answer, "evidence": list(result.evidence), "dependencies": result.source_dependencies}} if answer else None
     return Outcome(question.id, "ANSWERED", result.assistant_text or "", rejected=tuple(rejected), snapshot=snapshot, **seen)

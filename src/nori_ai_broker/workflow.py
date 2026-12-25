@@ -5,7 +5,7 @@ from uuid import UUID
 from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
 
-from .answers import FINISH_SECONDS, WRITING_STAGE, compose_answer
+from .answers import FINISH_SECONDS, compose_answer
 from .execution import (
     CLASSIFICATION, GATHER, PLAN, PREPARATION, _current, _save, _stage, authorize_classification,
     _stored_scopes, authorize_model_input, finish_workflow, gather_requirements, plan_requirements, prepare_classification,
@@ -14,11 +14,12 @@ from .execution import (
 from .authorization import permission_error
 from .jobs import JobStore, Outcome, access_failure, unavailable_outcome
 from .knowledge.workflow import QUERY_PREFIX, authorize_query
+from .model_change import RESULT_STAGE, planned_changes, previous_changes, propose as propose_change, without_changes
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import (
-    ANSWER_WAITS, CHECK_STAGE, CHECK_WAIT_SECONDS, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
+    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
     optional_query_stage, owned_job, reserve_stages, yield_job,
 )
 
@@ -64,10 +65,12 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
             elif allow_yield:
                 waiting = await yield_job(db, store, job, config, now, finalize=not (rag or writing))
                 if not waiting and writing:
+                    unsent = {entry["stage"] for entry in incomplete} & ANSWER_WAITS.keys()
                     for call in await latest_calls(db, job["id"]):
-                        if call["stage"] == WRITING_STAGE and call["state"] == "PENDING":
+                        if call["stage"] in unsent and call["state"] == "PENDING":
                             await retire_call(db, call, now)
-                    await _save(db, job, WRITING_STAGE, {"error": "LLM_UNAVAILABLE"}, failed=True)
+                    for stage in unsent:
+                        await _save(db, job, stage, {"error": "LLM_UNAVAILABLE"}, failed=True)
                 if not waiting and rag:
                     for call in await latest_calls(db, job["id"]):
                         if call["stage"].startswith(QUERY_PREFIX) and call["state"] == "PENDING":
@@ -111,8 +114,8 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 remaining = (job["expires_at"] - now).total_seconds()
                 if call["stage"] in ANSWER_WAITS:
                     # 끝날 만한 시간이 없는 작성이나 확인은 모델의 자리만 차지하므로 보내지 않고, 서버 문장과 목록으로 답을 확정합니다.
-                    late = remaining < (CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE else WRITING_WAIT_SECONDS)
-                    remaining -= FINISH_SECONDS
+                    late = remaining < {CHECK_STAGE: CHECK_WAIT_SECONDS, CHANGE_STAGE: CHANGE_WAIT_SECONDS}.get(call["stage"], WRITING_WAIT_SECONDS)
+                    remaining -= FINISH_SECONDS + (CHANGE_CALL_SECONDS if call["stage"] == CHANGE_STAGE else 0)
                     if late:
                         await retire_call(db, call, now)
                         await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)
@@ -275,6 +278,9 @@ def build_graph(store: JobStore, egress: EgressClient):
                 planned = await plan_requirements(store, job, registration, phase["result"], model["result"]["structured"])
             except ContractError:
                 return await fail(job, PLAN, "CONTRACT_INVALID")
+            if registration.model_change is not None:
+                prior, recent = await previous_changes(store, job)
+                planned = planned_changes(planned, phase["result"]["question"], registration.model_change, job["id"], prior, recent)
             async with store.pool.connection() as db, db.transaction():
                 if await _current(db, store, job) is None:
                     return {"next_node": END}
@@ -323,6 +329,18 @@ def build_graph(store: JobStore, egress: EgressClient):
                 if await _current(db, store, job) is None:
                     return {"next_node": END}
                 await _save(db, job, GATHER, result)
+        return {"next_node": "propose"}
+
+    async def propose(state):
+        job, phase, registration = await workflow_state(store, state)
+        if not job or not phase:
+            return {"next_node": END}
+        if registration is None:
+            return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
+        async with store.pool.connection() as db:
+            planned = (await _stage(db, job, PLAN))["result"]
+        if "modelChange" in planned and await propose_change(store, job, registration, planned, state, drive_answer) is None:
+            return {"next_node": END}
         return {"next_node": "finish"}
 
     async def finish(state):
@@ -330,10 +348,15 @@ def build_graph(store: JobStore, egress: EgressClient):
         if job and registration is not None:
             async with store.pool.connection() as db:
                 saved = await _stage(db, job, GATHER)
-            current, draft, result = await compose_answer(store, job, saved["result"], registration,
+                planned, changed = await _stage(db, job, PLAN), await _stage(db, job, RESULT_STAGE)
+            gathered, change = without_changes(saved["result"], planned["result"], changed["result"] if changed else None)
+            if change is not None and not gathered["requirements"]:
+                await finish_workflow(store, job, gathered, None, None, registration, change)
+                return {"next_node": END, "continue_execution": False}
+            current, draft, result = await compose_answer(store, job, gathered, registration,
                                                           phase["result"]["question"], state, drive_answer)
             if current is not None:
-                await finish_workflow(store, job, current, draft, result, registration)
+                await finish_workflow(store, job, current, draft, result, registration, change)
         elif job:
             return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
         return {"next_node": END, "continue_execution": False}
@@ -377,13 +400,15 @@ def build_graph(store: JobStore, egress: EgressClient):
     graph.add_node("persist", persist)
     graph.add_node("plan", plan)
     graph.add_node("gather", gather)
+    graph.add_node("propose", propose)
     graph.add_node("finish", finish)
     graph.add_edge(START, "classify")
     graph.add_conditional_edges("classify", lambda state: state["next_node"], ["send", "plan", END])
     graph.add_edge("send", "persist")
     graph.add_edge("persist", END)
     graph.add_conditional_edges("plan", lambda state: state["next_node"], ["gather", END])
-    graph.add_conditional_edges("gather", lambda state: state["next_node"], ["finish", END])
+    graph.add_conditional_edges("gather", lambda state: state["next_node"], ["propose", END])
+    graph.add_conditional_edges("propose", lambda state: state["next_node"], ["finish", END])
     graph.add_edge("finish", END)
     # Job 단계 원장으로 복원하며 그래프 추적을 외부로 보내지 않습니다.
     return graph.compile()

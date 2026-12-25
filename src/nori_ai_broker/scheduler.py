@@ -18,8 +18,13 @@ WRITING_WAIT_SECONDS = 66
 # 조각을 함께 보낸 확인 99건(2026-12-25, 중앙 11.2초, 최대 36.0초) 가운데 93건이 22초 안에 끝났고, 늦으면 확인 없이 답합니다.
 CHECK_WAIT_SECONDS = 30
 CHECK_STAGE = "answer.check"
+# 모델 변경 요청을 읽기 시작하는 데 필요한 남은 시간입니다. 답을 확정하는 8초와 변경안을 만드는 도구의 제한 10초에, 모델이 읽고 쓰는 32초를
+# 더했습니다. 32초는 출력 약 150토큰(27B, 초당 약 7.5토큰)과 입력을 읽는 시간으로 잡은 값이며, 이 요청으로 잰 값은 아닙니다.
+CHANGE_WAIT_SECONDS = 50
+CHANGE_CALL_SECONDS = 10
+CHANGE_STAGE = "model-change.write"
 # 답을 쓰는 모델 단계와, 차례를 기다리다 포기하는 남은 시간입니다. 이 단계가 실패해도 서버 답으로 작업을 끝냅니다.
-ANSWER_WAITS = {"answer.write": WRITING_WAIT_SECONDS, CHECK_STAGE: CHECK_WAIT_SECONDS}
+ANSWER_WAITS = {"answer.write": WRITING_WAIT_SECONDS, CHECK_STAGE: CHECK_WAIT_SECONDS, CHANGE_STAGE: CHANGE_WAIT_SECONDS}
 PRECEDENT_QUERY_STAGE = "classification.precedent-query"
 PRECEDENT_SELECTION_STAGE = "workflow.precedent-selection"
 

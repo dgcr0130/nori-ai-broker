@@ -1,0 +1,146 @@
+"""모델 변경 요청이 실제 작업자와 DB를 거쳐 변경안과 답이 되기까지를 돌립니다. 이름과 값은 모두 지어낸 것입니다."""
+
+import json
+from uuid import UUID
+
+import pytest
+
+from nori_ai_broker import workflow
+from nori_ai_broker.model_change import SAVED_BY_USER
+
+from classification_support import classification_question, needs
+from model_change_case import CONTEXT, PROPOSAL, PROPOSE, Tc, filled, output
+from rag_support import process_job
+from test_host_protocol1 import current_headers, run_host
+from test_model_routing import run_job
+from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, stage, submit, typed_host
+
+pytestmark = pytest.mark.postgres
+
+RIGHTS = ["EQP_READ", "MODEL_READ", "MODEL_WRITE"]
+QUESTION = "ASH_12 모델의 LOAD_WAIT 파라미터를 45로 바꿔 줘"
+CARD = {"version": 1, "kind": "TC_MODEL_CHANGE", "proposalId": PROPOSAL, "expiresAt": "2026-12-26T09:00:00Z"}
+
+
+def set_wait(value):
+    return output(("SET", "model-parameter", "LOAD_WAIT", {"value": value}))
+
+
+@pytest.fixture
+def changing(launch, registration_files, signers, receiver, egress, database):
+    """(api, tc, host, 묻기, 결과 읽기)입니다. `tc.reply`가 27B의 변경 답입니다."""
+    signer, tc = signers[0], Tc()
+    tc.reply = lambda document: set_wait("45")
+
+    def structured(payload):
+        if "changes" in payload["response_format"]["json_schema"]["schema"]["properties"]:
+            return tc.reply(json.loads(payload["messages"][1]["content"]))
+        question = classification_question(payload)
+        return needs(payload, (question, "UNSUPPORTED" if "줘" in question else "CLARIFY", ()))
+
+    def called(tool):
+        def reply(arguments):
+            tc.calls.append((tool, arguments))
+            status, items = tc.respond(tool, arguments)
+            return status, [result_item(item["ref"], filled(item["values"])) for item in items], [], EMPTY_META
+        return reply
+
+    receiver.structured = structured
+    with run_host() as host:
+        typed_host(host, {tool: called(tool) for tool in (CONTEXT, PROPOSE)})
+        registration = hosted(registration_files, signer, host, "tc")
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate_workflow(receiver, registration), timeout=30)
+
+            def ask(question, conversation=None, rights=RIGHTS):
+                return submit(api, signer, {"query": question}, rights, conversation=conversation)
+
+            def read(job, rights=RIGHTS):
+                return api.client.get(f"/v1/analyses/{job}", headers=current_headers(signer, "reader", rights)).json()
+
+            yield api, tc, host, ask, read
+
+
+def written(receiver):
+    return [sent for sent in receiver.accepted if "changes" in sent["data"].get("response_format", {}).get("json_schema", {}).get(
+        "schema", {}).get("properties", {})]
+
+
+def test_a_request_becomes_a_proposal(changing, receiver, egress, database):
+    api, tc, _, ask, read = changing
+    job = ask(QUESTION)["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    view = read(job)
+    payload = view["result"]["payload"]
+    assert view["jobStatus"] == "SUCCEEDED" and payload["proposal"] == CARD and payload["answer"]["text"].endswith(SAVED_BY_USER)
+    assert [tool for tool, _ in tc.calls] == [CONTEXT, PROPOSE] and len(written(receiver)) == 1
+    assert stage(database, job, "model-change.result")["result"]["status"] == "CREATED"
+
+
+def test_a_short_answer_and_this_model_continue_the_conversation(changing, receiver, egress):
+    api, tc, _, ask, read = changing
+    tc.reply = lambda document: set_wait(document["questions"][-1]) if len(document["questions"]) > 1 else output(
+        missing=[("model-parameter", "LOAD_WAIT", "VALUE")])
+    first = ask("ASH_12 모델의 LOAD_WAIT 파라미터 바꿔 줘")
+    api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    assert "LOAD_WAIT의 새 값을" in read(first["jobId"])["result"]["payload"]["answer"]["text"]
+    second = ask("60", first["conversationId"])
+    api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    assert read(second["jobId"])["result"]["payload"]["proposal"] == CARD and tc.proposed[0][0]["cells"] == {"value": "60"}
+    tc.reply = lambda document: set_wait("70")
+    third = ask("이 모델의 LOAD_WAIT 파라미터를 70으로 바꿔 줘", first["conversationId"])
+    api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    assert read(third["jobId"])["result"]["payload"]["proposal"] == CARD and tc.calls[-1][1]["model"] == "ASH_12"
+
+
+def test_a_worker_that_stopped_does_not_ask_the_model_twice(changing, receiver, egress, monkeypatch):
+    api, tc, _, ask, read = changing
+    confirm, stopped = workflow.confirm_dispatch, []
+
+    async def stop_once(store, state):
+        if written(receiver) and not stopped:
+            stopped.append(state)
+            raise ConnectionError("작업자가 멈췄습니다")
+        return await confirm(store, state)
+
+    monkeypatch.setattr(workflow, "confirm_dispatch", stop_once)
+    job = ask(QUESTION)["jobId"]
+    with pytest.raises((ConnectionError, ExceptionGroup)):
+        api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    api.run(process_job(api, egress), timeout=40)
+    assert stopped and len(written(receiver)) == 1 and len(tc.proposed) == 1 and read(job)["result"]["payload"]["proposal"] == CARD
+
+
+def test_a_late_request_is_not_sent(changing, receiver, egress, monkeypatch):
+    api, tc, _, ask, read = changing
+    monkeypatch.setattr(workflow, "CHANGE_WAIT_SECONDS", 10_000)
+    job = ask(QUESTION)["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    view = read(job)
+    assert view["jobStatus"] == "FAILED" and view["result"]["errorCode"] == "LLM_UNAVAILABLE" and not written(receiver) and not tc.proposed
+    assert "변경안을 만들지 못했습니다" in view["result"]["payload"]["answer"]["text"] and "proposal" not in view["result"]["payload"]
+
+
+def test_a_reader_without_the_write_permission_gets_no_proposal(changing, receiver, egress):
+    api, tc, _, ask, read = changing
+    rights = ["EQP_READ", "MODEL_READ"]
+    job = ask(QUESTION, rights=rights)["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    assert "권한이 없어" in read(job, rights)["result"]["payload"]["answer"]["text"] and not tc.calls and not written(receiver)
+
+
+def test_a_permission_lost_before_the_answer_hides_the_card(changing, egress, database):
+    api, tc, host, ask, read = changing
+    original = host.reply
+
+    def reply(path, body):
+        status, result = original(path, body)
+        if path.endswith("/access-decisions") and body["purpose"] == "RESULT_COMMIT":
+            result["verdicts"] = ["DENY"] * len(body["scopes"])
+        return status, result
+
+    host.reply = reply
+    job = ask(QUESTION)["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    saved = database.admin.execute("SELECT result FROM broker.job WHERE id = %s", (UUID(job),)).fetchone()["result"]
+    assert len(tc.proposed) == 1 and "proposal" not in saved["payload"] and "보여 드릴 수 없습니다" in saved["payload"]["answer"]["text"]

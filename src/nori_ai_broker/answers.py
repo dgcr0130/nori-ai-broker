@@ -2853,7 +2853,7 @@ def _unanswered(draft, need, tables):
     from .execution import OUT_OF_SCOPE_TEXT, UNSUPPORTED_TEXT
 
     error = need["error"]
-    if "notice" in need:
+    if "notice" in need and error != "UNSUPPORTED":
         draft.notice(need["notice"])
         # 모델이 본인의 값을 다른 사람의 것으로 말하지 않게, 이 요구의 값은 보내지 않고 서버 문장으로만 답합니다.
         draft.groups = [group for group in draft.groups if group.get("need") != need["id"]]
@@ -2862,6 +2862,8 @@ def _unanswered(draft, need, tables):
             draft.notice(OUT_OF_SCOPE_TEXT)
     elif error == "UNSUPPORTED":
         draft.notice(UNSUPPORTED_TEXT)
+        if "notice" in need:
+            draft.notice(need["notice"])
     elif error and not need["clarification"]:
         explained = any(not table.complete for table in tables) or need.get("operation") or (
             error == "PARTIAL" and tables and all(table.complete for table in tables))

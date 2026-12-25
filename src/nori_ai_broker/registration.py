@@ -157,6 +157,54 @@ class FollowUp:
 
 
 @dataclass(frozen=True)
+class ChangeKind:
+    """AI로 바꿀 수 있는 모델의 표입니다."""
+
+    label: str
+    pattern: re.Pattern[str]
+    columns: Mapping[str, str]  # 바꿀 수 있는 칸과 사용자에게 보이는 이름
+    message: bool
+    names: re.Pattern[str] | None  # 이 표에만 쓰는 이름의 모양
+
+
+@dataclass(frozen=True)
+class ClosedKind:
+    """아직 AI로 바꿀 수 없는 모델의 종류입니다."""
+
+    pattern: re.Pattern[str]
+    alone: bool  # 질문에 "모델"이 없어도 모델의 것인 말인지
+    whole: bool  # 모델의 행이 아니라 모델 자체를 만드는 일인지
+
+
+@dataclass(frozen=True)
+class ModelChangeRules:
+    """실행을 요청한 요구 가운데 모델 변경을 알아보는 말입니다. 분류 요청에는 넣지 않습니다."""
+
+    context_tool: str
+    propose_tool: str
+    model: re.Pattern[str]
+    edit: re.Pattern[str]
+    remove: re.Pattern[str]
+    clear: re.Pattern[str]
+    describe: re.Pattern[str]
+    current: re.Pattern[str]
+    object: re.Pattern[str]
+    also: re.Pattern[str]
+    reply: re.Pattern[str]
+    rename: re.Pattern[str]
+    equipment: re.Pattern[str]
+    not_model: re.Pattern[str]
+    message: re.Pattern[str]
+    cancel: re.Pattern[str]
+    lookup: re.Pattern[str]
+    kinds: Mapping[str, ChangeKind]
+    closed: Mapping[str, ClosedKind]
+    screen: Mapping[str, re.Pattern[str]]  # AI가 하지 않지만 화면에서 할 수 있는 일. 첫 항목은 모델 삭제입니다
+    elsewhere: tuple[re.Pattern[str], ...]  # 모델 변경이 아닌 다른 실행
+    words: frozenset[str]  # 이름으로 보지 않는 영문 낱말
+
+
+@dataclass(frozen=True)
 class WorkflowRegistration:
     timezone: str
     max_needs: int
@@ -173,6 +221,7 @@ class WorkflowRegistration:
     documents: Mapping[str, tuple[str, ...]]  # 문서 도구별 주제 제목. documents 절이 없으면 비어 있습니다
     aliases: Mapping[str, Mapping[str, tuple[str, ...]]]  # 대상 유형 → 정식 값 → 질문에 쓰는 표현
     precedents: PrecedentCorpus | None = field(default=None, repr=False)
+    model_change: ModelChangeRules | None = field(default=None, repr=False)
 
     def canonical(self, target_type: str, value: str) -> str:
         return _canonical(self.aliases.get(target_type, {}), value)
@@ -411,6 +460,43 @@ def _step_window(value):
     return window
 
 
+def _expression(value):
+    return re.compile(_patterns([value])[0], re.IGNORECASE)
+
+
+def _model_change(value, host):
+    """모델 변경 요청을 알아보는 말과 도구입니다."""
+    _keys(value, "context propose model edit remove clear describe current object also reply rename equipmentParameter notModel message cancel lookup "
+                 "kinds unsupported screen elsewhere words")
+    for tool, schema in ((value["context"], "model:string,focus:string"), (value["propose"], "model:string,changes:string")):
+        if not isinstance(tool, str) or tool not in host.tools or host.tools[tool].input_schema != schema:
+            raise ValueError
+    kinds, closed = {}, {}
+    if not all(isinstance(value[name], dict) and value[name] for name in ("kinds", "unsupported", "screen")):
+        raise ValueError
+    for node, kind in value["kinds"].items():
+        _keys(kind, "label matches columns message names")
+        if type(kind["message"]) is not bool or not isinstance(kind["columns"], dict) or not kind["columns"]:
+            raise ValueError
+        _strings([node, kind["label"], *kind["columns"]])
+        _strings(list(kind["columns"].values()))
+        kinds[node] = ChangeKind(kind["label"], _expression(kind["matches"]), MappingProxyType(dict(kind["columns"])), kind["message"],
+                                 _expression(kind["names"]) if kind["names"] is not None else None)
+    for label, kind in value["unsupported"].items():
+        _keys(kind, "matches alone whole")
+        if type(kind["alone"]) is not bool or type(kind["whole"]) is not bool:
+            raise ValueError
+        closed[label] = ClosedKind(_expression(kind["matches"]), kind["alone"], kind["whole"])
+    return ModelChangeRules(
+        value["context"], value["propose"],
+        *(_expression(value[name]) for name in ("model", "edit", "remove", "clear", "describe", "current", "object", "also", "reply", "rename", "equipmentParameter",
+                                                "notModel", "message", "cancel", "lookup")),
+        MappingProxyType(kinds), MappingProxyType(closed),
+        MappingProxyType({label: _expression(pattern) for label, pattern in value["screen"].items()}),
+        tuple(_expression(pattern) for pattern in _strings(value["elsewhere"])), frozenset(_strings(value["words"])),
+    )
+
+
 def _aliases(value, reference):
     if not isinstance(value, dict) or len(value) > 64 or any(not re.fullmatch(reference, name, flags=re.I) for name in value):
         raise ValueError
@@ -452,7 +538,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
     raw = yaml.load(data.decode("utf-8"), Loader=_UniqueYaml)
     if not isinstance(raw, dict):
         raise ValueError
-    _keys({name: value for name, value in raw.items() if name not in {"documents", "precedents"}},
+    _keys({name: value for name, value in raw.items() if name not in {"documents", "precedents", "modelChange"}},
           "timezone limits comparison identifiers intents contrasts")
     _timezone(raw["timezone"])
     limits = _keys(raw["limits"], "needs tools perTool supplements searchRounds")
@@ -659,6 +745,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         _limit(limits["perTool"], 8), _limit(limits["supplements"], 1, 0), _limit(limits["searchRounds"], 2, 0),
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
         MappingProxyType(pairs), documents, MappingProxyType(aliases), precedents,
+        _model_change(raw["modelChange"], host) if "modelChange" in raw else None,
     ), sha256(data).hexdigest()
 
 

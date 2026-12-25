@@ -15,6 +15,7 @@ from .authorization import (
 from .host import CANONICAL_ROW, Protocol1Client, _credential_live, _instant
 from .model_contract import fingerprint
 from .knowledge.index import references_current
+from .model_change import valid_proposal
 from .registration import RegistrationRevision, SHA256
 from .runtime import effective_runtime, lock_gate, one
 from .scheduler import current_time, owned_job, promote_waiting, release_job_calls, reserve_job_slots
@@ -170,6 +171,9 @@ def _confirm_payload(payload, references, scopes):
             _confirm_document_metadata(value, references, scopes)
         elif key == "requirements":
             _confirm_requirement_ids(value)
+        elif key == "proposal":
+            if not valid_proposal(value):
+                raise ValueError("변경안을 가리키는 칸을 확인할 수 없습니다")
         else:
             _confirm_masked(value)
 
