@@ -366,8 +366,9 @@ def run(question: X.Question, options: Options) -> Outcome:
             written = options.responses.get((question.id, "writing"))
             if written is None:
                 return Outcome(question.id, "PENDING", request=Request(question.id, "writing", BROKER.writing_input(draft, count)), **seen)
-            supported = frozenset()
-            asked = BROKER.to_check(written, draft, BROKER.sent_facts(draft, count)) if options.check else []
+            supported, sent = frozenset(), BROKER.sent_facts(draft, count)
+            draft.sent = frozenset(fact.number for fact in sent)
+            asked = BROKER.to_check(written, draft, sent) if options.check else []
             asked, pieces = BROKER.fitted_check(draft, asked, BROKER.cited_pieces(written, draft) if asked else [], [profile] if profile else [], ModelInputError)
             if asked:
                 checked = options.responses.get((question.id, "check"))

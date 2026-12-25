@@ -35,6 +35,7 @@ WRITING_STAGE = "answer.write"
 # 여덟 문장이 모두 200자이면 1,024토큰을 조금 넘을 수 있으며, 넘어서 잘린 응답은 버리고 서버 문장으로 답합니다.
 GUIDE_SENTENCES, GUIDE_SENTENCE_LENGTH = 8, 200
 MAX_FACT_REFERENCES = 6
+REFERENCE_LIMITS = (20, 50, 100, 200)  # 작성 응답의 형식이 받는 가장 큰 번호. 넘으면 50씩 올립니다
 LONG_VALUE = 120  # 이보다 길거나 줄이 나뉜 값은 문장이 아니라 들여쓴 블록으로 보여 줍니다
 SENT_LONG_VALUE = 300
 SENT_LIST_VALUE = 1200
@@ -133,8 +134,13 @@ _WRITING_OUTPUT = Draft202012Validator(WRITING_SCHEMA)
 
 
 def guide_schema(groups):
-    """보낸 사실의 번호만 가리킬 수 있는 작성 응답 스키마입니다."""
-    return _sentences(GUIDE_SENTENCES, GUIDE_SENTENCE_LENGTH, {"type": "integer", "enum": [fact["id"] for group in groups for fact in group["facts"]]})
+    """보낸 번호를 모두 담는 정해진 수까지 가리킬 수 있는 작성 응답 스키마입니다. 보내지 않은 번호를 적은 문장은 대조할 때 버립니다.
+
+    보낸 번호만 적으면 형식이 질문마다 달라지고, vLLM은 새 형식마다 문법을 만들어 메모리에 쌓습니다.
+    """
+    largest = max(fact["id"] for group in groups for fact in group["facts"])
+    limit = next((limit for limit in REFERENCE_LIMITS if largest <= limit), -(-largest // 50) * 50)
+    return _sentences(GUIDE_SENTENCES, GUIDE_SENTENCE_LENGTH, {"type": "integer", "enum": list(range(1, limit + 1))})
 
 
 def check_schema(count):
@@ -173,7 +179,12 @@ class Draft:
     researched: set[str] = field(default_factory=set)  # 이어서 조사한 요구. 문서 안내를 조사 결과 뒤에 둡니다
     seen: frozenset[str] = frozenset()  # 자료를 읽어서, 있는 것을 확인한 대상의 이름
     unsure: bool = False  # 이름을 잘못 적었을 수도 있는 거절을 안내했는지
+    sent: frozenset[int] | None = None  # 모델에 보낸 사실의 번호. 아직 보내지 않았으면 None
     incomplete: bool = False  # 확인하지 못한 것을 안내가 아니라 조사 결과의 한 조각으로 적었는지
+
+    def cited(self, number):
+        """모델이 적은 번호의 사실입니다. 없는 번호이거나 모델에 보내지 않은 사실이면 None입니다."""
+        return self.facts[number - 1] if number <= len(self.facts) and (self.sent is None or number in self.sent) else None
 
     def note(self, text):
         if text not in self.notes and mask_text(text) == text:
@@ -3073,7 +3084,7 @@ def _judged(raw, sent, live):
         current.setdefault(_identity(fact), fact)
     for place, sentence in enumerate(raw["sentences"]):
         numbers = list(dict.fromkeys(sentence["facts"]))
-        known = [sent.facts[number - 1] for number in numbers if number <= len(sent.facts)]
+        known = [fact for number in numbers if (fact := sent.cited(number)) is not None]
         cited = tuple(current[_identity(fact)] for fact in known if _identity(fact) in current)
         guided = _only_documents(cited)
         whole = _single_line(sentence["text"])
@@ -3145,8 +3156,8 @@ def sentences_to_check(raw, draft, sent):
 
 def cited_pieces(raw, draft):
     """응답의 모든 문장이 가리킨 문서 조각입니다. 응답에 나온 순서입니다. 다시 물을 문장이 다른 문장의 조각에 근거를 둔 때가 많아 함께 보냅니다."""
-    numbers = dict.fromkeys(number for sentence in raw["sentences"] for number in sentence["facts"] if number <= len(draft.facts))
-    return [fact for number in numbers if (fact := draft.facts[number - 1]).document]
+    numbers = dict.fromkeys(number for sentence in raw["sentences"] for number in sentence["facts"])
+    return [fact for number in numbers if (fact := draft.cited(number)) is not None and fact.document]
 
 
 def check_input(draft, asked, pieces):
@@ -3474,6 +3485,7 @@ async def compose_answer(store, job, gathered, registration, question, state, dr
         return current, draft, {"error": "INPUT_BUDGET_EXCEEDED"}
     data = writing_input(draft, count)
     sent = sent_facts(draft, count)
+    draft.sent = frozenset(fact.number for fact in sent)
     # 같은 입력으로 이미 저장한 단계면 그대로 이어 쓰고, 근거가 바뀌었으면 받지 않습니다.
     if not await queue_stage(store, job["id"], job["worker_id"], job["ownership"], WRITING_STAGE, "writing", data):
         async with store.pool.connection() as db:

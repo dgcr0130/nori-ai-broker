@@ -124,7 +124,7 @@ def test_writing_request_is_greedy_so_the_same_facts_get_the_same_answer():
     _, body, _ = _profile().prepare(writing_input(draft))
     assert body["temperature"] == 0
     sentence = body["response_format"]["json_schema"]["schema"]["properties"]["sentences"]["items"]
-    assert sentence["properties"]["facts"]["items"]["enum"] == [1, 2, 3]
+    assert sentence["properties"]["facts"]["items"]["enum"] == list(range(1, 21))
 
 
 def test_an_input_saved_before_the_model_wrote_only_documents_is_refused():
@@ -183,6 +183,16 @@ def test_writing_limits_use_that_count():
             _profile(**changed).prepare(data)
 
 
+@pytest.mark.parametrize(("sent", "limit"), [((1,), 20), ((3, 20), 20), ((2, 21), 50), ((50,), 50), ((7, 51), 100), ((148, 3), 200), ((200,), 200), ((201,), 250), ((250,), 250),
+                                             ((9, 251), 300)])
+def test_the_schema_of_a_written_answer_is_one_of_a_few(sent, limit):
+    """질문마다 다른 형식을 보내면 모델 서버가 형식마다 문법을 새로 만들어 메모리에 쌓습니다."""
+    schema = guide_schema([{"facts": [{"id": number, "text": "가"}]} for number in sent])
+    fields = schema["properties"]["sentences"]["items"]["properties"]
+    assert fields["facts"]["items"]["enum"] == list(range(1, limit + 1)) and fields["text"]["maxLength"] == 200
+    assert schema == guide_schema([{"facts": [{"id": max(sent), "text": "나"}]}])
+
+
 def test_writing_reply_can_only_point_to_the_sent_facts():
     from jsonschema import Draft202012Validator
 
@@ -194,11 +204,14 @@ def test_writing_reply_can_only_point_to_the_sent_facts():
     validator = Draft202012Validator(guide_schema(sent))
     sentence = {"text": "EQP-A의 실패 횟수는 11건입니다.", "facts": [1]}
     assert validator.is_valid({"sentences": [sentence]})
-    for invalid in ({"sentences": []}, {"sentences": [sentence | {"facts": [4]}]}, {"sentences": [sentence | {"facts": []}]},
+    for invalid in ({"sentences": []}, {"sentences": [sentence | {"facts": [21]}]}, {"sentences": [sentence | {"facts": []}]},
                     {"sentences": [sentence | {"extra": 1}]}, {"sentences": [sentence | {"text": "가" * 201}]},
                     {"sentences": [sentence] * 9}):
         assert not validator.is_valid(invalid)
     assert answered(results, draft, ("EQP-A의 실패 횟수는 11건입니다.", [9]))[1] == ["FACT_REFERENCE"]
+    # 보내지 않은 4번은 형식에는 맞고 대조할 때 버립니다.
+    assert validator.is_valid({"sentences": [sentence | {"facts": [4]}]}) and len(draft.facts) == 3
+    assert answered(results, draft, ("EQP-A의 실패 횟수는 11건입니다.", [4]))[1] == ["FACT_REFERENCE"]
     for malformed in ("", "[]", '{"facts": []}', '{"question": "a", "groups": []}', '{"groups": [{"facts": [{"id": 1, "text": "a"}]}]}',
                       json.dumps({"question": "a", "groups": [{"facts": [{"id": 1, "text": "a"}, {"id": 1, "text": "b"}]}]})):
         with pytest.raises(ModelInputError):

@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import Draft202012Validator
+
 from answer_cases import (
     DAY, JOB, SEEN, answered, document, drafted, fact, gathered, guided, need, number, operand, registration,
 )
@@ -722,6 +724,30 @@ def test_the_largest_input_that_fits_is_sent(monkeypatch: pytest.MonkeyPatch) ->
     cut = writing_input(draft, 6)
     (_, _, reply), ((_, _, _, data),) = compose(monkeypatch, results, guided_rules(), {"structured": {}}, evidence_tokens=_writing_size(cut["text"]))
     assert reply == {"structured": {}} and data == cut
+
+
+def test_a_number_that_was_not_sent_drops_only_its_sentence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """형식은 보내지 않은 번호도 받으므로, 한도에 걸려 뺀 조각과 서버만 쓰는 값과 없는 번호를 가리킨 문장은 대조할 때 버립니다."""
+    from test_answer_verification import _profile
+
+    from nori_ai_broker.model_adapter import _writing_size
+
+    results, rules = gathered(ONE_LOG | {"id": "r1"}, sections("r2", 가=2, 나=2)), guided_rules()
+    (_, draft, _), _ = compose(monkeypatch, results, rules, {"structured": {}})
+    log, first, _, cut, _ = (entry.number for entry in draft.facts)
+    said = [("가 절의 1단계입니다.", [first]), ("나 절의 1단계입니다.", [cut]), ("가 절의 2단계입니다.", [first + 1, cut]), ("실행 로그입니다.", [log]),
+            ("가 절의 1단계를 합니다.", [first, 19])]
+    reply = {"structured": {"sentences": [{"text": text, "facts": numbers} for text, numbers in said]}}
+    (current, draft, written), sent = compose(monkeypatch, results, rules, reply, evidence_tokens=_writing_size(writing_input(draft, 2)["text"]))
+    assert sent_steps(sent[0][3]) == {"가": [1, 2]} and draft.sent == {first, first + 1}
+    schema = _profile().prepare(sent[0][3])[1]["response_format"]["json_schema"]["schema"]
+    Draft202012Validator(schema).validate(written["structured"])
+    accepted, rejected = answers.accepted_sentences(written["structured"], draft, draft)
+    assert accepted[0][0] == said[0][0] and [item["reason"] for item in rejected] == ["FACT_REFERENCE"] * 4
+    assert all(entry.number in draft.sent for _, cited in accepted for entry in cited)
+    assert [piece.number for piece in answers.cited_pieces(written["structured"], draft)] == [first, first + 1]
+    done, _ = finish(monkeypatch, current, current, written, draft, rules)
+    assert done.error_code is None and said[0][0] in done.assistant_text and LOGS["r1"] in done.assistant_text
 
 
 def test_a_stage_saved_before_the_input_changed_is_not_mixed(monkeypatch: pytest.MonkeyPatch) -> None:
