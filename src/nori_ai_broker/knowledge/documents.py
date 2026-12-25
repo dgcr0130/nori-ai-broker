@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
-from re import compile
+from re import compile, escape
 from unicodedata import is_normalized
 
 from markdown_it import MarkdownIt
@@ -245,3 +245,22 @@ def validate_document(raw: bytes, *, prefix: str, max_bytes: int = MAX_FILE_BYTE
         changed |= masked_section != section
         parents.append(Parent(masked_section, heading.map[0] + 1, children[-1].line_to, masked_parent, tuple(children)))
     return Document(sha256(raw).hexdigest(), masked_title, tuple(parents), tuple(sources), changed)
+
+
+def _written(names):
+    """글에 적힌 문서 이름입니다. 다른 파일 이름이나 경로의 일부는 아닙니다. 뒤에 붙는 조사는 이름이 아니므로 가리지 않습니다."""
+    return compile(rf"(?<![\w./\\-])({'|'.join(map(escape, names))})(?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9])")
+
+
+def document_titles(body, titles):
+    """본문에 적힌 다른 문서의 {경로: 제목}입니다. `titles`는 볼 수 있는 문서의 {경로: 제목}입니다."""
+    return {path: title for path, title in titles.items() if path in body and _written([path]).search(body) and mask_text(title) == title}
+
+
+def with_document_titles(text, titles):
+    """글에 적힌 문서 경로를 화면의 근거 목록에서 찾을 수 있는 제목으로 바꿉니다. 앞부분을 뗀 파일 이름은 그 이름의 문서가 하나일 때 바꿉니다."""
+    names = {}
+    for path, title in titles.items():
+        names.setdefault(path.rpartition("/")[2], set()).add(title)
+    shown = {name: next(iter(found)) for name, found in names.items() if len(found) == 1} | titles
+    return compile(rf"{_written(shown).pattern}(?: 문서)?").sub(lambda match: f"「{shown[match[1]]}」 문서", text) if shown else text

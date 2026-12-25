@@ -13,7 +13,8 @@ from ..model_contract import fingerprint
 from ..runtime import lock_gate, one
 from ..scheduler import latest_calls, queue_stage
 from ..wire import mask_text
-from .index import index_for_job, load_candidates, reference, references_current
+from .documents import document_titles
+from .index import index_for_job, load_candidates, load_titles, reference, references_current
 from .search import MAX_REQUIREMENTS, SUPPLEMENT_LIMIT, normalize
 
 ROUND_PREFIX = "rag.round/"
@@ -142,7 +143,7 @@ async def advance_round(store, job, number, requests):
         ready.append((request | {"reviewHints": hints}, stage["result"], areas, grants))
 
     identity = ExecutionIdentity.from_job(job)
-    candidates = []
+    candidates, titles = [], {}
     async with store.pool.connection() as db, db.transaction():
         await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         index = await one(db, "SELECT * FROM broker.rag_index WHERE id::text = %s AND system_id = %s",
@@ -156,6 +157,8 @@ async def advance_round(store, job, number, requests):
                     candidates.append((request, response["vectors"][0], permitted, grants))
                 except (ValueError, TypeError, KeyError):
                     results[request["id"]] = {"error": "RAG_UNAVAILABLE"}
+            if candidates:
+                titles = await load_titles(db, identity.system_id, identity.permissions)
         else:
             for request, _, _, _ in ready:
                 results[request["id"]] = {"error": "RAG_UNAVAILABLE"}
@@ -185,7 +188,7 @@ async def advance_round(store, job, number, requests):
                     parents.append(reference(row) | {
                         "title": row["title"], "section": row["section"], "lineFrom": row["parentFrom"],
                         "lineTo": row["parentTo"], "body": row["parentBody"], "scope": source,
-                        "children": row["parentChildren"],
+                        "children": row["parentChildren"], "documentTitles": document_titles(row["parentBody"], titles.get(row["bucket"], {})),
                         "reviewDocuments": hints["documents"], "reviewScopes": hints["scopes"],
                     })
                 results[request["id"]] = {"error": None if match["sufficient"] else "RAG_INSUFFICIENT", "parents": parents}

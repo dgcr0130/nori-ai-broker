@@ -42,7 +42,7 @@ from world import KST, TOOLS, Response, World
 sys.path.insert(0, str(X.ROOT / "src"))
 from nori_ai_broker import answers, execution, host  # noqa: E402
 from nori_ai_broker.json_codec import canonical_json  # noqa: E402
-from nori_ai_broker.knowledge.documents import validate_document  # noqa: E402
+from nori_ai_broker.knowledge.documents import document_titles, validate_document  # noqa: E402
 from nori_ai_broker.knowledge.workflow import document_result  # noqa: E402
 from nori_ai_broker.model_contract import ModelInputError, ModelProfile  # noqa: E402
 from nori_ai_broker.references import resolve_references  # noqa: E402
@@ -278,6 +278,13 @@ def _parsed(key):
     return validate_document(raw, prefix="/".join(key.split("/")[:2]) + "/")
 
 
+@lru_cache(maxsize=1)
+def _titles():
+    """두 구역(user·admin)의 문서 {경로: 제목}입니다. 채점하는 사용자는 두 구역의 권한이 모두 있습니다."""
+    return {key: _parsed(key).title for area in ("user", "admin")
+            for key in sorted(path.relative_to(S.REFERENCES).as_posix() for path in (S.REFERENCES / "00.rag" / area).glob("*.md"))}
+
+
 def _sections(name, tool):
     """정답표가 가리킨 문서 절을 검색이 찾아 준 모양으로 돌려줍니다."""
     found = {}
@@ -292,6 +299,7 @@ def _sections(name, tool):
             "scope": {"toolId": tool, "resourceId": entry.object_key, "rowId": None, "fieldId": None, "requiredPermissions": ["READ"],
                       "contractDigest": "0" * 64},
             "children": [{"line_from": child.line_from, "line_to": child.line_to, "body": child.body} for child in parent.children],
+            "documentTitles": document_titles(parent.body, _titles()),
             "reviewDocuments": [], "reviewScopes": []}
     return list(found.values())
 

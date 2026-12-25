@@ -22,6 +22,7 @@ from .answer_check import (
 from .authorization import Scope
 from .investigation import LONG_ID, READ_STATES
 from .json_codec import canonical_json
+from .knowledge.documents import with_document_titles
 from .references import MOMENT
 from .wire import TIME, ApiProblem, _time, mask_text
 
@@ -2609,6 +2610,12 @@ def _without_values(gathered, draft, baseline, details, writing_error):
     return baseline
 
 
+def _document_titles(gathered):
+    """찾은 문서의 본문에 적힌 다른 문서의 {경로: 제목}입니다. 이 짝을 남기기 전에 저장한 검색 결과에는 없습니다."""
+    return {path: title for need in gathered["requirements"] for found in (need, need.get("supplement", {}))
+            for parent in found.get("parents", []) for path, title in parent.get("documentTitles", {}).items()}
+
+
 def build_result(gathered, draft, accepted, *, writing_error=None):
     """검증한 모델 문장과 서버 글로 최종 답을 만듭니다. 모델 문장이 없어도 확인한 값은 모두 답합니다."""
     from .execution import CLARIFICATION_QUESTION, public_outcome, source_dependencies
@@ -2645,8 +2652,15 @@ def build_result(gathered, draft, accepted, *, writing_error=None):
         sentences.append({"text": GENERAL_NOTICE, "citations": []})
         gaps.append("\n")
         text += "\n" + GENERAL_NOTICE
-    brief = _marked([(sentence["text"], sentence["citations"]) for sentence in sentences], gaps)
-    text = brief if mask_text(brief) == brief else text
+    # 문장 대조와 중복 제거는 원래 글로 마쳤으므로, 문서를 옮긴 글의 경로는 내보낼 때만 제목으로 바꿉니다.
+    titles = _document_titles(gathered)
+    named = [sentence | {"text": with_document_titles(sentence["text"], titles)}
+             if any(selected[number - 1]["sourceType"] == "DOCUMENT" for number in sentence["citations"]) else sentence for sentence in sentences]
+    for shown in (named, sentences):
+        brief = _marked([(sentence["text"], sentence["citations"]) for sentence in shown], gaps)
+        if mask_text(brief) == brief:
+            sentences, text = shown, brief
+            break
     partial = bool(draft.notices or draft.incomplete or baseline.clarification or hidden or any(text.startswith((NOT_IN_DOCUMENTS, CLOSEST_DOCUMENTS)) for text, _ in accepted))
     if baseline.clarification:
         text += "\n" + CLARIFICATION_QUESTION

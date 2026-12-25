@@ -372,13 +372,48 @@ async def references_current(db, system, references, permissions):
     return True
 
 
-async def load_candidates(db, index, permissions, approved_sources):
-    candidates = []
-    system = index["system_id"]
-    state = await one(db, """
+async def _active_documents(db, system):
+    return await one(db, """
         SELECT s.policy, i.documents FROM broker.rag_state s JOIN broker.rag_index i ON i.id = s.active_index
         WHERE s.system_id = %s AND i.status = 'ACTIVE'
         """, (system,))
+
+
+# 색인에 적힌 문서(첫 인자)를 현재 판본의 저장 문서와 잇습니다.
+_STORED_DOCUMENTS = """
+        FROM jsonb_to_recordset(%s) AS spec(bucket text, "objectKey" text, revision text,
+                                           "aclRevision" bigint, "sourceVersion" text)
+        JOIN broker.rag_object o ON o.system_id = %s AND
+            (o.bucket,o.object_key,o.official_revision,o.acl_revision,o.official_source_version) =
+            (spec.bucket,spec."objectKey",spec.revision,spec."aclRevision",spec."sourceVersion")
+        JOIN broker.rag_document d ON
+            (d.system_id,d.bucket,d.object_key,d.revision,d.source_version) =
+            (o.system_id,o.bucket,o.object_key,o.official_revision,o.official_source_version)
+        """
+
+
+async def load_titles(db, system, permissions):
+    """볼 권한이 있는 현재 문서의 {버킷: {경로: 제목}}입니다. 한 요청의 문서 도구가 읽는 구역으로 좁히지 않습니다."""
+    state = await _active_documents(db, system)
+    documents = []
+    for ref in state["documents"] if state else ():
+        area = find_source(state["policy"], ref["bucket"], ref["objectKey"])
+        if area and set(area["permissions"]) <= permissions:
+            documents.append(ref)
+    if not documents:
+        return {}
+    rows = await (await db.execute(f'SELECT spec.bucket, spec."objectKey", d.title {_STORED_DOCUMENTS}',
+                                   (Jsonb(documents), system))).fetchall()
+    titles = {}
+    for row in rows:
+        titles.setdefault(row["bucket"], {})[row["objectKey"]] = row["title"]
+    return titles
+
+
+async def load_candidates(db, index, permissions, approved_sources):
+    candidates = []
+    system = index["system_id"]
+    state = await _active_documents(db, system)
     if not state:
         return candidates
     approved = {(area["bucket"], area["prefix"]): area for area in approved_sources}
@@ -393,17 +428,9 @@ async def load_candidates(db, index, permissions, approved_sources):
             documents.append(ref)
     if not documents:
         return candidates
-    rows = await (await db.execute("""
-        SELECT spec.bucket, spec."objectKey", spec.revision, spec."aclRevision", d.title, d.parents
-        FROM jsonb_to_recordset(%s) AS spec(bucket text, "objectKey" text, revision text,
-                                           "aclRevision" bigint, "sourceVersion" text)
-        JOIN broker.rag_object o ON o.system_id = %s AND
-            (o.bucket,o.object_key,o.official_revision,o.acl_revision,o.official_source_version) =
-            (spec.bucket,spec."objectKey",spec.revision,spec."aclRevision",spec."sourceVersion")
-        JOIN broker.rag_document d ON
-            (d.system_id,d.bucket,d.object_key,d.revision,d.source_version) =
-            (o.system_id,o.bucket,o.object_key,o.official_revision,o.official_source_version)
-        """, (Jsonb(documents), system))).fetchall()
+    rows = await (await db.execute(
+        f'SELECT spec.bucket, spec."objectKey", spec.revision, spec."aclRevision", d.title, d.parents {_STORED_DOCUMENTS}',
+        (Jsonb(documents), system))).fetchall()
     for stored in rows:
         ref = reference(stored)
         for parent in stored["parents"]:

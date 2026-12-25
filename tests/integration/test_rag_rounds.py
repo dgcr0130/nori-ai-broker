@@ -382,3 +382,73 @@ def test_model_send_approval_covers_profile_timeout_beyond_host_decision_wait(
             assert sends
             # 호스트 결정 요청의 만료는 결정 대기 상한 30초를 그대로 지킵니다.
             assert all(datetime.fromisoformat(row["expiresAt"]) <= finished + timedelta(seconds=30) for row in sends)
+
+
+def test_paths_of_other_documents_are_answered_with_the_titles_the_reader_may_see(
+    database, launch, registration_files, signers, receiver, egress, tmp_path,
+):
+    import os
+    from dataclasses import replace
+
+    from conftest import TC_TOOLS
+    from nori_ai_broker.db import open_pool
+    from nori_ai_broker.knowledge.index import revoke_document
+    from nori_ai_broker.registration import RegistrationRevision
+
+    from rag_support import ADMIN, ADMIN_READ, BUCKET
+
+    signer = signers[0]
+    question, admin_question = "설비 사용법과 작동 방법을 알려 주세요", "백업 복구 절차를 알려 주세요"
+    receiver.structured = lambda payload: verdict(
+        payload, **{"howTo" if classification_question(payload) == question else "adminHowTo": ('guidance',)})
+    other = "00.rag/user/operating-guide.md"
+    body = f"설비 사용법과 작동 방법은 {other}에서, 정책은 03-alert-policy.md에서 다룬다."
+    admin_body = f"백업 복구 절차는 {other}에서, 정책은 03-alert-policy.md에서 다룬다."
+    with run_host() as host:
+        registration_for(registration_files, signer, host)
+        path, raw = registration_files
+        # 등록된 관리자 도구는 두 권한을 모두 요구하므로, 구역마다 권한이 따로인 계약을 게시합니다.
+        raw["systems"][signer.system]["host"]["contractDigest"] = host.publish_contract(signer.system, TC_TOOLS | {
+            "document.admin": replace(TC_TOOLS["document.admin"], required_permissions=frozenset({"AI_ADMIN_DOC_READ"}))})
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        registration = RegistrationRevision.from_file(path)
+        with launch(revision=registration, phase_one_admission=False) as api:
+            assert api.run(activate_workflow(receiver, registration, config=approved_runtime(receiver, registration)), timeout=30)
+            for key, document in ((KEY, markdown(body)), (other, markdown("창구 순서를 적는다.", title="창구 안내", section="창구 순서")),
+                                  (ADMIN, markdown(admin_body, title="비공개 복구", section="백업 복구 절차"))):
+                api.run(stage_file(tmp_path, signer.system, key, document), timeout=25)
+                api.run(process_ingest(api, egress), timeout=30)
+
+            def ask(query, permissions):
+                """답 글과, 문서마다 저장한 제목과, 저장한 검색 결과·답 전체를 이은 글입니다."""
+                accepted = submit(api, signer, {"query": query}, permissions)
+                api.run(process_job(api, egress), timeout=30)
+                result = api.client.get("/v1/analyses/" + accepted["jobId"], headers=current_headers(signer, "reader", permissions)).json()["result"]
+                assert result["status"] == "SUCCESS", result
+                rounds = [row["result"] for row in database.admin.execute("""
+                    SELECT result FROM broker.job_stage WHERE job_id=%s AND starts_with(stage,'rag.round/') ORDER BY stage
+                    """, (accepted["jobId"],)).fetchall()]
+                titles = {parent["objectKey"]: parent["documentTitles"]
+                          for found in rounds for need in found["needs"].values() for parent in need["parents"]}
+                text = result["payload"]["answer"]["text"]
+                assert "03-alert-policy.md" in text  # 등록되지 않은 문서는 적힌 그대로 둡니다.
+                return text, titles, json.dumps([rounds, result], ensure_ascii=False)
+
+            text, titles, _ = ask(question, DOC_READ)
+            assert titles[KEY] == {other: "창구 안내"} and not any(titles[key] for key in titles if key != KEY)
+            assert "「창구 안내」 문서에서, 정책은" in text and other not in text
+
+            # 관리자 문서로 답할 때도 사용자 문서의 제목을 쓰되, 볼 수 없는 구역이면 제목을 알리지 않고 경로를 그대로 둡니다.
+            text, titles, _ = ask(admin_question, ADMIN_READ)
+            assert titles == {ADMIN: {other: "창구 안내"}} and "「창구 안내」 문서에서, 정책은" in text and other not in text
+            text, titles, everything = ask(admin_question, ["AI_ADMIN_DOC_READ"])
+            assert titles == {ADMIN: {}} and other in text and "창구 안내" not in everything
+
+            # 철회한 문서는 볼 권한이 있어도 현재 문서가 아닙니다.
+            async def revoke():
+                async with open_pool(os.environ["NORI_BROKER_TEST_MIGRATOR_DSN"]) as pool:
+                    return await revoke_document(pool, signer.system, BUCKET, other)
+
+            assert api.run(revoke())
+            text, titles, everything = ask(admin_question, ADMIN_READ)
+            assert titles == {ADMIN: {}} and other in text and "창구 안내" not in everything
