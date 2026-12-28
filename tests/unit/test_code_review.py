@@ -1,6 +1,7 @@
 """코드 검토의 읽기, 27B 단계와 답입니다. 저장소, 클래스와 파일은 모두 지어낸 것입니다."""
 
 import json
+import re
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ import pytest
 from code_review_case import JOB, READ, REGISTRATION, REPOSITORY, SEARCH, START, Code, Store, finding, plan, run, text_of, verdict
 from nori_ai_broker import code_review
 from nori_ai_broker.code_review import LINES, MAY_MISS, _groups, _opposed
-from nori_ai_broker.code_review_request import LABELS, VIEWS
+from nori_ai_broker.code_review_request import LABELS, LENGTHS, VIEWS
 
 PATH = "io/link/LinkKeeper.java"
 KEEPER = """package com.sample.link;
@@ -335,6 +336,16 @@ def test_27B가_비공개_값을_적으면_그_글은_보이지_않는다(monkey
     fake = "password=zz-fake-value-1234"
     result, _ = reviewing(monkeypatch, views={"fail": [finding(9, f"{fake} 로 부를 때")]}, checks={9: verdict(way=f"{fake} 를 지운다")})
     assert "zz-fake-value-1234" not in text_of(result) and "보호할 값이 들어 있어" in text_of(result)
+
+
+def test_길이_한도에_걸려_끊긴_글은_끊긴_것을_알_수_있다(monkeypatch):
+    long = "처리가 멈춘다 " * 40
+    whole, cut = f"{long[:LENGTHS['case'] - 1]}.", long[:LENGTHS["result"] - 1] + "처"
+    result, _ = reviewing(monkeypatch, views={"fail": [finding(9, whole, cut)]}, checks={9: verdict(way=long[:LENGTHS["way"] - 1] + "멈", follow=long[:LENGTHS["follow"] - 1] + "멈")})
+    detail = run(monkeypatch, plan("1번 자세히", None, prior=code_review.Prior(json.loads(json.dumps(result)), None)), Store(Code(FILES)))
+    for text, count in ((text_of(result), 2), (text_of(detail), 3)):
+        lines = [line.partition(": ")[2] for line in text.split("\n") if line.startswith("- ")]
+        assert lines[0] == whole and len(lines) == count + 1 and all(re.fullmatch(r"(?:처리가 |멈춘다 )*(?:처리가|멈춘다)…(?:\[1\])?", line) for line in lines[1:])
 
 
 def test_이어서_번호를_부르면_저장한_지적을_자세히_적고_27B를_부르지_않는다(monkeypatch):

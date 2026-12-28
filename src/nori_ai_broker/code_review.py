@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from .code_review_request import LABELS, VIEWS, Piece, check_input, code_text, kind_input, largest_inputs, view_input
+from .code_review_request import LABELS, LENGTHS, VIEWS, Piece, check_input, code_text, kind_input, largest_inputs, view_input
 from .code_review_source import Source
 from .model_change import _Lost, _part, _to_execute, _unique, _whole, _writing_profiles, _written
 from .registration import CodeReviewRules, WorkflowRegistration
@@ -337,10 +337,13 @@ def prior_code(review: dict | None, gathered: Mapping | None, registration: Work
 
 # ---------------------------------------------------------------- 결과
 
-def _shown(text: str) -> str:
-    """답에 보일 한 줄입니다. 보호할 값으로 보이는 글은 보이지 않습니다."""
-    text = " ".join(text.split())
-    return text if mask_text(text) == text else "보호할 값이 들어 있어 보여 드리지 않습니다."
+def _shown(item: Mapping, name: str) -> str:
+    """답에 보일 한 줄입니다. 보호할 값으로 보이는 글은 보이지 않고, 길이 한도에 걸려 끊긴 글은 끊긴 낱말을 빼고 줄임표를 붙입니다."""
+    text = " ".join(item[name].split())
+    if mask_text(text) != text:
+        return "보호할 값이 들어 있어 보여 드리지 않습니다."
+    cut = len(item[name]) >= LENGTHS[name] and not text.endswith((".", "!", "?"))
+    return f"{text.rpartition(' ')[0] or text}…" if cut else text
 
 
 def _line_range(first: int, last: int) -> str:
@@ -379,8 +382,8 @@ def _detail(previous: Mapping, number: int | None) -> dict:
     if item is None:
         return _result("DETAIL", [READ_ONLY, "고치는 방법은 위 답의 항목마다 적었습니다. \"1번 자세히\"처럼 번호를 말씀하시면 더 자세히 적어 드립니다."], **kept)
     text = "\n".join([f"{number}번: {_TIERS[item['tier']]}, {item['line']}번 줄", *(f"    {line}: {_code(code)}" for line, code in item["around"]),
-                      f"- 상황: {_shown(item['case'])}", *([f"- 실행되는 차례: {_shown(item['follow'])}"] if item["follow"].strip() else []),
-                      f"- 결과: {_shown(item['result'])}", *([f"- 고치는 방법: {_shown(item['way'])}"] if item["way"].strip() else [])])
+                      f"- 상황: {_shown(item, 'case')}", *([f"- 실행되는 차례: {_shown(item, 'follow')}"] if item["follow"].strip() else []),
+                      f"- 결과: {_shown(item, 'result')}", *([f"- 고치는 방법: {_shown(item, 'way')}"] if item["way"].strip() else [])])
     return _result("DETAIL", [], pieces=[{"text": text, "citations": [1]}, {"text": READ_ONLY, "citations": []}], **kept)
 
 
@@ -450,8 +453,8 @@ def _items(checked: Iterable[dict], source: Source) -> list[dict]:
 
 
 def _item_text(item: Mapping) -> str:
-    return "\n".join([f"{item['number']}. {item['line']}번 줄", f"    {item['line']}: {_code(item['code'])}", f"- 상황: {_shown(item['case'])}", f"- 결과: {_shown(item['result'])}",
-                      *([f"- 고치는 방법: {_shown(item['way'])}"] if item["way"].strip() else [])])
+    return "\n".join([f"{item['number']}. {item['line']}번 줄", f"    {item['line']}: {_code(item['code'])}", f"- 상황: {_shown(item, 'case')}", f"- 결과: {_shown(item, 'result')}",
+                      *([f"- 고치는 방법: {_shown(item, 'way')}"] if item["way"].strip() else [])])
 
 
 # ---------------------------------------------------------------- 실행

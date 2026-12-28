@@ -11,7 +11,8 @@ from .json_codec import canonical_json
 
 KINDS = ("review", "other")
 VERDICTS = ("DEFECT", "BLOCKED", "INTENDED", "UNPROVEN", "MINOR")
-CASE_LENGTH, RESULT_LENGTH = 120, 140  # 지적의 상황과 결과. 확인 단계의 입력에 그대로 들어갑니다
+# 27B가 적는 글의 가장 긴 길이입니다. 상황(case)과 결과(result)는 확인 단계의 입력에 그대로 들어갑니다.
+LENGTHS = {"case": 120, "result": 140, "follow": 300, "way": 200}
 
 _KIND = """conversation은 TC 관리 화면에서 사용자가 물은 말입니다. 아래 둘 가운데 무엇인지 고릅니다.
 - review: TC를 이루는 프로그램의 소스 코드(클래스, 파일, 메서드, 서비스의 코드)를 읽고 잘못된 곳, 버그, 위험한 곳, 빠진 처리, 고치거나 다듬을 곳이 있는지 판단해 달라는 것입니다. 코드가 어떤 상황에서 안전한지, 제대로 처리하는지 물은 것도 여기입니다.
@@ -66,8 +67,8 @@ def _text(length: int) -> dict:
 SCHEMAS = {
     "kind": {"type": "object", "properties": {"what": {"type": "string", "enum": list(KINDS)}}, "required": ["what"], "additionalProperties": False},
     "view": _object({"checks": {"type": "array", "maxItems": 3, "items": _object({
-        "at": {"type": "integer"}, "case": _text(CASE_LENGTH), "flow": _text(260), "result": _text(RESULT_LENGTH), "wrong": {"type": "boolean"}})}}),
-    "check": _object({"follow": _text(300), "stops": {"type": "integer"}, "verdict": {"type": "string", "enum": list(VERDICTS)}, "way": _text(200)}),
+        "at": {"type": "integer"}, "case": _text(LENGTHS["case"]), "flow": _text(260), "result": _text(LENGTHS["result"]), "wrong": {"type": "boolean"}})}}),
+    "check": _object({"follow": _text(LENGTHS["follow"]), "stops": {"type": "integer"}, "verdict": {"type": "string", "enum": list(VERDICTS)}, "way": _text(LENGTHS["way"])}),
 }
 
 
@@ -117,4 +118,4 @@ def check_input(code: str, finding: Mapping) -> dict:
 def largest_inputs(code: str) -> list[dict]:
     """이 코드로 보낼 수 있는 가장 긴 입력들입니다. 모두 한도에 들면 어느 단계도 길이 때문에 실패하지 않습니다."""
     return [view_input(code, max(VIEWS, key=lambda view: len(VIEWS[view]))),
-            check_input(code, {"at": 9_999_999, "case": "가" * CASE_LENGTH, "result": "가" * RESULT_LENGTH})]
+            check_input(code, {"at": 9_999_999, "case": "가" * LENGTHS["case"], "result": "가" * LENGTHS["result"]})]
