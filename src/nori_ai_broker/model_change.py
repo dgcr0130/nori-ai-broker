@@ -10,9 +10,10 @@ from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from .json_codec import canonical_json
+from .model_change_before import key_of, recorded, saved_changes
 from .model_change_check import RENAME, Checked, check
 from .model_change_context import ModelContext, empty_context, read_context, unread_names
-from .model_change_request import MAX_CHANGES, asked_kinds, fitted_input, kind_input, new_model_input
+from .model_change_request import MAX_CHANGES, MAX_SCOPES, asked_kinds, fitted_input, kind_input, new_model_input, refused_before
 from .model_change_text import change_line, flow_lines
 from .model_change_words import ARROW, NAME, NAMES, QUOTED, before_kind, beside_kind, inside, named, names_in, says_no, says_yes, spoken, unquoted, without_names
 from .registration import ChangeKind, ModelChangeRules, WorkflowRegistration
@@ -23,6 +24,8 @@ FOCUS_LENGTH = 256
 MODEL_GUESSES = 3  # 모델이라고 말하지 않은 이름을 TC에서 찾아 볼 수 있는 개수
 SAVED_BY_USER = '아직 저장하지 않았습니다. 아래 카드에서 확인하고 "적용"을 누르면 저장합니다.'
 NOTHING_SAVED = "저장한 것은 없습니다."
+JOINED = "앞에서 보여 드린 변경안의 내용까지 합쳤습니다. 이 카드만 적용하시면 됩니다."
+LEFT = "앞에서 보여 드린 변경안에서 이미 저장된 것은 빼고, 남은 것만 담았습니다."
 
 _BOUND = r"(?:(?:붙은|연결된|등록된|적용된|걸린|물린|쓰는|쓰고\s*있는|사용하는|사용\s*중인)\s*)?"
 _WIRED = r"(?:(?:SECS|SOCKET|소켓|PLC)\s*(?:방식의?|통신)?\s*)?"
@@ -242,6 +245,17 @@ def continues(text: str, planned: Mapping, prior: Mapping | None, rules: ModelCh
                                                     for need in needs) and not rules.lookup.search(rest)
 
 
+def follows(question: str, prior: Mapping | None, rules: ModelChangeRules) -> bool:
+    """바로 앞에 보여 준 변경안이나 거절에 이어서 한 말일 수 있는지입니다. 이어서 한 말인지는 27B가 고릅니다. 적용하라는 말과 앞의 요청을 취소하는 말은 아닙니다."""
+    return (prior is not None and prior["status"] in {"CREATED", "REJECTED"} and prior.get("shown") is not None and len(prior["shown_scopes"]) <= MAX_SCOPES
+            and not (prior["status"] == "CREATED" and applies(question, rules)) and not _cancels(question, prior, rules))
+
+
+def _carried(change: Mapping) -> dict:
+    """앞에서 보여 준 변경안에 이어진 요청이 다음 말까지 가져가는 것입니다. 그 변경안의 내용과, 보여 준 글이 쓴 범위입니다."""
+    return {name: change[name] for name in ("before", "shown_scopes") if change.get(name)}
+
+
 def _to_execute(need: Mapping) -> dict:
     """실행을 요청한 요구의 계획입니다. 조회할 것이 남지 않아 도구를 부르지 않습니다."""
     return {key: need[key] for key in ("id", "index", "span", "resumeNeedId")} | {
@@ -316,8 +330,12 @@ def _after_cancel(text: str, prior: Mapping | None, rules: ModelChangeRules) -> 
 
 
 def asks_kind(planned: Mapping, question: str, rules: ModelChangeRules, prior: Mapping | None) -> bool:
-    """모델 변경인지를 27B에게 물어볼 질문인지입니다. 앞의 변경에 이어진 말과, 모델이라는 말도 이름도 없는 말은 묻지 않습니다."""
-    if planned["error"] not in {None, "PLAN_INVALID"} or planned.get("answer") or prior is not None and prior["status"] == "CREATED" and applies(question, rules):
+    """모델 변경인지를 27B에게 물어볼 질문인지입니다. 되물은 것에 답한 말과, 모델이라는 말도 이름도 없는 말은 묻지 않습니다. 변경안이나 거절 바로 뒤의 말은 모두 묻습니다."""
+    if planned["error"] not in {None, "PLAN_INVALID"}:
+        return False
+    if follows(question, prior, rules):
+        return True
+    if planned.get("answer") or prior is not None and prior["status"] == "CREATED" and applies(question, rules):
         return False
     plain, names, needs = unquoted(question), names_in(question, rules), planned["requirements"]
     model = rules.model.search(plain) is not None
@@ -331,12 +349,12 @@ def asks_kind(planned: Mapping, question: str, rules: ModelChangeRules, prior: M
     return model or rules.message.search(plain) is not None or any(kind.pattern.search(bare) for kind in rules.kinds.values())
 
 
-async def read_kind(store, job, question: str, state, drive) -> str | None:
-    """27B가 고른, 부탁한 일의 종류입니다. 답을 받지 못했으면 None이고, 그때는 낱말만으로 정합니다."""
+async def read_kind(store, job, question: str, state, drive, prior: Mapping | None = None) -> str | None:
+    """27B가 고른, 부탁한 일의 종류입니다. 답을 받지 못했으면 None이고, 그때는 낱말만으로 정합니다. `prior`는 이 말이 이어졌을 수 있는 앞의 결과입니다."""
     from .model_contract import ModelInputError
     from .scheduler import KIND_STAGE
 
-    data = kind_input(question)
+    data = kind_input(question, prior)
     for profile in await _writing_profiles(store, job):
         try:
             profile.prepare(data)
@@ -346,7 +364,7 @@ async def read_kind(store, job, question: str, state, drive) -> str | None:
     else:
         return None
     try:
-        output, _ = await _written(store, job, state, drive, KIND_STAGE, data, [])
+        output, _ = await _written(store, job, state, drive, KIND_STAGE, data, prior["shown_scopes"] if prior else [])
     except _Lost:
         return None  # 놓친 작업의 계획은 저장하지 않습니다
     return output["what"] if output else None
@@ -386,10 +404,24 @@ def _asked_text(question: str, changed: list[Mapping], kept: list[Mapping], rule
 def _agreed(planned: Mapping, question: str, rules: ModelChangeRules, job_id: UUID, kind: str) -> tuple[Mapping, list[tuple[Mapping, str, Route]], str | None]:
     """27B가 모델 변경이나 새 모델이라고 고른 질문의 (계획, 변경인 요구들, 변경으로 읽을 글)입니다. 조회가 분명하면 요구가 비어 있습니다."""
     needs = planned["requirements"]
-    refused = any(map(_refused, needs))
-    if not refused and planned["error"] is None and needs and _only_looks(question, rules) and all(
+    if not any(map(_refused, needs)) and planned["error"] is None and needs and _only_looks(question, rules) and all(
             need["intent"] in rules.lookups and need.get("error") is None for need in needs):
         return planned, [], None
+    planned, changed, request = _parted(planned, question, rules, job_id)
+    found = [(need, text, route(text, question, rules)) for need in changed for text in [_part(question, need)]]
+    if kind == "new" or any(route_.kind == "NEW" for _, _, route_ in found):
+        chosen = "NEW"
+    elif not any(route_.kind == "CHANGE" for _, _, route_ in found) and any(route_.kind == "PARAMETER" for _, _, route_ in found):
+        chosen = "PARAMETER"
+    else:
+        chosen = "CHANGE"
+    return planned, [(need, text, replace(route_, kind=chosen)) for need, text, route_ in found], request
+
+
+def _parted(planned: Mapping, question: str, rules: ModelChangeRules, job_id: UUID) -> tuple[Mapping, list[Mapping], str]:
+    """27B가 모델 변경이라고 고른 질문의 (계획, 변경인 요구들, 변경으로 읽을 글)입니다. 보여 달라고 했거나 다른 실행인 것이 분명한 요구는 따로 답하게 둡니다."""
+    needs = planned["requirements"]
+    refused = any(map(_refused, needs))
     kept = {place for place, need in enumerate(needs) if (
         _other_work(_part(question, need), rules) if _refused(need)
         else refused and need["intent"] == "OUT_OF_SCOPE" or rules.lookup.search(unquoted(_part(question, need))) is not None)}
@@ -403,15 +435,29 @@ def _agreed(planned: Mapping, question: str, rules: ModelChangeRules, job_id: UU
     else:
         needs = [need if place in kept or _refused(need) else _to_execute(need) for place, need in enumerate(needs)]
         planned, changed = dict(planned) | {"requirements": needs, "error": None}, [need for place, need in enumerate(needs) if place not in kept]
-    request = _asked_text(question, changed, [needs[place] for place in kept], rules)
-    found = [(need, text, route(text, question, rules)) for need in changed for text in [_part(question, need)]]
-    if kind == "new" or any(route_.kind == "NEW" for _, _, route_ in found):
-        chosen = "NEW"
-    elif not any(route_.kind == "CHANGE" for _, _, route_ in found) and any(route_.kind == "PARAMETER" for _, _, route_ in found):
-        chosen = "PARAMETER"
-    else:
-        chosen = "CHANGE"
-    return planned, [(need, text, replace(route_, kind=chosen)) for need, text, route_ in found], request
+    return planned, changed, _asked_text(question, changed, [needs[place] for place in kept], rules)
+
+
+def _also_said(request: str, rules: ModelChangeRules) -> list[str]:
+    """변경과 함께 다른 실행도 부탁했으면 그것을 하지 않는다고 알릴 표시입니다."""
+    plain = unquoted(request)
+    return ["다른 작업"] * (_without_others(plain, rules)[0] != plain and rules.also.search(plain) is not None)
+
+
+def _followed(planned: Mapping, question: str, rules: ModelChangeRules, job_id: UUID, prior: Mapping, recent: str | None) -> dict:
+    """바로 앞의 변경안이나 거절에 이어서 한 말의 계획입니다. 앞의 말까지 모두 합쳐 변경안을 다시 만듭니다."""
+    planned, changed, request = _parted(planned, question, rules, job_id)
+    ids, screen = {need["id"] for need in changed}, _without_others(unquoted(request), rules)[1]
+    needs = [need | {"notice": screen_notice(told)} if _refused(need) and need["id"] not in ids and (told := _without_others(unquoted(_part(question, need)), rules)[1]) else need
+             for need in planned["requirements"]]
+    target = find_target(request, rules)
+    # 앞의 모델 말고 다른 모델을 분명히 불렀으면 모델을 바로잡은 것이거나, 같은 변경을 그 모델에도 해 달라는 것입니다.
+    others = [name for name in (target.several or ((target.name,) if target.certain and target.name else ())) if name != prior["model"]]
+    return dict(planned) | {"requirements": needs, "modelChange": {
+        "needs": [need["id"] for need in needs if need["id"] in ids], "questions": [*prior["questions"], request], "replies": [*prior["replies"], prior["shown"]], "request": None,
+        "also": list(dict.fromkeys([*screen, *_also_said(request, rules)])), "recent": recent, "new": prior["new"], "asked": None, "apply": False, "chosen": True,
+        "model": None if prior["new"] else others[0] if len(others) == 1 else prior["model"] or target.name, "several": others if len(others) > 1 and not prior["new"] else [],
+        "scopes": prior["shown_scopes"] if prior["new"] else []} | _carried(prior)}
 
 
 def _model_names(question: str, rules: ModelChangeRules) -> list[str]:
@@ -437,8 +483,10 @@ def planned_changes(planned: dict, question: str, rules: ModelChangeRules, job_i
     """모델 변경 요구를 변경안 단계로 보내도록 표시한 계획입니다.
 
     `prior`는 바로 앞 작업의 변경 결과이고, `recent`는 같은 대화에서 마지막으로 다룬 모델입니다.
-    `kind`는 27B가 고른 종류이며, 묻지 않았거나 답을 받지 못했으면 None이고 낱말만으로 정합니다. other이면 변경으로 보지 않습니다.
+    `kind`는 27B가 고른 종류이며, 묻지 않았거나 답을 받지 못했으면 None이고 낱말만으로 정합니다. other이면 변경으로 보지 않고, follow이면 `prior`에 이어진 말입니다.
     """
+    if kind == "follow":
+        return _followed(planned, question, rules, job_id, prior, recent)
     if kind == "other" and not all(map(_refused, planned["requirements"])):
         if not any(map(_refused, planned["requirements"])):
             return planned
@@ -455,7 +503,7 @@ def planned_changes(planned: dict, question: str, rules: ModelChangeRules, job_i
         return _continued(planned, question, job_id, {
             "questions": [*prior["questions"], question], "replies": prior["replies"], "new": prior["new"], "recent": recent,
             "model": None if prior["new"] else model or (recent if target.current else None), "several": [] if prior["new"] else list(target.several),
-            "scopes": prior["scopes"] if prior["new"] else []})
+            "scopes": prior["scopes"] if prior["new"] else []} | _carried(prior))
     agreed, request = [], None
     if kind in {"model", "new"}:
         planned, agreed, request = _agreed(original, question, rules, job_id, kind)
@@ -492,14 +540,13 @@ def planned_changes(planned: dict, question: str, rules: ModelChangeRules, job_i
     if target == Target() and (agreed or len(planned["requirements"]) > len(picked)):
         target = find_target(question, rules)
     also = [label for _, _, found in picked for label in found.screen]
-    rest, _ = _without_others(unquoted(request), rules)
     # 설비의 파라미터에는 설명이 없으므로, 설명을 적어 달라는 것은 모델의 파라미터입니다.
     described = kind == "model" and rules.describe.search(unquoted(request)) is not None
     new, asked = bool(chosen["NEW"]), None if chosen["CHANGE"] or chosen["NEW"] or described else "PARAMETER"
     guess = _model_names(question, rules) if kind == "model" and not new and not (target.certain or target.current or target.several) else None
     return planned | {"requirements": needs, "modelChange": {
         "needs": [need["id"] for need, _, _ in picked], "questions": [question], "replies": [], "request": request if request != question else None,
-        "also": list(dict.fromkeys(also + ["다른 작업"] * (rest != unquoted(request) and rules.also.search(unquoted(request)) is not None))),
+        "also": list(dict.fromkeys(also + _also_said(request, rules))),
         "model": None if new else recent if target.current else target.name, "recent": recent, "several": [] if new else list(target.several),
         "asked": asked, "new": new, "apply": False, "scopes": []} | ({"guess": guess} if guess else {}) | ({"chosen": True} if kind == "model" else {})}
 
@@ -511,9 +558,21 @@ def screen_notice(labels: Iterable[str]) -> str:
 
 
 def _result(status: str, lines: Iterable[str], change: Mapping, **more) -> dict:
-    text = mask_text("\n".join(line for line in lines if line))
+    lines = [line for line in lines if line]
+    if status == "REJECTED" and "shown" not in more:
+        more = {"shown": {"refused": mask_text("\n".join(line for line in lines if line != NOTHING_SAVED))},
+                "shown_scopes": _unique([*change.get("shown_scopes", ()), *more.get("scopes", ())])} | more
+    text = mask_text("\n".join(lines))
     return {"status": status, "text": text, "questions": change["questions"], "replies": change["replies"], "asked": change["asked"], "model": change["model"],
-            "new": bool(change["new"]), "proposal": None, "scopes": [], "error": None} | more
+            "new": bool(change["new"]), "proposal": None, "scopes": [], "error": None} | _carried(change) | more
+
+
+def _card(change: Mapping, model: str, changes: Iterable[Mapping], context: ModelContext | None, lines: Iterable[str], scopes: Iterable[dict], kept=frozenset(), **new) -> dict:
+    """보여 준 변경안에 이어서 말할 때 쓰도록 결과에 남기는 것입니다. 바뀔 내용의 글, 그 글이 쓴 범위와 변경의 내용입니다. 이미 저장되어 그대로 두기로 한 행(`kept`)은 이제 앞 변경안의 것이 아닙니다."""
+    held = change.get("before")
+    held = held | {"changes": [item for item in held["changes"] if key_of(item) not in kept]} if held and held["model"] == model else {"changes": []}
+    return {"shown": {"proposed": mask_text("\n".join(line for line in lines if line))}, "shown_scopes": _unique([*change.get("shown_scopes", ()), *scopes]),
+            "before": held | {"model": model, "changes": [*held["changes"], *recorded(changes, context)]} | new}
 
 
 def _ask(lines: Iterable[str], change: Mapping, **more) -> dict:
@@ -534,7 +593,8 @@ def opening(change: Mapping, rules: ModelChangeRules) -> dict | None:
         return _ask(["설비 파라미터 변경은 지원하지 않습니다. 설비에 연결된 모델의 파라미터를 바꾸려는 것이면 \"모델 파라미터\"라고 알려 주세요."], change)
     if change["several"]:
         return _result("SEVERAL", [f"한 번에 모델 하나만 바꿀 수 있습니다. {'·'.join(change['several'])} 가운데 하나씩 요청해 주세요.", NOTHING_SAVED], change)
-    if rules.rename.search(text):
+    # 이름은 바꿀 수 없다고 이미 알린 뒤에는 마지막 말만 봅니다.
+    if rules.rename.search(change["questions"][-1] if refused_before(change) else text):
         return _result("REJECTED", [RENAME, NOTHING_SAVED], change)
     if change["model"] is None:
         unnamed = not names_in(text, rules) and re.search(r"\d{2,}", text) is None
@@ -723,7 +783,8 @@ class _Proposing:
         focus = ""
         text = "\n".join(self.change["questions"])
         # 숫자로 된 이름(변수·Report·Event ID)과 기호가 든 이름(CMD=PING)도 먼저 달라고 합니다.
-        for name in dict.fromkeys((*first, *names_in(text, self.rules), *re.findall(r"(?<![\w.,=])\d{2,10}(?![\w.,=])|[A-Za-z0-9_]+=[A-Za-z0-9_]+", text))):
+        held = [item["name"] for item in (self.change.get("before") or {"changes": []})["changes"]]  # 앞 변경안의 행이 이미 저장되었는지 봅니다
+        for name in dict.fromkeys((*first, *held, *names_in(text, self.rules), *re.findall(r"(?<![\w.,=])\d{2,10}(?![\w.,=])|[A-Za-z0-9_]+=[A-Za-z0-9_]+", text))):
             joined = f"{focus},{name}" if focus else name
             if name != model and len(joined) <= FOCUS_LENGTH:
                 focus = joined
@@ -762,6 +823,9 @@ class _Proposing:
         from .scheduler import CHANGE_STAGE
 
         text = "\n".join([*change["questions"][:-1], change["request"] or change["questions"][-1]])
+        # 앞 변경안이 이미 저장되어 있으면 저장하기 전의 모델을 보입니다. 27B는 앞 변경안까지 처음부터 다시 적고, 이미 저장된 것은 뒤에서 뺍니다.
+        saved = saved_changes(context, change.get("before"))
+        live, context = context, saved.context if saved else context
         said, absent = asked_kinds(context, text, self.rules)
         if absent and not said:
             raise _Answered(self.no_kind([self.rules.kinds[node].label for node in absent], context, list(context.scopes)))  # 27B에 물을 것이 없습니다
@@ -769,9 +833,9 @@ class _Proposing:
         if fitted is None:
             raise self.too_long()
         data, rows = fitted
-        scopes = _unique([*context.scopes, *(scope for row in rows for scope in row.scopes)])
+        scopes = _unique([*change.get("shown_scopes", ()), *context.scopes, *(scope for row in rows for scope in row.scopes)])
         output = await self.write(CHANGE_STAGE, data, scopes)
-        checked, touched = check(output, context, change, self.rules)
+        checked, touched = check(output, live, change, self.rules)
         notes = [f"{named('·'.join(checked.absent), '은', '는')} {context.comm} 모델에 없는 종류라 넣지 않았습니다."] if checked.absent else []
         if checked.outside:
             shown = "·".join(filter(None, checked.outside)) or "함께 말씀하신 것 가운데 일부"
@@ -785,7 +849,7 @@ class _Proposing:
                                   *(f"- {line}" for line in (*checked.missing, *checked.refused)), *notes], change, scopes=scopes))
         if checked.refused:
             raise _Answered(_result("REJECTED", [f"{context.name} 모델의 변경안을 만들지 못했습니다.", *(f"- {line}" for line in checked.refused), NOTHING_SAVED, *notes],
-                                    change, scopes=scopes))
+                                    change, scopes=scopes, shown_scopes=_unique([*change.get("shown_scopes", ()), *used])))
         return checked, notes, used
 
     def no_kind(self, labels, context: ModelContext, scopes) -> dict:
@@ -805,15 +869,21 @@ class _Proposing:
         if not checked.changes:
             if checked.absent:
                 return self.no_kind(checked.absent, context, used)
+            if checked.saved and not checked.outside:
+                return _result("REJECTED", ["앞에서 보여 드린 변경안의 내용은 이미 모델에 저장되어 있고, 더 바꿀 것을 찾지 못해 변경안을 만들지 않았습니다.",
+                                            "더 바꿀 것이 있으면 무엇을 어떤 값으로 바꿀지 알려 주세요.", *notes], change, scopes=used)
             return _result("NOT_MODEL_CHANGE", [], change)
         sent = await self.call("propose", self.rules.propose_tool, {
             "model": change["model"], "changes": canonical_json(list(checked.changes)).decode("utf-8")}, used)
         values, used = self.answered(sent, change["model"], context.name, notes, used)
         warnings = values.get("warnings") or []
-        lines = [f"{context.name} 모델의 변경안을 만들었습니다.", *(change_line(item, context, self.rules) for item in checked.changes),
+        made = [change_line(item, context, self.rules) for item in checked.changes]
+        before = change.get("before") or {}
+        lines = [f"{context.name} 모델의 변경안을 만들었습니다.", *made,
                  *(f"주의: {self.readable(line)}" for line in warnings), *flow_lines(checked.changes, context, self.rules, warnings), *notes,
+                 "" if before.get("model") != context.name else LEFT if checked.saved or before.get("new") else JOINED,
                  "적용하면 편집본을 새로 만듭니다." if context.state == "NONE" else "", SAVED_BY_USER]
-        return _result("CREATED", lines, change, proposal=values["proposal"], scopes=used)
+        return _result("CREATED", lines, change, proposal=values["proposal"], scopes=used, **_card(change, context.name, checked.changes, context, made, used, checked.kept))
 
     def readable(self, line: str) -> str:
         """원천이 적은 종류 이름을 사용자가 부르는 말로 바꿉니다."""
@@ -852,7 +922,7 @@ class _Proposing:
                 continue
         else:
             raise self.too_long()
-        wanted = new_model_request(await self.write(NEW_MODEL_STAGE, data, change["scopes"]), change, rules)
+        wanted = new_model_request(await self.write(NEW_MODEL_STAGE, data, _unique([*change["scopes"], *change.get("shown_scopes", ())])), change, rules)
         if wanted.name is None and not (wanted.branch and wanted.base):
             return _ask(["어느 모델 아래에 브랜치를 만들지 모델 이름을 알려 주세요." if wanted.branch else "새로 만들 모델의 이름을 알려 주세요."], change)
         # 있는 이름인지 먼저 봅니다. 브랜치를 달라고 했는데 없는 이름을 보내면 TC가 새 루트를 만듭니다.
@@ -866,10 +936,12 @@ class _Proposing:
                 return _refused_call("EMPTY", change, place)
             if held.parent and (wanted.name is None or held.matched_by == "EQUIPMENT"):
                 wanted = replace(wanted, name=held.parent, base=wanted.base or place)
-        elif held is not None and held.matched_by != "EQUIPMENT":
+        if held is not None and await self.made_already(wanted):
+            return await self.model_change()
+        if not wanted.branch and held is not None and held.matched_by != "EQUIPMENT":
             return _result("REJECTED", [f"{held.name} 모델이 이미 있습니다. 다른 이름을 쓰거나, 그 모델을 바꾸려면 바꿀 내용을 말씀해 주세요.",
                                         f"브랜치가 필요하면 \"{held.parent or held.name} 아래에 브랜치 만들어 줘\"처럼 요청해 주세요.", NOTHING_SAVED], change, scopes=list(held.scopes))
-        elif wanted.base is None and wanted.comm is None:
+        if not wanted.branch and wanted.base is None and wanted.comm is None:
             return _ask([f"{named(wanted.name, '을', '를')} 어떤 통신 방식({', '.join(rules.new_model.comms)})으로 만들지 알려 주세요. 본뜰 모델이 있으면 그 이름을 말씀하셔도 됩니다."],
                         change, scopes=list(change["scopes"]))
         used, notes, changes, source = list(held.scopes) if held else [], _also(change), (), None
@@ -886,12 +958,22 @@ class _Proposing:
         comm = wanted.comm or (source.comm if source else None)
         copied = f"{wanted.base} 모델의 {f'{wanted.version} 버전' if wanted.version else '최신 저장 버전'}" if wanted.base else (
             f"{wanted.name}의 최신 버전" if wanted.branch else None)
-        lines = ["새 모델의 변경안을 만들었습니다.",
-                 f"- {named(wanted.name, '은', '는')} 이미 있는 루트 모델입니다. 그 아래에 브랜치만 만듭니다." if wanted.branch else f"- 루트 모델 {named(wanted.name, '을', '를')} 새로 만듭니다.",
+        made = [f"- {named(wanted.name, '은', '는')} 이미 있는 루트 모델입니다. 그 아래에 브랜치만 만듭니다." if wanted.branch else f"- 루트 모델 {named(wanted.name, '을', '를')} 새로 만듭니다.",
                  f"- 만들 브랜치: {values.get('modelName') or '확인하지 못함'}", f"- 통신 방식: {comm or '본뜬 모델과 같음'}", f"- 제조사: {wanted.maker}" if wanted.maker else "",
-                 f"- 본뜬 모델: {copied}" if copied else "- 빈 모델에서 시작합니다.", *(change_line(item, source, rules) for item in changes),
-                 *(f"주의: {self.readable(line)}" for line in values.get("warnings") or []), *notes, "적용하면 편집본까지 만듭니다.", SAVED_BY_USER]
-        return _result("CREATED", lines, change, model=values.get("modelName") or wanted.name, proposal=values["proposal"], scopes=used)
+                 f"- 본뜬 모델: {copied}" if copied else "- 빈 모델에서 시작합니다.", *(change_line(item, source, rules) for item in changes)]
+        lines = ["새 모델의 변경안을 만들었습니다.", *made,
+                 *(f"주의: {self.readable(line)}" for line in values.get("warnings") or []), *notes, JOINED if change.get("before") else "", "적용하면 편집본까지 만듭니다.", SAVED_BY_USER]
+        model = values.get("modelName") or wanted.name
+        return _result("CREATED", lines, change, model=model, proposal=values["proposal"], scopes=used,
+                       **_card(change, model, changes, source, made, used, new={"name": wanted.name, "suffix": wanted.suffix}))
+
+    async def made_already(self, wanted: "NewModel") -> bool:
+        """앞에서 보여 준 새 모델을 사용자가 이미 만들었는지입니다. 만들었으면 그 모델을 바꾸는 요청으로 고칩니다."""
+        before = self.change.get("before") or {}
+        if before.get("new") != {"name": wanted.name, "suffix": wanted.suffix} or await self.found("made", before["model"]) is None:
+            return False
+        self.change, self.position = {**self.change, "model": before["model"], "new": False}, "made"
+        return True
 
 
 @dataclass(frozen=True)

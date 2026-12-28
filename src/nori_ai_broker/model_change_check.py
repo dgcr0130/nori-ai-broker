@@ -9,12 +9,13 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 
+from .model_change_before import key_of, saved_changes, unsaved
 from .model_change_context import TEMPLATE, ModelContext, Row, compact
 from .model_change_edits import (
     SOURCES, condition_text, expected_value, field_source, field_value, filter_text, leaves, same_value, separator, split_source, tokens, used_sources, with_conditions, with_leaf, with_text,
     with_token, without_leaves, without_text, without_token,
 )
-from .model_change_request import MAX_CHANGES, OUTSIDE, asked_kinds, asked_rows, evidence, meant
+from .model_change_request import MAX_CHANGES, OUTSIDE, asked_kinds, asked_rows, evidence, made_name, meant, refused_before
 from .model_change_words import (
     ARROW, EVERY, NAMES, NUMBERED, SECRET_VALUES, actions_of, bare, counted, guesses, in_unit, joined_time, likeness, named, names_in, near, places, ranged, respelled,
     says_no, says_yes, spoken, spoken_block, unit_in, with_called,
@@ -62,6 +63,8 @@ class Checked:
     absent: tuple[str, ...] = ()  # 이 모델에 없는 종류
     outside: tuple[str, ...] = ()  # 모델의 내용이 아닌 것
     several: bool = False  # 한 번에 만들 수 있는 수를 넘었는지
+    saved: bool = False  # 앞에서 보여 준 변경안이 지금 모델에 이미 저장되어 있는지
+    kept: frozenset = frozenset()  # 그 가운데 이번에 다시 적지 않아 그대로 두는 행
     notes: tuple[str, ...] = ()  # 변경안과 함께 알릴 말. 이미 그 값인 행, 말하지 않았지만 고른 행과 불렀지만 넣지 않은 이름입니다
 
 
@@ -71,10 +74,14 @@ class _Stop(Exception):
 
 class _Check:
     def __init__(self, context: ModelContext, change: Mapping, rules: ModelChangeRules, items: Iterable[Mapping] = ()):
+        self.live, self.saved = context, saved_changes(context, change.get("before"))  # 지금 모델과, 그 안에 이미 저장된 앞 변경안
+        self.kept = self.saved.keys | self.saved.gone if self.saved else frozenset()  # 이미 저장되어 있는데 27B가 다시 적지 않은 행
+        context = self.saved.context if self.saved else context
         self.context, self.rules, self.model = context, rules, change["model"]
-        self.items = list(items)  # 27B가 적은 변경
+        self.items = [item | {"name": name} if (name := self.without_kind(item)) else item for item in items]  # 27B가 적은 변경
         self.sources = used_sources((row.json("actionDataIndex") for row in context.of("workflow")), (row.json("workflowFilter") for row in context.of("workflow")))
-        self.reply = change["replies"][-1] if change["replies"] and len(change["questions"]) > 1 else ""  # 바로 앞에 되물은 글
+        self.replied = [(reply, answer) for reply, answer in zip(change["replies"], change["questions"][1:]) if isinstance(reply, str)]  # 되물은 글과 그 답
+        self.reply = change["replies"][-1] if change["replies"] and len(change["questions"]) > 1 and isinstance(change["replies"][-1], str) else ""  # 바로 앞에 되물은 글
         self.last, self.agreed, self.denied = change["request"] or change["questions"][-1], "", ""
         self.answered(change["questions"])
         self.text = "\n".join([*change["questions"], *filter(None, [self.agreed])])
@@ -163,6 +170,14 @@ class _Check:
 
     def every(self) -> bool:
         return EVERY.search(self.plain) is not None
+
+    def without_kind(self, item) -> str | None:
+        """ "DCOP TEMP_AVG"처럼 종류까지 이름에 적은 것이면, 고치거나 지울 행의 이름입니다."""
+        kind, name = self.rules.kinds[item["kind"]], (item["name"] or "").strip()
+        nodes = [node for node in self.context.nodes if self.rules.kinds[node].message] if kind.message else [item["kind"]]
+        held = {row.name for node in nodes for row in self.context.of(node)}
+        found = re.match(rf"(?:{re.escape(kind.label)}|{kind.pattern.pattern})\s+", name, re.I)
+        return name[found.end():] if item["action"] != "ADD" and name not in held and found and name[found.end():] in held else None
 
     # ------------------------------------------------------------ 행 찾기
 
@@ -427,6 +442,27 @@ class _Check:
 
     # ------------------------------------------------------------ 변경 하나
 
+    def each(self, item) -> None:
+        """변경 하나를 봅니다. 앞에서 보여 준 변경안이 이미 저장되어 있으면 저장하기 전의 모델에서 읽고, 지우거나 이미 더한 행을 고치라는 것만 지금 모델에서 읽습니다."""
+        removing = item["action"] == "REMOVE" and not item.get("parts")
+        if self.saved and removing and (done := self.among(item, self.saved.gone)) and not self.among(item, {row.key for row in self.live.rows}, exact=True):
+            self.kept -= done
+            return
+        added = {} if self.saved is None else self.saved.keys - {row.key for row in self.saved.context.rows}
+        if self.saved and (removing or item["action"] != "ADD" and self.among(item, added)):
+            self.context = self.live
+        try:
+            self.change(item)
+        finally:
+            self.context = self.saved.context if self.saved else self.live
+
+    def among(self, item, keys, *, exact=False) -> set[tuple]:
+        """행들(`keys`) 가운데 27B가 적은 변경이 부른 것입니다. 메시지는 어느 표에 있든 봅니다. 업무나 종류를 적지 않았으면 이름만 보고, `exact`이면 그것까지 같아야 합니다."""
+        name, message = bare(item["name"] or ""), self.rules.kinds[item["kind"]].message
+        said = item.get("owner"), item.get("type")
+        return {key for key in keys if bare(key[3]) == name and (key[0] == item["kind"] or message and self.rules.kinds[key[0]].message)
+                and (said == key[1:3] if exact else all(one in {None, other} for one, other in zip(said, key[1:3])))}
+
     def change(self, item) -> None:
         action, node, raw = item["action"], item["kind"], (item["name"] or "").strip().strip("'\"‘’“”")
         like = self.said_like(item)
@@ -451,10 +487,12 @@ class _Check:
             self.ask(f"{self.label(node)}의 이름을 알려 주세요.")
         name = rows[0].name if rows else written
         self.guessed += [name] * (written is None and name not in self.guessed)
+        verbs = actions_of(name, self.plain, self.rules)
+        if not rows and (action == "ADD" or "ADD" in verbs) and name.casefold() in {called.casefold() for called in (self.model, self.context.name, self.context.parent) if called} and not self.answered_name(node, name):
+            self.ask(f"{self.label(node)}의 이름을 알려 주세요.")  # 바꿀 모델의 이름을 새 행의 이름으로 적었습니다
         likes = self.rows(node, like) if like else []
         if like and action == "ADD" and not likes:
             self.ask(f"본뜰 {self.label(node)} {named(like, '이', '가')} 이 모델에 없습니다." + self.others(node, like))
-        verbs = actions_of(name, self.plain, self.rules)
         if action != "ADD" and "ADD" not in verbs and not rows and not any(key[0] == node and key[3] == name for key in self.made):
             self.ask(self.unheld(node, name, action))  # 업무나 종류를 되물어도 고칠 행이 없습니다
         key_type = self.type(item, node, name, likes)
@@ -475,6 +513,10 @@ class _Check:
             f"{shown}의 {named(labels, '은', '는')} 이미 말씀하신 값과 같아 넣지 않았습니다.")
         entry = (f"{shown}의 {named(labels, '은', '는')} 이미 말씀하신 값과 같습니다.", note)
         self.unchanged += [entry] * (entry not in self.unchanged)
+
+    def answered_name(self, node, name) -> bool:
+        """이 종류의 이름을 되물었을 때 답한 이름인지입니다."""
+        return any(f"{self.label(node)}의 이름을 알려" in reply and spoken(name, answer) for reply, answer in self.replied)
 
     def message_like(self, name, like) -> None:
         """본뜬 Flow의 메시지가 모델에 없으면, 본뜰 메시지와 같은 종류로 함께 더합니다."""
@@ -537,7 +579,8 @@ class _Check:
                 raise _Stop
         elif not cells and made is None:
             self.nothing(node, name, shown)
-        elif row is not None and cells and all(row.readable(column) and (row.values[column] or None) == value for column, value in cells.items()):
+        elif row is not None and cells and not (self.saved and key in self.saved.keys) and all(
+                row.readable(column) and (row.values[column] or None) == value for column, value in cells.items()):
             self.skipped(row, cells)
             return
         self.put(key, "SET" if action == "SET" and (made is None or made["op"] == "SET") else "ADD", cells, like)
@@ -710,11 +753,26 @@ class _Check:
                     self.ask(f"{self.label(node)} {name}에 넣을 {named(label, '이', '가')} {token}인 것이 맞는지 알려 주세요.")
                 self.ask(f"{self.label(node)} {name}에 넣을 {named(label, '을', '를')} 알려 주세요.")
         verbs = [actions_of(token, self.plain, self.rules) for token in found]
+        found = [token if token in {*tokens(now), *tokens(before), *whole} else self.pointed(node, column, token, name) for token in found]
         if now and not set(tokens(now)) <= set(found) and {"SET"} not in verbs:
             for token, verb in zip(found, verbs):
                 now = self.item({"edit": "REMOVE" if verb == {"REMOVE"} else "ADD", "name": token}, (node, None, None, name), now, column, before)
             return now
         return separator(before, now).join(dict.fromkeys(found))
+
+    def pointed(self, node, column, said, name) -> str:
+        """목록에 새로 넣을 번호입니다. 모델이나 같은 요청에 있는 행을 가리켜야 합니다. 목록에 없는 숫자 번호는 TC가 경고하고 받으므로 그대로 둡니다."""
+        listed, label = LISTED[column], self.rules.kinds[node].columns[column].label
+        rows, whole = self.context.of(listed), self.context.whole(listed)
+        if re.fullmatch(r"\d+", said) or any(row.name == said for row in rows) or any(
+                item["kind"] == listed and item["action"] != "REMOVE" and (item["name"] or "").strip() == said for item in self.items) or not whole and NAMES.fullmatch(said):
+            return said
+        same = [row for row in rows if " ".join((row.values.get("description") or "").split()).casefold() == said.casefold()]
+        if len({row.name for row in same}) == 1 and whole:
+            self.touched += same
+            self.guessed += [same[0].name] * (same[0].name not in self.guessed)
+            return same[0].name
+        self.ask(f"{self.label(node)} {name}에 넣을 {label}의 번호를 알려 주세요." + (f" 말씀하신 ‘{said}’에 맞는 {named(label, '은', '는')} 이 모델에 없습니다." if whole else ""))
 
     def with_template(self, template, now) -> str | None:
         index = _loaded(now) or {}
@@ -1041,6 +1099,7 @@ class _Check:
         self.used |= set(compared)
         name = part["name"].strip() if compared else self.known(part, tokens(now), label, key, self.context.of(LISTED[column]))
         if part["edit"] == "ADD":
+            name = name if compared or name in tokens(now) else self.pointed(key[0], column, name, key[3])
             if name in tokens(now):
                 self.refuse(f"{shown}에 {label} {named(name, '이', '가')} 이미 있습니다.")
             return with_token(now, name, separator(before, now))
@@ -1217,15 +1276,16 @@ def check(output: Mapping, context: ModelContext, change: Mapping, rules: ModelC
             absent.append(rules.kinds[item["kind"]].label)
     for item in checker.items:
         try:
-            checker.change(item)
+            checker.each(item)
         except _Stop:
             pass
-    if _renumbered(checker):
+    checker.context, checker.kept = context, checker.kept - checker.made.keys()
+    if _renumbered(checker, refused_before(change)):
         return Checked(refused=(RENAME,)), []
     if checker.unchanged and not checker.made and not checker.missing:
         checker.refused += [line for line, _ in checker.unchanged]
     _with_messages(checker)
-    spare = change.get("new")
+    spare = made_name(change)
     if not output["changes"] and not spare:
         # 이 모델에 없는 종류만 말했으면 무엇을 바꿀지 되물을 것이 없습니다.
         said, gone = asked_kinds(context, checker.asked, rules)
@@ -1236,23 +1296,31 @@ def check(output: Mapping, context: ModelContext, change: Mapping, rules: ModelC
         if len(output["changes"]) == MAX_CHANGES and (wide or any(len(names) > MAX_CHANGES for names in checker.spans)):
             return Checked(several=True), []
         _filled(checker)
-    if not (checker.made or checker.missing or checker.refused or outside or absent or spare):
+    if not (checker.made or checker.missing or checker.refused or outside or absent or spare or checker.saved):
         checker.ask("무엇을 어떻게 바꿀지 이름과 새 값을 함께 알려 주세요.", stop=False)
-    if outside and change.get("chosen") and not checker.items and not absent and (rows := asked_rows(context, checker.asked)):
-        # 모델에 있는 행을 불렀는데 모델의 것이 아니라고 읽었습니다.
-        outside = []
-        checker.ask(f"{checker.label(rows[0].node)} {rows[0].name}에서 무엇을 어떤 값으로 바꿀지 알려 주세요.", stop=False)
-    made = tuple(checker.made.values())
+    if outside and change.get("chosen") and not checker.items and not absent:
+        # 모델에 있는 행이나 종류를 불렀는데 모델의 것이 아니라고 읽었습니다.
+        rows, kinds = asked_rows(context, checker.asked), asked_kinds(context, checker.asked, rules)[0]
+        if rows or kinds:
+            outside = []
+            checker.ask(f"{checker.label(rows[0].node)} {rows[0].name}에서 무엇을 어떤 값으로 바꿀지 알려 주세요." if rows
+                        else f"{'·'.join(map(checker.label, kinds))} 가운데 어느 것의 무엇을 어떤 값으로 바꿀지 이름을 함께 알려 주세요.", stop=False)
+    made = tuple(unsaved(checker.made.values(), checker.saved, context) if checker.saved else checker.made.values())
+    if checker.saved:
+        keys = {key_of(item) for item in made}
+        checker.touched += [row for row in context.rows if row.key in keys]  # 카드에 지금 값을 보이는 행입니다
     if len(made) > MAX_CHANGES:
         return Checked(several=True), []
     notes = [note for _, note in checker.unchanged] if made else []
+    if checker.kept and not checker.missing and not checker.refused:
+        notes.append(f"앞 변경안에서 이미 저장한 {named(', '.join(f'{checker.label(key[0])} {key[3]}' for key in sorted(checker.kept, key=str)), '은', '는')} 그대로 둡니다.")
     if checker.unfit:
         notes.append(f"{named('·'.join(dict.fromkeys(checker.unfit)), '은', '는')} {context.comm} 모델에 없는 칸이라 넣지 않았습니다.")
     if made and checker.guessed:
         notes.append(f"이름을 말씀하지 않아 {', '.join(checker.guessed)}{'으로' if checker.guessed[-1][-1] in '036MNmn' else '로'} 읽었습니다.")
     if made and not checker.missing and unplaced:
         notes.append(f"{named(', '.join(unplaced), '은', '는')} 이 변경안에 넣지 않았습니다.")
-    return Checked(made, tuple(checker.missing), tuple(checker.refused), tuple(dict.fromkeys(absent)), tuple(dict.fromkeys(outside)), notes=tuple(notes)), checker.touched
+    return Checked(made, tuple(checker.missing), tuple(checker.refused), tuple(dict.fromkeys(absent)), tuple(dict.fromkeys(outside)), saved=checker.saved is not None, kept=checker.kept, notes=tuple(notes)), checker.touched
 
 
 def _with_messages(checker: _Check) -> None:
@@ -1272,9 +1340,9 @@ def _with_messages(checker: _Check) -> None:
             checker.ask(f"Flow {named(name, '이', '가')} 처리할 메시지가 이 모델에 없습니다. {shown}도 함께 추가하는 것이 맞는지 알려 주세요.", stop=False)
 
 
-def _renumbered(checker: _Check) -> bool:
-    """이름이나 번호를 바꾸라는 말인지입니다. TC는 행의 이름을 바꾸지 못하므로 27B가 어떻게 적었든 안내합니다."""
-    plain, rules = checker.plain, checker.rules
+def _renumbered(checker: _Check, told: bool) -> bool:
+    """이름이나 번호를 바꾸라는 말인지입니다. TC는 행의 이름을 바꾸지 못하므로 27B가 어떻게 적었든 안내합니다. 이미 안내한 뒤에는 마지막 말만 봅니다."""
+    plain, rules = with_called(checker.last) if told else checker.plain, checker.rules
     edit = r"\s*번?\s*(?:으로|로)\s*(?:(?:좀|다시|새로)\s*)*(?:바꾸|바꿔|바꿀|변경|교체|수정|고쳐|고치)"
     kinds = {item["kind"] for item in checker.items}
     for node in kinds:
@@ -1303,7 +1371,7 @@ def _unplaced(checker: _Check, change: Mapping) -> list[str]:
     """요청이 불렀지만 변경에 들어가지 않은 이름과 번호입니다. 되묻지 않고 답에 알리므로, 27B가 빠뜨린 변경이 있으면 사용자가 봅니다."""
     rules, context, plain = checker.rules, checker.context, checker.plain
     rows = {row.name.casefold() for row in context.rows}
-    known = _targets(checker, change) | {name.casefold() for name in checker.used}
+    known = _targets(checker, change) | {name.casefold() for name in (*checker.used, *(key[3] for key in checker.kept))}
     # 업무, 그룹, 경로와 지금 값은 바꿀 것의 이름이 아닙니다. 바꾸지 않는 Flow의 action은 그 Flow를 부른 이름일 수 있습니다.
     touched = {row.key for row in checker.touched}
     actions = {row.values["actionName"].casefold() for row in context.rows if row.values.get("actionName") and row.key not in touched}

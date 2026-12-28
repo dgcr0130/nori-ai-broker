@@ -6,7 +6,7 @@ from uuid import UUID
 import pytest
 
 from nori_ai_broker import workflow
-from nori_ai_broker.model_change import SAVED_BY_USER
+from nori_ai_broker.model_change import JOINED, SAVED_BY_USER
 from nori_ai_broker.scheduler import KIND_STAGE
 
 from classification_support import classification_question, needs
@@ -106,6 +106,25 @@ def test_a_short_answer_and_this_model_continue_the_conversation(changing, recei
     third = ask("이 모델의 LOAD_WAIT 파라미터를 70으로 바꿔 줘", first["conversationId"])
     api.run(process_job(api, egress), timeout=40)
     assert read(third["jobId"])["result"]["payload"]["proposal"] == CARD and tc.calls[-1][1]["model"] == "ASH_12"
+
+
+def test_what_is_said_after_a_card_is_joined_into_one_card(changing, receiver, egress, database):
+    """카드 뒤에 이어서 한 말은 앞의 변경까지 합친 카드 하나가 됩니다."""
+    api, tc, _, ask, read = changing
+    first = ask(QUESTION)
+    api.run(process_job(api, egress), timeout=40)
+    assert read(first["jobId"])["result"]["payload"]["proposal"] == CARD
+    tc.kind = "follow"
+    tc.reply = lambda document: output(item("SET", "model-parameter", "LOAD_WAIT", value="45"), item("SET", "model-parameter", "RETRY_MAX", value="5"))
+    second = ask("RETRY_MAX도 5로 해 주세요", first["conversationId"])
+    api.run(process_job(api, egress), timeout=40)
+    view = read(second["jobId"])
+    assert view["jobStatus"] == "SUCCEEDED" and view["result"]["payload"]["proposal"] == CARD and JOINED in view["result"]["payload"]["answer"]["text"]
+    assert [change["name"] for change in tc.proposed[1]] == ["LOAD_WAIT", "RETRY_MAX"] and [tool for tool, _ in tc.calls] == [CONTEXT, PROPOSE] * 2
+    assert len(written(receiver, {"what"})) == 2 == len(written(receiver))  # 종류와 변경을 말마다 한 번씩 묻습니다
+    asked = json.loads(written(receiver)[1]["data"]["messages"][1]["content"])["conversation"]
+    assert [next(iter(turn)) for turn in asked] == ["user", "proposed", "user"] and asked[0]["user"] == QUESTION
+    assert stage(database, second["jobId"], KIND_STAGE)["result"]["structured"] == {"what": "follow"}
 
 
 def test_a_worker_that_stopped_does_not_ask_the_model_twice(changing, receiver, egress, monkeypatch):

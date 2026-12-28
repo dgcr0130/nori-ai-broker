@@ -324,6 +324,28 @@ def _points(row: Made) -> list[tuple[str, str]]:
     return [("plc-group", row.owner)] if row.node == "plc-register" else []
 
 
+def applied(tc: Tc) -> None:
+    """사용자가 마지막 카드를 적용한 것입니다. 새 모델은 그 이름의 브랜치가 생깁니다."""
+    changes = tc.proposed[-1] if tc.proposed else tc.created[-1]["spec"]["changes"]
+    target = tc
+    if not tc.proposed:
+        name, spec = tc.created[-1]["model"], tc.created[-1]["spec"]
+        source = next((found[0] for found in [tc.find(spec["copyFrom"] or name)] if found), None)
+        target = Tc(spec["commInterface"] or source.comm, "MINE", source.rows if source else (), name=f"{name}_{spec['suffix'] or 'T01'}_kim", known=())
+        tc.others[target.name] = target
+    rows = {row.key: row for row in target.rows}
+    for change in changes:
+        key = change["node"], change["workflowName"], change["type"], change["name"]
+        if change["op"] == "REMOVE":
+            del rows[key]
+            continue
+        like = change["like"]
+        held = rows[(change["node"], like["workflowName"], like["type"], like["name"])] if like else rows.get(key)
+        started = {"enabled": "true"} if change["node"] in {"reportides", "eventides"} and held is None else {}
+        rows[key] = Made(change["node"], change["name"], started | (held.cells if held else {}) | change["cells"], change["workflowName"], change["type"])
+    target.rows = list(rows.values())
+
+
 class Store:
     """단계 원장입니다. 작업자가 다시 시작해도 남습니다."""
 
@@ -397,7 +419,7 @@ class Store:
             return
         if name == scheduler.KIND_STAGE:
             _, body, bound = self.config.prepare(data)
-            self.kinds.append(SimpleNamespace(document=json.loads(data["text"]), body=body, bound=bound))
+            self.kinds.append(SimpleNamespace(document=json.loads(data["text"]), body=body, bound=bound, scopes=scopes))
             kind = self.kind(self.kinds[-1]) if callable(self.kind) else self.kind
             if kind is None:
                 self.stages[name] |= {"state": "FAILED", "result": {"error": "LLM_UNAVAILABLE"}}
@@ -407,7 +429,7 @@ class Store:
             return
         assert (scopes or name == scheduler.NEW_MODEL_STAGE or not json.loads(data["text"])["rows"]) and not documents and not sources
         _, body, bound = self.config.prepare(data)
-        self.sent.append(SimpleNamespace(document=json.loads(data["text"]), body=body, bound=bound))
+        self.sent.append(SimpleNamespace(document=json.loads(data["text"]), body=body, bound=bound, scopes=scopes))
         if self.output_error:
             self.stages[name] |= {"state": "FAILED", "result": {"error": self.output_error}}
             return
@@ -482,7 +504,8 @@ def ask(monkeypatch, question, store, *, planned=None, prior=None, recent=None, 
     """질문 하나의 변경 결과입니다. 변경 단계로 가지 않으면 None입니다. `planned`는 분류가 읽은 계획입니다."""
     store.patch(monkeypatch)
     plan = planned or refused(question)
-    kind = asyncio.run(model_change.read_kind(store, job, question, {}, store.drive)) if model_change.asks_kind(plan, question, RULES, prior) else None
+    before = prior if model_change.follows(question, prior, RULES) else None
+    kind = asyncio.run(model_change.read_kind(store, job, question, {}, store.drive, before)) if model_change.asks_kind(plan, question, RULES, prior) else None
     plan = model_change.planned_changes(plan, question, RULES, job["id"], prior, recent, kind)
     if "modelChange" not in plan:
         return None

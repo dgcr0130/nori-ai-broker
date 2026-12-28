@@ -15,7 +15,7 @@ from .execution import (
 from .authorization import permission_error
 from .jobs import JobStore, Outcome, access_failure, unavailable_outcome
 from .knowledge.workflow import QUERY_PREFIX, authorize_query
-from .model_change import RESULT_STAGE, asks_kind, planned_changes, previous_changes, propose as propose_change, read_kind, without_changes
+from .model_change import RESULT_STAGE, asks_kind, follows, planned_changes, previous_changes, propose as propose_change, read_kind, without_changes
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
@@ -296,7 +296,8 @@ def build_graph(store: JobStore, egress: EgressClient):
                     # 검토로 정해졌으면 모델 변경인지 묻지 않습니다. 함께 부탁한 변경은 낱말만으로 정합니다.
                     planned = code_review.beside_changes(planned, lambda others: planned_changes(others, question, rules, job["id"], None, recent))
                 else:
-                    kind = await read_kind(store, job, question, state, drive_answer) if asks_kind(planned, question, rules, prior) else None
+                    before = prior if follows(question, prior, rules) else None
+                    kind = await read_kind(store, job, question, state, drive_answer, before) if asks_kind(planned, question, rules, prior) else None
                     planned = planned_changes(planned, question, rules, job["id"], prior, recent, kind)
             async with store.pool.connection() as db, db.transaction():
                 if await _current(db, store, job) is None:
