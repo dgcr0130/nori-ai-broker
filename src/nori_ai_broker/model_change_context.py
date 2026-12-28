@@ -1,10 +1,12 @@
 """`tc.model.changeContext`가 돌려준 지금 모델입니다. 행의 칸 이름과 값은 변경안에 적는 모양 그대로입니다."""
 
 import json
+import re
+from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from .model_change_words import SECRET_VALUES
+from .model_change_words import SECRET_VALUES, bare, ranged
 from .registration import ModelChangeRules
 
 TEMPLATE = "mdfTemplateName"  # Flow의 actionDataIndex 안에 있는 칸입니다
@@ -69,9 +71,32 @@ class ModelContext:
         """이 종류의 행을 모두 읽었는지입니다."""
         return self.complete or self.counts.get(node) == len(self.of(node))
 
+    def joined(self, other: "ModelContext") -> "ModelContext":
+        """같은 모델을 다시 읽어 얻은 행을 더한 것입니다."""
+        keys = {row.key for row in self.rows}
+        return replace(self, rows=type(self.rows)([*self.rows, *(row for row in other.rows if row.key not in keys)]))
+
     @property
     def flows(self) -> frozenset[str]:
         return frozenset(row.name for row in self.of("workflow"))
+
+
+def unread_names(context: ModelContext, text: str) -> list[str]:
+    """요청이 다르게 불러서 TC가 함께 보내지 않은, 행을 다 읽지 못한 모델의 이름입니다.
+
+    "sv 047 limit"은 이어 붙이고, "A_01부터 A_09까지"는 사이의 이름을 모두 부르며, "40번 구간"은 읽어 온 `SV_001_LIMIT` 같은 이름에서 번호만 바꿉니다.
+    """
+    names = {row.name for row in context.rows if not context.whole(row.node)}
+    if not names:
+        return []
+    spaced = [re.sub(r"[ \-]+", "_", found) for found in re.findall(r"(?<![A-Za-z0-9_])[A-Za-z]+(?:[ \-]+[A-Za-z0-9]+)+(?![A-Za-z0-9_])", text) if re.search(r"\d", found)]
+    between = [name for found in ranged(text, ())[1] for name in found]
+    shapes = Counter((found[1], len(found[2]), found[3]) for name in names if (found := re.fullmatch(r"(\D*[A-Za-z]\D*)(\d+)(\D*)", name)))
+    numbered = [f"{head}{int(number):0{width}}{tail}" for number in dict.fromkeys(re.findall(r"(?<![A-Za-z0-9_.])(\d+)\s*번(?!\s*째)", text))
+                if not any(int(number) in map(int, re.findall(r"\d+", row.name)) for row in context.rows)
+                for (head, width, tail), count in shapes.most_common(3) if count > 1]
+    held = {bare(row.name) for row in context.rows}
+    return [name for name in dict.fromkeys((*spaced, *between, *numbered)) if bare(name) not in held]
 
 
 def _text(value) -> str | None:

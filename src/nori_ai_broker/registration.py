@@ -197,6 +197,7 @@ class NewModelRules:
 class ModelChangeRules:
     """실행을 요청한 요구 가운데 모델 변경을 알아보는 말입니다. 분류 요청에는 넣지 않습니다."""
 
+    lookups: frozenset[str]  # 도구를 불러 자료를 보여 주는 조회. 문서로 답하는 안내는 아닙니다
     reads: frozenset[str]  # 모델의 내용을 보여 주는 조회. 바꾸라는 말을 이 조회로 읽은 요구를 바로잡습니다
     context_tool: str
     propose_tool: str
@@ -222,10 +223,10 @@ class ModelChangeRules:
     lookup: re.Pattern[str]
     apply: re.Pattern[str]
     excepted: re.Pattern[str]
-    every: re.Pattern[str]
-    either: re.Pattern[str]
     copy: re.Pattern[str]
-    comparisons: Mapping[str, re.Pattern[str]]  # 조건을 비교하는 방법과, 그 방법을 말했다고 볼 말
+    skip: re.Pattern[str]  # 조건의 값 바로 뒤에 이어 말한, 그 값이면 Flow를 돌지 않게 하라는 말
+    more: re.Pattern[str]  # "필드가 하나 모자라요"처럼 만들라는 말 없이 새로 더해 달라는 말
+    comparisons: tuple[str, ...]  # 조건을 비교하는 방법. 같은지(equals)는 뺀 것입니다
     transforms: Mapping[str, re.Pattern[str]]  # 비교하거나 옮기기 전에 값을 다듬는 방법
     outside: str  # 모델의 내용이 아닌 것을 27B에 설명하는 말
     kinds: Mapping[str, ChangeKind]
@@ -543,8 +544,8 @@ def _change_kind(value, comms):
 
 def _model_change(value, host, intents):
     """모델 변경 요청을 알아보는 말과 도구입니다."""
-    words = ("model edit wish create order display remove clear describe current object also reply rename equipmentParameter notModel message cancel lookup apply except every "
-             "or copy")
+    words = ("model edit wish create order display remove clear describe current object also reply rename equipmentParameter notModel message cancel lookup apply except copy "
+             "skip more")
     _keys(value, f"reads context propose proposeNew {words} comparisons transforms outside kinds nodes newModel screen elsewhere words")
     for name, schema in (("context", "model:string,focus:string"), ("propose", "model:string,changes:string"), ("proposeNew", "model:string,spec:string")):
         tool = value[name]
@@ -560,8 +561,8 @@ def _model_change(value, host, intents):
     if any(not set(_strings(nodes)) <= kinds.keys() for nodes in value["nodes"].values()):
         raise ValueError
     return ModelChangeRules(
-        frozenset(reads), value["context"], value["propose"], value["proposeNew"], *(_expression(value[name]) for name in words.split()),
-        _expressions(value["comparisons"]), _expressions(value["transforms"]), _label(value["outside"]), MappingProxyType(kinds),
+        frozenset(name for name, rule in intents.items() if rule.document is None), frozenset(reads), value["context"], value["propose"], value["proposeNew"], *(_expression(value[name]) for name in words.split()),
+        tuple(_strings(value["comparisons"])), _expressions(value["transforms"]), _label(value["outside"]), MappingProxyType(kinds),
         MappingProxyType({comm: tuple(nodes) for comm, nodes in value["nodes"].items()}),
         NewModelRules(_expression(new["matches"]), _expression(new["needed"]), _expression(new["about"]), _expression(new["branch"]), _expression(new["maker"]), comms), _expressions(value["screen"]),
         tuple(_expression(pattern) for pattern in _strings(value["elsewhere"])), frozenset(_strings(value["words"])),

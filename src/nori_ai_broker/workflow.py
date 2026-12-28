@@ -14,12 +14,12 @@ from .execution import (
 from .authorization import permission_error
 from .jobs import JobStore, Outcome, access_failure, unavailable_outcome
 from .knowledge.workflow import QUERY_PREFIX, authorize_query
-from .model_change import RESULT_STAGE, planned_changes, previous_changes, propose as propose_change, without_changes
+from .model_change import RESULT_STAGE, asks_kind, planned_changes, previous_changes, propose as propose_change, read_kind, without_changes
 from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, requeue_call, retire_call
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import (
-    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, NEW_MODEL_STAGE, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
+    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, KIND_STAGE, KIND_WAIT_SECONDS, NEW_MODEL_STAGE, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
     optional_query_stage, owned_job, reserve_stages, yield_job,
 )
 
@@ -115,8 +115,11 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 if call["stage"] in ANSWER_WAITS:
                     # 끝날 만한 시간이 없는 작성이나 확인은 모델의 자리만 차지하므로 보내지 않고, 서버 문장과 목록으로 답을 확정합니다.
                     changing = call["stage"] in {CHANGE_STAGE, NEW_MODEL_STAGE}
-                    late = remaining < (CHANGE_WAIT_SECONDS if changing else CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE else WRITING_WAIT_SECONDS)
-                    remaining -= FINISH_SECONDS + (CHANGE_CALL_SECONDS if changing else 0)
+                    choosing = call["stage"] == KIND_STAGE
+                    late = remaining < (KIND_WAIT_SECONDS if choosing else CHANGE_WAIT_SECONDS if changing else CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE
+                                        else WRITING_WAIT_SECONDS)
+                    # 변경인지 고르는 단계는 뒤의 조회와 답 쓰기가 쓸 시간을 남기고 끝냅니다.
+                    remaining -= WRITING_WAIT_SECONDS if choosing else FINISH_SECONDS + (CHANGE_CALL_SECONDS if changing else 0)
                     if late:
                         await retire_call(db, call, now)
                         await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)
@@ -281,7 +284,9 @@ def build_graph(store: JobStore, egress: EgressClient):
                 return await fail(job, PLAN, "CONTRACT_INVALID")
             if registration.model_change is not None:
                 prior, recent = await previous_changes(store, job)
-                planned = planned_changes(planned, phase["result"]["question"], registration.model_change, job["id"], prior, recent)
+                question, rules = phase["result"]["question"], registration.model_change
+                kind = await read_kind(store, job, question, state, drive_answer) if asks_kind(planned, question, rules, prior) else None
+                planned = planned_changes(planned, question, rules, job["id"], prior, recent, kind)
             async with store.pool.connection() as db, db.transaction():
                 if await _current(db, store, job) is None:
                     return {"next_node": END}

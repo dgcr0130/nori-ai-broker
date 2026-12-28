@@ -24,8 +24,12 @@ CHANGE_WAIT_SECONDS = 50
 CHANGE_CALL_SECONDS = 10
 CHANGE_STAGE = "model-change.write"
 NEW_MODEL_STAGE = "model-change.new"  # 새 모델의 이름과 본뜰 모델만 읽는 짧은 단계입니다. 이어서 변경까지 읽을 수 있습니다
+KIND_STAGE = "model-change.kind"  # 부탁한 일이 모델을 바꾸는 것인지만 고르는 짧은 단계입니다. 답을 받지 못하면 낱말만으로 정합니다
+# 고른 뒤에 남겨 두는 시간은 뒤의 단계 가운데 가장 긴 문서 답 쓰기의 것이고, 고르는 데는 10초를 줍니다. 290건을 잰 답 하나가 약 4초입니다(2026-12-26, 27B).
+KIND_WAIT_SECONDS = WRITING_WAIT_SECONDS + 10
 # 답을 쓰는 모델 단계와, 차례를 기다리다 포기하는 남은 시간입니다. 이 단계가 실패해도 서버 답으로 작업을 끝냅니다.
-ANSWER_WAITS = {"answer.write": WRITING_WAIT_SECONDS, CHECK_STAGE: CHECK_WAIT_SECONDS, CHANGE_STAGE: CHANGE_WAIT_SECONDS, NEW_MODEL_STAGE: CHANGE_WAIT_SECONDS}
+ANSWER_WAITS = {"answer.write": WRITING_WAIT_SECONDS, CHECK_STAGE: CHECK_WAIT_SECONDS, CHANGE_STAGE: CHANGE_WAIT_SECONDS, NEW_MODEL_STAGE: CHANGE_WAIT_SECONDS,
+                KIND_STAGE: KIND_WAIT_SECONDS}
 PRECEDENT_QUERY_STAGE = "classification.precedent-query"
 PRECEDENT_SELECTION_STAGE = "workflow.precedent-selection"
 

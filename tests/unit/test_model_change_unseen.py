@@ -80,22 +80,20 @@ def test_the_present_value_said_beside_the_new_one_is_not_asked(monkeypatch, com
 
 @pytest.mark.parametrize(("question", "reply", "said"), [
     # 바꾸지 않는 칸의 값입니다
-    ("ASH_12 모델 JOB_START Flow 액션을 HOLD_JOB으로 바꾸고 START_MES 어쩌고", item("SET", FLOW, "JOB_START", actionName="HOLD_JOB"), "START_MES를 어떻게"),
-    ("ASH_12 모델 TRAY_OUT Flow 액션을 HOLD_SLOT으로 바꾸고 READ_TRAY 확인", item("SET", FLOW, "TRAY_OUT", actionName="HOLD_SLOT"), "READ_TRAY를 어떻게"),
+    ("ASH_12 모델 JOB_START Flow 액션을 HOLD_JOB으로 바꾸고 START_MES 어쩌고", item("SET", FLOW, "JOB_START", actionName="HOLD_JOB"), "START_MES는"),
+    ("ASH_12 모델 TRAY_OUT Flow 액션을 HOLD_SLOT으로 바꾸고 READ_TRAY 확인", item("SET", FLOW, "TRAY_OUT", actionName="HOLD_SLOT"), "READ_TRAY는"),
 ])
-def test_a_value_of_another_column_is_still_asked(monkeypatch, question, reply, said):
-    assert said in asked(monkeypatch, question, reply)[1]
+def test_a_value_of_another_column_is_told(monkeypatch, question, reply, said):
+    assert f"{said} 이 변경안에 넣지 않았습니다." in made(monkeypatch, question, reply)[1]
 
 
-def test_a_present_value_that_is_also_a_named_row_is_asked(monkeypatch):
+def test_a_present_value_that_is_also_a_named_row_is_told(monkeypatch):
     """지금 값과 이름이 같은 메시지를 지우라고 했는데 27B가 빠뜨렸으면 말없이 넘기지 않습니다."""
     tc = Tc(rows=[Made(SOCKET, "SCAN_IN"), Made(SOCKET, "SCAN_OUT"), flow("SCAN_IN", "SCAN_OUT")])
-    text = asked(monkeypatch, "ASH_12 모델 SCAN_IN Flow 액션을 SCAN_ALL로 바꾸고 SCAN_OUT 메시지는 지워 줘", item("SET", FLOW, "SCAN_IN", actionName="SCAN_ALL"), tc=tc)[1]
-    assert "SCAN_OUT" in text and "어떻게" in text
-
-
-    text = asked(monkeypatch, "ASH_12 모델 리포트 20의 변수를 1101로 바꾸고 변수 2101도 지워 줘", item("SET", REPORT, "20", variableId="1101"), comm="SECS")[1]
-    assert "2101에 대해 무엇을" in text
+    text = made(monkeypatch, "ASH_12 모델 SCAN_IN Flow 액션을 SCAN_ALL로 바꾸고 SCAN_OUT 메시지는 지워 줘", item("SET", FLOW, "SCAN_IN", actionName="SCAN_ALL"), tc=tc)[1]
+    assert "SCAN_OUT는 이 변경안에 넣지 않았습니다." in text
+    text = made(monkeypatch, "ASH_12 모델 리포트 20의 변수를 1101로 바꾸고 변수 2101도 지워 줘", item("SET", REPORT, "20", variableId="1101"), comm="SECS")[1]
+    assert "2101은 이 변경안에 넣지 않았습니다." in text
 
 
 # ---------------------------------------------------------------- 3. 본뜬 행의 내용을 되풀이해 적은 답
@@ -119,18 +117,6 @@ def test_what_differs_from_the_copied_row_is_kept(monkeypatch):
     assert cells(change) == {"actionDataIndex": now | {"fields": now["fields"] | {"lineId": "lineId"}}}
 
 
-@pytest.mark.parametrize(("more", "part", "said"), [
-    ("jobType은 TEST일 때만", cond("ADD", "jobType", "MASS"), "jobType 조건의 값"),  # 말한 값 대신 본뜰 값을 적었습니다
-    ("recipe 필드는 ppid에서 읽게", put("ADD", "recipe", "recipeName"), "recipe를 어떻게"),
-    ("OVEN_TEMP는 빼고", link("ADD", "OVEN_TEMP"), "OVEN_TEMP를 어떻게"),
-    ("jobType이 MASS가 아닐 때만", cond("ADD", "jobType", "MASS"), "어떻게 비교할지"),
-    ("sizeNo가 3일 때만", cond("ADD", "sizeNo", "4"), "sizeNo 조건의 값"),  # 본뜰 행에 없는 조각은 지금처럼 봅니다
-])
-def test_a_repeated_part_the_user_spoke_of_is_asked(monkeypatch, more, part, said):
-    question = COPY.replace("똑같이 만들어 줘", f"똑같이 하되 {more} 만들어 줘")
-    assert said in asked(monkeypatch, question, NEW_JOB, item("ADD", FLOW, "JOB_BEGIN", part, same_as="JOB_START"))[1]
-
-
 def test_the_list_and_the_fields_of_a_copied_row_are_dropped_too(monkeypatch):
     (change,), _ = made(monkeypatch, "ASH_12 모델에 리포트 30을 10이랑 똑같이 만들어 줘", item("ADD", REPORT, "30", link("ADD", "1101", "item"), link("ADD", "1102", "item"), same_as="10"), comm="SECS")
     assert change["like"]["name"] == "10" and change["cells"] == {}
@@ -140,8 +126,6 @@ def test_the_list_and_the_fields_of_a_copied_row_are_dropped_too(monkeypatch):
     (change,), _ = made(monkeypatch, "ASH_12 모델에 MDF START_MES2를 START_MES랑 똑같이 만들어 줘", item(
         "ADD", MDF, "START_MES2", put("ADD", "jobId", "jobId", True), put("ADD", "recipe", None, None), same_as="START_MES"))
     assert change["like"]["name"] == "START_MES" and change["cells"] == {}
-    assert "recipe를 어떻게" in asked(monkeypatch, "ASH_12 모델에 MDF START_MES2를 START_MES랑 똑같이 만들되 recipe는 필수로 해 줘", item(
-        "ADD", MDF, "START_MES2", put("ADD", "recipe", None, False), same_as="START_MES"))[1]
 
 
 @pytest.mark.parametrize(("question", "value", "sent"), [

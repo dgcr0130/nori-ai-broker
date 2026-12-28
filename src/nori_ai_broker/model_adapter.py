@@ -1,6 +1,7 @@
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import isfinite
 from uuid import UUID
 
@@ -106,6 +107,25 @@ def _proposal_document(text):
         raise ModelInputError("변경 요청 입력을 확인해 주세요") from None
 
 
+@lru_cache(maxsize=8)
+def _checked_schema(text: bytes) -> None:
+    """답 형식이 올바른지 봅니다. 변경 요청의 형식은 늘 같으므로 한 번 본 것은 다시 보지 않습니다."""
+    schema = read_json(text)
+    _local_schema(schema)
+    Draft202012Validator.check_schema(schema)
+
+
+def _given_schema(schema, label):
+    """부르는 쪽이 정해 준 답 형식입니다."""
+    if not isinstance(schema, dict):
+        raise ModelInputError(f"{label} 결과 스키마가 필요합니다")
+    try:
+        _checked_schema(canonical_json(schema))
+    except (ValueError, SchemaError) as error:
+        raise ModelInputError(f"{label} 결과 스키마를 확인해 주세요") from error
+    return schema
+
+
 def _writing_size(text):
     """작성 입력의 토큰 상한입니다. ASCII와 한글 음절은 한 글자를 1로, 나머지는 UTF-8 바이트로 세고 0.7을 곱해 올립니다.
 
@@ -126,7 +146,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         prompt = profile.prompt
         if writing:
             from .answers import CHECK_PROMPT, GUIDE_PROMPT, check_schema, guide_schema
-            from .model_change_request import proposal_prompt, proposal_schema
+            from .model_change_request import proposal_prompt
 
             if profile.role != "writing" or classification:
                 raise ModelInputError("등록한 작성 역할이 필요합니다")
@@ -141,7 +161,7 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         text, evidence = data.get("text"), data.get("evidence", "")
         allowed = {"instructions", "text", "classification", "schema"} if classification else {"text", "evidence"}
         if writing:
-            allowed |= {"writing", "guide", "check", "proposal"}
+            allowed |= {"writing", "guide", "check", "proposal"} | ({"schema"} if proposal else set())
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - allowed:
             raise ModelInputError("모델 입력을 확인해 주세요")
         if classification:
@@ -149,18 +169,11 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             if not isinstance(instructions, str) or not instructions.strip():
                 raise ModelInputError("분류 지시문이 필요합니다")
             prompt = f"{prompt}\n\n{instructions}" if prompt else instructions
-            schema = data.get("schema")
-            if not isinstance(schema, dict):
-                raise ModelInputError("분류 결과 스키마가 필요합니다")
-            try:
-                _local_schema(schema)
-                Draft202012Validator.check_schema(schema)
-            except (ValueError, SchemaError) as error:
-                raise ModelInputError("분류 결과 스키마를 확인해 주세요") from error
+            schema = _given_schema(data.get("schema"), "분류")
         elif writing and proposal:
             document = _proposal_document(text)
             prompt += f"\n\n{proposal_prompt(document)}"
-            schema = proposal_schema(document)
+            schema = _given_schema(data.get("schema"), "변경 요청")
         elif writing:
             schema = check_schema(_check_count(text)) if check else guide_schema(_writing_groups(text))
         else:

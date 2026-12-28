@@ -5,7 +5,7 @@ import pytest
 from model_change_case import CONTEXT, JOB, PROPOSE, PROPOSE_NEW, RULES, Store, Tc, ask, item, new_model, output, refused
 from nori_ai_broker import model_change
 from nori_ai_broker.model_change import SAVED_BY_USER, combined, planned_changes, route
-from nori_ai_broker.scheduler import CHANGE_STAGE, NEW_MODEL_STAGE
+from nori_ai_broker.scheduler import CHANGE_STAGE, KIND_STAGE, NEW_MODEL_STAGE
 
 P, SOCKET = "model-parameter", "socket-message"
 OTHERS = (Tc("PLC", name="BATH_MODEL_T01_kim", known=("PL_1",)), Tc("SECS", name="CVD_MODEL_T01_kim", known=("CV_1",)))
@@ -34,7 +34,7 @@ def test_a_new_model_or_branch_is_proposed(monkeypatch, question, reply, model, 
     assert result["text"].endswith(SAVED_BY_USER) and "[마스킹]" not in result["text"] and not store.tc.proposed
     assert ("새로 만듭니다" in result["text"]) == (model == "WET_9") and ("이미 있는 루트 모델입니다" in result["text"]) == (model == "ASH_MODEL")
     assert result["proposal"]["kind"] == "TC_MODEL_CHANGE" and len(result["proposal"]) == 4 and combined(None, result).payload["proposal"] == result["proposal"]
-    assert [stage for stage in store.stages if stage.startswith("model-change.")] == [NEW_MODEL_STAGE, model_change.RESULT_STAGE]  # 함께 바꿀 것이 없으면 한 번만 묻습니다
+    assert [stage for stage in store.stages if stage.startswith("model-change.")] == [KIND_STAGE, NEW_MODEL_STAGE, model_change.RESULT_STAGE]  # 함께 바꿀 것이 없으면 한 번만 묻습니다
 
 
 def test_changes_said_together_are_read_in_a_second_step(monkeypatch):
@@ -45,9 +45,9 @@ def test_changes_said_together_are_read_in_a_second_step(monkeypatch):
     assert result["status"] == "CREATED" and [(change["op"], change["name"]) for change in changes] == [("SET", "LOAD_WAIT"), ("REMOVE", "HB_CHECK")]
     assert store.sent[0].document["new"] is True and "rows" not in store.sent[0].document and store.sent[1].document["new_model"] == "WET_9"
     assert "값: 30 → 55" in result["text"]
-    # 둘째 물음이 이름을 빠뜨리면 만들지 않고 되묻습니다
+    # 둘째 물음이 이름을 빠뜨리면 넣지 않았다고 알립니다
     result, store = run(monkeypatch, question, first, output(item("SET", P, "LOAD_WAIT", value="55")))
-    assert result["status"] == "ASK" and "HB_CHECK" in result["text"] and not store.tc.created
+    assert result["status"] == "CREATED" and "HB_CHECK는 이 변경안에 넣지 않았습니다." in result["text"] and len(store.tc.created[0]["spec"]["changes"]) == 1
     # 첫 물음이 함께 바꿀 것을 놓쳐도 종류와 이름을 말했으면 둘째 물음을 합니다
     result, store = run(monkeypatch, question, new_model("WET_9", base="ASH_12"), second)
     assert len(store.sent) == 2 and len(store.tc.created[0]["spec"]["changes"]) == 2

@@ -18,7 +18,9 @@ _VALUE_OF = re.compile(r"(?:설명|값|본문|내용)(?:은|는|을|를|에|:|=)
 # 소수의 점과 자릿수 쉼표는 수의 일부이고, 문장 끝의 마침표는 아닙니다.
 _BEFORE, _AFTER = r"(?<![A-Za-z0-9_])(?<!\d[.,])", r"(?![A-Za-z0-9_])(?!\.\d)"
 _SCALES = {"백": 100, "천": 1_000, "만": 10_000}
-_UNITS = {"ms": (r"ms|밀리\s*초|milliseconds?", 1), "s": (r"초|sec(?:onds?)?|s", 1_000), "m": (r"분|min(?:utes?)?", 60_000)}
+_UNITS = {"ms": (r"ms|밀리\s*초|milliseconds?", 1), "s": (r"초|sec(?:onds?)?|s", 1_000), "m": (r"분|min(?:utes?)?", 60_000),
+          "h": (r"시간|hours?|hrs?|h", 3_600_000)}
+ARROW = re.compile(r"(?<![<>=~-])(?:-{1,2}>|=>|~>|→|⇒)(?![=>])")  # "A에서 B로"와 같은 말입니다
 
 
 def inside(match: re.Match) -> str:
@@ -38,8 +40,10 @@ def _called(match: re.Match) -> bool:
             and not _AS_VALUE.match(match.string, match.end()) and not _VALUE_OF.search(match.string[:match.start()]))
 
 
-def with_called(text: str) -> str:
-    """`unquoted`와 같고, 따옴표로 묶어 부른 이름도 남긴 글입니다."""
+def with_called(text: str, names: Iterable[str] = ()) -> str:
+    """`unquoted`와 같고, 따옴표로 묶어 부른 이름도 남긴 글입니다. 화살표는 "에서"로 읽으며, 화살표가 든 이름(`names`)과 따옴표 안은 그대로 둡니다."""
+    kept = [QUOTED.pattern, *(re.escape(name) for name in sorted(names, key=len, reverse=True) if ARROW.search(name))]
+    text = re.sub(rf"(?:{'|'.join(kept)})|(?P<arrow>{ARROW.pattern})", lambda match: "에서 " if match["arrow"] else match.group(), text)
     return QUOTED.sub(lambda match: f" {inside(match)} " if NAMES.fullmatch(inside(match)) or _called(match) else " 〃 ", text)
 
 
@@ -142,7 +146,7 @@ def _readings(text: str) -> Iterator[str]:
 
 
 def _pattern(value: str) -> str:
-    before = _BEFORE if re.match("[A-Za-z0-9]", value) else ""
+    before = _BEFORE if re.match("[0-9]", value) else r"(?<![A-Za-z0-9_])" if re.match("[A-Za-z]", value) else ""
     after = _AFTER if re.search("[A-Za-z0-9]$", value) else ""
     return before + re.escape(" ".join(value.split())).replace(r"\ ", r"\s+") + after
 
@@ -174,37 +178,183 @@ def actions_of(name: str | None, text: str, rules: ModelChangeRules) -> set[str]
     """이름 뒤에 처음 나오는 동작입니다. 이름 뒤에 동작이 없으면 글 전체의 동작입니다."""
     def first(start):
         found = [(match.start(), order, action) for order, (action, pattern) in enumerate(
-            (("REMOVE", rules.remove), ("ADD", rules.create), ("SET", rules.edit))) if (match := pattern.search(text, start))]
+            (("REMOVE", rules.remove), ("ADD", rules.create), ("ADD", rules.more), ("SET", rules.edit))) if (match := pattern.search(text, start))]
         return min(found)[2] if found else None
 
     after = {first(place.end()) for place in places(name, text)} - {None} if name else set()
     if after:
         return after
-    return {action for action, pattern in (("REMOVE", rules.remove), ("ADD", rules.create)) if pattern.search(text)} or (
+    return {action for action, pattern in (("REMOVE", rules.remove), ("ADD", rules.create), ("ADD", rules.more)) if pattern.search(text)} or (
         {"SET"} if rules.edit.search(text) else set())
 
 
-def relative(value: str, text: str) -> bool:
-    """`5만큼 올려`, `2배로`처럼 지금 값에서 얼마나 바꿀지를 말한 수인지입니다."""
-    unit = r"\s*(?:초|분|ms|밀리\s*초|번|회|개|도)?\s*"
-    after = rf"(?:만큼|씩|배(?![가-힣]*터리)|%|퍼센트|프로(?![가-힣])|(?:정도\s*|더\s*)*(?:늘|줄|올|내리|내려|낮|높|더해|더하|빼))"
-    return any(re.search(rf"{_BEFORE}{re.escape(value)}{unit}{after}", reading) for reading in _readings(text))
+def _shown(amount: float) -> str:
+    return f"{amount:.6f}".rstrip("0").rstrip(".")
 
 
-def in_unit(value: str, text: str, unit: str | None) -> str | None:
-    """`7초`처럼 단위를 붙여 말한 수를 칸의 단위로 바꾼 값입니다. 단위를 붙여 말하지 않았으면 None입니다."""
+def _joined_times(text: str) -> tuple[list[tuple[str, tuple[str, ...], float]], str]:
+    """`1분 30초`처럼 큰 단위부터 이어 붙여 말한 시간의 (글, 그 조각들, 밀리초)와, 그 시간을 뺀 나머지 글입니다."""
+    part = rf"\d+(?:\.\d+)?\s*(?:{'|'.join(f'(?:{words})' for words, _ in _UNITS.values())})"
+    found = []
+
+    def taken(match):
+        pieces = tuple(re.findall(part, match.group(), re.I))
+        sized = [next((float(number[1]) * size, size) for words, size in _UNITS.values()
+                      if (number := re.fullmatch(rf"(\d+(?:\.\d+)?)\s*(?:{words})", piece, re.I))) for piece in pieces]
+        if any(left[1] <= right[1] for left, right in zip(sized, sized[1:])):
+            return match.group()
+        found.append((match.group(), pieces, sum(amount for amount, _ in sized)))
+        return " 〃 "
+
+    rest = re.sub(rf"{_BEFORE}{part}(?:\s*{part})+(?![A-Za-z0-9])", taken, text, flags=re.I)
+    return found, rest
+
+
+def joined_time(value: str, text: str) -> tuple[str, float] | None:
+    """값이 이어 붙여 말한 시간이거나 그 조각이면 (질문에 적힌 글, 밀리초)입니다. 같은 값을 따로도 말했으면 그 값이므로 None입니다."""
+    same = "".join(value.split()).casefold()
+    found, rest = _joined_times(text)
+    for said, pieces, total in found:
+        if same == "".join(said.split()).casefold():
+            return said, total
+    number = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([A-Za-z가-힣]*)", value.replace(",", "").strip())
+    if number is None or spoken(value, rest) is not None or _in_unit(value, rest, None) is not None:
+        return None
+    for said, pieces, total in found:
+        whole = {_shown(total / size) for words, size in _UNITS.values() if not number[2] or re.fullmatch(words, number[2], re.I)}
+        if _shown(float(number[1])) in whole or any(same in {"".join(piece.split()).casefold(), re.match(r"[\d.]+", piece)[0]} for piece in pieces):
+            return said, total
+    return None
+
+
+def _in_unit(value: str, text: str, unit: str | None) -> tuple[str, str] | None:
     number = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[A-Za-z가-힣]*", value.replace(",", "").strip())
     if number is None:
         return None
     wanted = float(number[1])
     for reading in _readings(text):
         for said, (words, size) in _UNITS.items():
+            if said == "h" and unit is None:
+                continue
             for match in re.finditer(rf"{_BEFORE}(\d+(?:\.\d+)?)\s*(?:{words})(?![A-Za-z])", reading, re.I):
                 amount = float(match[1])
                 turned = amount * size / _UNITS[unit or said][1]
                 if wanted in {amount, turned}:
-                    return match[1] if unit in {None, said} else f"{turned:.6f}".rstrip("0").rstrip(".")
+                    return (match[1] if unit in {None, said} else _shown(turned)), match.group()
     return None
+
+
+def in_unit(value: str, text: str, unit: str | None) -> tuple[str, str] | None:
+    """`7초`나 `1분 30초`처럼 단위를 붙여 말한 수를 칸의 단위로 바꾼 값과, 질문에 적힌 글입니다. 단위를 붙여 말하지 않았으면 None입니다."""
+    if (joined := joined_time(value, text)) is not None:
+        return (_shown(joined[1] / _UNITS[unit][1]), joined[0]) if unit else None
+    return _in_unit(value, text, unit)
+
+
+def unit_in(text: str, *, told: bool = False) -> str | None:
+    """`초로요`, `ms 단위입니다`처럼 수 없이 말한 시간 단위입니다. 여럿이면 None입니다. `told`이면 묻지 않은 글이므로 "초 단위"나 "초로 읽는"처럼 분명한 말만 봅니다."""
+    after = r"단위|기준|(?:으로|로)\s*(?:올라|쓰|쓴|써|씁|읽|들어|받|보내|저장|관리|계산|재|적)" if told else r"단위|기준|으로|로|이?나|또는|혹은|이?요|이?에요|예요|입니다|$|[.,!]"
+    found = [unit for unit, (words, _) in _UNITS.items()
+             if re.search(rf"(?<![A-Za-z가-힣\d])(?<!\d )(?:{words})(?=\s*(?:{after}))", text, re.I)]
+    return found[0] if len(found) == 1 else None
+
+
+def counted(value: str) -> str:
+    """`3회`, `80%`처럼 세는 말만 붙은 수에서 수만 남긴 값입니다."""
+    found = re.fullmatch(r"(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:회|번|개|건|장|매|대|명|도|단계|℃|°C?|%|퍼센트|프로)", value.strip(), re.I)
+    return found[1] if found else value
+
+
+# ---------------------------------------------------------------- 되물은 것에 한 답과, 여럿을 함께 부른 말
+
+# 행을 하나씩 부르지 않고 모두를 부른 말입니다.
+EVERY = re.compile(r"전부|모두|모든|전체|싹|일괄|나머지|죄다|몽땅|(?:둘|셋|넷|다섯|여섯|일곱|여덟|\d+\s*개)\s*(?:다(?![가-힣])|다요|모두|전부)"
+                   r"|(?<![가-힣])다(?=요|\s*(?:꺼|끄|켜|지우|지워|바꾸|바꿔|빼|없애|삭제|변경|수정|비우|비워|맞춰|맞추|해\s*(?:줘|주)))")
+_YES = re.compile(r"\s*(?:(?:응|네|넵|넹|네네|예|어|ㅇㅇ|ㅇㅋ|ok|okay|yes|오케이|그래요?|좋아요?|좋습니다)(?![가-힣A-Za-z])|맞(?:아|습니다|음|는\s*(?:것|거)|네)|그거(?:요|예요|에요|입니다|\s*맞)|그렇(?:습니다|게))", re.I)
+_NO = re.compile(r"^\s*(?:아니|아뇨|아닙)|말고|아니에요|아닙니다|틀렸|틀리|잘못")
+# 짐작을 보이고 확인받는 글입니다.
+_GUESS = re.compile(r"(?:[을를]\s*말씀하신)?\s*(?:것이\s*맞는지\s*알려|것인지\s*확인해)\s*주세요")
+
+
+def says_yes(text: str) -> bool:
+    """되물은 짐작이 맞다고 한 답인지입니다."""
+    return _YES.match(text) is not None and _NO.search(text) is None
+
+
+def says_no(text: str) -> bool:
+    return _NO.search(text) is not None
+
+
+def guesses(reply: str) -> list[str]:
+    """되물은 글에서 짐작을 보인 문장들입니다. "맞는지 알려 주세요"는 빼고 짐작만 남깁니다."""
+    return [sentence[:found.start()].lstrip("- ") for sentence in re.split(r"(?<=[.?])\s+|\n", reply) if (found := _GUESS.search(sentence))]
+
+
+# ---------------------------------------------------------------- 띄어 쓰거나 기호를 뺀 이름
+
+def bare(name: str) -> str:
+    """대소문자, 빈칸, `_`와 `-`를 무시한 이름입니다."""
+    return re.sub(r"[\s_\-]", "", name).casefold()
+
+
+def _loosely(name: str) -> re.Pattern | None:
+    """`MES_TRACK_OUT`을 `mes track out`으로 적은 것도 찾는 글자입니다. 이어진 숫자는 띄어 쓴 것으로 보지 않습니다."""
+    if not re.fullmatch(r"[A-Za-z0-9]+(?:[ _\-]+[A-Za-z0-9]+)*", name):
+        return None
+    made = ""
+    for match in re.finditer(r"([ _\-]*)([A-Za-z0-9])", name):
+        joined = made[-1:].isdigit() and match[2].isdigit() and not match[1]
+        made += ("" if not made or joined else r"[ _\-]{0,2}") + match[2]
+    return re.compile(rf"(?<![A-Za-z0-9_]){made}(?![A-Za-z0-9_])", re.I)
+
+
+def respelled(text: str, name: str, others: Iterable[str]) -> str:
+    """띄어 쓰거나 기호를 빼고 부른 `name`을 모델의 표기로 바꾼 글입니다. 더 긴 이름(`others`)의 일부는 그대로 둡니다."""
+    pattern = _loosely(name)
+    if pattern is None:
+        return text
+    longer = [found for other in others if bare(name) in bare(other) and bare(other) != bare(name) and (wide := _loosely(other)) for found in wide.finditer(text)]
+    return pattern.sub(lambda match: match.group() if any(found.start() <= match.start() and match.end() <= found.end() for found in longer) else name, text)
+
+
+# ---------------------------------------------------------------- 범위로 부른 이름
+
+_TO = r"\s*(?:번)?\s*(?:부터|에서|~|∼|〜|～|–)\s*"
+_RANGES = tuple(re.compile(pattern + r"(?:\s*번?\s*까지)?", re.I) for pattern in (
+    rf"(?<![A-Za-z0-9_.\-])(?P<head>[A-Za-z][A-Za-z_\-]*?(?:\d+[A-Za-z_\-]+)*?)(?P<first>\d+)(?P<tail>[A-Za-z_][A-Za-z_]*)?{_TO}(?P=head)(?P<last>\d+)(?(tail)(?P=tail))(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_.\-])(?P<head>[A-Za-z][A-Za-z_\-]*?(?:\d+[A-Za-z_\-]+)*?)(?P<first>\d+)\s*[~∼〜～–-]\s*(?P<last>\d+)(?P<tail>_[A-Za-z_]+)(?![A-Za-z0-9_])",
+    rf"(?<![A-Za-z0-9_.\-])(?P<head>[A-Za-z][A-Za-z_\-]*?(?:\d+[A-Za-z_\-]+)*?)(?P<first>\d+)(?P<tail>[A-Za-z_]+)?{_TO}(?P<last>\d+)(?![A-Za-z0-9_.])",
+    rf"(?<![A-Za-z0-9_.\-])(?P<head>)(?P<first>\d{{2,}}){_TO}(?P<last>\d{{2,}})(?P<tail>)(?![A-Za-z0-9_.])"))
+
+
+def ranged(text: str, held: Iterable[str]) -> tuple[str, list[list[str]]]:
+    """`SV_054_LIMIT부터 SV_057_LIMIT까지`나 `6001~6003`을 그 사이의 이름을 모두 부른 글로 바꾸고, 범위마다 그 이름들을 돌려줍니다.
+
+    사이의 이름은 모델에 있는 것(`held`)만이고, 하나도 없으면 새로 만들 이름이므로 모두입니다. 양 끝이 모델에 없는 수의 범위는 값이므로 그대로 둡니다.
+    """
+    known, found = {name.casefold(): name for name in held}, []
+
+    def named(match):
+        head, tail, first, last = match["head"], match["tail"] or "", match["first"], match["last"]
+        low, high = int(first), int(last)
+        if low >= high or high - low > 200:
+            return match.group()
+        names = [f"{head}{number:0{len(first)}}{tail}" for number in range(low, high + 1)]
+        inside_model = [known[name.casefold()] for name in names if name.casefold() in known]
+        if not head and not (names[0] in known and names[-1] in known):
+            return match.group()
+        found.append(inside_model or names)
+        return ", ".join(found[-1])
+
+    for pattern in _RANGES:
+        text = pattern.sub(named, text)
+    return text, found
+
+
+def likeness(left: str, right: str) -> float:
+    from difflib import SequenceMatcher
+
+    return SequenceMatcher(None, left.casefold(), right.casefold()).ratio()
 
 
 def named(name: str, closed: str, opened: str) -> str:
@@ -216,7 +366,5 @@ def named(name: str, closed: str, opened: str) -> str:
 
 def near(name: str, names: Iterable[str]) -> list[str]:
     """이름이 가까운 순서로 세 개까지입니다."""
-    from difflib import SequenceMatcher
-
-    scored = sorted(((SequenceMatcher(None, name.casefold(), other.casefold()).ratio(), other) for other in dict.fromkeys(names)), key=lambda item: (-item[0], item[1]))
+    scored = sorted(((likeness(name, other), other) for other in dict.fromkeys(names)), key=lambda item: (-item[0], item[1]))
     return [other for score, other in scored[:3] if score >= 0.5]

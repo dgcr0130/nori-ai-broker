@@ -7,12 +7,12 @@ import pytest
 
 from nori_ai_broker import workflow
 from nori_ai_broker.model_change import SAVED_BY_USER
+from nori_ai_broker.scheduler import KIND_STAGE
 
 from classification_support import classification_question, needs
 from model_change_case import CONTEXT, PROPOSAL, PROPOSE, PROPOSE_NEW, Tc, filled, item, new_model, output
 from rag_support import process_job
 from test_host_protocol1 import current_headers, run_host
-from test_model_routing import run_job
 from test_workflow import EMPTY_META, activate_workflow, hosted, result_item, stage, submit, typed_host
 
 pytestmark = pytest.mark.postgres
@@ -28,12 +28,15 @@ def set_wait(value):
 
 @pytest.fixture
 def changing(launch, registration_files, signers, receiver, egress, database):
-    """(api, tc, host, 묻기, 결과 읽기)입니다. `tc.reply`가 27B가 변경이나 새 모델 요청을 읽은 답입니다."""
+    """(api, tc, host, 묻기, 결과 읽기)입니다. `tc.kind`는 27B가 고른 부탁의 종류이고 `tc.reply`는 변경이나 새 모델 요청을 읽은 답입니다."""
     signer, tc = signers[0], Tc()
-    tc.reply = lambda document: set_wait("45")
+    tc.kind, tc.reply = "model", lambda document: set_wait("45")
 
     def structured(payload):
-        if {"changes", "with_changes"} & payload["response_format"]["json_schema"]["schema"]["properties"].keys():
+        columns = payload["response_format"]["json_schema"]["schema"]["properties"].keys()
+        if "what" in columns:
+            return {"what": tc.kind}
+        if {"changes", "with_changes"} & columns:
             return tc.reply(json.loads(payload["messages"][1]["content"]))
         question = classification_question(payload)
         return needs(payload, (question, "UNSUPPORTED" if "줘" in question else "CLARIFY", ()))
@@ -72,8 +75,8 @@ def changing(launch, registration_files, signers, receiver, egress, database):
             yield api, tc, host, ask, read
 
 
-def written(receiver):
-    return [sent for sent in receiver.accepted if {"changes", "with_changes"} & sent["data"].get("response_format", {}).get("json_schema", {}).get(
+def written(receiver, columns=frozenset({"changes", "with_changes"})):
+    return [sent for sent in receiver.accepted if columns & sent["data"].get("response_format", {}).get("json_schema", {}).get(
         "schema", {}).get("properties", {}).keys()]
 
 
@@ -84,7 +87,8 @@ def test_a_request_becomes_a_proposal(changing, receiver, egress, database):
     view = read(job)
     payload = view["result"]["payload"]
     assert view["jobStatus"] == "SUCCEEDED" and payload["proposal"] == CARD and payload["answer"]["text"].endswith(SAVED_BY_USER)
-    assert [tool for tool, _ in tc.calls] == [CONTEXT, PROPOSE] and len(written(receiver)) == 1
+    assert [tool for tool, _ in tc.calls] == [CONTEXT, PROPOSE] and len(written(receiver)) == 1 == len(written(receiver, {"what"}))
+    assert stage(database, job, KIND_STAGE)["result"]["structured"] == {"what": "model"}
     assert stage(database, job, "model-change.result")["result"]["status"] == "CREATED"
 
 
@@ -92,14 +96,15 @@ def test_a_short_answer_and_this_model_continue_the_conversation(changing, recei
     api, tc, _, ask, read = changing
     tc.reply = lambda document: set_wait(document["conversation"][-1]["user"]) if len(document["conversation"]) > 1 else output(item("SET", "model-parameter", "LOAD_WAIT"))
     first = ask("ASH_12 모델의 LOAD_WAIT 파라미터 바꿔 줘")
-    api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    api.run(process_job(api, egress), timeout=40)
     assert "LOAD_WAIT의 새 값을" in read(first["jobId"])["result"]["payload"]["answer"]["text"]
     second = ask("60", first["conversationId"])
-    api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    api.run(process_job(api, egress), timeout=40)
+    assert len(written(receiver, {"what"})) == 1  # 되물은 말에 답한 것은 다시 묻지 않습니다
     assert read(second["jobId"])["result"]["payload"]["proposal"] == CARD and tc.proposed[0][0]["cells"] == {"value": "60"}
     tc.reply = lambda document: set_wait("70")
     third = ask("이 모델의 LOAD_WAIT 파라미터를 70으로 바꿔 줘", first["conversationId"])
-    api.run(run_job(api.app.state.jobs, egress), timeout=40)
+    api.run(process_job(api, egress), timeout=40)
     assert read(third["jobId"])["result"]["payload"]["proposal"] == CARD and tc.calls[-1][1]["model"] == "ASH_12"
 
 
@@ -116,9 +121,59 @@ def test_a_worker_that_stopped_does_not_ask_the_model_twice(changing, receiver, 
     monkeypatch.setattr(workflow, "confirm_dispatch", stop_once)
     job = ask(QUESTION)["jobId"]
     with pytest.raises((ConnectionError, ExceptionGroup)):
-        api.run(run_job(api.app.state.jobs, egress), timeout=40)
+        api.run(process_job(api, egress), timeout=40)
     api.run(process_job(api, egress), timeout=40)
     assert stopped and len(written(receiver)) == 1 and len(tc.proposed) == 1 and read(job)["result"]["payload"]["proposal"] == CARD
+
+
+def test_what_only_the_model_knows_is_a_change_becomes_a_proposal(changing, receiver, egress, database):
+    """분류가 되물을 말로 읽어도, 27B가 모델 변경이라고 고르면 계획을 저장하기 전에 변경으로 고칩니다."""
+    api, tc, _, ask, read = changing
+    job = ask("ASH_12 모델의 LOAD_WAIT 파라미터는 45가 맞습니다. 그렇게 되어야 해요")["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    assert read(job)["result"]["payload"]["proposal"] == CARD and tc.proposed[0][0]["cells"] == {"value": "45"}
+    assert [need["intent"] for need in stage(database, job, "workflow.plan")["result"]["requirements"]] == ["UNSUPPORTED"]
+
+
+def test_what_the_model_calls_other_is_left_as_it_was(changing, receiver, egress, database):
+    api, tc, _, ask, read = changing
+    tc.kind = "other"
+    job = ask("ASH_12 모델의 LOAD_WAIT 파라미터는 45가 맞습니다. 그렇게 되어야 해요")["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    assert "proposal" not in read(job)["result"]["payload"] and not tc.calls and "modelChange" not in stage(database, job, "workflow.plan")["result"]
+
+
+@pytest.mark.parametrize("trouble", ["broken", "late"])
+def test_without_the_kind_the_words_decide(changing, receiver, egress, database, monkeypatch, trouble):
+    """27B가 종류를 답하지 못했거나 물을 시간이 없으면, 작업을 실패로 끝내지 않고 낱말만으로 진행합니다."""
+    api, tc, _, ask, read = changing
+    if trouble == "broken":
+        tc.kind = "모름"
+    else:
+        monkeypatch.setattr(workflow, "KIND_WAIT_SECONDS", 10_000)
+    job = ask(QUESTION)["jobId"]
+    api.run(process_job(api, egress), timeout=40)
+    view = read(job)
+    assert view["jobStatus"] == "SUCCEEDED" and view["result"]["payload"]["proposal"] == CARD and stage(database, job, KIND_STAGE)["state"] == "FAILED"
+    assert len(written(receiver, {"what"})) == (1 if trouble == "broken" else 0)
+
+
+def test_a_worker_that_stopped_after_the_kind_does_not_ask_it_twice(changing, receiver, egress, monkeypatch):
+    api, tc, _, ask, read = changing
+    confirm, stopped = workflow.confirm_dispatch, []
+
+    async def stop_once(store, state):
+        if written(receiver, {"what"}) and not stopped:
+            stopped.append(state)
+            raise ConnectionError("작업자가 멈췄습니다")
+        return await confirm(store, state)
+
+    monkeypatch.setattr(workflow, "confirm_dispatch", stop_once)
+    job = ask(QUESTION)["jobId"]
+    with pytest.raises((ConnectionError, ExceptionGroup)):
+        api.run(process_job(api, egress), timeout=40)
+    api.run(process_job(api, egress), timeout=40)
+    assert stopped and len(written(receiver, {"what"})) == 1 == len(written(receiver)) and len(tc.proposed) == 1 and read(job)["result"]["payload"]["proposal"] == CARD
 
 
 def _new_model(document):

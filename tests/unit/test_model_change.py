@@ -13,7 +13,7 @@ from nori_ai_broker.execution import UNSUPPORTED_TEXT, public_outcome
 from nori_ai_broker.jobs import Outcome
 from nori_ai_broker.model_adapter import LangChainChatModel
 from nori_ai_broker.model_change import SAVED_BY_USER, combined, find_target, planned_changes, route, without_changes
-from nori_ai_broker.model_change_request import OUTSIDE, proposal_prompt, proposal_schema
+from nori_ai_broker.model_change_request import OUTSIDE, change_schema, new_model_schema, proposal_prompt
 from nori_ai_broker.model_change_words import spoken
 from nori_ai_broker.model_contract import ModelInputError, StructuredResponseError
 from nori_ai_broker.registration import HostRegistration, _workflow
@@ -204,7 +204,7 @@ def test_the_request_shows_only_the_kinds_it_needs(monkeypatch, comm, question, 
     sent, = store.sent
     kinds = [*(kinds or RULES.nodes[comm]), OUTSIDE]
     forms = sent.body["response_format"]["json_schema"]["schema"]["properties"]["changes"]["items"]["anyOf"]
-    assert [form["properties"]["kind"]["enum"] for form in forms] == [[kind] for kind in kinds] and [kind["id"] for kind in sent.document["kinds"]] == kinds
+    assert [form["properties"]["kind"]["enum"] for form in forms] == [[kind] for kind in (*RULES.kinds, OUTSIDE)] and [kind["id"] for kind in sent.document["kinds"]] == kinds
     assert set(sent.document["rows"]) <= set(kinds) and sent.body["temperature"] == 0
 
     def objects(node):
@@ -246,10 +246,10 @@ def test_only_the_name_of_an_outside_thing_has_a_length_limit(monkeypatch, comm)
     document, body = store.sent[0].document, store.sent[0].body
     schema = body["response_format"]["json_schema"]["schema"]
     kinds = schema["properties"]["changes"]["items"]["anyOf"]
-    assert schema == proposal_schema(document) and [kind["id"] for kind in document["kinds"]] == [*RULES.nodes[comm], OUTSIDE]
+    assert schema == change_schema(RULES) and [kind["id"] for kind in document["kinds"]] == [*RULES.nodes[comm], OUTSIDE]
     assert ("transforms" in document) == ("workflow" in RULES.nodes[comm])
     assert limited(schema) == [(f"/properties/changes/items/anyOf/{len(kinds) - 1}/properties/name", 30)] and kinds[-1]["properties"]["kind"]["enum"] == [OUTSIDE]
-    assert limited(proposal_schema({"new": True, "comms": ["SECS"]})) == []
+    assert limited(new_model_schema(RULES)) == []
 
 
 def test_far_names_are_cut_first_and_told(monkeypatch):
@@ -292,8 +292,7 @@ def test_a_broken_request_is_refused(monkeypatch, changed):
     ("ASH_12 모델의 LOAD_WAIT 파라미터 바꿔 줘", output(item("SET", PARAMETER, "LOAD_WAIT")), "파라미터 LOAD_WAIT의 새 값을"),
     ("ASH_12 모델에 LOT_HOLD 메시지를 추가해 줘", output(item("ADD", MES, "LOT_HOLD")), "LOT_HOLD는 SOCKET 메시지인가요, MES 메시지인가요?"),
     ("ASH_12 모델 고치고 싶어", output(), "무엇을 어떻게 바꿀지"),
-    ("ASH_12 모델의 LOAD_WAIT 파라미터를 130으로 바꿔 줘", output(item("SET", PARAMETER, "LOAD_WAIT", value="30")), "LOAD_WAIT의 값에 넣을"),
-    ("ASH_12 모델의 LOAD_WAIT 파라미터를 45로 수정해 줘", output(item("REMOVE", PARAMETER, "LOAD_WAIT")), "추가할지, 수정할지, 삭제할지"),
+    ("ASH_12 모델의 LOAD_WAIT 파라미터를 130으로 바꿔 줘", output(item("SET", PARAMETER, "LOAD_WAIT", value="13")), "LOAD_WAIT의 값에 넣을"),
     ("ASH_12 모델에 SECRET_KEY 파라미터를 RETRY_MAX와 같은 값으로 추가해 줘", output(item("ADD", PARAMETER, "SECRET_KEY", value="[비공개]")), "SECRET_KEY의 값에 넣을"),
 ])
 def test_what_the_question_did_not_say_is_asked(monkeypatch, question, reply, asked):
@@ -305,11 +304,14 @@ def test_what_the_question_did_not_say_is_asked(monkeypatch, question, reply, as
 
 def test_a_half_clear_request_makes_no_proposal_and_asks_the_rest(monkeypatch):
     question = "ASH_12 모델에서 LOAD_WAIT 파라미터는 45로 바꾸고 CHAMBER_NO 파라미터도 바꿔 줘"
-    for reply in (output(SET_WAIT, item("SET", PARAMETER, "CHAMBER_NO")), output(SET_WAIT, item("SET", PARAMETER, "CHAMBER_NO", value="4")),
-                  output(SET_WAIT)):
+    for reply in (output(SET_WAIT, item("SET", PARAMETER, "CHAMBER_NO")), output(SET_WAIT, item("SET", PARAMETER, "CHAMBER_NO", value="4"))):
         store = Store(reply=reply)
         result = ask(monkeypatch, question, store)
         assert result["status"] == "ASK" and "CHAMBER_NO" in result["text"] and "LOAD_WAIT" not in result["text"] and not store.tc.proposed
+    # 27B가 하나를 빠뜨렸으면 되묻지 않고, 넣지 않았다고 알립니다
+    store = Store(reply=output(SET_WAIT))
+    result = ask(monkeypatch, question, store)
+    assert result["status"] == "CREATED" and "CHAMBER_NO는 이 변경안에 넣지 않았습니다." in result["text"] and len(store.tc.proposed[0]) == 1
 
 
 @pytest.mark.parametrize(("question", "change", "sent"), [

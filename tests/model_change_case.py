@@ -327,9 +327,10 @@ def _points(row: Made) -> list[tuple[str, str]]:
 class Store:
     """단계 원장입니다. 작업자가 다시 시작해도 남습니다."""
 
-    def __init__(self, tc=None, reply=None, *, config=None, budget=True, output_error=None):
+    def __init__(self, tc=None, reply=None, *, kind=None, config=None, budget=True, output_error=None):
         self.tc, self.reply, self.budget, self.output_error = tc or Tc(), reply, budget, output_error
         self.stages, self.sent, self.live = {}, [], True
+        self.kind, self.kinds = kind, []  # 부탁한 일의 종류를 묻는 단계의 답과, 그때 보낸 요청입니다. 답이 None이면 응답을 받지 못한 것입니다
         self.config = config or profile()
         self.pool = SimpleNamespace(connection=self.connection)
         self.access = SimpleNamespace(host=lambda _system: SimpleNamespace(tools=TC_TOOLS))
@@ -394,6 +395,16 @@ class Store:
         """27B입니다. 실제 설정으로 요청 본문을 만들 수 있고, 답이 보낸 스키마에 맞아야 합니다."""
         if self.stages[name]["state"] != "PENDING":
             return
+        if name == scheduler.KIND_STAGE:
+            _, body, bound = self.config.prepare(data)
+            self.kinds.append(SimpleNamespace(document=json.loads(data["text"]), body=body, bound=bound))
+            kind = self.kind(self.kinds[-1]) if callable(self.kind) else self.kind
+            if kind is None:
+                self.stages[name] |= {"state": "FAILED", "result": {"error": "LLM_UNAVAILABLE"}}
+                return
+            Draft202012Validator(body["response_format"]["json_schema"]["schema"]).validate({"what": kind})
+            self.stages[name] |= {"state": "CONFIRMED", "result": {"structured": {"what": kind}}}
+            return
         assert (scopes or name == scheduler.NEW_MODEL_STAGE or not json.loads(data["text"])["rows"]) and not documents and not sources
         _, body, bound = self.config.prepare(data)
         self.sent.append(SimpleNamespace(document=json.loads(data["text"]), body=body, bound=bound))
@@ -402,6 +413,7 @@ class Store:
             return
         output = self.reply(json.loads(data["text"])) if callable(self.reply) else self.reply.pop(0) if isinstance(self.reply, list) else self.reply
         assert output is not None, "모델 답이 없습니다"
+        output = filled_in(output)
         Draft202012Validator(body["response_format"]["json_schema"]["schema"]).validate(output)
         self.stages[name] |= {"state": "CONFIRMED", "result": {"structured": output}}
 
@@ -447,15 +459,31 @@ def link(edit, name, kind="dcop"):
     return {"edit": edit, "kind": kind, "name": name}
 
 
+def filled_in(reply):
+    """시험이 줄여 적은 27B의 답에, 답 형식에 늘 있는 칸(본뜰 행, 다듬는 방법 등)을 빈 값으로 채웁니다."""
+    changes = []
+    for change in reply.get("changes", ()):
+        kind = RULES.kinds.get(change["kind"])
+        if kind is not None:
+            form = model_change_request.FORMS.get(change["kind"])
+            change = {"same_as": None, "values": []} | ({"owner": None} if kind.owner else {}) | ({"type": None} if kind.types else {}) | ({"parts": []} if form else {}) | change
+            if form == "flow":
+                change["parts"] = [part if part["kind"] == "dcop" else {"via": []} | part for part in change["parts"]]
+        changes.append(change)
+    return reply | ({"changes": changes} if "changes" in reply else {})
+
+
 def output(*changes):
     """27B의 답입니다."""
     return {"changes": list(changes)}
 
 
 def ask(monkeypatch, question, store, *, planned=None, prior=None, recent=None, job=JOB):
-    """질문 하나의 변경 결과입니다. 변경 단계로 가지 않으면 None입니다."""
+    """질문 하나의 변경 결과입니다. 변경 단계로 가지 않으면 None입니다. `planned`는 분류가 읽은 계획입니다."""
     store.patch(monkeypatch)
-    plan = model_change.planned_changes(planned or refused(question), question, RULES, job["id"], prior, recent)
+    plan = planned or refused(question)
+    kind = asyncio.run(model_change.read_kind(store, job, question, {}, store.drive)) if model_change.asks_kind(plan, question, RULES, prior) else None
+    plan = model_change.planned_changes(plan, question, RULES, job["id"], prior, recent, kind)
     if "modelChange" not in plan:
         return None
     return asyncio.run(model_change.propose(store, job, REGISTRATION, plan, {}, store.drive))

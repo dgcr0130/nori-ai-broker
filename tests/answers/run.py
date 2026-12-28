@@ -4,6 +4,7 @@
         [--config 등록.yaml] [--server-only] [--no-check]
 
 모델 응답은 `{"id", "stage", "content"}` 줄로 넣습니다. stage는 embedding(벡터), classification, writing, check,
+change-kind(모델 변경인지 고른 답),
 change(모델 변경 요청을 읽은 답), new-model(새 모델 요청을 읽은 답)이고 벡터가 아닌 것은 모델이 쓴 JSON 문자열입니다. 단계가
 없으면 classification으로 봅니다. 아직 없는 응답은 보낼 요청문을 `requests.jsonl`에 적으므로, 밖에서 모델에 보낸 뒤 응답을 더해 다시
 돌리면 이어집니다. 답까지 만든 문항은 `answers.jsonl`에 적고 `score.py`로 채점합니다.
@@ -51,7 +52,7 @@ from nori_ai_broker.knowledge.workflow import document_result  # noqa: E402
 from nori_ai_broker.model_contract import ModelInputError, ModelProfile  # noqa: E402
 from nori_ai_broker.references import resolve_references  # noqa: E402
 from nori_ai_broker.registration import HostRegistration, ToolContract, _workflow  # noqa: E402
-from nori_ai_broker.scheduler import CHANGE_STAGE, NEW_MODEL_STAGE  # noqa: E402
+from nori_ai_broker.scheduler import CHANGE_STAGE, KIND_STAGE, NEW_MODEL_STAGE  # noqa: E402
 from nori_ai_broker.understanding.context import approved_context  # noqa: E402
 from nori_ai_broker.understanding.convert import to_plan  # noqa: E402
 from nori_ai_broker.understanding.graph import build_graph  # noqa: E402
@@ -69,7 +70,7 @@ BROKER = SimpleNamespace(
     sent_facts=answers.sent_facts, to_check=answers.sentences_to_check, cited_pieces=answers.cited_pieces, fitted_check=answers.fitted_check, check_input=answers.check_input,
     supported=answers.supported_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
-    changes=model_change.planned_changes, opening=model_change.opening, propose=model_change.propose, without_changes=model_change.without_changes, combined=model_change.combined,
+    asks_kind=model_change.asks_kind, kind_input=model_change.kind_input, changes=model_change.planned_changes, opening=model_change.opening, propose=model_change.propose, without_changes=model_change.without_changes, combined=model_change.combined,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
     "call": "_execute_call", "reserve": "_reserve_call", "documents": "gather_documents", "sources": "registered_sources", "scopes": "current_source_scopes",
@@ -80,7 +81,7 @@ JOBS = UUID("00000000-0000-4000-8000-00000000a115")
 CONTRACT = X.ROOT / "tests" / "fixtures" / "protocol-v2" / "contract-tc.json"
 CONFIG = X.ROOT / "config" / "systems" / "tc.yaml"
 MODEL_CHANGE_TOOLS = ("tc.model.changeContext", "tc.model.proposeChange", "tc.model.proposeNew")
-CHANGE_STAGES = {NEW_MODEL_STAGE: "new-model", CHANGE_STAGE: "change"}
+CHANGE_STAGES = {KIND_STAGE: "change-kind", NEW_MODEL_STAGE: "new-model", CHANGE_STAGE: "change"}
 STAGES = ("embedding", "classification", "writing", "check", *CHANGE_STAGES.values())
 
 
@@ -340,7 +341,13 @@ def run(question: X.Question, options: Options) -> Outcome:
     except ReadingError as error:
         return Outcome(question.id, "FAILED", error=f"분류 응답: {error}")
     graph = BROKER.graph(text, context, BROKER.settle(text, context, rows, rules), BROKER.choices(text, context), rules)
-    planned = BROKER.changes(BROKER.plan(graph, rules, refs, {}, {}, job["id"], {}), question.text, rules.model_change, job["id"])
+    planned, kind = BROKER.plan(graph, rules, refs, {}, {}, job["id"], {}), None
+    if BROKER.asks_kind(planned, question.text, rules.model_change, None):
+        chosen = options.responses.get((question.id, CHANGE_STAGES[KIND_STAGE]))
+        if chosen is None and not options.server_only:  # 모델 없이는 broker가 응답을 받지 못했을 때처럼 낱말만으로 정합니다
+            return Outcome(question.id, "PENDING", request=Request(question.id, CHANGE_STAGES[KIND_STAGE], BROKER.kind_input(question.text)))
+        kind = chosen["what"] if chosen else None
+    planned = BROKER.changes(planned, question.text, rules.model_change, job["id"], kind=kind)
     for item in planned["requirements"]:
         for values in item.get("inputs", ()):
             values.setdefault("refScopes", [])
@@ -470,7 +477,7 @@ def load_responses(paths) -> dict[tuple[str, str], object]:
 
 def exported(request: Request, profiles: Mapping[str, ModelProfile]) -> dict:
     """프로필이 있으면 모델 서버에 그대로 보낼 본문을, 없으면 본문을 만들기 전 입력을 적습니다."""
-    profile = profiles.get({"embedding": "query_embedding", "check": "writing", "change": "writing", "new-model": "writing"}.get(request.stage, request.stage))
+    profile = profiles.get({"embedding": "query_embedding", "check": "writing", **dict.fromkeys(CHANGE_STAGES.values(), "writing")}.get(request.stage, request.stage))
     row = {"id": request.id, "stage": request.stage}
     if profile is None:
         return row | {"data": request.data}

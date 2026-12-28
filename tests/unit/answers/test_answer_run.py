@@ -51,6 +51,9 @@ def test_a_model_change_is_read_from_the_model_and_proposed():
     given = {"embedding": VECTOR, "classification": {"needs": [{"request": question.text[:R.REQUEST_LENGTH], "intent": "UNSUPPORTED", "subjects": ["EQP-C101"]}]}}
     assert _run(given, server_only=True, question=question).status == "FAILED"  # 모델의 답이 없으면 답을 지어내지 않습니다
     outcome = _run(given, server_only=False, question=question)
+    assert (outcome.status, outcome.request.stage, json.loads(outcome.request.data["text"])) == ("PENDING", "change-kind", {"conversation": [{"user": question.text}]})
+    given["change-kind"] = {"what": "model"}
+    outcome = _run(given, server_only=False, question=question)
     assert (outcome.status, outcome.request.stage) == ("PENDING", "change") and json.loads(outcome.request.data["text"])["rows"]["model-parameter"]
     outcome = _run(given | {"change": R.M.output(R.M.item("ADD", "model-parameter", "MIX_TIME", value="45"))}, server_only=False, question=question)
     assert outcome.status == "ANSWERED" and "파라미터 MIX_TIME 추가" in outcome.answer and outcome.answer.endswith(R.model_change.SAVED_BY_USER)
@@ -164,6 +167,8 @@ def test_a_change_read_as_a_lookup_does_not_call_the_lookup():
     question = replace(X.load_questions()["TC-1064"], text="EQP-C101 모델 LOT_IN Flow의 waferId 필드 지워 줘")
     given = {"embedding": VECTOR, "classification": {"needs": [{"request": question.text[:R.REQUEST_LENGTH], "intent": "flows", "subjects": ["EQP-C101"]}]}}
     outcome = _run(given, server_only=False, question=question)
+    assert (outcome.status, outcome.request.stage, outcome.calls) == ("PENDING", "change-kind", ())  # 조회 도구를 부르기 전에 묻습니다
+    outcome = _run(given | {"change-kind": {"what": "model"}}, server_only=False, question=question)
     assert (outcome.status, outcome.request.stage, outcome.calls, outcome.intents) == ("PENDING", "change", (), ("UNSUPPORTED",))
     shown = replace(question, text="EQP-C101 모델에 등록된 Flow 이름을 알려 줘")
     outcome = _run({"embedding": VECTOR, "classification": {"needs": [{"request": shown.text[:R.REQUEST_LENGTH], "intent": "flows", "subjects": ["EQP-C101"]}]}}, server_only=True, question=shown)
