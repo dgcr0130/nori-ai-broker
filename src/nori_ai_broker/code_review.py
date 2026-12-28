@@ -391,7 +391,9 @@ def _code(line: str) -> str:
     return line.rstrip() if mask_text(line) == line else HIDDEN
 
 
-_TIERS = {"CONFIRMED": "확인된 결함", "LOOK": "확인해 볼 곳", "IMPROVE": "보완하면 좋은 점"}
+_TIERS = {"CONFIRMED": "먼저 확인해 볼 곳", "LOOK": "확인해 볼 곳", "IMPROVE": "보완하면 좋은 점"}
+_UNSURE = "맞지 않을 수 있으니 코드로 확인해 주세요."
+_NOTICES = {"CONFIRMED": f"두 관점 이상에서 나온 지적입니다. {_UNSURE}", "LOOK": _UNSURE}
 _EMPTY_WORDS = {"null": r"(?:null|널|None|undefined)", "빈 값": r"(?:빈\s*(?:값|글자|문자열|목록|배열)|비어\s*있)"}
 _NOT = r"(?:\s*(?:값)?\s*(?:이|가|은|는)?\s*(?:아니|아닌|아닐|않)|지\s*않)"
 
@@ -842,9 +844,10 @@ class _Reviewing:
             pieces.append({"text": "\n".join(notes), "citations": []})
         if not any(item["tier"] != "IMPROVE" for item in items):
             pieces.append({"text": "살핀 범위에서 결함을 확인하지 못했습니다. 결함이 없다는 뜻은 아닙니다.", "citations": []})
+        first_tier = next((item["tier"] for item in items if item["tier"] in _NOTICES), None)  # 맞지 않을 수 있다는 말은 맨 앞의 제목 밑에 한 번만 적습니다
         for tier, title in _TIERS.items():
             for index, item in enumerate(held := [item for item in items if item["tier"] == tier]):
-                heading = [f"{title} {len(held)}건" + ("\n맞지 않을 수 있으니 코드로 확인해 주세요." if tier == "LOOK" else "")] if index == 0 else []
+                heading = [f"{title} {len(held)}건", *([_NOTICES[tier]] if tier == first_tier else [])] if index == 0 else []
                 pieces.append({"text": "\n".join([*heading, _item_text(item)]), "citations": [1]})
         pieces.append({"text": MAY_MISS, "citations": []})
         body = Piece(about["path"], first, tuple(source.lines[first - 1:last]))

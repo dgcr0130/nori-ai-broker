@@ -14,6 +14,7 @@ from nori_ai_broker import code_review, execution, runtime, scheduler
 from nori_ai_broker.authorization import utc_text
 from nori_ai_broker.code_review_source import Source
 from nori_ai_broker.host import QueryResult, _response, _validate_query
+from nori_ai_broker.wire import mask_text
 
 REGISTRATION, RULES = M.REGISTRATION, M.REGISTRATION.code_review
 READ, SEARCH = REGISTRATION.intents[RULES.intent].file_read.tool, REGISTRATION.intents[RULES.intent].tool
@@ -24,11 +25,14 @@ REPOSITORY = "nori-tc-gateway"
 
 
 class Code:
-    """소스 저장소입니다. `files`는 {(저장소, 경로): 글}이고, 글 대신 {줄 번호: 줄}이면 그 줄만 압니다."""
+    """소스 저장소입니다. `files`는 {(저장소, 경로): 글}이고, 글 대신 {줄 번호: 줄}이면 그 줄만 압니다. 운영처럼 조각의 글은 가려서 줍니다.
 
-    def __init__(self, files, *, refused=None, commit=COMMIT):
+    `closed`는 줄 번호들입니다. 그 줄이 든 조각은 글을 볼 승인이 없을 때처럼 글 없이 줍니다.
+    """
+
+    def __init__(self, files, *, refused=None, commit=COMMIT, closed=()):
         self.files = {key: dict(enumerate(text.removesuffix("\n").split("\n"), 1)) if isinstance(text, str) else dict(text) for key, text in files.items()}
-        self.refused, self.commit, self.calls = refused or {}, commit, []
+        self.refused, self.commit, self.closed, self.calls = refused or {}, commit, closed, []
 
     def respond(self, tool, value):
         """(상태, 조각들, 빠진 것)입니다."""
@@ -36,13 +40,17 @@ class Code:
         if status := self.refused.get(tool):
             return status, [], []
         status, rows, missing = self.read(value) if tool == READ else self.search(value)
+        if any("startLine" in row and "snippet" not in row for row in rows):
+            status, missing = "PARTIAL", [*missing, "publicProjection"]
         return status, [{"ref": f"f{index}", "values": row | {"commit": self.commit}} for index, row in enumerate(rows)], missing
 
     def pieces(self, key, first, last, size=1800):
         rows, held, start = [], [], None
         for number in [*(number for number in sorted(self.files[key]) if first <= number <= last), None]:
             if held and (number is None or number != start + len(held) or sum(map(len, held)) + len(held) + len(self.files[key][number]) > size):
-                rows.append({"path": key[1], "repository": key[0], "snippet": "\n".join(held) + "\n", "startLine": start, "endLine": start + len(held) - 1})
+                end = start + len(held) - 1
+                rows.append({"path": key[1], "repository": key[0], "startLine": start, "endLine": end}
+                            | ({} if any(start <= line <= end for line in self.closed) else {"snippet": mask_text("\n".join(held) + "\n")}))
                 held = []
             if number is not None:
                 start = number if not held else start

@@ -102,7 +102,7 @@ def test_a_request_is_reviewed_and_only_this_job_gets_more_time(reviewing, egres
     api.run(process_job(api, egress, steps=40), timeout=60)
     view = read(job)
     text = view["result"]["payload"]["answer"]["text"]
-    assert view["jobStatus"] == "SUCCEEDED" and "확인된 결함 1건" in text and "5번 줄" in text and "안 보일 상황" not in text
+    assert view["jobStatus"] == "SUCCEEDED" and "먼저 확인해 볼 곳 1건" in text and "5번 줄" in text and "안 보일 상황" not in text
     assert [name for name, _ in asked.sent] == ["classification", "kind", *VIEWS, "check", "check", "check"]
     assert stage(database, job, RESULT_STAGE)["result"]["status"] == "DONE" and lifetime(database, job) == REVIEW_LIFETIME
     asked.kind = "other"
@@ -166,7 +166,7 @@ def test_a_failed_view_does_not_fail_the_review(reviewing, receiver, egress, dat
     api.run(process_job(api, egress, steps=40), timeout=60)
     view = read(job)
     assert view["jobStatus"] == "PARTIAL" and "끝까지 보지 못한 관점이 있습니다: 동시 실행" in view["result"]["payload"]["answer"]["text"]
-    assert stage(database, job, "code-review.race")["state"] == "FAILED" and "확인된 결함 1건" in view["result"]["payload"]["answer"]["text"]
+    assert stage(database, job, "code-review.race")["state"] == "FAILED" and "먼저 확인해 볼 곳 1건" in view["result"]["payload"]["answer"]["text"]
 
 
 def test_a_permission_lost_before_the_answer_hides_the_review(reviewing, egress):

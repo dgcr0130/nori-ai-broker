@@ -25,6 +25,7 @@ MODEL_GUESSES = 3  # 모델이라고 말하지 않은 이름을 TC에서 찾아 
 SAVED_BY_USER = '아직 저장하지 않았습니다. 아래 카드에서 확인하고 "적용"을 누르면 저장합니다.'
 NOTHING_SAVED = "저장한 것은 없습니다."
 JOINED = "앞에서 보여 드린 변경안의 내용까지 합쳤습니다. 이 카드만 적용하시면 됩니다."
+SAME = "앞에서 보여 드린 변경안과 내용이 같습니다. 방금 하신 말씀이 들어가지 않았다면 무엇을 어떻게 바꿀지 다시 알려 주세요."
 LEFT = "앞에서 보여 드린 변경안에서 이미 저장된 것은 빼고, 남은 것만 담았습니다."
 
 _BOUND = r"(?:(?:붙은|연결된|등록된|적용된|걸린|물린|쓰는|쓰고\s*있는|사용하는|사용\s*중인)\s*)?"
@@ -567,11 +568,22 @@ def _result(status: str, lines: Iterable[str], change: Mapping, **more) -> dict:
             "new": bool(change["new"]), "proposal": None, "scopes": [], "error": None} | _carried(change) | more
 
 
+def _proposed(lines: Iterable[str]) -> str:
+    return mask_text("\n".join(line for line in lines if line))
+
+
+def _joined(change: Mapping, changes: Iterable[Mapping], context: ModelContext | None, lines: Iterable[str]) -> str:
+    """앞 변경안에 이어 만든 카드에 붙이는 말입니다. 바로 앞에 보여 준 카드와 같으면 합쳤다고 하지 않습니다. 긴 값은 글에 줄여 적으므로 글이 같으면 변경의 내용도 견줍니다."""
+    last = next((reply["proposed"] for reply in reversed(change["replies"]) if isinstance(reply, dict) and "proposed" in reply), None)
+    held, made = change["before"]["changes"], recorded(changes, context)
+    return SAME if _proposed(lines) == last and held[max(len(held) - len(made), 0):] == made else JOINED
+
+
 def _card(change: Mapping, model: str, changes: Iterable[Mapping], context: ModelContext | None, lines: Iterable[str], scopes: Iterable[dict], kept=frozenset(), **new) -> dict:
     """보여 준 변경안에 이어서 말할 때 쓰도록 결과에 남기는 것입니다. 바뀔 내용의 글, 그 글이 쓴 범위와 변경의 내용입니다. 이미 저장되어 그대로 두기로 한 행(`kept`)은 이제 앞 변경안의 것이 아닙니다."""
     held = change.get("before")
     held = held | {"changes": [item for item in held["changes"] if key_of(item) not in kept]} if held and held["model"] == model else {"changes": []}
-    return {"shown": {"proposed": mask_text("\n".join(line for line in lines if line))}, "shown_scopes": _unique([*change.get("shown_scopes", ()), *scopes]),
+    return {"shown": {"proposed": _proposed(lines)}, "shown_scopes": _unique([*change.get("shown_scopes", ()), *scopes]),
             "before": held | {"model": model, "changes": [*held["changes"], *recorded(changes, context)]} | new}
 
 
@@ -881,7 +893,7 @@ class _Proposing:
         before = change.get("before") or {}
         lines = [f"{context.name} 모델의 변경안을 만들었습니다.", *made,
                  *(f"주의: {self.readable(line)}" for line in warnings), *flow_lines(checked.changes, context, self.rules, warnings), *notes,
-                 "" if before.get("model") != context.name else LEFT if checked.saved or before.get("new") else JOINED,
+                 "" if before.get("model") != context.name else LEFT if checked.saved or before.get("new") else _joined(change, checked.changes, context, made),
                  "적용하면 편집본을 새로 만듭니다." if context.state == "NONE" else "", SAVED_BY_USER]
         return _result("CREATED", lines, change, proposal=values["proposal"], scopes=used, **_card(change, context.name, checked.changes, context, made, used, checked.kept))
 
@@ -962,7 +974,7 @@ class _Proposing:
                  f"- 만들 브랜치: {values.get('modelName') or '확인하지 못함'}", f"- 통신 방식: {comm or '본뜬 모델과 같음'}", f"- 제조사: {wanted.maker}" if wanted.maker else "",
                  f"- 본뜬 모델: {copied}" if copied else "- 빈 모델에서 시작합니다.", *(change_line(item, source, rules) for item in changes)]
         lines = ["새 모델의 변경안을 만들었습니다.", *made,
-                 *(f"주의: {self.readable(line)}" for line in values.get("warnings") or []), *notes, JOINED if change.get("before") else "", "적용하면 편집본까지 만듭니다.", SAVED_BY_USER]
+                 *(f"주의: {self.readable(line)}" for line in values.get("warnings") or []), *notes, _joined(change, changes, source, made) if change.get("before") else "", "적용하면 편집본까지 만듭니다.", SAVED_BY_USER]
         model = values.get("modelName") or wanted.name
         return _result("CREATED", lines, change, model=model, proposal=values["proposal"], scopes=used,
                        **_card(change, model, changes, source, made, used, new={"name": wanted.name, "suffix": wanted.suffix}))

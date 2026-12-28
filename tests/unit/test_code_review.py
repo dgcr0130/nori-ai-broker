@@ -76,8 +76,8 @@ def replies(views=None, checks=None):
     return reply
 
 
-def reviewing(monkeypatch, question="LinkKeeper 검토해 줘", views=None, checks=None, files=FILES, prior=None, refused=None, **options):
-    store = Store(Code(files, refused=refused), replies(views, checks), **options)
+def reviewing(monkeypatch, question="LinkKeeper 검토해 줘", views=None, checks=None, files=FILES, prior=None, refused=None, closed=(), **options):
+    store = Store(Code(files, refused=refused, closed=closed), replies(views, checks), **options)
     return run(monkeypatch, plan(question, prior=prior), store), store
 
 
@@ -170,26 +170,42 @@ def test_참고_코드에_부르는_정의와_부르는_곳을_붙이고_시험_
 
 
 def test_비공개_줄은_그대로_비공개로_보내고_그_줄의_지적은_뺀다(monkeypatch):
-    secret = "password = 'zz-fake-value-1234'"
-    lines = KEEPER.split("\n")
-    lines[9] = f"        String {secret};"
     views = {"value": [finding(10)], "race": [finding(5)]}
-    result, store = reviewing(monkeypatch, "LinkKeeper.java 검토해 줘", files={(REPOSITORY, PATH): "\n".join(lines)}, views=views)
-    sent = json.dumps([stage["input"] for stage in store.stages.values()], ensure_ascii=False)
-    assert "zz-fake-value-1234" not in sent + json.dumps(result, ensure_ascii=False) and "zz-fake-value-1234" not in text_of(result)
-    if result["status"] == "DONE":
-        assert "[비공개]" in sent and not result["items"] and "살피지 못했습니다" in text_of(result)
-    else:  # 파일이 한 조각이라 통째로 가려졌습니다
-        assert "읽지 못해" in text_of(result)
+    result, store = reviewing(monkeypatch, "LinkKeeper.java 검토해 줘", files={(REPOSITORY, PATH): KEEPER}, views=views, closed={10})
+    sent = store.stages["code-review.fail"]["input"]["text"]
+    assert result["status"] == "DONE" and "\n10 [비공개]\n" in sent and "slot.mark" not in sent + json.dumps(result, ensure_ascii=False)
+    assert not result["items"] and result["partial"] and "살피지 못했습니다" in text_of(result)
 
 
 def test_가려진_조각만_비공개로_두고_나머지를_살핀다(monkeypatch):
-    text = long_file(12).split("\n")
-    text[129] = "        String password = 'zz-fake-value-1234';"
-    result, store = reviewing(monkeypatch, "LongTask.java 검토해 줘", files={(REPOSITORY, "io/LongTask.java"): "\n".join(text)}, views={"value": [finding(130), finding(10)]})
+    text = long_file(12)
+    result, store = reviewing(monkeypatch, "LongTask.java 검토해 줘", files={(REPOSITORY, "io/LongTask.java"): text}, views={"value": [finding(130), finding(10)]}, closed={130})
     sent = store.stages["code-review.fail"]["input"]["text"]
-    assert "\n130 [비공개]\n" in sent and "\n10 " in sent and "zz-fake" not in sent and result["partial"]
+    assert "\n130 [비공개]\n" in sent and f"\n10 {text.split("\n")[9]}\n" in sent and text.split("\n")[129].strip() not in sent and result["partial"]
     assert [item["line"] for item in result["items"]] == [10] and "보호할 값이 있거나" in text_of(result)
+
+
+def test_가린_값이_든_줄도_다른_줄과_똑같이_살핀다(monkeypatch):
+    """운영은 조각에서 가릴 부분만 `[마스킹]`으로 바꿔 줍니다."""
+    secret = "zz-fake-value-1234"
+    lines = [
+        "export async function sendSlot(name: string) {", f"  const password = '{secret}';", "  const csrfToken = await getCsrfToken();", "  const slot = findSlot(name);",
+        "  if (slot === null) {", "    return null;", "  }", "  const answer = await post('/slots', slot, csrfToken);", "  slot.sent = true;", "  store.save(slot);", "  notify(slot);",
+        "  return answer;", "}"]
+    masked = {2: "  const [마스킹]';", 3: "  const csrf[마스킹] getCsrfToken();"}
+    views = {"fail": [finding(3, "받지 못할 때"), finding(11, "알리지 못할 때")], "value": [finding(2, "값이 바뀔 때")], "race": [finding(3, "두 번 누를 때")]}
+    result, store = reviewing(monkeypatch, "slotApi.ts 검토해 줘", files={("nori-tc-ui-front", "src/api/slotApi.ts"): "\n".join(lines) + "\n"}, views=views)
+    shown = "\n".join(f"{number} {masked.get(number, line)}" for number, line in enumerate(lines, 1))
+    assert store.asked == [*ORDER, "check/1", "check/2", "check/3", "check/4"]
+    for name in store.asked:
+        assert f"\n{shown}\n\n" in store.bodies[f"code-review.{name}"]["messages"][1]["content"]
+    text, outcome = text_of(result), code_review.combined(None, result, JOB["id"])
+    assert result["status"] == "DONE" and not result["partial"] and "살피지 못했습니다" not in text and "[비공개]" not in text
+    assert [(item["tier"], item["line"], item["code"]) for item in result["items"]] == [("CONFIRMED", 3, masked[3]), ("LOOK", 11, lines[10])]
+    assert f"1. 3번 줄\n    3: {masked[3]}\n- 상황: " in text
+    assert f"    2: {masked[2]}\n    3: {masked[3]}\n" in outcome.evidence[0]["maskedText"] and "[비공개]" not in outcome.evidence[0]["maskedText"]
+    everything = json.dumps([store.bodies, result, outcome.payload, outcome.evidence], ensure_ascii=False, default=str)
+    assert secret not in everything + text and "csrfToken = " not in everything
 
 
 # ---------------------------------------------------------------- 단계
@@ -298,9 +314,21 @@ def test_두_관점이_짚은_것과_하나만_짚은_것과_보완점을_나눠
     result, _ = reviewing(monkeypatch, views=views, checks={21: verdict("MINOR", "모아서 부른다"), 18: verdict("BLOCKED", "")})
     text = text_of(result)
     assert [(item["number"], item["tier"], item["line"]) for item in result["items"]] == [(1, "CONFIRMED", 10), (2, "LOOK", 15), (3, "IMPROVE", 21)]
-    order = [text.index(part) for part in ("살폈습니다", "확인된 결함 1건", "1. 10번 줄", "    10:         slot.mark();", "확인해 볼 곳 1건", "맞지 않을 수 있으니", "2. 15번 줄", "보완하면 좋은 점 1건", "3. 21번 줄", MAY_MISS)]
+    order = [text.index(part) for part in ("살폈습니다", "먼저 확인해 볼 곳 1건\n두 관점 이상에서 나온 지적입니다. 맞지 않을 수 있으니 코드로 확인해 주세요.\n1. 10번 줄", "    10:         slot.mark();", "\n확인해 볼 곳 1건\n2. 15번 줄", "보완하면 좋은 점 1건", "3. 21번 줄", MAY_MISS)]
     assert order == sorted(order) and "이름이 없을 때" not in text and "막힌 상황" not in text and "- 고치는 방법: 모아서 부른다" in text
     assert "커밋 0123456789ab" in text and REPOSITORY in text and text.count("맞지 않을 수 있으니") == 1
+
+
+@pytest.mark.parametrize(("views", "checks", "tiers", "heading"), [
+    ({"fail": [finding(9)], "value": [finding(10)]}, {}, ["CONFIRMED"], "먼저 확인해 볼 곳 1건\n두 관점 이상에서 나온 지적입니다. 맞지 않을 수 있으니 코드로 확인해 주세요.\n1. "),
+    ({"fail": [finding(9), finding(20)]}, {}, ["LOOK", "LOOK"], "\n확인해 볼 곳 2건\n맞지 않을 수 있으니 코드로 확인해 주세요.\n1. "),
+    ({"fail": [finding(9), finding(20)]}, {20: verdict("MINOR")}, ["LOOK", "IMPROVE"], "\n확인해 볼 곳 1건\n맞지 않을 수 있으니 코드로 확인해 주세요.\n1. "),
+    ({"fail": [finding(9)]}, {9: verdict("MINOR")}, ["IMPROVE"], "보완하면 좋은 점 1건\n1. ")])
+def test_맞지_않을_수_있다는_말은_맨_앞의_제목_밑에_한_번만_적는다(monkeypatch, views, checks, tiers, heading):
+    result, _ = reviewing(monkeypatch, views=views, checks=checks)
+    text, unsure = text_of(result), any(tier != "IMPROVE" for tier in tiers)
+    assert [item["tier"] for item in result["items"]] == tiers and heading in text and text.count("맞지 않을 수 있으니") == unsure
+    assert text.count("두 관점 이상에서") == ("CONFIRMED" in tiers) and "확인된 결함" not in text
 
 
 @pytest.mark.parametrize("name", ["BLOCKED", "UNPROVEN", "INTENDED"])
@@ -310,7 +338,7 @@ def test_확인을_통과하지_못한_지적은_보이지_않는다(monkeypatch
     assert "숨길 상황" not in text and "결함을 확인하지 못했습니다. 결함이 없다는 뜻은 아닙니다." in text and text.count(MAY_MISS) == 1 and "지적" not in text
 
 
-def test_서로_반대로_말한_지적은_확인된_결함으로_올리지_않는다(monkeypatch):
+def test_서로_반대로_말한_지적은_먼저_확인할_곳으로_올리지_않는다(monkeypatch):
     views = {"value": [finding(9, "slot이 null일 때", "NullPointerException이 난다")], "race": [finding(10, "slot이 null이 아닐 때", "두 번 표시한다")]}
     result, _ = reviewing(monkeypatch, views=views)
     assert [item["tier"] for item in result["items"]] == ["LOOK"]
@@ -318,7 +346,7 @@ def test_서로_반대로_말한_지적은_확인된_결함으로_올리지_않�
     assert not _opposed(*same) and not _opposed(same[0], finding(9, "두 번 부를 때", "남는다")) and _opposed(finding(1, "목록이 비어 있을 때"), finding(2, "목록이 비어 있지 않을 때"))
 
 
-def test_같은_관점이_같은_자리를_두_번_짚어도_확인된_결함이_아니다(monkeypatch):
+def test_같은_관점이_같은_자리를_두_번_짚어도_먼저_확인할_곳이_아니다(monkeypatch):
     result, _ = reviewing(monkeypatch, views={"fail": [finding(9), finding(10)]})
     assert [item["tier"] for item in result["items"]] == ["LOOK"]
 

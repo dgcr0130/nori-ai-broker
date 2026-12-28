@@ -7,7 +7,7 @@ import pytest
 from model_change_case import JOB, MODELS, PROPOSE, RULES, Made, Store, Tc, applied, ask, compact, cond, flow, item, link, new_model, output, put, refused, when
 from nori_ai_broker import model_change_request
 from nori_ai_broker.json_codec import canonical_json
-from nori_ai_broker.model_change import JOINED, LEFT, asks_kind, follows, planned_changes
+from nori_ai_broker.model_change import JOINED, LEFT, SAME, asks_kind, follows, planned_changes
 from nori_ai_broker.model_change_request import KINDS, KINDS_AFTER, MAX_SCOPES, kind_input
 
 P, FLOW, MDF, SOCKET = "model-parameter", "workflow", "mdf", "socket-message"
@@ -52,6 +52,45 @@ def test_what_is_said_after_a_card_is_joined_to_it(monkeypatch, question, reply,
 def test_one_of_two_can_be_taken_out(monkeypatch):
     result, store = talk(monkeypatch, Tc(), ("ASH_12 모델의 LOAD_WAIT는 45로, RETRY_MAX는 5로 바꿔 줘", output(WAIT, item("SET", P, "RETRY_MAX", value="5"))), ("RETRY_MAX는 빼고요", output(WAIT)))
     assert result["status"] == "CREATED" and changes(store) == [("SET", "LOAD_WAIT", {"value": "45"})]
+    assert result["text"].count(JOINED) == 1 and SAME not in result["text"]
+
+
+def test_a_card_that_did_not_change_is_not_called_joined(monkeypatch):
+    first = CARD, output(WAIT)
+    same, _ = talk(monkeypatch, Tc(), first, ("50이요. 45는 아닙니다", output(WAIT)))
+    whole, _ = talk(monkeypatch, Tc(), first)
+    assert same["status"] == "CREATED" and same["proposal"] and same["text"].count(SAME) == 1 and JOINED not in same["text"], same["text"]
+    assert same["shown"] == whole["shown"] and same["text"].replace(f"{SAME}\n", "") == whole["text"]  # 카드는 그대로 보여 줍니다
+    # 바로 앞의 카드와 견줍니다. 그보다 앞의 카드로 돌아간 것은 달라진 것입니다
+    more = "RETRY_MAX도 5로 바꿔 주세요", output(WAIT, item("SET", P, "RETRY_MAX", value="5"))
+    back, _ = talk(monkeypatch, Tc(), first, more, ("RETRY_MAX는 빼 주세요", output(WAIT)))
+    assert back["text"].count(JOINED) == 1 and SAME not in back["text"]
+    again, _ = talk(monkeypatch, Tc(), first, more, ("RETRY_MAX는 6이요", more[1]))
+    assert again["text"].count(SAME) == 1 and JOINED not in again["text"]
+
+
+def test_a_card_after_a_question_or_a_refusal_is_compared_with_the_last_card(monkeypatch):
+    asked = "RETRY_MAX도 바꿔 주세요", output(WAIT, item("SET", P, "RETRY_MAX"))
+    denied = "RETRY_MAX 파라미터도 5로 추가해 주세요", output(WAIT, item("ADD", P, "RETRY_MAX", value="5"))
+    fixed, added = item("SET", P, "RETRY_MAX", value="5"), item("ADD", P, "RETRY_LIMIT", value="5")
+    for between, status, answer, more in ((asked, "ASK", "5", fixed), (denied, "REJECTED", "그럼 RETRY_LIMIT으로 해 주세요", added)):
+        assert talk(monkeypatch, Tc(), (CARD, output(WAIT)), between)[0]["status"] == status
+        for reply, expected, other in ((output(WAIT), SAME, JOINED), (output(WAIT, more), JOINED, SAME)):
+            result, _ = talk(monkeypatch, Tc(), (CARD, output(WAIT)), between, (answer, reply))
+            assert result["status"] == "CREATED" and result["text"].count(expected) == 1 and other not in result["text"], result["text"]
+
+
+def test_a_long_value_changed_past_what_is_shown_is_not_the_same(monkeypatch):
+    """긴 값은 카드의 글에 앞부분만 적습니다. 뒷부분만 달라진 카드를 같다고 하지 않습니다."""
+    long = "투입 전에 " + "기다리는 시간입니다 " * 10
+    values = f"{long}하나", f"{long}둘"
+    questions = f"ASH_12 모델의 LOAD_WAIT 파라미터 설명을 '{values[0]}'로 바꿔 줘", f"설명은 '{values[1]}'로 해 주세요"
+    first, second = (output(item("SET", P, "LOAD_WAIT", description=value)) for value in values)
+    result, store = talk(monkeypatch, Tc(), (questions[0], first), (questions[1], second))
+    assert changes(store) == [("SET", "LOAD_WAIT", {"description": values[1]})] and result["shown"] == talk(monkeypatch, Tc(), (questions[0], first))[0]["shown"]
+    assert JOINED in result["text"] and SAME not in result["text"]
+    result, _ = talk(monkeypatch, Tc(), (questions[0], first), (questions[1], first))
+    assert SAME in result["text"] and JOINED not in result["text"]
 
 
 def test_a_name_or_value_missing_from_a_refusal_is_filled(monkeypatch):
@@ -230,6 +269,13 @@ def test_a_new_model_not_made_yet_is_proposed_again_with_both(monkeypatch):
     result, store = talk(monkeypatch, Tc(), (NEW, MADE, output(MIX)), ("DRY_SEC 파라미터도 9로 넣어 주세요", MADE, output(MIX, item("ADD", P, "DRY_SEC", value="9"))))
     assert result["status"] == "CREATED" and result["new"] and JOINED in result["text"] and not store.tc.proposed
     assert [made["model"] for made in store.tc.created] == ["WET_9"] and [change["name"] for change in store.tc.created[0]["spec"]["changes"]] == ["MIX_SEC", "DRY_SEC"]
+
+
+def test_a_new_model_that_did_not_change_is_not_called_joined(monkeypatch):
+    plain = "SOCKET 방식 새 모델 WET_9 만들어 줘", new_model("WET_9", comm="SOCKET")
+    for first, second in (((NEW, MADE, output(MIX)), ("DRY_SEC도 넣어 주세요", MADE, output(MIX))), (plain, ("이름을 다시 봐 주세요", plain[1]))):
+        result, store = talk(monkeypatch, Tc(), first, second)
+        assert result["status"] == "CREATED" and result["new"] and store.tc.created and result["text"].count(SAME) == 1 and JOINED not in result["text"], result["text"]
 
 
 def test_a_new_model_already_made_is_changed(monkeypatch):
