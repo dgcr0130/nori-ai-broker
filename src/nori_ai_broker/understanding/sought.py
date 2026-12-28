@@ -273,11 +273,27 @@ _LAST_ONE = re.compile(rf"(?:마지막|맨\s*(?:아래|끝|뒤))\s*(?:한\s*)?{_
 _ENDING = re.compile(r"(?:끝|마지막)\s*(?:부분|쪽|몇)|뒷\s*부분|아랫\s*부분|맨\s*(?:아래|끝|뒤)(?!\s*까지)|하단")
 _CLASS = re.compile(r"(?P<path>(?:[a-z0-9_]+\.)*[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*)(?:[$.#].*)?")
 _USED = re.compile(r"(?:쓰(?:는|이|인|여|고)|쓴|사용(?!자|법|량)|호출|부르는|참조)")
+# "어느 저장소", "파일 경로"처럼 내용이 아니라 파일에 관해 묻는 말입니다. "gateway 저장소의 …", "… 경로에 있는 파일"은 어느 파일인지 부르는 말입니다.
+_OF_FILE = r"(?!\s*(?:의|에\s*있는(?!지)|에서|아래))"
+_ABOUT_FILE = re.compile(
+    rf"어디|(?:위치|경로|저장소|레포(?:지토리)?|리포(?:지토리)?|(?<![A-Za-z])repo(?:sitory)?(?![A-Za-z])){_OF_FILE}|파일\s*(?:의\s*)?(?:이름|명(?![가-힣])|크기|용량|길이){_OF_FILE}"
+    r"|(?:어느|어떤|무슨)\s*(?:모듈|패키지|프로젝트|폴더|디렉[터토]리|서비스|서버)|몇\s*(?:번째\s*)?(?:줄|라인|행|개)|(?:줄|라인|행)\s*수|커밋(?!\s*(?:의|에|기준))|언제|누가|누구"
+    r"|파일(?:이|가|은|는|도)?\s*(?:\S*에\s*)?(?:있(?!는\s)|없(?!는\s)|존재)", re.IGNORECASE)
+_FILE_TEXT = re.compile(r"(?:내용|본문|전문(?!가))(?!\s*(?:은|는|을|를)?\s*(?:빼|뺀|말고|제외|없이|필요\s*없))|읽어\s*(?:줘|주|봐|볼|보)"
+                        r"|파일(?:을|를|도|만)?\s*(?:(?:좀|다시|한번|전체(?:를)?|통째로|그대로)\s*)*(?:보여|열어|띄워|출력)")
 
 
 def says_lines(text: str) -> bool:
     """코드에서 읽을 줄을 말했는지입니다."""
     return _LINE.search(text) is not None or _last(text) is not None
+
+
+def asks_file_text(text: str) -> bool:
+    """읽은 파일의 본문을 보여 줄지입니다. 줄을 말했거나, 위치나 줄 수처럼 파일에 관한 것만 묻지 않았으면 보여 줍니다."""
+    if any(match["from"] or match["first"] for match in _FILE.finditer(text)):
+        return True
+    rest = _REPOSITORY.sub(" ", _FILE.sub(" 파일 ", text))
+    return says_lines(rest) or _FILE_TEXT.search(rest) is not None or _ABOUT_FILE.search(rest) is None
 
 
 def _lines(text: str) -> tuple[int, int] | None:

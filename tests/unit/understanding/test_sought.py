@@ -531,6 +531,32 @@ def test_the_last_lines_are_chosen_from_the_file(monkeypatch):
     assert "295: " not in text and "보여 드리지 못했습니다" not in text and built.result_status == "SUCCESS"
 
 
+# 줄을 말했거나 파일에 관한 사실만 물은 것이 아니면 본문을 보여 줍니다
+
+@pytest.mark.parametrize("question", [
+    "HsmsSession.java 파일 마지막 5줄", "HsmsSession.java 마지막 5줄 보여 줘", "HsmsSession.java 끝에서 5줄만 보여 줘", "HsmsSession.java 296~300줄 위치 알려 줘",
+    "HsmsSession.java 296줄부터 300줄까지", "HsmsSession.java 파일 열어 줘", "HsmsSession.java", "HsmsSession.java 내용 알려 줘", "HsmsSession.java 파일 위치와 내용을 보여 줘",
+    "nori-tc-gateway 저장소의 HsmsSession.java 보여 줘",
+])
+def test_the_text_of_a_file_is_shown(monkeypatch, question):
+    text, _ = read(monkeypatch, question, code(296, 300))
+    assert "300: line300();" in text and "296~300줄입니다" in text
+
+
+@pytest.mark.parametrize("question", [
+    "HsmsSession.java 파일 위치 알려 줘", "HsmsSession.java 어디 있어?", "HsmsSession.java 경로 알려 줘", "HsmsSession.java는 어느 저장소에 있어?", "HsmsSession.java 몇 줄이야?",
+])
+def test_only_a_fact_about_a_file_is_answered_without_its_text(monkeypatch, question):
+    text, _ = read(monkeypatch, question, code(1, 300))
+    assert "line1();" not in text and "line300();" not in text and "HsmsSession.java" in text
+
+
+def test_the_outputs_of_a_name_search_are_left_alone():
+    for question in ("ReconnectWorker 위치 알려 줘", "ReconnectWorker 파일 보여 줘", "ReconnectWorker 어디 있어?"):
+        need = only(graph(question, TC, row(question, "code", "ReconnectWorker")), "code")
+        assert need.file is None and [slot.name for slot in need.outputs] == ["codePath"]
+
+
 def test_a_file_shorter_than_the_last_lines(monkeypatch):
     text, built = read(monkeypatch, LAST, code(1, 3, totalLines=3))
     assert "1~3줄입니다" in text and built.result_status == "SUCCESS"

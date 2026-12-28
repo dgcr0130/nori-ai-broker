@@ -5,16 +5,16 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 
-from ..registration import WorkflowRegistration
+from ..registration import IntentRule, WorkflowRegistration
 from .asked import clause_of, names_intent
 from .mentions import fits_target_type
 from .needs import CLARIFY, FOLLOWING, CountedNeed, ReadNeed
 from .operations import OperationDraft, build_operations, requested_operation, resolve_operation, usable_mentions
 from .reading import Choices
 from .slot_period import (
-    compares_moment, default_period, resolve_conditions, resolve_period, resolve_selectors, undecided_periods, until_now,
+    around_moment, compares_moment, default_period, resolve_conditions, resolve_period, resolve_selectors, undecided_periods, until_now,
 )
-from .sought import read_file, read_search
+from .sought import asks_file_text, read_file, read_search
 from .slot_refs import (
     default_target, resolve_outputs, resolve_presentation, resolve_resume, resolve_target, unnamed_target,
 )
@@ -303,6 +303,13 @@ def _with_default(period: PeriodSlots, fallback: PeriodSlots | None) -> PeriodSl
     return fallback if fallback is not None and period == PeriodSlots(unsaid, unsaid) else period
 
 
+def _with_moment(period: PeriodSlots, around: PeriodSlots | None) -> PeriodSlots:
+    """기간이 하나도 붙지 않았고 시각 하나를 말했으면 그 앞뒤를 씁니다."""
+    unsaid = all(slot.source == Source.NONE and slot.status in {SlotStatus.UNRESOLVED, SlotStatus.ABSENT} and not slot.evidence
+                 for slot in (period.start, period.end))
+    return around if around is not None and unsaid else period
+
+
 def _kind(intent: str, operation: OperationDraft | None, registration: WorkflowRegistration) -> NeedKind:
     if intent in SPECIAL_INTENTS:
         return NeedKind(intent)
@@ -328,10 +335,11 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
     fallback = default_period(rule, draft, drafts, text, context) if ref is None or "period" not in ref.missing else None
     reads = rule.action in {"READ", "INVESTIGATE"}
     ignored = _ignored_period(draft, drafts, text, registration) if reads and "period" not in rule.fields else None
+    around = around_moment(draft, drafts, text, context, registration) if "period" in rule.fields else None
     if operation is not None:
         resolved = resolve_operation(operation, drafts, text, context, registration)
         resolved = replace(resolved, operands=tuple(
-            replace(operand, period=ignored or until_now(_with_default(operand.period, fallback), rule, text, context))
+            replace(operand, period=ignored or until_now(_with_default(_with_moment(operand.period, around), fallback), rule, text, context))
             for operand in resolved.operands))
         fixed = tuple(dict.fromkeys(OutputSlot(slot.value, slot.status, slot.decided_by)
                                     for operand in resolved.operands if (slot := operand.output).value is not None))
@@ -346,7 +354,7 @@ def _need(draft: Draft, drafts: tuple[Draft, ...], counted: CountedNeed, operati
     else:
         # 대상을 받지 않는 조회는 이름이 적혀 있어도 그대로 읽습니다. 그 이름은 읽은 값에서 찾아 답합니다.
         target = absent
-    need = replace(need, target=target, period=ignored or resolve_period(draft, drafts, text, context, registration))
+    need = replace(need, target=target, period=ignored or _with_moment(resolve_period(draft, drafts, text, context, registration), around))
     if ref is not None:
         need = _resumed(need, ref, text, registration)
     need = replace(need, period=until_now(_with_default(need.period, fallback), rule, text, context))
@@ -386,7 +394,7 @@ def _bound(needs: tuple[Need, ...]) -> tuple[Need, ...]:
         return replace(slot, value=None, status=SlotStatus.INVALID, decided_by=DecidedBy.SERVER_UNIQUE, dependency=None)
 
     def period(slots: PeriodSlots, owner: str) -> PeriodSlots:
-        return PeriodSlots(check(slots.start, owner), check(slots.end, owner))
+        return replace(slots, start=check(slots.start, owner), end=check(slots.end, owner))
 
     return tuple(replace(
         need, target=check(need.target, need.id), period=period(need.period, need.id),
@@ -397,6 +405,16 @@ def _bound(needs: tuple[Need, ...]) -> tuple[Need, ...]:
     ) for need in needs)
 
 
+def _with_file_text(need: Need, said: str, rule: IntentRule) -> Need:
+    """파일을 읽는 요구가 본문을 물었으면 본문 항목을 넣습니다. "… 파일 보여 줘"의 "파일"은 위치를 묻는 말이 아니라 대상을 부르는 말입니다."""
+    if need.file is None or rule.file_read is None or not asks_file_text(said):
+        return need
+    held = {slot.name: slot for slot in need.outputs}
+    path = rule.file_read.outputs["text"].path
+    held |= {name: OutputSlot(name, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE) for name, output in rule.outputs.items() if output.path == path and name not in held}
+    return replace(need, outputs=tuple(held[name] for name in rule.outputs if name in held))
+
+
 def _with_sought(need: Need, needs: tuple[Need, ...], text: TextAnalysis, registration: WorkflowRegistration) -> Need:
     """질문이 말한 찾을 낱말과 코드 파일을 채웁니다. 요구가 하나면 질문 전체에서, 여럿이면 그 요구의 구간에서 읽습니다."""
     rule = registration.intents.get(need.intent)
@@ -404,7 +422,7 @@ def _with_sought(need: Need, needs: tuple[Need, ...], text: TextAnalysis, regist
         return need
     said = text.question if len(needs) == 1 else need.span.text(text.question)
     if rule.file_read is not None:
-        return replace(need, file=read_file(said, need.target.value))
+        return _with_file_text(replace(need, file=read_file(said, need.target.value)), said, rule)
 
     def targets(item: Need) -> set[str]:
         slots = tuple(operand.target for operand in item.operation.operands) if item.operation else (item.target,)

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from incident_case import (
-    CHANNELS, DAY, EQUIPMENT_DLQ, EQUIPMENT_LOGS, EQUIPMENT_SPANS, JOB, LEADING, REDIS, RESOLVED, STORE_CODE, TC, UNLINKED, Tc, at, channel_error, log, piece,
+    CHANNELS, DAY, EQUIPMENT_DLQ, EQUIPMENT_LOGS, EQUIPMENT_SPANS, JOB, LEADING, REDIS, RESOLVED, STORE_CODE, TC, TIMED_OUT, UNLINKED, Tc, at, channel_error, log, piece,
 )
 from investigation_case import follow_ups, load, raw, recheck
 
@@ -107,6 +107,64 @@ def test_others_read_in_part_do_not_say_only_here(monkeypatch):
     assert "같은 때 다른 서비스에는 같은 오류가 없어 tc-gateway에서만 났습니다." in Tc(alone).ask(monkeypatch, *GATEWAY)[1].assistant_text
     text = Tc([*alone, *crowd]).ask(monkeypatch, *GATEWAY)[1].assistant_text
     assert "같은 때 다른 서비스의 기록은 일부만 읽어 tc-gateway에서만 났는지는 확인하지 못했습니다." in text and "에서만 났습니다" not in text
+
+
+# 운영에서 난 두 사건을 줄인 자료입니다. 이름과 번호는 지어낸 것입니다
+
+def startup(clock):
+    """다시 뜰 때마다 남는, 오류와 관계없는 경고입니다."""
+    return [log("tc-ui-backend", at(clock, 0), "WARN", "cache.password 가 설정되지 않았습니다."), log("tc-ui-backend", at(clock, 3500), "WARN", "Docs endpoint is enabled by default.")]
+
+
+def fenced(clock, service, *, level="ERROR", milliseconds=0):
+    return [log(service, at(clock, milliseconds + place), level, f"{code}. sessionId={service}:00000000-0000-4000-8000-00000000000{place}, reason=LOST", code=code)
+            for place, code in enumerate(("WORK_FENCED", "WORK_STOPPED"))]
+
+
+OWN = [log("tc-ui-backend", at("04:07:39", place), "ERROR", "SELF_FENCED. sessionId=tc-ui-backend:00000000-0000-4000-8000-000000000009\n" + TIMED_OUT, code="SELF_FENCED",
+           fault="io.lettuce.core.RedisCommandTimeoutException") for place in (368, 370)]
+UI = ("investigateService", "tc-ui-backend")
+
+
+def test_an_error_leads_and_later_warnings_are_not_called_first(monkeypatch):
+    """새벽 사건: 오류 한 종류 뒤에 다시 뜨며 남긴 경고가 순서를 이루고, 같은 때 다른 서비스에는 다른 오류가 났습니다."""
+    rows = [*OWN, *(row for clock in ("04:08:10", "04:08:34", "04:08:48") for row in startup(clock)), *fenced("04:07:40", "tc-business"), *fenced("04:07:40", "tc-gateway", milliseconds=300)]
+    text = Tc(rows).ask(monkeypatch, *UI)[1].assistant_text
+    lines = text.split("\n")
+    assert "이 가운데 오류로 적힌 것은" in lines[1] and "SELF_FENCED" in lines[1] and "먼저 난 것은" not in text and "이보다 앞서 난" not in text
+    assert "같은 때 다른 서비스에도 오류가 났습니다(tc-business WORK_FENCED·WORK_STOPPED, tc-gateway WORK_FENCED·WORK_STOPPED). 같은 원인인지는 기록으로 확인되지 않습니다." in text
+    assert "에서만 났습니다" not in text
+    later = "이 밖에 다른 순서의 사건은 ‘cache.password 가 설정되지 않았습니다.’부터 기록됐습니다. 뒤의 경고와 이어지는지는 기록으로 확인되지 않습니다."
+    assert text.index("따로 난 것\n") < text.index("이벤트 코드 SELF_FENCED") < text.index(later) < text.index("cache.password", text.index(later) + len(later))
+
+
+def test_an_incident_with_its_own_order_keeps_its_answer(monkeypatch):
+    """오후 사건: 대표 사건이 가장 먼저 났고 다른 서비스에도 같은 오류가 났습니다."""
+    text = Tc(REDIS[-7:]).ask(monkeypatch, *GATEWAY)[1].assistant_text
+    assert START in text and "같은 때 tc-business·tc-ui-backend에도 같은 오류가 났습니다(" in text
+    assert not any(words in text for words in ("다른 서비스에도 오류가", "이보다 앞서 난", "부터 기록됐", "에서만 났습니다"))
+
+
+@pytest.mark.parametrize(("others", "said"), [
+    (fenced("04:07:40", "tc-business", level="WARN"), "같은 때 다른 서비스에는 경고만 있고 오류가 없어, 오류는 tc-ui-backend에서만 났습니다."),
+    ([], "같은 때 다른 서비스에는 같은 오류가 없어 tc-ui-backend에서만 났습니다."),
+    ([*fenced("04:07:40", "tc-business", level="WARN"), *fenced("04:07:41", "tc-gateway")], "같은 때 다른 서비스에도 오류가 났습니다(tc-gateway WORK_FENCED·WORK_STOPPED)."),
+])
+def test_only_here_is_said_when_no_other_service_had_an_error(monkeypatch, others, said):
+    text = Tc([*OWN, *others]).ask(monkeypatch, *UI)[1].assistant_text
+    conclusion = text.split("오류 로그에는")[0]
+    assert said in conclusion and conclusion.count("같은 때 다른 서비스") == 1
+
+
+def test_a_warning_here_beside_errors_elsewhere(monkeypatch):
+    text = Tc([*startup("04:08:10"), *fenced("04:08:10", "tc-business")]).ask(monkeypatch, *UI)[1].assistant_text
+    assert "같은 때 다른 서비스에 오류가 났습니다(tc-business WORK_FENCED·WORK_STOPPED)." in text and "에서만 났습니다" not in text
+
+
+def test_an_earlier_incident_is_told_beside_the_leading_one(monkeypatch):
+    rows = [*startup("03:00:00"), *REDIS[-7:-2], *(row | {"service": "tc-gateway"} for row in startup("01:00:00"))]
+    text = Tc(rows).ask(monkeypatch, *GATEWAY)[1].assistant_text
+    assert START in text and "이보다 앞서 난 다른 경고·오류 기록도 있으며, 이 사건과 이어지는지는 기록으로 확인되지 않습니다." in text and "로그에 없습니다" not in text
 
 
 @pytest.mark.parametrize(("refused", "notice"), [

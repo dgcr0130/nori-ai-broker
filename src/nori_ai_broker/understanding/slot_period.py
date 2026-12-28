@@ -83,6 +83,11 @@ _HALF_DAY_SAID = re.compile(r"새벽|아침|오전|낮|오후|저녁|밤")
 # "1초 넘게 걸린"의 1초는 조회할 기간이 아니라 걸린 시간의 기준입니다.
 _THRESHOLD = re.compile(r"\d[\d.,]*\s*(?:초|분|시간|ms|밀리초)\s*(?:을|를|이|가|보다)?\s*(?:넘|이상|이하|초과|미만|안에|이내|오래|길)[^,.?!]{0,6}?(?:걸[린리렸]|소요|지연|느[린리])"
                         r"|(?:걸린\s*시간|소요\s*시간|응답\s*시간|지연)(?:이|은|가|는)?\s*\d[\d.,]*\s*(?:초|분|시간|ms|밀리초)")
+AROUND_MINUTES = 30  # "4시쯤"의 앞뒤로 읽는 분
+_SECONDS = re.compile(r"(?<=분)\s*([0-5]?\d)\s*초(?!\s*(?:전|후|뒤|동안|간))")
+# "4시쯤부터", "4시 이전", "4시대"처럼 그 시각의 앞뒤가 아닌 때를 가리키는 말입니다.
+_NOT_AROUND = re.compile(r"\s*(?:쯤|경|정도|무렵|즈음|정각)?\s*(?:(?:이|직)?전(?!후|체)|(?:이|직)?후(?!보)|뒤|부터|까지|동안|(?:을|를|이|가)?\s*(?:넘|지나|지난))|대(?=에|의|를|는|로|\s|$)")
+_SAME_AS_AROUND = re.compile(r"전후|앞뒤|[가-힣]\s*(?:무렵|즈음)|[가-힣]\s+때")  # 말한 시각과 같은 때를 다시 부르는 말
 _TWO_INSTANTS = re.compile(r"(?:두|2\s*개의)\s*(?:시각|시점|시간)\s*사이")
 
 
@@ -319,6 +324,40 @@ def until_now(period: PeriodSlots, rule: IntentRule, text: TextAnalysis, context
     if window_valid(start.value, context.reference_time, rule.max_minutes):
         return PeriodSlots(start, end)
     return PeriodSlots(replace(start, status=SlotStatus.INVALID), replace(end, status=SlotStatus.INVALID))
+
+
+def around_moment(draft: Draft, drafts: tuple[Draft, ...], text: TextAnalysis, context: ApprovedContext,
+                  registration: WorkflowRegistration) -> PeriodSlots | None:
+    """"4시쯤"처럼 시각 하나만 말한 요구가 읽을 그 앞뒤의 기간입니다. 다른 때나 앞 조회의 시각도 말했으면 확인하도록 비워 둡니다."""
+    points = {item.id for item in text.of_type(MentionType.PERIOD)
+              if _period_term(item).kind == PeriodKind.EXPLICIT and _period_edge(item, text) == PeriodEdge.POINT}
+    if not points or _UNDECIDED.search(text.question):
+        return None
+    # 어느 요구에 붙는지는 "4시부터 5시까지"와 같은 규칙으로 정합니다.
+    spread = replace(text, mentions=tuple(
+        replace(item, payload=replace(_period_term(item), edge=PeriodEdge.WINDOW)) if item.id in points else item for item in text.mentions))
+    attached = _attached_periods(draft, drafts, spread, registration)
+    if len(attached) != 1 or attached[0].id not in points or _boundary_mentions(draft, drafts, text, registration):
+        return None
+    point = text.mention(attached[0].id)
+    term, seconds = _period_term(point), _SECONDS.match(text.question, point.span.end)
+    moment, _ = _dates(point, text, context.zone) if term.status == ParseStatus.VALUE else (None, None)
+    after = Span(point.span.start, seconds.end()) if seconds else point.span
+    if moment is None or _NOT_AROUND.match(text.question, after.end):
+        return None
+    words = _outside_names(text)
+    words = _covered(words, (after, *(item.span for item in text.of_type(MentionType.PERIOD)), *_followers(draft, drafts, text),
+                             *(Span(*match.span()) for match in _THRESHOLD.finditer(words))))
+    scope = Span(0, len(words)) if len(drafts) == 1 else text.clause(draft.clause).span
+    if any(_SAME_AS_AROUND.fullmatch(match[0]) is None for match in _PERIOD_WORD.finditer(scope.text(words))):
+        return None
+    moment += timedelta(seconds=int(seconds[1]) if seconds else 0)
+    if moment > context.reference_time:
+        return None
+    evidence = (point.id,) if term.relative_to is None else (point.id, term.relative_to)
+    start, end = (SlotValue(edge, Source.EXPLICIT, SlotStatus.FIXED, DecidedBy.SERVER_UNIQUE, evidence, None, None)
+                  for edge in (moment - timedelta(minutes=AROUND_MINUTES), min(moment + timedelta(minutes=AROUND_MINUTES), context.reference_time)))
+    return PeriodSlots(start, end, True)
 
 
 def _end_spoken(text: TextAnalysis) -> bool:

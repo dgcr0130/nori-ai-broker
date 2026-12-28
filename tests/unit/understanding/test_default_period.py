@@ -10,6 +10,7 @@ from test_target_execution import JOB, execute, result
 from wide import failures, load, raw
 
 from nori_ai_broker import execution
+from nori_ai_broker.answers import answer_draft, build_result
 from nori_ai_broker.authorization import Scope
 from nori_ai_broker.host import QueryResult
 from nori_ai_broker.registration import WorkflowRegistration
@@ -75,13 +76,92 @@ def test_spoken_period_is_used_as_is() -> None:
 
 @pytest.mark.parametrize("period", [
     "2월 30일", "2026-13-01", "13/45", "2026-12-02T00:00:00Z부터 2026-12-01T00:00:00Z까지", "오전 13시부터 오후 2시까지",  # 틀린 기간
-    "2026-12-01T00:00:00Z까지", "10시", "며칠 전", "요즘", "새벽", "한 시간 전", "조금 전", "교대 끝날 즈음", "방금", "last 3 hours",  # 끝이 없거나 서버가 시각으로 바꾸지 못하는 기간
+    "2026-12-01T00:00:00Z까지", "며칠 전", "요즘", "새벽", "한 시간 전", "조금 전", "교대 끝날 즈음", "방금", "last 3 hours",  # 끝이 없거나 서버가 시각으로 바꾸지 못하는 기간
     "그때", "그 시각", "같은 기간", "그 기간", "아까", "그날",  # 가리키는 기간이 없는 지시어
     "배포 이후", "배포 후", "재시작한 뒤", "연결이 끊겼을 때", "점검하기 전",  # 조회하지 않은 사건의 시각
 ])
 def test_wrong_or_vague_period_is_still_asked(period: str) -> None:
     values = ask(f"{period} 게이트웨이 {ERRORS}", "tc-gateway")
     assert (values["period"], values["error"]) == (None, "TIME_WINDOW_REQUIRED") and "periodSource" not in values
+
+
+# 시각 하나만 말했으면 그 앞뒤 30분을 읽습니다
+
+@pytest.mark.parametrize(("period", "start", "end"), [
+    ("10시", "2026-12-14T00:30:00Z", "2026-12-14T01:30:00Z"), ("오늘 새벽 4시쯤", "2026-12-13T18:30:00Z", "2026-12-13T19:30:00Z"),
+    ("어제 오후 4시 30분경", "2026-12-13T07:00:00Z", "2026-12-13T08:00:00Z"), ("오늘 오전 9시 정각", "2026-12-13T23:30:00Z", "2026-12-14T00:30:00Z"),
+    ("오늘 09:10:15에", "2026-12-13T23:40:15Z", "2026-12-14T00:40:15Z"), ("어제 오후 2시", "2026-12-13T04:30:00Z", "2026-12-13T05:30:00Z"),
+    ("오늘 오전 11시 50분쯤", "2026-12-14T02:20:00Z", DAY[1]),  # 끝은 질문한 때를 넘지 않습니다
+])
+def test_a_single_time_reads_half_an_hour_on_each_side(period: str, start: str, end: str) -> None:
+    values = ask(f"{period} 게이트웨이 {ERRORS}", "tc-gateway")
+    assert (values["period"], values["error"], values["periodSpoken"]) == ([start, end], None, "AROUND") and "periodSource" not in values
+
+
+@pytest.mark.parametrize("period", [
+    "내일 오후 4시", "오늘 오후 9시쯤",  # 아직 오지 않은 시각
+    "오늘 오전 9시까지", "오늘 오전 9시쯤까지", "오늘 오전 9시쯤부터", "오늘 오전 9시 이전", "오늘 오전 9시 직후", "오늘 오전 9시 전후 10분",
+    "오늘 오전 8시쯤과 9시쯤", "어제 오후 4시쯤과 오늘 오전 9시쯤",  # 시각이 둘
+])
+def test_other_words_about_a_time_stay_asked(period: str) -> None:
+    values = ask(f"{period} 게이트웨이 {ERRORS}", "tc-gateway")
+    assert (values["period"], values["error"]) == (None, "TIME_WINDOW_REQUIRED") and "periodSpoken" not in values
+
+
+def test_a_start_a_day_and_a_window_are_not_widened() -> None:
+    for period, window in (("오늘 오전 9시부터", ["2026-12-14T00:00:00Z", DAY[1]]), ("어제", ["2026-12-12T15:00:00Z", "2026-12-13T15:00:00Z"]),
+                           ("오늘 오전 9시부터 10시까지", ["2026-12-14T00:00:00Z", "2026-12-14T01:00:00Z"])):
+        values = ask(f"{period} 게이트웨이 {ERRORS}", "tc-gateway")
+        assert values["period"] == window and values.get("periodSpoken") != "AROUND"
+
+
+def test_a_time_not_decided_or_pointed_at_is_asked() -> None:
+    for question in (f"오늘 오전 9시쯤 게이트웨이 {ERRORS}. 기간은 아직 안 정했어", f"오늘 오전 9시쯤 알람이 떴는데 그때 게이트웨이 {ERRORS}"):
+        built = graph(question, WIDE, row(question[question.index("게이트웨이") - (3 if "그때" in question else 0):], "errors", "tc-gateway"))
+        assert planned(built)[0]["inputs"][0]["error"] == "TIME_WINDOW_REQUIRED"
+
+
+def test_each_need_takes_its_own_time_and_compared_ones_share_it() -> None:
+    question = "오늘 오전 9시쯤 게이트웨이 에러 로그를 보여 주고, 어제 오후 2시쯤 비즈니스 에러 로그도 보여 줘"
+    first, second = planned(graph(question, WIDE, row(question, "errors", "tc-gateway"), row("어제 오후 2시쯤", "errors", "tc-business")))
+    assert [item["inputs"][0]["period"] for item in (first, second)] == [["2026-12-13T23:30:00Z", "2026-12-14T00:30:00Z"], ["2026-12-13T04:30:00Z", "2026-12-13T05:30:00Z"]]
+    question = "오늘 오전 9시쯤 게이트웨이와 비즈니스 에러 건수를 비교해 줘"
+    item, = planned(graph(question, WIDE, row(question, "errors", "tc-gateway", "tc-business", calc="비교")))
+    assert [(values["period"], values["periodSpoken"]) for values in item["inputs"]] == [(["2026-12-13T23:30:00Z", "2026-12-14T00:30:00Z"], "AROUND")] * 2
+
+
+def test_the_answer_says_the_time_was_widened(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"eventCode": "E1", "occurredAt": "2026-12-14T00:00:00Z"}]
+    for period, said in (("오늘 오전 9시쯤", "시각 하나를 말씀하셔서 그 앞뒤 30분("), ("오늘 오전 11시 50분쯤", "그 30분 전부터 질문하신 때까지(")):
+        question = f"{period} 게이트웨이 {ERRORS}"
+        for found in (result("wide.errors", "tc-gateway", rows), QueryResult("EMPTY")):
+            need, (request,) = execute(monkeypatch, WIDE, question, "errors", found, "tc-gateway")
+            assert request["periodSpoken"] == "AROUND" and need["error"] is None
+            gathered = {"error": None, "requirements": [need], "hasFacts": bool(need["facts"])}
+            text = build_result(gathered, answer_draft(JOB, gathered, WIDE, question), []).assistant_text
+            assert text.count(said) == 1 and "기간을 말씀하지 않" not in text
+
+
+@pytest.mark.parametrize("question", ["오늘 새벽 4시쯤이요", "오늘 새벽 4시", "새벽 4시경입니다", "오늘 새벽 4시 정각이요", "앞에서 못 끝낸 조회를 이어서 오늘 새벽 4시쯤으로 보여 줘"])
+def test_a_time_answered_to_the_question_back_fills_the_waiting_need(question: str) -> None:
+    resume = ContextRef("n1", RefKind.HISTORY, RefTag.RESUME, None, "tc-gateway", None, "errors", ("event",), ("period",), (), 1)
+    need, = graph(question, WIDE, row(question, "errors"), approved=context(resume)).needs
+    assert (need.resume.ref, need.target.value, need.period.around) == ("n1", "tc-gateway", True)
+    assert [slot.value.strftime("%d %H:%M") for slot in (need.period.start, need.period.end)] == ["13 18:30", "13 19:30"]
+
+
+def test_the_widened_time_is_the_period_of_the_next_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    question = f"오늘 오전 9시쯤 게이트웨이 {ERRORS}"
+    window = ["2026-12-13T23:30:00Z", "2026-12-14T00:30:00Z"]
+    need, _ = execute(monkeypatch, WIDE, question, "errors", result("wide.errors", "tc-gateway", [{"eventCode": "E1", "occurredAt": "2026-12-14T00:00:00Z"}]), "tc-gateway")
+    scopes = need["scopes"]
+    history = [{"id": JOB["id"], "revision": "rev", "status": "SUCCEEDED", "position": 1, "snapshot": None, "question": question,
+                "answer": "답", "result": {"status": "SUCCESS"}, "result_dependencies": {"hostScopes": scopes},
+                "gathered": {"requirements": [need], "error": None, "hasFacts": True},
+                "plan": {"requirements": [{"id": need["id"], "intent": "errors", "error": None}], "error": None}}]
+    turn, = asyncio.run(execution._prompt_history(None, {"revision": "rev", "permission_codes": []}, WIDE, history,
+                                                  {Scope.load(scope): "ALLOW" for scope in scopes}))
+    assert [item["value"] for item in turn["references"] if item["tag"] == "period"] == [window]
 
 
 # 기준 시각은 2026-12-14(월) 12:00 KST입니다.

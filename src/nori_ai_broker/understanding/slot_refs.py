@@ -10,7 +10,7 @@ from .mentions import _DOCUMENT_TARGET_BASIS, _TARGET_NOUN, _TYPE_NOUNS, fits_ta
 from .types import (
     SPECIAL_INTENTS, ApprovedContext, Clause, ClauseMood, ConditionTerm, ContextRef, DecidedBy, Dependency, DocMarker,
     DocTerm, Draft, FormatKind, FormatTerm, IntentTerm, Mention, MentionType, NonRequestReason, Origin, OutputSlot,
-    OutputState, OutputTerm, PeriodKind, PeriodTerm, Presentation, RefKind, RefTag, ReferenceKind, ReferenceTerm,
+    OutputState, OutputTerm, PeriodEdge, PeriodKind, PeriodTerm, Presentation, RefKind, RefTag, ReferenceKind, ReferenceTerm,
     Selector, SlotStatus, SlotValue, Source, Span, TargetKind, TargetTerm, TextAnalysis, ValueEdge, ValueTerm,
     WriteMood, WriteTerm,
 )
@@ -19,6 +19,7 @@ _CLARIFICATION_REPLY = re.compile(
     r"\s*(?:이요|요|로|으로|입니다|이에요|예요|맞아요|(?:으)?로\s*"
     r"(?:변경|수정|정정)해\s*(?:줘|주세요))?[.?!\s]*$"
 )
+_ABOUT_TIME = re.compile(r"(?:\s*[0-5]?\d\s*초)?\s*(?:쯤|경|정도|무렵|즈음|정각|전후)?")  # "새벽 4시쯤이요"에서 시각에 붙는 말
 _PLURAL_OUTPUTS = re.compile(r"두\s*항목|둘\s*다|각각|모두")
 _RECENT_TARGET = re.compile(r"직전|마지막|바로\s*전")
 _HISTORY_MODIFIER = re.compile(
@@ -931,7 +932,10 @@ def _short_reply(draft: Draft, text: TextAnalysis, refs: tuple[ContextRef, ...],
     if given is None:
         return _empty(SlotStatus.ABSENT)
     mention, slot = given
-    rest = text.question[:mention.span.start] + text.question[mention.span.end:]
+    after = mention.span.end
+    if isinstance(mention.payload, PeriodTerm) and mention.payload.edge == PeriodEdge.POINT:
+        after = _ABOUT_TIME.match(text.question, after).end()
+    rest = text.question[:mention.span.start] + text.question[after:]
     if not refs or slot == "outputs" or _CLARIFICATION_REPLY.fullmatch(rest) is None:
         return _empty(SlotStatus.ABSENT)
     if len(refs) == 1 and slot in refs[0].missing and _continued(draft, refs, registration):

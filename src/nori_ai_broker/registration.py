@@ -23,6 +23,7 @@ REVISION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 MAX_WORKFLOW_BYTES = 256 * 1024
 HOST_TOKEN = re.compile(r"[!-~]{16,4096}")
 MAX_MINUTES = 527040
+MODEL_VERSION = "model.version"  # 모델 이름으로 읽은 결과에 함께 두는 그 모델의 버전
 MAIN_STEP = "main"  # 이어서 하는 조회가 조사 의도 자신의 결과를 가리키는 이름
 LOGGER = logging.getLogger(__name__)
 

@@ -20,7 +20,7 @@ from .knowledge.index import references_current
 from .knowledge.workflow import document_result, gather_documents, supplemental_result
 from .model_contract import ModelInputError, ModelProfile, fingerprint
 from .references import MOMENT, ContractError, _canonical_time, _valid_window, resolve_references
-from .registration import WorkflowRegistration
+from .registration import MODEL_VERSION, WorkflowRegistration
 from .runtime import effective_runtime, lock_gate, one, runtime
 from .scheduler import PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, _add_stage, current_time, owned_job
 from .understanding.asked import (
@@ -1142,6 +1142,17 @@ def _file_parts(result, rule, target):
     return {f"file.{role}": fact for role, fact in _data_facts(result, roles, list(rule.file_read.outputs), target, None).items()}
 
 
+def _named_model(result, rule, target, facts):
+    """설비가 아니라 모델 이름으로 읽은 결과이면 그 모델의 버전입니다. 버전이 여럿이라 어느 버전의 값인지 답에 적습니다. 버전을 물은 답에는 이미 있습니다."""
+    name, version = next(((name, output) for name, output in rule.outputs.items() if output.path == "modelVersion"), (None, None))
+    if version is None or name in facts:
+        return {}
+    read = _data_facts(result, replace(rule, outputs={"name": replace(version, path="modelName"), "version": version}, summary={}), ["name", "version"], target, None)
+    named = {value["row"]: value["scopes"] for value in read.get("name", {"values": []})["values"] if value["value"] == target}
+    found = [value | {"scopes": [*value["scopes"], *named[value["row"]]]} for value in read.get("version", {"values": []})["values"] if value["row"] in named]
+    return {MODEL_VERSION: read["version"] | {"values": found}} if found else {}
+
+
 def _last_lines(result, rule, count):
     """파일의 끝에서 `count`줄만 남긴 결과와, 뒷부분을 받지 못했으면 다시 읽을 파일과 줄입니다."""
     paths, missing = {role: output.path for role, output in rule.file_read.outputs.items()}, set(result["missingFields"])
@@ -1445,6 +1456,8 @@ async def _execute_need(store, job, registration, item, completed, question):
         events = _event_records(result, source, request["target"], request["period"])
         if "file" in item and result["status"] in USABLE:
             companions = _file_parts(result, source, request["target"])
+        if registration.model_change and need["intent"] in registration.model_change.reads and result["status"] in USABLE:
+            companions = companions | _named_model(result, source, request["target"], facts)
         return {"status": result["status"], "target": request["target"], "period": request["period"], **_default_sources(request),
                 **({"settled": True} if settled else {}), **({"absentOutputs": empty} if empty else {}),
                 "bindings": request["bindings"], "facts": facts, "role": read["role"],

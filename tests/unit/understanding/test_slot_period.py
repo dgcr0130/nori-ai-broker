@@ -807,7 +807,7 @@ def _window(need: Need) -> tuple[datetime | None, datetime | None]:
     ("11월 10일 오후 2시부터 3시까지 LINE-NEON의 기록이 비었습니다. 그 사건의 근거를 조사해 주세요.",
      ("investigate", "그 사건의 근거", "LINE-NEON"), (at(10, 14), at(10, 15))),
     ("11월 9일 오전 6시 LINE-NEON에서 오류가 났는데, 원인을 조사해 주세요.",
-     ("investigate", "11월 9일 오전", "LINE-NEON"), (None, None)),
+     ("investigate", "11월 9일 오전", "LINE-NEON"), (at(9, 5, 30), at(9, 6, 30))),  # 시각 하나는 그 앞뒤 30분입니다
     # TC-0526
     (_question_and_needs("TC-0526")[0], ("investigate", "2026년 11월 7일", "EQP-HS61"), (at(7, 8, 12), at(7, 8, 20))),
     # TC-0568

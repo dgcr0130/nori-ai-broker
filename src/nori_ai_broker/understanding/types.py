@@ -426,6 +426,7 @@ class SlotValue[T]:
 class PeriodSlots:
     start: SlotValue[datetime]
     end: SlotValue[datetime]
+    around: bool = False  # "4시쯤"처럼 말한 시각 하나를 앞뒤로 넓힌 기간인지
 
 
 @dataclass(frozen=True)

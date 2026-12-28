@@ -308,6 +308,11 @@ def _problem_rows(rule, rows, columns):
                                        for name, values in rule.problem.items())]
 
 
+def warned_rows(rule, columns, rows):
+    """문제를 기록한 행 가운데 오류가 아니라 경고로 적은 행입니다. `columns`는 산출물마다 {행: 값}입니다."""
+    return {row for name, values in rule.problem.items() if values for row in rows if row in columns.get(name, {}) and columns[name][row]["value"] == "WARN"}
+
+
 def _requests(step: FollowUp, main, sources, incident):
     """지금까지의 자료로 이 단계가 할 수 있는 조회를 앞선 것부터 돌려줍니다. `incident`는 대표 사건의 행입니다."""
     in_time, by_chain = incident
@@ -436,7 +441,7 @@ def _grouped(rule, columns, facts, problems):
     place = {row: index for index, held in enumerate(ordered) for row in held}
     named = {row: tuple((name, _NAMED_NUMBER.sub(r"\1#", value)) for name, value in _content(columns, facts, row)) for row in problems}
     kinds = {kind: index for index, kind in enumerate(dict.fromkeys(named[held[0]] for held in ordered))}
-    warned = {row for name, values in rule.problem.items() if values for row in problems if row in columns.get(name, {}) and columns[name][row]["value"] == "WARN"}
+    warned = warned_rows(rule, columns, problems)
     return ordered, [[kinds[named[row]], row, clock[row]["value"], place[row], row in warned] for row in problems]
 
 

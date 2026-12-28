@@ -201,7 +201,7 @@ def _requirement(need: Need, index: int, job_id: UUID, positions: dict[str, int]
                        **({"targetSource": target_slot.source.value} if target_slot.source == Source.DEFAULT else {}),
                        **({"periodSource": period_slots.end.source.value} if period_slots.end.source == Source.DEFAULT else {}),
                        **({"periodSpoken": "START"} if period_slots.end.source == Source.DEFAULT
-                          and period_slots.start.source != Source.DEFAULT else {}),
+                          and period_slots.start.source != Source.DEFAULT else {"periodSpoken": "AROUND"} if period_slots.around else {}),
                        **({"periodIgnored": True} if "period" not in rule.fields and period_slots.start.evidence else {})})
 
     conditions: list[JsonValue] = []
