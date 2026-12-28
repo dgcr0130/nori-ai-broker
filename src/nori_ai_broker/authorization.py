@@ -82,6 +82,10 @@ class Scope:
         return self.wire() | {"requiredPermissions": sorted(self.required_permissions)}
 
 
+# 호스트가 만든 위임의 유효 시간입니다. 가장 긴 작업(코드 검토)에 맞춘 상한이고, 다른 작업은 작업의 기한이 먼저 끝납니다.
+DELEGATION_SECONDS = 900
+
+
 @dataclass(frozen=True)
 class ExecutionIdentity:
     system_id: str
@@ -107,7 +111,7 @@ class ExecutionIdentity:
         raw = decode_base64url(self.delegation)
         if len(raw) != 89 or raw[0] != 1:
             raise ValueError("위임 형식을 확인해 주세요")
-        delegated = datetime.fromtimestamp(int.from_bytes(raw[1:9], signed=True) + 180, UTC)
+        delegated = datetime.fromtimestamp(int.from_bytes(raw[1:9], signed=True) + DELEGATION_SECONDS, UTC)
         return min(self.deadline, delegated, *limits)
 
 

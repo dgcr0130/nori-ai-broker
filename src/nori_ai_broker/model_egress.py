@@ -251,8 +251,9 @@ async def _send_model(pool, remote, call):
 
     try:
         classification = call["input"].get("classification") is True
-        # 분류와 확인, 변경 요청 읽기는 보낸 요청마다 응답 스키마가 다릅니다.
-        own_schema = classification or call["input"].get("check") is True or call["input"].get("proposal") is True
+        # 분류와 확인, 변경 요청 읽기, 코드 검토의 응답 스키마는 답 쓰기의 것과 다릅니다.
+        own_schema = (classification or call["input"].get("check") is True or call["input"].get("proposal") is True
+                      or call["input"].get("review") is not None)
         result = await invoke_approved_model(profile, ApprovedModelCall(
             call_id=call["call_id"], receive=receive, classification=classification,
             writing=call["input"].get("writing") is True,

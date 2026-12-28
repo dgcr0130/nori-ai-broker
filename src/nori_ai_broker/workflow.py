@@ -5,6 +5,7 @@ from uuid import UUID
 from langgraph.graph import END, START, StateGraph
 from psycopg.types.json import Jsonb
 
+from . import code_review
 from .answers import FINISH_SECONDS, compose_answer
 from .execution import (
     CLASSIFICATION, GATHER, PLAN, PREPARATION, _current, _save, _stage, authorize_classification,
@@ -19,7 +20,7 @@ from .model_gateway import Approval, EgressClient, dispatch, reconcile_call, req
 from .references import ContractError
 from .runtime import call_allowed, effective_runtime, lock_gate, runtime
 from .scheduler import (
-    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, KIND_STAGE, KIND_WAIT_SECONDS, NEW_MODEL_STAGE, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, WRITING_WAIT_SECONDS, current_time, latest_calls,
+    ANSWER_WAITS, CHANGE_CALL_SECONDS, CHANGE_STAGE, CHANGE_WAIT_SECONDS, CHECK_STAGE, CHECK_WAIT_SECONDS, KIND_STAGE, KIND_WAIT_SECONDS, NEW_MODEL_STAGE, PRECEDENT_QUERY_STAGE, PRECEDENT_SELECTION_STAGE, REVIEW_KIND_STAGE, REVIEW_STAGES, WRITING_WAIT_SECONDS, current_time, latest_calls,
     optional_query_stage, owned_job, reserve_stages, yield_job,
 )
 
@@ -115,11 +116,11 @@ async def next_step(store, state: Execution, *, rag=False, writing=False, allow_
                 if call["stage"] in ANSWER_WAITS:
                     # 끝날 만한 시간이 없는 작성이나 확인은 모델의 자리만 차지하므로 보내지 않고, 서버 문장과 목록으로 답을 확정합니다.
                     changing = call["stage"] in {CHANGE_STAGE, NEW_MODEL_STAGE}
-                    choosing = call["stage"] == KIND_STAGE
+                    choosing, reviewing = call["stage"] in {KIND_STAGE, REVIEW_KIND_STAGE}, call["stage"] in REVIEW_STAGES
                     late = remaining < (KIND_WAIT_SECONDS if choosing else CHANGE_WAIT_SECONDS if changing else CHECK_WAIT_SECONDS if call["stage"] == CHECK_STAGE
-                                        else WRITING_WAIT_SECONDS)
-                    # 변경인지 고르는 단계는 뒤의 조회와 답 쓰기가 쓸 시간을 남기고 끝냅니다.
-                    remaining -= WRITING_WAIT_SECONDS if choosing else FINISH_SECONDS + (CHANGE_CALL_SECONDS if changing else 0)
+                                        else ANSWER_WAITS[call["stage"]] if reviewing else WRITING_WAIT_SECONDS)
+                    # 변경이나 검토인지 고르는 단계와 검토하는 단계는 뒤의 조회와 답 쓰기가 쓸 시간을 남기고 끝냅니다.
+                    remaining -= WRITING_WAIT_SECONDS if choosing or reviewing else FINISH_SECONDS + (CHANGE_CALL_SECONDS if changing else 0)
                     if late:
                         await retire_call(db, call, now)
                         await _save(db, job, call["stage"], {"error": "LLM_UNAVAILABLE"}, failed=True)
@@ -282,11 +283,21 @@ def build_graph(store: JobStore, egress: EgressClient):
                 planned = await plan_requirements(store, job, registration, phase["result"], model["result"]["structured"])
             except ContractError:
                 return await fail(job, PLAN, "CONTRACT_INVALID")
+            question = phase["result"]["question"]
+            if registration.code_review is not None:
+                before = await code_review.previous_code(store, job, registration)
+                kind = (await code_review.read_kind(store, job, question, state, drive_answer)
+                        if code_review.asks_kind(planned, question, registration, before) else None)
+                planned = code_review.planned_review(planned, question, registration, job["id"], before, kind)
             if registration.model_change is not None:
                 prior, recent = await previous_changes(store, job)
-                question, rules = phase["result"]["question"], registration.model_change
-                kind = await read_kind(store, job, question, state, drive_answer) if asks_kind(planned, question, rules, prior) else None
-                planned = planned_changes(planned, question, rules, job["id"], prior, recent, kind)
+                rules = registration.model_change
+                if "codeReview" in planned:
+                    # 검토로 정해졌으면 모델 변경인지 묻지 않습니다. 함께 부탁한 변경은 낱말만으로 정합니다.
+                    planned = code_review.beside_changes(planned, lambda others: planned_changes(others, question, rules, job["id"], None, recent))
+                else:
+                    kind = await read_kind(store, job, question, state, drive_answer) if asks_kind(planned, question, rules, prior) else None
+                    planned = planned_changes(planned, question, rules, job["id"], prior, recent, kind)
             async with store.pool.connection() as db, db.transaction():
                 if await _current(db, store, job) is None:
                     return {"next_node": END}
@@ -347,6 +358,8 @@ def build_graph(store: JobStore, egress: EgressClient):
             planned = (await _stage(db, job, PLAN))["result"]
         if "modelChange" in planned and await propose_change(store, job, registration, planned, state, drive_answer) is None:
             return {"next_node": END}
+        if "codeReview" in planned and await code_review.review(store, job, registration, planned, state, drive_answer) is None:
+            return {"next_node": END}
         return {"next_node": "finish"}
 
     async def finish(state):
@@ -355,14 +368,16 @@ def build_graph(store: JobStore, egress: EgressClient):
             async with store.pool.connection() as db:
                 saved = await _stage(db, job, GATHER)
                 planned, changed = await _stage(db, job, PLAN), await _stage(db, job, RESULT_STAGE)
+                reviewed = await _stage(db, job, code_review.RESULT_STAGE)
             gathered, change = without_changes(saved["result"], planned["result"], changed["result"] if changed else None)
-            if change is not None and not gathered["requirements"]:
-                await finish_workflow(store, job, gathered, None, None, registration, change)
+            gathered, reviewed = code_review.without_review(gathered, planned["result"], reviewed["result"] if reviewed else None)
+            if (change is not None or reviewed is not None) and not gathered["requirements"]:
+                await finish_workflow(store, job, gathered, None, None, registration, change, reviewed)
                 return {"next_node": END, "continue_execution": False}
             current, draft, result = await compose_answer(store, job, gathered, registration,
                                                           phase["result"]["question"], state, drive_answer)
             if current is not None:
-                await finish_workflow(store, job, current, draft, result, registration, change)
+                await finish_workflow(store, job, current, draft, result, registration, change, reviewed)
         elif job:
             return await fail(job, GATHER, "SOURCE_UNAVAILABLE", unavailable_outcome())
         return {"next_node": END, "continue_execution": False}

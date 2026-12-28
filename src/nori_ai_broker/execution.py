@@ -1913,8 +1913,9 @@ async def _current_results(store, job, gathered):
     return gathered | {"requirements": needs, "hasFacts": any(need["facts"] for need in needs)}
 
 
-async def finish_workflow(store, job, gathered, draft, result, registration, change=None):
-    """답을 확정합니다. `change`는 함께 요청한 모델 변경의 결과이며, 조회한 것이 없으면 그 결과만으로 답합니다."""
+async def finish_workflow(store, job, gathered, draft, result, registration, change=None, review=None):
+    """답을 확정합니다. `change`와 `review`는 함께 요청한 모델 변경과 코드 검토의 결과이며, 조회한 것이 없으면 그 결과만으로 답합니다."""
+    from . import code_review
     from .answers import accepted_sentences, all_visible, answer_draft, build_result, restyled_result
     from .model_change import combined, withheld
 
@@ -1922,7 +1923,13 @@ async def finish_workflow(store, job, gathered, draft, result, registration, cha
     error = result.get("error") if result else None
     supported, checked = (result.get("supported", frozenset()), result.get("checked", ())) if result else (frozenset(), ())
 
-    async def answer(current, live, change):
+    async def answer(current, live, change, review=None):
+        if review is not None:
+            alone = change is None and not current["requirements"]
+            outcome, rejected = (None, []) if alone else await answer(current, live, change)
+            context = {key: value for key, value in current.items() if key != "restyledSnapshot"} if alone else outcome.workflow_context
+            return replace(code_review.combined(outcome, review, job["id"]), workflow_context=context | {
+                "requirements": context["requirements"] + review["requirements"]}), rejected
         if change is not None:
             context = {key: value for key, value in current.items() if key != "restyledSnapshot"} | {
                 "requirements": current["requirements"] + change["requirements"]}
@@ -1938,7 +1945,7 @@ async def finish_workflow(store, job, gathered, draft, result, registration, cha
                    else build_result(current, live, accepted, writing_error=error))
         return replace(outcome, workflow_context={key: value for key, value in current.items() if key != "restyledSnapshot"}), rejected
 
-    outcome, rejected = await answer(gathered, draft, change)
+    outcome, rejected = await answer(gathered, draft, change, review)
     if error:
         rejected.append((result.get("model") or {}).get("diagnostic") or {"reason": error})
     if rejected:
@@ -1950,13 +1957,18 @@ async def finish_workflow(store, job, gathered, draft, result, registration, cha
     # 저장하기 직전에 권한이 바뀌었으면 지금 볼 수 있는 결과로 사실과 문장을 다시 만듭니다.
     current = await _current_results(store, job, gathered)
     live = answer_draft(job, current, registration, draft.question) if draft else None
-    if change is not None and change["scopes"]:
+
+    async def allowed(scopes):
         identity = ExecutionIdentity.from_job(job)
         checked = await decide_scopes(store.access, identity=identity, purpose=Purpose.RESULT_COMMIT,
-                                      scopes=_stored_scopes(change["scopes"]), expires=identity.deadline)
-        if _verdict(change["scopes"], checked) != "ALLOW":
-            change = withheld(change)
-    outcome, _ = await answer(current, live, change)
+                                      scopes=_stored_scopes(scopes), expires=identity.deadline)
+        return _verdict(scopes, checked) == "ALLOW"
+
+    if change is not None and change["scopes"] and not await allowed(change["scopes"]):
+        change = withheld(change)
+    if review is not None and review["scopes"] and not await allowed(review["scopes"]):
+        review = code_review.withheld(review)
+    outcome, _ = await answer(current, live, change, review)
     committed = await store.commit_outcome(job["id"], job["attempt"], outcome,
                                            worker_id=job["worker_id"], ownership=job["ownership"])
     if committed in (CommitResult.COMMITTED, CommitResult.STALE):

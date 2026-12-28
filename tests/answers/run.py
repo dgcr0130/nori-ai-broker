@@ -45,14 +45,14 @@ from world import KST, TOOLS, Response, World
 
 sys.path[:0] = [str(X.ROOT / "src"), str(X.ROOT / "tests")]
 import model_change_case as M  # noqa: E402
-from nori_ai_broker import answers, execution, host, model_change  # noqa: E402
+from nori_ai_broker import answers, code_review, execution, host, model_change  # noqa: E402
 from nori_ai_broker.json_codec import canonical_json  # noqa: E402
 from nori_ai_broker.knowledge.documents import document_titles, validate_document  # noqa: E402
 from nori_ai_broker.knowledge.workflow import document_result  # noqa: E402
 from nori_ai_broker.model_contract import ModelInputError, ModelProfile  # noqa: E402
 from nori_ai_broker.references import resolve_references  # noqa: E402
 from nori_ai_broker.registration import HostRegistration, ToolContract, _workflow  # noqa: E402
-from nori_ai_broker.scheduler import CHANGE_STAGE, KIND_STAGE, NEW_MODEL_STAGE  # noqa: E402
+from nori_ai_broker.scheduler import CHANGE_STAGE, KIND_STAGE, NEW_MODEL_STAGE, REVIEW_KIND_STAGE  # noqa: E402
 from nori_ai_broker.understanding.context import approved_context  # noqa: E402
 from nori_ai_broker.understanding.convert import to_plan  # noqa: E402
 from nori_ai_broker.understanding.graph import build_graph  # noqa: E402
@@ -71,6 +71,8 @@ BROKER = SimpleNamespace(
     supported=answers.supported_sentences,
     result=answers.build_result, restyled=answers.restyled_result, mask=mask_question,
     asks_kind=model_change.asks_kind, kind_input=model_change.kind_input, changes=model_change.planned_changes, opening=model_change.opening, propose=model_change.propose, without_changes=model_change.without_changes, combined=model_change.combined,
+    asks_review=code_review.asks_kind, review_input=code_review.kind_input, review=code_review.planned_review, review_opening=code_review.opening, reviewed=code_review.combined,
+    beside_changes=code_review.beside_changes,
 )
 DATABASE_STEPS = {  # DB를 쓰는 함수 대신 여기서 만든 함수를 씁니다
     "call": "_execute_call", "reserve": "_reserve_call", "documents": "gather_documents", "sources": "registered_sources", "scopes": "current_source_scopes",
@@ -82,7 +84,8 @@ CONTRACT = X.ROOT / "tests" / "fixtures" / "protocol-v2" / "contract-tc.json"
 CONFIG = X.ROOT / "config" / "systems" / "tc.yaml"
 MODEL_CHANGE_TOOLS = ("tc.model.changeContext", "tc.model.proposeChange", "tc.model.proposeNew")
 CHANGE_STAGES = {KIND_STAGE: "change-kind", NEW_MODEL_STAGE: "new-model", CHANGE_STAGE: "change"}
-STAGES = ("embedding", "classification", "writing", "check", *CHANGE_STAGES.values())
+REVIEW_STAGES = {REVIEW_KIND_STAGE: "review-kind"}
+STAGES = ("embedding", "classification", "writing", "check", *CHANGE_STAGES.values(), *REVIEW_STAGES.values())
 
 
 @dataclass(frozen=True)
@@ -341,12 +344,23 @@ def run(question: X.Question, options: Options) -> Outcome:
     except ReadingError as error:
         return Outcome(question.id, "FAILED", error=f"분류 응답: {error}")
     graph = BROKER.graph(text, context, BROKER.settle(text, context, rows, rules), BROKER.choices(text, context), rules)
-    planned, kind = BROKER.plan(graph, rules, refs, {}, {}, job["id"], {}), None
-    if BROKER.asks_kind(planned, question.text, rules.model_change, None):
+    planned, kind, review = BROKER.plan(graph, rules, refs, {}, {}, job["id"], {}), None, None
+    if BROKER.asks_review(planned, question.text, rules, None):
+        chosen = options.responses.get((question.id, REVIEW_STAGES[REVIEW_KIND_STAGE]))
+        if chosen is None and not options.server_only:
+            return Outcome(question.id, "PENDING", request=Request(question.id, REVIEW_STAGES[REVIEW_KIND_STAGE], BROKER.review_input(question.text)))
+        review = chosen["what"] if chosen else None
+    planned = BROKER.review(planned, question.text, rules, job["id"], None, review)
+    if "codeReview" not in planned and BROKER.asks_kind(planned, question.text, rules.model_change, None):
         chosen = options.responses.get((question.id, CHANGE_STAGES[KIND_STAGE]))
         if chosen is None and not options.server_only:  # 모델 없이는 broker가 응답을 받지 못했을 때처럼 낱말만으로 정합니다
             return Outcome(question.id, "PENDING", request=Request(question.id, CHANGE_STAGES[KIND_STAGE], BROKER.kind_input(question.text)))
         kind = chosen["what"] if chosen else None
+    if "codeReview" in planned:
+        planned = BROKER.beside_changes(planned, lambda others: BROKER.changes(others, question.text, rules.model_change, job["id"]))
+        if (opened := BROKER.review_opening(planned["codeReview"])) is None or len(planned["requirements"]) > len(planned["codeReview"]["needs"]):
+            return Outcome(question.id, "FAILED", error="코드를 읽어 검토하는 요청입니다. 이 실행기에는 소스 저장소가 없습니다")
+        return Outcome(question.id, "ANSWERED", BROKER.reviewed(None, opened, job["id"]).assistant_text)
     planned = BROKER.changes(planned, question.text, rules.model_change, job["id"], kind=kind)
     for item in planned["requirements"]:
         for values in item.get("inputs", ()):
@@ -477,7 +491,7 @@ def load_responses(paths) -> dict[tuple[str, str], object]:
 
 def exported(request: Request, profiles: Mapping[str, ModelProfile]) -> dict:
     """프로필이 있으면 모델 서버에 그대로 보낼 본문을, 없으면 본문을 만들기 전 입력을 적습니다."""
-    profile = profiles.get({"embedding": "query_embedding", "check": "writing", **dict.fromkeys(CHANGE_STAGES.values(), "writing")}.get(request.stage, request.stage))
+    profile = profiles.get({"embedding": "query_embedding", "check": "writing", **dict.fromkeys([*CHANGE_STAGES.values(), *REVIEW_STAGES.values()], "writing")}.get(request.stage, request.stage))
     row = {"id": request.id, "stage": request.stage}
     if profile is None:
         return row | {"data": request.data}

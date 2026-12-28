@@ -242,6 +242,27 @@ class ModelChangeRules:
 
 
 @dataclass(frozen=True)
+class CodeReviewRules:
+    """소스 코드의 결함을 찾아 달라는 요청을 27B에 물어볼지 정하는 말입니다. 분류 요청에는 넣지 않습니다."""
+
+    intent: str  # 코드를 찾고 읽는 조회
+    service: str  # TC를 이루는 서비스의 대상 유형. 정식 이름과 별칭을 TC를 가리키는 말로 씁니다
+    source: re.Pattern[str]
+    not_source: re.Pattern[str]  # "권한 코드"처럼 소스 코드가 아닌 코드
+    file: re.Pattern[str]  # 소스 파일의 이름
+    name: re.Pattern[str]  # 클래스나 메서드의 이름
+    not_name: re.Pattern[str]  # 붙여 쓰지만 검토할 우리 코드가 아닌 이름
+    model_part: re.Pattern[str]  # 필드처럼 이름을 waferId로 붙여 쓰는 모델의 부분
+    repository: re.Pattern[str]
+    domain: re.Pattern[str]  # 서비스 이름이 아니지만 TC의 일을 가리키는 말
+    judge: re.Pattern[str]  # 판단을 부탁한 말. 다른 조회로 온전히 읽힌 질문을 그대로 둘지 볼 때만 씁니다
+    show: re.Pattern[str]  # 검토와 함께 코드도 보여 달라는 말
+    fix: re.Pattern[str]  # 검토한 답에 이어 고쳐 달라는 말
+    next: re.Pattern[str]  # 살핀 곳의 다음부터 이어 달라는 말
+    test_file: re.Pattern[str]  # 참고 코드에서 빼는 시험 파일의 경로
+
+
+@dataclass(frozen=True)
 class WorkflowRegistration:
     timezone: str
     max_needs: int
@@ -259,6 +280,7 @@ class WorkflowRegistration:
     aliases: Mapping[str, Mapping[str, tuple[str, ...]]]  # 대상 유형 → 정식 값 → 질문에 쓰는 표현
     precedents: PrecedentCorpus | None = field(default=None, repr=False)
     model_change: ModelChangeRules | None = field(default=None, repr=False)
+    code_review: CodeReviewRules | None = field(default=None, repr=False)
 
     def canonical(self, target_type: str, value: str) -> str:
         return _canonical(self.aliases.get(target_type, {}), value)
@@ -569,6 +591,16 @@ def _model_change(value, host, intents):
     )
 
 
+def _code_review(value, intents, identifiers):
+    """코드 검토 요청을 알아보는 말입니다."""
+    words = "source notSource file name notName modelPart repository domain judge show fix next testFile"
+    _keys(value, f"intent service {words}")
+    rule = intents.get(value["intent"])
+    if rule is None or rule.tool is None or rule.file_read is None or value["service"] not in identifiers:
+        raise ValueError
+    return CodeReviewRules(value["intent"], value["service"], *(_expression(value[name]) for name in words.split()))
+
+
 def _aliases(value, reference):
     if not isinstance(value, dict) or len(value) > 64 or any(not re.fullmatch(reference, name, flags=re.I) for name in value):
         raise ValueError
@@ -610,7 +642,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
     raw = yaml.load(data.decode("utf-8"), Loader=_UniqueYaml)
     if not isinstance(raw, dict):
         raise ValueError
-    _keys({name: value for name, value in raw.items() if name not in {"documents", "precedents", "modelChange"}},
+    _keys({name: value for name, value in raw.items() if name not in {"documents", "precedents", "modelChange", "codeReview"}},
           "timezone limits comparison identifiers intents contrasts")
     _timezone(raw["timezone"])
     limits = _keys(raw["limits"], "needs tools perTool supplements searchRounds")
@@ -818,6 +850,7 @@ def _workflow(path: Path | bytes, host: HostRegistration | None, *, owner_system
         raw["comparison"], MappingProxyType(lexical), MappingProxyType(references), MappingProxyType(intents), contrast["enabled"],
         MappingProxyType(pairs), documents, MappingProxyType(aliases), precedents,
         _model_change(raw["modelChange"], host, intents) if "modelChange" in raw else None,
+        _code_review(raw["codeReview"], intents, identifiers) if "codeReview" in raw else None,
     ), sha256(data).hexdigest()
 
 

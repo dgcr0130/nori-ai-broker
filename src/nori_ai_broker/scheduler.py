@@ -27,9 +27,19 @@ NEW_MODEL_STAGE = "model-change.new"  # 새 모델의 이름과 본뜰 모델만
 KIND_STAGE = "model-change.kind"  # 부탁한 일이 모델을 바꾸는 것인지만 고르는 짧은 단계입니다. 답을 받지 못하면 낱말만으로 정합니다
 # 고른 뒤에 남겨 두는 시간은 뒤의 단계 가운데 가장 긴 문서 답 쓰기의 것이고, 고르는 데는 10초를 줍니다. 290건을 잰 답 하나가 약 4초입니다(2026-12-26, 27B).
 KIND_WAIT_SECONDS = WRITING_WAIT_SECONDS + 10
+REVIEW_KIND_STAGE = "code-review.kind"  # 코드 검토를 부탁한 것인지만 고르는 짧은 단계입니다. 답을 받지 못하면 검토로 보지 않습니다
+REVIEW_VIEW_STAGES = tuple(f"code-review.{view}" for view in ("fail", "order", "value", "race", "limit", "missing"))
+REVIEW_CHECK_STAGES = tuple(f"code-review.check/{number}" for number in range(1, 9))
+REVIEW_STAGES = frozenset({*REVIEW_VIEW_STAGES, *REVIEW_CHECK_STAGES})
+# 관점 하나와 확인 하나를 보내는 데 필요한 시간입니다. 46문제로 잰 관점 278건과 확인 151건(2026-12, 27B, 다른 요청과 겹쳐 잰 것)의 90%가 이 안에 끝났습니다.
+# 뒤에는 함께 물은 문서 답을 쓸 시간을 남깁니다.
+REVIEW_VIEW_SECONDS = 76
+REVIEW_CHECK_SECONDS = 36
 # 답을 쓰는 모델 단계와, 차례를 기다리다 포기하는 남은 시간입니다. 이 단계가 실패해도 서버 답으로 작업을 끝냅니다.
 ANSWER_WAITS = {"answer.write": WRITING_WAIT_SECONDS, CHECK_STAGE: CHECK_WAIT_SECONDS, CHANGE_STAGE: CHANGE_WAIT_SECONDS, NEW_MODEL_STAGE: CHANGE_WAIT_SECONDS,
-                KIND_STAGE: KIND_WAIT_SECONDS}
+                KIND_STAGE: KIND_WAIT_SECONDS, REVIEW_KIND_STAGE: KIND_WAIT_SECONDS,
+                **dict.fromkeys(REVIEW_VIEW_STAGES, WRITING_WAIT_SECONDS + REVIEW_VIEW_SECONDS),
+                **dict.fromkeys(REVIEW_CHECK_STAGES, WRITING_WAIT_SECONDS + REVIEW_CHECK_SECONDS)}
 PRECEDENT_QUERY_STAGE = "classification.precedent-query"
 PRECEDENT_SELECTION_STAGE = "workflow.precedent-selection"
 

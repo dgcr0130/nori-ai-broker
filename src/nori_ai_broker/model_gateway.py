@@ -144,8 +144,9 @@ def _has_capacity(used, limits):
     return all(load < limit for load, limit in zip(used, limits))
 
 
-async def _competitors(db, call, group, roles, current, now, *, usage=None):
-    from .scheduler import has_slot, job_counts
+async def _competitors(db, call, group, roles, current, now, *, usage=None, questions=False):
+    """같은 물리 그룹에서 차례를 기다리는 호출의 시스템입니다. `questions`이면 시스템과 상관없이 코드 검토가 아닌 다른 질문의 호출만 봅니다."""
+    from .scheduler import REVIEW_STAGES, has_slot, job_counts
 
     rows = await (await db.execute(
         """
@@ -170,7 +171,9 @@ async def _competitors(db, call, group, roles, current, now, *, usage=None):
     counts = None
     for row in rows:
         system = row["owner_system"]
-        if usage is not None and system == call["owner_system"]:
+        if questions and (row["job_id"] == call["job_id"] or row["stage"] in REVIEW_STAGES):
+            continue
+        if usage is not None and not questions and system == call["owner_system"]:
             continue
         if row["slot"] == "WAITING":
             if counts is None:
@@ -240,6 +243,14 @@ async def _route_score(db, candidate, call, policy, now):
     }
 
 
+async def _question_waits(db, call, group, current, now, usage):
+    """코드 검토의 다음 호출보다 먼저 보낼 다른 질문의 호출이 있는지입니다. 검토는 한 작업이 열 번 넘게 부르므로 그 사이에 온 질문을 먼저 보냅니다."""
+    from .scheduler import REVIEW_STAGES
+
+    return call["stage"] in REVIEW_STAGES and await anext(
+        _competitors(db, call, group, USER_ROLES, current, now, usage=usage, questions=True), None) is not None
+
+
 async def reserve_call(db, call, current, now) -> str:
     if current is None or call["deadline"] <= now:
         return "LLM_UNAVAILABLE"
@@ -290,7 +301,7 @@ async def reserve_call(db, call, current, now) -> str:
             if user_call:
                 defer = (ingest and state[group]["user_streak"] >= config.batch_turn) or (
                     await _other_system_has_turn(db, call, group, current, now, usage)
-                )
+                ) or await _question_waits(db, call, group, current, now, usage)
             else:
                 user = await anext(_competitors(db, call, group, USER_ROLES, current, now), None) is not None
                 defer = (

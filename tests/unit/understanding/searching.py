@@ -22,11 +22,12 @@ def registered(changes: dict[str, dict] | None = None, tools=TC_TOOLS) -> Workfl
 
 
 def unsearched() -> WorkflowRegistration:
-    """낱말 검색과 파일 읽기를 등록하지 않은 TC 등록입니다."""
+    """낱말 검색과 파일 읽기, 파일을 읽는 코드 검토를 등록하지 않은 TC 등록입니다."""
     raw = yaml.safe_load((CONFIG_ROOT / "tc.yaml").read_bytes())
     for intent in raw["intents"].values():
         intent.pop("textSearch", None)
         intent.pop("fileRead", None)
+    raw.pop("codeReview", None)  # 파일을 읽어야 하는 기능입니다
     return _read(raw, TC_TOOLS)
 
 

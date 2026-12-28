@@ -146,22 +146,25 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
         prompt = profile.prompt
         if writing:
             from .answers import CHECK_PROMPT, GUIDE_PROMPT, check_schema, guide_schema
+            from .code_review_request import SCHEMAS, review_prompt
             from .model_change_request import proposal_prompt
 
             if profile.role != "writing" or classification:
                 raise ModelInputError("등록한 작성 역할이 필요합니다")
             # 값과 로그까지 풀어 쓰게 하던 옛 입력에는 `guide`가 없습니다. 거절하면 작성 단계만 실패하고 서버 문장으로 답합니다.
-            check, proposal = data.get("check") is True, data.get("proposal") is True
-            if [check, proposal, data.get("guide") is True].count(True) != 1:
-                raise ModelInputError("작성, 확인, 변경 요청 읽기 가운데 하나를 맡겨 주세요")
-            if not proposal:
+            check, proposal, review = data.get("check") is True, data.get("proposal") is True, data.get("review")
+            if [check, proposal, data.get("guide") is True, review is not None].count(True) != 1 or review not in (None, *SCHEMAS):
+                raise ModelInputError("작성, 확인, 변경 요청 읽기, 코드 검토 가운데 하나를 맡겨 주세요")
+            if review is not None:
+                prompt = review_prompt(review, prompt)
+            elif not proposal:
                 prompt += f"\n\n{CHECK_PROMPT if check else GUIDE_PROMPT}"
         if classification and profile.role != "classification":
             raise ModelInputError("등록한 분류 역할이 필요합니다")
         text, evidence = data.get("text"), data.get("evidence", "")
         allowed = {"instructions", "text", "classification", "schema"} if classification else {"text", "evidence"}
         if writing:
-            allowed |= {"writing", "guide", "check", "proposal"} | ({"schema"} if proposal else set())
+            allowed |= {"writing", "guide", "check", "proposal", "review"} | ({"schema"} if proposal else set())
         if not isinstance(text, str) or not text.strip() or not isinstance(evidence, str) or data.keys() - allowed:
             raise ModelInputError("모델 입력을 확인해 주세요")
         if classification:
@@ -174,6 +177,8 @@ class LangChainChatModel(Runnable[ApprovedModelCall, dict]):
             document = _proposal_document(text)
             prompt += f"\n\n{proposal_prompt(document)}"
             schema = _given_schema(data.get("schema"), "변경 요청")
+        elif writing and review is not None:
+            schema = SCHEMAS[review]
         elif writing:
             schema = check_schema(_check_count(text)) if check else guide_schema(_writing_groups(text))
         else:

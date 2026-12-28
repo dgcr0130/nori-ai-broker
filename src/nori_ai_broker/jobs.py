@@ -23,6 +23,7 @@ from .wire import AdmissionInput, ApiProblem, identifier, is_requirement_id, mas
 
 START_LIMIT = timedelta(seconds=60)
 JOB_LIFETIME = timedelta(seconds=180)
+REVIEW_LIFETIME = timedelta(seconds=900)  # 코드 검토로 정해진 작업만 접수부터 이만큼입니다
 TERMINAL_EVENTS = {
     "SUCCEEDED": "job.completed",
     "PARTIAL": "job.partial",
@@ -445,6 +446,14 @@ class JobStore:
                 return CommitResult.DENIED
             await self._finish(db, job, now, outcome)
             return CommitResult.COMMITTED
+
+    async def extend_review(self, job: dict) -> dict | None:
+        """코드 검토의 기한으로 늘린 작업의 행입니다. 다시 불러도 같은 기한이고, 작업을 놓쳤으면 None입니다."""
+        async with self.pool.connection() as db, db.transaction():
+            await lock_gate(db)
+            if await owned_job(db, job["id"], job["worker_id"], job["ownership"], await current_time(db)) is None:
+                return None
+            return await one(db, "UPDATE broker.job SET expires_at = created_at + %s WHERE id = %s RETURNING *", (REVIEW_LIFETIME, job["id"]))
 
     async def _approve_result(self, job_id, attempt, worker_id, ownership, dependencies):
         if self.access is None:

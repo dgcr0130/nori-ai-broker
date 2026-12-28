@@ -66,7 +66,7 @@ class Target(AcceptanceConfig):
     tc_candidate_sha: Sha
     broker_candidate_sha: Sha
     widget_sha256: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
-    integration_version: Literal["1.0.8-phase7.2"] = "1.0.8-phase7.2"
+    integration_version: Literal["1.0.9"] = "1.0.9"
     document_question: Annotated[str, Field(min_length=1)]
     document_marker: Annotated[str, Field(min_length=1)]
 
